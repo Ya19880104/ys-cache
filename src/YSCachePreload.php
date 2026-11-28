@@ -337,13 +337,15 @@ final class YSCachePreload {
             }
             $config = YSCacheEarly::config( $settings );
             $locale = (string) get_locale();
+            // 讀取器拒送安全政策不同的副本：政策改變後，這些副本要當成過期重新產生，覆蓋率也不算它們。
+            $policy = YSCacheEarly::policyDigest();
             $variant = static fn ( string $path, string $device ): ?string => YSCacheEarlyRequest::variant(
                 self::server( $device, self::pathLocale( $path, $config, $locale ) ) + [ 'REQUEST_URI' => $path ], $config );
-            $fresh = static function ( string $path, string $device ) use ( $directory, $host, $settings, $variant ): bool {
+            $fresh = static function ( string $path, string $device ) use ( $directory, $host, $settings, $variant, $policy ): bool {
                 $key = $variant( $path, $device );
                 // 依這個路徑自己的壽命（ttl_paths 可設較短）計算門檻，否則短壽命的頁面永遠不會被視為新鮮。
                 $threshold = self::timing( YSCacheEarly::ttl( $settings, $path ) )[1];
-                return $key !== null && YSCacheEarlyStore::fresh( $directory, $host, $path, $key, $threshold );
+                return $key !== null && YSCacheEarlyStore::fresh( $directory, $host, $path, $key, $threshold, $policy );
             };
             $fetch = static function ( string $path, string $device ) use ( $host, $config, $locale ): array {
                 $started = microtime( true );
@@ -360,9 +362,9 @@ final class YSCachePreload {
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
             $state = self::readState( $directory );
             if ( $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
-                $coverage = self::coverage( self::paths(), static function ( string $path, string $device ) use ( $directory, $host, $variant ): bool {
+                $coverage = self::coverage( self::paths(), static function ( string $path, string $device ) use ( $directory, $host, $variant, $policy ): bool {
                     $key = $variant( $path, $device );
-                    return $key !== null && YSCacheEarlyStore::cached( $directory, $host, $path, $key );
+                    return $key !== null && YSCacheEarlyStore::cached( $directory, $host, $path, $key, $policy );
                 }, $state['cooldown'], time() );
                 self::mutate( $directory, static function ( array $state ) use ( $coverage ): array {
                     $state['coverage'] = $coverage;
@@ -560,38 +562,50 @@ final class YSCachePreload {
     public static function paths(): array {
         $settings = YSCache::settings();
         $host = YSCacheEarly::host();
+        $exclude = (string) ( $settings['exclude_paths'] ?? '' );
         $urls = [ home_url( '/' ) ];
         if ( function_exists( 'wc_get_page_permalink' ) ) {
             $urls[] = wc_get_page_permalink( 'shop' );
         }
-        array_push( $urls, ...self::ysCart( 'shop' ) );
+        array_push( $urls, ...self::ysCart( 'shop', 1 ) );
         $postsPage = (int) get_option( 'page_for_posts' );
         if ( $postsPage > 0 && get_option( 'show_on_front' ) === 'page' ) {
             $urls[] = get_permalink( $postsPage );
         }
-        array_push( $urls, ...self::permalinks( 'page', self::privatePages(), 'menu_order', 'ASC' ) );
         [ $categories, $tags ] = self::publicTaxonomies();
-        array_push( $urls, ...self::termLinks( $categories ), ...self::ysCart( 'categories' ) );
-        array_push( $urls, ...self::permalinks( 'product', [], 'date', 'DESC' ), ...self::ysCart( 'products' ) );
+        $sources = [
+            static fn ( int $room ): array => self::permalinks( 'page', self::privatePages(), 'menu_order', 'ASC', $room, true ),
+            static fn ( int $room ): array => self::termLinks( $categories, $room ),
+            static fn ( int $room ): array => self::ysCart( 'categories', $room ),
+            static fn ( int $room ): array => self::permalinks( 'product', [], 'date', 'DESC', $room ),
+            static fn ( int $room ): array => self::ysCart( 'products', $room ),
+        ];
         foreach ( self::contentTypes() as $type ) {
-            array_push( $urls, ...self::permalinks( $type, [], 'date', 'DESC' ) );
+            $sources[] = static fn ( int $room ): array => self::permalinks( $type, [], 'date', 'DESC', $room );
         }
-        array_push( $urls, ...self::termLinks( $tags ) );
-        $exclude = (string) ( $settings['exclude_paths'] ?? '' );
+        $sources[] = static fn ( int $room ): array => self::termLinks( $tags, $room );
+        // 清單滿了就不再查詢後面的來源：大型網站不必載入註定會被截掉的文章與標籤。
+        foreach ( $sources as $source ) {
+            $room = self::MAX_PATHS - count( self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ) );
+            if ( $room <= 0 ) {
+                break;
+            }
+            array_push( $urls, ...$source( $room ) );
+        }
         $paths = apply_filters( 'ys_cache_preload_paths', self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ) );
         return self::sitePaths( is_array( $paths ) ? $paths : [], $host, $exclude, self::MAX_PATHS );
     }
 
     /**
-     * 某種內容已發布、未設密碼的網址，依指定順序每批查詢 200 篇，最多 2,000 篇。
-     * 寫入端不會共用的私有頁（YS CART 頁面、WooCommerce 購物車與結帳區塊）不列入，避免每次預載都被拒絕。
+     * 某種內容已發布、未設密碼的網址，依指定順序每批查詢 200 篇，最多 $limit 篇（同時間或同排序值時再依 ID，分批的邊界才固定）。
+     * 頁面另外排除寫入端不會共用的私有頁（YS CART 頁面、WooCommerce 購物車與結帳區塊），避免每次預載都被拒絕。
      */
-    private static function permalinks( string $type, array $exclude, string $orderby, string $order ): array {
-        if ( ! post_type_exists( $type ) ) {
+    private static function permalinks( string $type, array $exclude, string $orderby, string $order, int $limit, bool $skipPrivate = false ): array {
+        if ( $limit <= 0 || ! post_type_exists( $type ) ) {
             return [];
         }
         $urls = [];
-        for ( $page = 1; count( $urls ) < self::MAX_PATHS; $page++ ) {
+        for ( $page = 1; count( $urls ) < $limit; $page++ ) {
             $posts = get_posts( [
                 'post_type'              => $type,
                 'post_status'            => 'publish',
@@ -599,13 +613,12 @@ final class YSCachePreload {
                 'paged'                  => $page,
                 'has_password'           => false,
                 'exclude'                => $exclude,
-                'orderby'                => $orderby,
-                'order'                  => $order,
+                'orderby'                => [ $orderby => $order, 'ID' => $order ],
                 'update_post_meta_cache' => false,
             ] );
             $posts = is_array( $posts ) ? $posts : [];
             foreach ( $posts as $post ) {
-                if ( is_object( $post ) && ! YSCacheIntegrations::privatePost( $post ) ) {
+                if ( is_object( $post ) && ( ! $skipPrivate || ! YSCacheIntegrations::privatePost( $post ) ) ) {
                     $urls[] = get_permalink( $post );
                 }
             }
@@ -613,7 +626,7 @@ final class YSCachePreload {
                 break;
             }
         }
-        return $urls;
+        return array_slice( $urls, 0, $limit );
     }
 
     /**
@@ -632,14 +645,17 @@ final class YSCachePreload {
         return $groups;
     }
 
-    /** 這些分類法中有內容的分類，依文章數由多到少。 */
-    private static function termLinks( array $taxonomies ): array {
+    /** 這些分類法中有內容的分類，依文章數由多到少，最多 $limit 個。 */
+    private static function termLinks( array $taxonomies, int $limit ): array {
         $urls = [];
         foreach ( $taxonomies as $taxonomy ) {
+            if ( count( $urls ) >= $limit ) {
+                break;
+            }
             $terms = get_terms( [
                 'taxonomy'               => $taxonomy,
                 'hide_empty'             => true,
-                'number'                 => self::MAX_PATHS,
+                'number'                 => $limit - count( $urls ),
                 'orderby'                => 'count',
                 'order'                  => 'DESC',
                 'update_term_meta_cache' => false,
@@ -650,7 +666,7 @@ final class YSCachePreload {
                 }
             }
         }
-        return $urls;
+        return array_slice( $urls, 0, max( 0, $limit ) );
     }
 
     /** 文章，以及其他可公開瀏覽的內容類型（頁面與商品另外列舉，附件不預載）。 */
@@ -668,8 +684,11 @@ final class YSCachePreload {
      * YS CART 的商店頁、可列出的分類與上架中的商品。商品與分類存在 YS CART 自己的資料表，不是 WordPress 文章；
      * 商品網址取自 YS CART 的商品 sitemap，與搜尋引擎看到的標準網址相同。YS CART 不在或介面不同時略過。
      */
-    private static function ysCart( string $what ): array {
+    private static function ysCart( string $what, int $limit ): array {
         $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+        if ( $limit <= 0 ) {
+            return [];
+        }
         try {
             if ( $what === 'shop' ) {
                 return method_exists( $resolver, 'shop_url' ) ? [ (string) $resolver::shop_url() ] : [];
@@ -680,7 +699,7 @@ final class YSCachePreload {
                 if ( method_exists( $model, 'get_all' ) && method_exists( $resolver, 'category_url' ) ) {
                     foreach ( (array) $model::get_all( true, false ) as $category ) {
                         $slug = is_object( $category ) ? ( $category->slug ?? null ) : null;
-                        if ( is_string( $slug ) && $slug !== '' && count( $urls ) < self::MAX_PATHS ) {
+                        if ( is_string( $slug ) && $slug !== '' && count( $urls ) < $limit ) {
                             $urls[] = (string) $resolver::category_url( $slug );
                         }
                     }
@@ -691,15 +710,15 @@ final class YSCachePreload {
             if ( ! method_exists( $service, 'build_sitemap' ) ) {
                 return [];
             }
-            $limit = static fn (): int => self::MAX_PATHS;
-            add_filter( 'ys_ec_product_sitemap_limit', $limit, PHP_INT_MAX );
+            $cap = static fn (): int => min( $limit, self::MAX_PATHS );
+            add_filter( 'ys_ec_product_sitemap_limit', $cap, PHP_INT_MAX );
             try {
                 $xml = (string) ( new $service() )->build_sitemap();
             } finally {
-                remove_filter( 'ys_ec_product_sitemap_limit', $limit, PHP_INT_MAX );
+                remove_filter( 'ys_ec_product_sitemap_limit', $cap, PHP_INT_MAX );
             }
             preg_match_all( '~<loc>\s*([^<\s]+)\s*</loc>~', $xml, $matches );
-            return array_map( static fn ( string $loc ): string => html_entity_decode( $loc, ENT_QUOTES | ENT_XML1, 'UTF-8' ), $matches[1] );
+            return array_map( static fn ( string $loc ): string => html_entity_decode( $loc, ENT_QUOTES | ENT_XML1, 'UTF-8' ), array_slice( $matches[1], 0, $limit ) );
         } catch ( \Throwable $failure ) {
             return [];
         }

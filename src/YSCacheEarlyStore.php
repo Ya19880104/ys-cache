@@ -184,10 +184,10 @@ final class YSCacheEarlyStore {
     }
 
     /**
-     * 統計覆蓋率用：有這個路徑與變體、尚未過期且屬於目前世代的項目。只讀第一行的中繼資料，不讀也不驗證內容；
-     * 送出前仍由 read() 完整檢查。
+     * 統計覆蓋率用：有這個路徑與變體、尚未過期且屬於目前世代的項目（指定 $policy 時安全政策也要相同，讀取器才會送出）。
+     * 只讀第一行的中繼資料，不讀也不驗證內容；送出前仍由 read() 完整檢查。
      */
-    public static function cached( string $directory, string $host, string $path, string $variant ): bool {
+    public static function cached( string $directory, string $host, string $path, string $variant, ?string $policy = null ): bool {
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ) {
             return false;
         }
@@ -204,13 +204,14 @@ final class YSCacheEarlyStore {
         return is_array( $data ) && ( $data['format'] ?? null ) === self::FORMAT && ( $data['host'] ?? null ) === $host
             && ( $data['path'] ?? null ) === $path && ( $data['variant'] ?? null ) === $variant
             && is_int( $data['expires'] ?? null ) && $data['expires'] > $now && $data['expires'] <= $now + self::MAX_TTL
-            && is_array( $data['generation'] ?? null ) && $data['generation'] === self::generations( $directory, $path );
+            && is_array( $data['generation'] ?? null ) && $data['generation'] === self::generations( $directory, $path )
+            && ( $policy === null || ( $data['policy'] ?? null ) === $policy );
     }
 
-    /** 預載用：已有剩餘壽命至少 $minRemaining 秒的有效項目時回傳 true。 */
-    public static function fresh( string $directory, string $host, string $path, string $variant, int $minRemaining ): bool {
+    /** 預載用：已有剩餘壽命至少 $minRemaining 秒的有效項目時回傳 true（指定 $policy 時安全政策也要相同）。 */
+    public static function fresh( string $directory, string $host, string $path, string $variant, int $minRemaining, ?string $policy = null ): bool {
         $entry = self::read( $directory, $host, $path, $variant );
-        return $entry !== null && $entry['expires'] - time() >= $minRemaining;
+        return $entry !== null && $entry['expires'] - time() >= $minRemaining && ( $policy === null || $entry['policy'] === $policy );
     }
 
     private static function readEntry( string $directory, string $host, string $path, string $variant, string $key ): ?array {

@@ -154,7 +154,9 @@ final class YSCacheEarly {
             'writer_cookies'   => array_values( array_filter( $writer, static fn ( $prefix ): bool => is_string( $prefix ) && $prefix !== '' ) ),
             'session_name'     => $session !== '' ? $session : 'PHPSESSID',
             // YS CART 的空購物車工作階段：YSCacheEmptyCart 確認購物車是空的才發出標記，讀取器看到相符的標記就送出快取。
-            'empty_cart_sessions' => YSCacheEmptyCart::sessions(),
+            // 固定寫入，不依這次請求有沒有載入 YS CART：逐頁停用外掛的工具或 YS CART 自己的相容性檢查讓某些請求沒有 YS CART 時，
+            // drop-in 內容若跟著改變，每次切換都會重新同步並清除全站快取。沒有 YS CART 時不會有人發出標記。
+            'empty_cart_sessions' => [ YSCacheEmptyCart::SESSION_COOKIE ],
         ];
     }
 

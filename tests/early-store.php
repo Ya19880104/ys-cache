@@ -126,6 +126,10 @@ try {
     // 覆蓋率統計只讀中繼資料：清除後的世代、別的變體與別的主機都不算已快取。
     expect_same( [ false, true, false, false ], [ YSCacheEarlyStore::cached( $directory, $host, $category, 'd' ), YSCacheEarlyStore::cached( $directory, $host, $other, 'd' ),
         YSCacheEarlyStore::cached( $directory, $host, $other, 'm' ), YSCacheEarlyStore::cached( $directory, 'other.example.test', $other, 'd' ) ], 'Count only current entries for coverage' );
+    // 安全政策改變後讀取器拒送舊副本：預載要重新產生，覆蓋率也不算它們。
+    $otherPolicy = str_repeat( 'a', 64 );
+    expect_same( [ true, false, true, false ], [ YSCacheEarlyStore::cached( $directory, $host, $other, 'd', '' ), YSCacheEarlyStore::cached( $directory, $host, $other, 'd', $otherPolicy ),
+        YSCacheEarlyStore::fresh( $directory, $host, $other, 'd', 300, '' ), YSCacheEarlyStore::fresh( $directory, $host, $other, 'd', 300, $otherPolicy ) ], 'Treat copies written under another security policy as missing' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $other, 'd' ) ), 'Preserve unrelated paths on a scoped purge' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $path, 'm' ) ), 'Preserve other cached pages on a scoped purge' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $category, YSCacheEarlyStore::snapshot( $directory, $category ), $headers, $html, 600, 'd' ), 'Refill after a scoped purge' );

@@ -120,7 +120,7 @@ namespace {
     // maintain()：依 YS CART 的唯讀查詢更新本次請求的 $_COOKIE（實際送出的 Set-Cookie 由 setcookie() 處理）。
     EmptyCart::register();
     $hooks = array_map( static fn ( array $hook ): string => $hook[0] . ':' . $hook[1], $GLOBALS['hooks'] );
-    expect_same( [ 'action:send_headers', 'filter:rest_post_dispatch', 'filter:wp_redirect' ], $hooks, 'Check the cart on page responses, REST responses and redirects' );
+    expect_same( [ 'action:send_headers', 'filter:rest_pre_serve_request', 'filter:wp_redirect' ], $hooks, 'Check the cart on page responses, once per REST request, and before redirects' );
     expect_same( 'response', EmptyCart::passThrough( 'response' ), 'Filters keep their value' );
 
     $_COOKIE = [ 'ys_ec_session' => $session ];
@@ -164,6 +164,28 @@ namespace {
     $_COOKIE = [ $cookie => $marker ];
     EmptyCart::maintain();
     expect_same( false, isset( $_COOKIE[ $cookie ] ), 'Remove a marker whose session expired' );
+
+    // 早期快取未作用時不確認購物車，並移除先前發出的標記：恢復後一律重新確認，不沿用期間可能過期的標記。
+    YSCacheEarly::$active = false;
+    $_COOKIE = [ 'ys_ec_session' => $session, $cookie => $marker ];
+    YSCartHandler::$calls = 0;
+    EmptyCart::maintain();
+    expect_same( [ 0, false ], [ YSCartHandler::$calls, isset( $_COOKIE[ $cookie ] ) ], 'Remove the marker without a cart lookup while the early cache is off' );
+    YSCacheEarly::$active = true;
+
+    // 範圍與 YS CART 的 cookie 名稱判斷相同：不合格式的值是預設範圍，合格的活動範圍不動預設購物車的標記。
+    foreach ( [ '', 'Landing-42', str_repeat( 'a', 33 ), [ 'landing_42' ] ] as $invalid ) {
+        $GLOBALS['scope'] = $invalid;
+        $_COOKIE = [ 'ys_ec_session' => $session ];
+        EmptyCart::maintain();
+        expect_same( $marker, $_COOKIE[ $cookie ] ?? null, 'Treat an invalid scope as the default cart: ' . json_encode( $invalid ) );
+    }
+    $GLOBALS['scope'] = 'landing_42';
+    YSCartHandler::$count = 3;
+    $_COOKIE = [ 'ys_ec_session' => $session, $cookie => $marker ];
+    EmptyCart::maintain();
+    expect_same( $marker, $_COOKIE[ $cookie ] ?? null, 'A campaign cart scope leaves the default cart marker alone' );
+    $GLOBALS['scope'] = null;
 
     echo "Empty cart marker checks passed.\n";
 }

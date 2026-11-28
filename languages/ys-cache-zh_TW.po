@@ -1319,9 +1319,9 @@ msgstr "回應 HTTP %d"
 
 #. translators: 1: date and time, 2: number of public pages, 3: pages cached for desktop, 4: pages cached for phones.
 #, php-format
-msgid "Checked after the full preload (%1$s): of %2$s public page, %3$s is cached for desktop and %4$s for phones."
-msgid_plural "Checked after the full preload (%1$s): of %2$s public pages, %3$s are cached for desktop and %4$s for phones."
-msgstr[0] "整批預載後檢查（%1$s）：%2$s 個公開頁面中，桌機已快取 %3$s 個、手機 %4$s 個。"
+msgid "Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public page."
+msgid_plural "Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public pages."
+msgstr[0] "整批預載後的覆蓋率（%1$s）：%2$s 個公開頁面中，桌機 %3$s 個、手機 %4$s 個已快取。"
 
 #. translators: %s: number of pages.
 #, php-format

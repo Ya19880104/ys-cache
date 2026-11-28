@@ -662,12 +662,15 @@ final class YSCacheIntegrations {
 		foreach ( self::CLIENT_IP_HEADERS as $key ) {
 			foreach ( explode( ',', is_string( $server[ $key ] ?? null ) ? $server[ $key ] : '' ) as $ip ) {
 				$ip = trim( $ip );
-				// 私有與保留位址（迴路、內部網路、代理）不是訪客身分：介紹路由器設定的文章印出 192.168.1.1 仍照常快取。
-				if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) === false ) {
+				$address = self::visitorAddress( $ip );
+				if ( $address === null ) {
 					continue;
 				}
-				if ( self::printsAddress( $html, $ip ) ) {
-					return true;
+				// 頁面可能印出標頭原本的寫法（::ffff:198.51.100.23），也可能印出整理後的位址（198.51.100.23）。
+				foreach ( array_unique( [ $ip, $address ] ) as $form ) {
+					if ( self::printsAddress( $html, $form ) ) {
+						return true;
+					}
 				}
 			}
 		}
@@ -680,6 +683,33 @@ final class YSCacheIntegrations {
 			}
 		} );
 		return $printed;
+	}
+
+	/**
+	 * 可能屬於訪客本人的位址，回傳整理後的寫法；不是有效位址，或是代理與內部網路的位址時回傳 null。
+	 *
+	 * 只排除私有網段（10/8、172.16/12、192.168/16、fc00::/7）、迴路、未指定與鏈路本地位址，介紹路由器設定的文章印出
+	 * 192.168.1.1 仍照常快取。不使用 PHP 的「保留位址」旗標：它的範圍隨 PHP 版本改變（8.3.16、8.4.3 起把 ::ffff:
+	 * 開頭的 IPv4 對應位址也算進去），而且包含 Cloudflare Pseudo IPv4 改寫成的 240.0.0.0/4 訪客位址。
+	 */
+	private static function visitorAddress( string $ip ): ?string {
+		$packed = filter_var( $ip, FILTER_VALIDATE_IP ) === false ? false : @inet_pton( $ip );
+		if ( ! is_string( $packed ) ) {
+			return null;
+		}
+		// IPv4 對應的 IPv6 位址（雙協定堆疊的伺服器常見）就是那個 IPv4 訪客。
+		if ( strlen( $packed ) === 16 && str_starts_with( $packed, str_repeat( "\0", 10 ) . "\xff\xff" ) ) {
+			$packed = substr( $packed, 12 );
+		}
+		$first = ord( $packed[0] );
+		$second = ord( $packed[1] );
+		$internal = strlen( $packed ) === 4
+			? in_array( $first, [ 0, 10, 127 ], true ) || ( $first === 172 && ( $second & 0xf0 ) === 16 )
+				|| ( $first === 192 && $second === 168 ) || ( $first === 169 && $second === 254 )
+			: $packed === inet_pton( '::1' ) || $packed === inet_pton( '::' ) || ( $first & 0xfe ) === 0xfc
+				|| ( $first === 0xfe && ( $second & 0xc0 ) === 0x80 );
+		$address = $internal ? false : inet_ntop( $packed );
+		return is_string( $address ) ? $address : null;
 	}
 
 	/**

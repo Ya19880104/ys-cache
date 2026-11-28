@@ -320,7 +320,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                             <p class="description" data-preload-coverage><?php
                                 echo esc_html( sprintf(
                                     /* translators: 1: date and time, 2: number of public pages, 3: pages cached for desktop, 4: pages cached for phones. */
-                                    _n( 'Checked after the full preload (%1$s): of %2$s public page, %3$s is cached for desktop and %4$s for phones.', 'Checked after the full preload (%1$s): of %2$s public pages, %3$s are cached for desktop and %4$s for phones.', (int) $preloadCoverage['paths'], 'ys-cache' ),
+                                    _n( 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public page.', 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public pages.', (int) $preloadCoverage['paths'], 'ys-cache' ),
                                     wp_date( 'Y-m-d H:i', (int) $preloadCoverage['at'] ),
                                     number_format_i18n( (int) $preloadCoverage['paths'] ),
                                     number_format_i18n( (int) $preloadCoverage['desktop'] ),

@@ -575,6 +575,16 @@ namespace {
     // 私有與保留位址是代理或內部網路的位址，不是訪客身分：介紹路由器設定的文章印出 192.168.1.1 仍照常快取。
     expect_same( false, $identity( '<p>Open 192.168.1.1 in the browser</p>', [], [ 'REMOTE_ADDR' => '192.168.1.1' ] ), 'A private proxy address is not a visitor identity' );
     expect_same( false, $identity( '<p>Gateway 10.0.0.1</p>', [], [ 'HTTP_X_FORWARDED_FOR' => '10.0.0.1' ] ), 'A private forwarded address is not a visitor identity' );
+    expect_same( [ false, true ], [ $identity( '<p>172.20.0.5</p>', [], [ 'REMOTE_ADDR' => '172.20.0.5' ] ), $identity( '<p>172.32.0.1</p>', [], [ 'REMOTE_ADDR' => '172.32.0.1' ] ) ],
+        'Only 172.16.0.0/12 is private' );
+    expect_same( [ false, false, false ], [ $identity( '<p>fe80::1</p>', [], [ 'REMOTE_ADDR' => 'fe80::1' ] ), $identity( '<p>fd12:3456::1</p>', [], [ 'REMOTE_ADDR' => 'fd12:3456::1' ] ),
+        $identity( '<p>169.254.10.2</p>', [], [ 'REMOTE_ADDR' => '169.254.10.2' ] ) ], 'Link-local and unique local addresses are not visitor identities' );
+    // 雙協定堆疊的伺服器把 IPv4 訪客寫成 ::ffff:198.51.100.23；PHP 8.3.16、8.4.3 起把這種位址算成「保留位址」，仍要辨識成訪客。
+    expect_same( true, $identity( '<input type="hidden" name="ip" value="::ffff:198.51.100.23">', [], [ 'REMOTE_ADDR' => '::ffff:198.51.100.23' ] ), 'An IPv4-mapped client address printed as is is an identity' );
+    expect_same( true, $identity( '<p>198.51.100.23</p>', [], [ 'REMOTE_ADDR' => '::FFFF:198.51.100.23' ] ), 'An IPv4-mapped client address printed as plain IPv4 is an identity' );
+    expect_same( false, $identity( '<p>10.0.0.7</p>', [], [ 'REMOTE_ADDR' => '::ffff:10.0.0.7' ] ), 'An IPv4-mapped private address is still private' );
+    // Cloudflare Pseudo IPv4「覆寫標頭」把 IPv6 訪客改寫成 240.0.0.0/4 的位址，每位訪客不同。
+    expect_same( true, $identity( '<input type="hidden" name="ip" value="240.16.88.3">', [], [ 'HTTP_CF_CONNECTING_IP' => '240.16.88.3' ] ), 'A Cloudflare pseudo IPv4 address is that visitor\'s identity' );
     // 電子郵件再短也是個人資料；其他少於 12 個字元的值太常見，不視為訪客身分。
     expect_same( true, $identity( '<p>Hi a@b.co</p>', [], [], [ 'contact' => [ 'email' => 'a@b.co' ] ] ), 'A short email address kept in the session is an identity' );
     expect_same( true, $identity( '<input type="email" value="amy@x.tw">', [ 'newsletter' => rawurlencode( 'amy@x.tw' ) ] ), 'A short email cookie printed in the page is an identity' );

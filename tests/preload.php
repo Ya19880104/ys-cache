@@ -35,6 +35,10 @@ namespace YangSheep\Cache {
         public static function ttl( array $settings, string $path ): int {
             return (int) ( $settings['ttl_seconds'] ?? 36000 );
         }
+
+        public static function policyDigest(): string {
+            return $GLOBALS['policy_digest'] ?? '';
+        }
     }
 }
 
@@ -260,7 +264,7 @@ namespace {
         $writer = Request::writerPath( $server, $args['cookies'], [ 'host' => YSCacheEarly::host() ] );
         if ( $writer !== null && ! in_array( $writer['path'], $GLOBALS['uncacheable'] ?? [], true ) ) {
             Store::write( YSCacheEarly::$directory, YSCacheEarly::host(), $writer['path'], Store::snapshot( YSCacheEarly::$directory, $writer['path'] ),
-                [ 'Content-Type: text/html; charset=UTF-8' ], '<!doctype html><html><body>' . $writer['path'] . '</body></html>', 36000, $writer['variant'] );
+                [ 'Content-Type: text/html; charset=UTF-8' ], '<!doctype html><html><body>' . $writer['path'] . '</body></html>', 36000, $writer['variant'], $GLOBALS['policy_digest'] ?? '' );
         }
         return [ 'response' => [ 'code' => 200 ] ];
     }
@@ -452,7 +456,8 @@ namespace {
         expect_same( [ true, false ], $GLOBALS['ys_category_query'], 'List only visible YS CART categories' );
         $sitemapHooks = array_values( array_filter( $GLOBALS['hooks'], static fn ( array $hook ): bool => $hook[1] === 'ys_ec_product_sitemap_limit' ) );
         expect_same( [ 'filter', 'remove_filter' ], array_column( $sitemapHooks, 0 ), 'Cap the YS CART product sitemap only while reading it' );
-        expect_same( [ 2000, true ], [ ( $sitemapHooks[0][2] )(), $sitemapHooks[0][2] === $sitemapHooks[1][2] ], 'Ask YS CART for at most 2,000 products' );
+        // 商品之前已有 9 個路徑（首頁、商店、文章列表、頁面、分類與 WooCommerce 商品），YS CART 只需要補滿剩下的名額。
+        expect_same( [ 1991, true ], [ ( $sitemapHooks[0][2] )(), $sitemapHooks[0][2] === $sitemapHooks[1][2] ], 'Ask YS CART only for the products that still fit' );
 
         // 全部文章都會列入（每批 200 篇）；超過 2,000 個網址時保留重要性較高的頁面、分類與商品。
         foreach ( range( 1, 2100 ) as $i ) {
@@ -464,8 +469,13 @@ namespace {
         expect_same( [ 1, 2, 3 ], $GLOBALS['post_pages']['post'], 'Query every post in batches of 200' );
         expect_same( [ true, true ], [ in_array( '/post-1/', $paths, true ), in_array( '/post-450/', $paths, true ) ], 'Include older posts as well as recent ones' );
         $GLOBALS['fixture_posts']['post'] = array_map( static fn ( int $i ): object => (object) [ 'ID' => 1000 + $i ], range( 1, 2100 ) );
+        $GLOBALS['post_pages'] = [];
+        $GLOBALS['term_queries'] = [];
         $paths = Preload::paths();
         expect_same( 2000, count( $paths ), 'Cap the list at 2,000 paths' );
+        expect_same( [ 10, false, [ 'category', 'product_cat' ] ], [ count( $GLOBALS['post_pages']['post'] ), isset( $GLOBALS['post_pages']['portfolio'] ), array_column( $GLOBALS['term_queries'], 'taxonomy' ) ],
+            'Stop loading posts once the list is full and skip the sources after it' );
+        expect_same( [ 'menu_order' => 'ASC', 'ID' => 'ASC' ], $GLOBALS['post_queries']['page']['orderby'], 'Break ties by ID so batch boundaries never repeat or skip a page' );
         expect_same( [ true, true, true, false, false ], [ in_array( '/category/news/', $paths, true ), in_array( '/store/%e6%9b%b8/', $paths, true ),
             in_array( '/post-1/', $paths, true ), in_array( '/post-2000/', $paths, true ), in_array( '/product_tag/gift/', $paths, true ) ], 'Keep pages, categories and products ahead of the oldest posts and tags' );
         $GLOBALS['fixture_posts']['post'] = [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ];
@@ -793,6 +803,16 @@ namespace {
         expect_same( [ 'https://store.example.test/', 'https://store.example.test/', 'https://store.example.test/product/soap/', 'https://store.example.test/product/soap/' ],
             array_column( $GLOBALS['remote'], 0 ), 'Resume once both Ajax options are on, purged page first' );
         expect_same( [ 0, '' ], [ Preload::status()['pending'], Preload::status()['last_error'] ], 'Clear the pause message after a clean run' );
+
+        // 主機安全政策改變後，讀取器拒送舊副本：預載把它們當成過期，依新政策重新產生，而不是等到快過期。
+        $GLOBALS['remote'] = [];
+        $GLOBALS['policy_digest'] = str_repeat( 'b', 64 );
+        Preload::enqueuePaths( [ '/about/' ] );
+        Preload::persist();
+        Preload::run();
+        expect_same( [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], array_column( $GLOBALS['remote'], 0 ), 'Re-render copies written under another security policy' );
+        expect_same( true, Store::fresh( $directory, $host, '/about/', $variant( 'd' ), 1800, $GLOBALS['policy_digest'] ), 'Store the page under the current policy' );
+        $GLOBALS['policy_digest'] = '';
 
         // 排程是否有被觸發：快取命中不會啟動 WP-Cron，停用 WP-Cron 的網站要由主機排程呼叫 wp-cron.php。
         $GLOBALS['scheduled']['ys_cache_preload'] = 1000;
