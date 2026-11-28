@@ -42,6 +42,7 @@ final class YSCache {
         YSCacheAdminBar::register();
         YSCacheAssetOptimization::register();
         YSCachePreload::register();
+        YSCacheEmptyCart::register();
         YSCacheEarly::observeChanges();
         // 外掛更新後，舊版 drop-in 仍以舊格式呼叫讀取器；maybeUpgrade() 只在 drop-in 屬於 YS CACHE 時重新同步。
         add_action( 'init', static function (): void {
@@ -1095,16 +1096,7 @@ final class YSCache {
 
     /** 這次渲染的 YS CART 訪客身分可以共用：購物車沒有商品（以 YS CART 不會建立新身分的唯讀查詢判斷）。 */
     private static function emptyYsCartSession(): bool {
-        $class = 'YangSheep\Ecommerce\Handlers\YSCartHandler';
-        if ( ! class_exists( $class ) ) {
-            return true;
-        }
-        try {
-            $handler = $class::get_instance();
-            return is_object( $handler ) && is_callable( [ $handler, 'peek_cart_count' ] ) && (int) $handler->peek_cart_count() === 0;
-        } catch ( \Throwable $failure ) {
-            return false;
-        }
+        return ! class_exists( 'YangSheep\Ecommerce\Handlers\YSCartHandler' ) || YSCacheEmptyCart::cartCount() === 0;
     }
 
     /** 這次回應不會寫入早期快取。 */

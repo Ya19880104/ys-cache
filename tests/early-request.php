@@ -76,6 +76,25 @@ expect_same( 'cookie', $hit( $request, [ 'wordpress_logged_in_x' => '1' ], $cart
 expect_same( 'cookie', $hit( array_replace( $request, [ 'HTTP_COOKIE' => 'malformed' ] ), [] ), 'Bypass unparsed cookie headers' );
 expect_same( 'cookie', $hit( $request, [ 'custom_private' => '1' ], $config + [ 'deny_cookies' => [ 'custom_private' ] ] ), 'Honor configured cookie exclusions' );
 
+// YS CART 只有工作階段 cookie，沒有「購物車有商品」的 cookie：YS CACHE 在 PHP 回應裡確認購物車是空的，
+// 才發出綁定這個工作階段的標記，讀取器看到相符的標記就照常送出快取。
+$cartConfig = $config + [ 'empty_cart_sessions' => [ 'ys_ec_session' ] ];
+$cartSession = '0123456789abcdef0123456789abcdef';
+$cartMarker = Request::emptyCartMarker( $cartSession );
+expect_same( 1, preg_match( '~\A[a-f0-9]{32}\z~', $cartMarker ), 'The empty-cart marker is a fixed-length digest' );
+expect_same( false, str_contains( $cartMarker, $cartSession ), 'The marker never carries the session value' );
+expect_same( 'd', $hit( $request, $analytics + [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig )['variant'] ?? null, 'Serve a YS CART session verified empty' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession ], $cartConfig ), 'A YS CART session that was never verified still bypasses' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => Request::emptyCartMarker( 'another-session-value' ) ], $cartConfig ), 'A marker for another session does not count' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => strtoupper( $cartMarker ) ], $cartConfig ), 'A malformed marker does not count' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $config ), 'Without the YS CART integration the session still bypasses' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker, 'ys_ec_session_landing_42' => 'x' ], $cartConfig ), 'Other YS CART cart scopes still bypass' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker, 'wordpress_logged_in_x' => '1' ], $cartConfig ), 'A login still bypasses' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker, 'woocommerce_items_in_cart' => '1' ], $cartConfig ), 'Other cart cookies still bypass' );
+expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => [ $cartSession ], Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig ), 'An array session cookie never verifies' );
+expect_same( null, Request::writerPath( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig ), 'A verified session still never writes (YS CART prints the session into its scripts)' );
+expect_same( 'd', Request::writerPath( $request, [ Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig )['variant'] ?? null, 'A leftover marker without a session does not block writing' );
+
 // 方法、主機、路徑與標頭。
 foreach ( [
     'method' => [ 'REQUEST_METHOD' => 'POST' ],
@@ -99,6 +118,57 @@ foreach ( [
     expect_same( trim( $reason ), $hit( array_replace( $request, $override ) ), 'Bypass with reason ' . trim( $reason ) . ': ' . json_encode( $override ) );
 }
 expect_same( 'agent', $hit( array_replace( $request, [ 'HTTP_USER_AGENT' => 'ExampleBot/1.0' ] ), [], $config + [ 'deny_agents' => [ 'ExampleBot' ] ] ), 'Honor excluded agents' );
+
+// 轉送標頭：主題或外掛可能信任 X-Forwarded-Host／Proto／Port 組出網址。與這次請求的主機與 HTTPS 一致時照常寫入；
+// 不一致時仍可讀取既有的公開副本，但這次渲染不寫入，避免有人以偽造的標頭汙染共用快取。
+foreach ( [
+    [ 'HTTP_X_FORWARDED_HOST' => $host ],
+    [ 'HTTP_X_FORWARDED_HOST' => strtoupper( $host ) . ':443' ],
+    [ 'HTTP_X_FORWARDED_HOST' => '' ],
+    [ 'HTTP_X_FORWARDED_PROTO' => 'https' ],
+    [ 'HTTP_X_FORWARDED_PROTO' => ' HTTPS ' ],
+    [ 'HTTP_X_FORWARDED_PORT' => '443' ],
+    [ 'HTTP_X_FORWARDED_SSL' => 'on' ],
+    [ 'HTTP_FRONT_END_HTTPS' => 'On' ],
+    [ 'HTTP_FORWARDED' => 'for=203.0.113.9;proto=https;host=' . $host ],
+    [ 'HTTP_FORWARDED' => 'for="[2001:db8:cafe::17]:4711"' ],
+    [ 'HTTP_X_FORWARDED_SERVER' => 'proxy.internal' ],
+    [ 'HTTP_X_FORWARDED_FOR' => '203.0.113.9, 10.0.0.2' ],
+] as $override ) {
+    expect_same( true, is_array( $hit( array_replace( $request, $override ) ) ), 'Serve proxies that forward this host over HTTPS: ' . json_encode( $override ) );
+    expect_same( true, is_array( Request::writerPath( array_replace( $request, $override ), [], $config ) ), 'Write behind proxies that forward this host over HTTPS: ' . json_encode( $override ) );
+}
+foreach ( [
+    [ 'HTTP_X_FORWARDED_HOST' => 'evil.example' ],
+    [ 'HTTP_X_FORWARDED_HOST' => $host . ', evil.example' ],
+    [ 'HTTP_X_FORWARDED_HOST' => $host . ':8443' ],
+    [ 'HTTP_X_FORWARDED_HOST' => $host . '.' ],
+    [ 'HTTP_X_HOST' => 'evil.example' ],
+    [ 'HTTP_X_ORIGINAL_HOST' => 'evil.example' ],
+    [ 'HTTP_X_HTTP_HOST_OVERRIDE' => 'evil.example' ],
+    [ 'HTTP_X_FORWARDED_PROTO' => 'http' ],
+    [ 'HTTP_X_FORWARDED_PROTO' => 'https, http' ],
+    [ 'HTTP_X_FORWARDED_SCHEME' => 'http' ],
+    [ 'HTTP_X_SCHEME' => 'http' ],
+    [ 'HTTP_X_URL_SCHEME' => 'http' ],
+    [ 'HTTP_X_FORWARDED_SSL' => 'off' ],
+    [ 'HTTP_FRONT_END_HTTPS' => 'off' ],
+    [ 'HTTP_X_FORWARDED_PORT' => '8443' ],
+    [ 'HTTP_X_FORWARDED_PORT' => '80' ],
+    [ 'HTTP_FORWARDED' => 'host=evil.example;proto=https' ],
+    [ 'HTTP_FORWARDED' => 'for=203.0.113.9;proto=http' ],
+    [ 'HTTP_FORWARDED' => 'for=1.1.1.1;host="' . $host . '", for=2.2.2.2;host=evil.example' ],
+    [ 'HTTP_FORWARDED' => 'for=1.1.1.1; Host = evil.example' ],
+] as $override ) {
+    expect_same( true, is_array( $hit( array_replace( $request, $override ) ) ), 'Serve the shared copy even with mismatched forwarded headers: ' . json_encode( $override ) );
+    expect_same( null, Request::writerPath( array_replace( $request, $override ), [], $config ), 'Never write a render built from other forwarded headers: ' . json_encode( $override ) );
+}
+// 網站設定非標準連接埠時，轉送的主機與連接埠都要帶這個連接埠。
+$portConfig = [ 'host' => $host . ':8443' ];
+$portRequest = array_replace( $request, [ 'HTTP_HOST' => $host . ':8443' ] );
+expect_same( true, is_array( Request::writerPath( array_replace( $portRequest, [ 'HTTP_X_FORWARDED_PORT' => '8443', 'HTTP_X_FORWARDED_HOST' => $host . ':8443' ] ), [], $portConfig ) ), 'Accept the configured non-standard port' );
+expect_same( null, Request::writerPath( array_replace( $portRequest, [ 'HTTP_X_FORWARDED_PORT' => '443' ] ), [], $portConfig ), 'Reject a forwarded port other than the configured one' );
+expect_same( null, Request::writerPath( array_replace( $portRequest, [ 'HTTP_X_FORWARDED_HOST' => $host ] ), [], $portConfig ), 'Reject a forwarded host without the configured port' );
 
 // 變體：與 wp_is_mobile() 一致，只有桌機與手機兩種。
 $variant = static fn ( array $server ): ?string => Request::variant( $server, [] );

@@ -1,0 +1,169 @@
+<?php
+/**
+ * php tests/empty-cart.php
+ *
+ * YS CART 空購物車標記：經過 PHP 的回應依購物車狀態發出、更新或移除標記，讀取器只接受與目前工作階段相符的標記。
+ * CLI 不會記錄 Set-Cookie 標頭，這裡檢查決策與 $_COOKIE 的變化；實際的回應標頭在測試站以真實的 YS CART 驗證。
+ */
+
+namespace YangSheep\Cache {
+    final class YSCache {
+        public static array $settings = [ 'early' => true ];
+
+        public static function settings( bool $fresh = false ): array {
+            return self::$settings;
+        }
+    }
+
+    final class YSCacheEarly {
+        public static bool $active = true;
+
+        public static function active( array $settings ): bool {
+            return self::$active && ! empty( $settings['early'] );
+        }
+    }
+}
+
+namespace YangSheep\Ecommerce\Handlers {
+    /** 測試用的 YS CART 購物車：只提供 YS CACHE 會呼叫的唯讀查詢。 */
+    final class YSCartHandler {
+        public static ?int $count = 0;
+        public static int $calls = 0;
+
+        public static function get_instance(): self {
+            return new self();
+        }
+
+        public function peek_cart_count(): int {
+            self::$calls++;
+            if ( self::$count === null ) {
+                throw new \RuntimeException( 'cart storage unavailable' );
+            }
+            return self::$count;
+        }
+    }
+}
+
+namespace {
+    use YangSheep\Cache\YSCacheEarly;
+    use YangSheep\Cache\YSCacheEarlyRequest as Request;
+    use YangSheep\Cache\YSCacheEmptyCart as EmptyCart;
+    use YangSheep\Ecommerce\Handlers\YSCartHandler;
+
+    if ( PHP_SAPI !== 'cli' ) {
+        exit;
+    }
+
+    function expect_same( $expected, $actual, string $message ): void {
+        if ( $expected !== $actual ) {
+            throw new RuntimeException( $message . ': ' . var_export( $actual, true ) );
+        }
+    }
+
+    function add_action( string $hook, $callback, int $priority = 10, int $accepted = 1 ): void {
+        $GLOBALS['hooks'][] = [ 'action', $hook, $callback, $priority ];
+    }
+
+    function add_filter( string $hook, $callback, int $priority = 10, int $accepted = 1 ): void {
+        $GLOBALS['hooks'][] = [ 'filter', $hook, $callback, $priority ];
+    }
+
+    function apply_filters( string $hook, $value, ...$args ) {
+        if ( $hook === 'ys_ec_cart_key_scope' ) {
+            $GLOBALS['scope_context'] = $args[0] ?? null;
+            return $GLOBALS['scope'] ?? $value;
+        }
+        return $value;
+    }
+
+    function is_user_logged_in(): bool {
+        return $GLOBALS['logged_in'] ?? false;
+    }
+
+    function wp_unslash( $value ) {
+        return is_array( $value ) ? array_map( 'wp_unslash', $value ) : ( is_string( $value ) ? stripslashes( $value ) : $value );
+    }
+
+    define( 'ABSPATH', sys_get_temp_dir() . '/ys-cache-empty-cart-test/' );
+    require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
+    require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
+    require dirname( __DIR__ ) . '/src/YSCacheEmptyCart.php';
+
+    $session = '0123456789abcdef0123456789abcdef';
+    $marker = Request::emptyCartMarker( $session );
+    $cookie = Request::EMPTY_CART_COOKIE;
+
+    // 決策：空的購物車發出標記；有商品或查不到時移除；沒有變化時不送 cookie。
+    expect_same( $marker, EmptyCart::decide( [ 'ys_ec_session' => $session ], 0 ), 'Mark a cart verified empty' );
+    expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => $marker ], 0 ), 'Keep a current marker without sending a cookie' );
+    expect_same( '', EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => $marker ], 2 ), 'Remove the marker once the cart has items' );
+    expect_same( '', EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => $marker ], null ), 'Remove the marker when the cart cannot be read' );
+    expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => $session ], 3 ), 'Send nothing for a cart with items and no marker' );
+    expect_same( $marker, EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => Request::emptyCartMarker( 'earlier-session' ) ], 0 ), 'Replace a marker from an earlier session' );
+    expect_same( '', EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => Request::emptyCartMarker( 'earlier-session' ) ], 1 ), 'Remove a marker from an earlier session when the cart has items' );
+    expect_same( '', EmptyCart::decide( [ $cookie => $marker ], null ), 'Remove a marker left without a session' );
+    expect_same( null, EmptyCart::decide( [ '_ga' => 'GA1.1.1.1' ], null ), 'Send nothing to visitors without a cart session' );
+    expect_same( '', EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => [ 'x' ] ], 1 ), 'Remove a malformed marker' );
+    expect_same( $marker, EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => [ 'x' ] ], 0 ), 'Replace a malformed marker for an empty cart' );
+    expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => [ $session ] ], 0 ), 'An array session cookie is not a session' );
+    expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => '' ], 0 ), 'An empty session cookie is not a session' );
+
+    // 讀取器只接受 PHP 端為目前工作階段發出的標記。
+    $config = [ 'host' => 'store.example.test', 'empty_cart_sessions' => EmptyCart::sessions() ];
+    expect_same( [ 'ys_ec_session' ], $config['empty_cart_sessions'], 'Verify YS CART sessions while YS CART offers a read-only cart lookup' );
+    $server = [ 'REQUEST_METHOD' => 'GET', 'HTTPS' => 'on', 'HTTP_HOST' => 'store.example.test', 'REQUEST_URI' => '/shop/',
+        'HTTP_USER_AGENT' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'HTTP_ACCEPT' => 'text/html' ];
+    $issued = EmptyCart::decide( [ 'ys_ec_session' => $session ], 0 );
+    expect_same( true, is_array( Request::evaluate( $server, [ 'ys_ec_session' => $session, $cookie => $issued ], $config ) ), 'The reader serves the session the PHP side marked' );
+    expect_same( 'cookie', Request::evaluate( $server, [ 'ys_ec_session' => 'fedcba9876543210fedcba9876543210', $cookie => $issued ], $config ), 'The marker does not carry over to a new session' );
+
+    // maintain()：依 YS CART 的唯讀查詢更新本次請求的 $_COOKIE（實際送出的 Set-Cookie 由 setcookie() 處理）。
+    EmptyCart::register();
+    $hooks = array_map( static fn ( array $hook ): string => $hook[0] . ':' . $hook[1], $GLOBALS['hooks'] );
+    expect_same( [ 'action:send_headers', 'filter:rest_post_dispatch', 'filter:wp_redirect' ], $hooks, 'Check the cart on page responses, REST responses and redirects' );
+    expect_same( 'response', EmptyCart::passThrough( 'response' ), 'Filters keep their value' );
+
+    $_COOKIE = [ 'ys_ec_session' => $session ];
+    YSCartHandler::$count = 0;
+    EmptyCart::maintain();
+    expect_same( $marker, $_COOKIE[ $cookie ] ?? null, 'Issue the marker for an empty cart' );
+    expect_same( [ 'piece' => 'get_or_create_session' ], $GLOBALS['scope_context'], 'Resolve the cart scope with the same context YS CART uses' );
+    YSCartHandler::$count = 2;
+    EmptyCart::maintain();
+    expect_same( false, isset( $_COOKIE[ $cookie ] ), 'Drop the marker once the cart has items' );
+    YSCartHandler::$count = null;
+    $_COOKIE[ $cookie ] = $marker;
+    EmptyCart::maintain();
+    expect_same( false, isset( $_COOKIE[ $cookie ] ), 'Drop the marker when the cart cannot be read' );
+
+    // WordPress 替 $_COOKIE 加上跳脫：以原始值計算，與讀取器在 WordPress 載入前看到的值相同。
+    $quoted = "ab'cd0123456789";
+    $_COOKIE = [ 'ys_ec_session' => addslashes( $quoted ) ];
+    YSCartHandler::$count = 0;
+    EmptyCart::maintain();
+    expect_same( Request::emptyCartMarker( $quoted ), $_COOKIE[ $cookie ] ?? null, 'Derive the marker from the unslashed session value' );
+
+    // 不處理的情況：登入、活動頁的購物車範圍、早期快取未作用、沒有工作階段時也不查購物車。
+    foreach ( [
+        'logged in' => static function (): void { $GLOBALS['logged_in'] = true; },
+        'campaign scope' => static function (): void { $GLOBALS['scope'] = 'landing_42'; },
+        'early cache off' => static function (): void { YSCacheEarly::$active = false; },
+    ] as $label => $arrange ) {
+        $_COOKIE = [ 'ys_ec_session' => $session ];
+        $arrange();
+        EmptyCart::maintain();
+        expect_same( false, isset( $_COOKIE[ $cookie ] ), 'Leave the marker alone: ' . $label );
+        $GLOBALS['logged_in'] = false;
+        $GLOBALS['scope'] = null;
+        YSCacheEarly::$active = true;
+    }
+    $_COOKIE = [ '_ga' => 'GA1.1.1.1' ];
+    YSCartHandler::$calls = 0;
+    EmptyCart::maintain();
+    expect_same( [ 0, false ], [ YSCartHandler::$calls, isset( $_COOKIE[ $cookie ] ) ], 'Visitors without a cart session cost no cart lookup' );
+    $_COOKIE = [ $cookie => $marker ];
+    EmptyCart::maintain();
+    expect_same( false, isset( $_COOKIE[ $cookie ] ), 'Remove a marker whose session expired' );
+
+    echo "Empty cart marker checks passed.\n";
+}

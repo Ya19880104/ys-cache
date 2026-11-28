@@ -49,6 +49,7 @@ $mainFiles = @(
     'src/YSCacheEarly.php',
     'src/YSCacheEarlyRequest.php',
     'src/YSCacheEarlyStore.php',
+    'src/YSCacheEmptyCart.php',
     'src/YSCacheCarousel.php',
     'src/YSCacheEnhanceIntegration.php',
     'src/YSCacheEnhancePurge.php',

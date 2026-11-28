@@ -38,6 +38,42 @@ namespace YangSheep\Cache {
     }
 }
 
+namespace YangSheep\Ecommerce\Services\Setup {
+    /** 測試用的 YS CART 頁面解析：商店頁與分類網址（友善網址關閉的分類是查詢字串形式）。 */
+    final class YSPageResolver {
+        public static function shop_url(): string {
+            return home_url( '/store/' );
+        }
+
+        public static function category_url( string $slug ): string {
+            return $slug === 'query-only' ? home_url( '/store/?ys_ec_cat=' . $slug ) : home_url( '/store/category/' . $slug . '/' );
+        }
+    }
+}
+
+namespace YangSheep\Ecommerce\Models {
+    final class YSCategory {
+        public static function get_all( bool $active_only = true, bool $include_hidden = false ): array {
+            $GLOBALS['ys_category_query'] = [ $active_only, $include_hidden ];
+            return [ (object) [ 'slug' => 'gift-box' ], (object) [ 'slug' => 'query-only' ], (object) [ 'name' => 'No slug' ] ];
+        }
+    }
+}
+
+namespace YangSheep\Ecommerce\Services {
+    /** 測試用的 YS CART 商品 sitemap：中文 slug、大寫編碼、查詢字串形式與別的主機。 */
+    final class YSProductSitemapService {
+        public function build_sitemap(): string {
+            return '<?xml version="1.0" encoding="UTF-8"?>' . "\n" . '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+                . '<url><loc>https://store.example.test/store/%e4%b8%8a%e5%b8%9d-2/</loc><lastmod>2026-11-28T10:00:00+08:00</lastmod></url>'
+                . '<url><loc>https://store.example.test/store/%E6%9B%B8/</loc></url>'
+                . '<url><loc>https://store.example.test/store/?product=12&amp;ref=x</loc></url>'
+                . '<url><loc>https://other.example.test/store/elsewhere/</loc></url>'
+                . '</urlset>';
+        }
+    }
+}
+
 namespace PixelYourSite {
     function PYS(): object {
         return new class {
@@ -89,6 +125,41 @@ namespace {
         $GLOBALS['hooks'][] = [ 'action', $hook, $callback, $priority ];
     }
 
+    function remove_filter( string $hook, $callback, int $priority = 10 ): bool {
+        $GLOBALS['hooks'][] = [ 'remove_filter', $hook, $callback, $priority ];
+        return true;
+    }
+
+    function get_taxonomies( array $args = [], string $output = 'names' ): array {
+        $GLOBALS['taxonomy_query'] = [ $args, $output ];
+        return $GLOBALS['fixture_taxonomies'] ?? [];
+    }
+
+    function get_post_types( array $args = [], string $output = 'names' ): array {
+        $GLOBALS['post_type_query'] = [ $args, $output ];
+        return [ 'post' => 'post', 'page' => 'page', 'attachment' => 'attachment', 'product' => 'product', 'portfolio' => 'portfolio', 'hidden_type' => 'hidden_type' ];
+    }
+
+    function is_post_type_viewable( $type ): bool {
+        return $type !== 'hidden_type';
+    }
+
+    function has_shortcode( string $content, string $tag ): bool {
+        return str_contains( $content, '[' . $tag . ']' );
+    }
+
+    function has_block( string $block, $post = null ): bool {
+        return is_string( $post ) && str_contains( $post, '<!-- wp:' . $block . ' ' );
+    }
+
+    function WC() {
+        return null;
+    }
+
+    function wp_remote_retrieve_header( $response, string $header ) {
+        return $response['headers'][ strtolower( $header ) ] ?? '';
+    }
+
     function wp_salt( string $scope ): string {
         return 'preload-fixture-' . $scope;
     }
@@ -129,7 +200,7 @@ namespace {
     }
 
     function get_option( string $name, $default = false ) {
-        return [ 'page_for_posts' => 8, 'show_on_front' => 'page' ][ $name ] ?? $default;
+        return [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42' ][ $name ] ?? $default;
     }
 
     function get_permalink( $post ) {
@@ -150,12 +221,15 @@ namespace {
     }
 
     function post_type_exists( string $type ): bool {
-        return in_array( $type, [ 'page', 'post', 'product' ], true );
+        return in_array( $type, [ 'page', 'post', 'product', 'portfolio' ], true );
     }
 
     function get_posts( array $args ): array {
         $GLOBALS['post_queries'][ $args['post_type'] ] = $args;
-        return $GLOBALS['fixture_posts'][ $args['post_type'] ] ?? [];
+        $GLOBALS['post_pages'][ $args['post_type'] ][] = $args['paged'] ?? null;
+        $all = $GLOBALS['fixture_posts'][ $args['post_type'] ] ?? [];
+        $size = (int) ( $args['numberposts'] ?? count( $all ) );
+        return array_slice( $all, ( max( 1, (int) ( $args['paged'] ?? 1 ) ) - 1 ) * $size, $size );
     }
 
     function is_wp_error( $thing ): bool {
@@ -223,7 +297,9 @@ namespace {
     try {
         require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
         require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
+        require dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
         require dirname( __DIR__ ) . '/src/YSCachePreload.php';
+        define( 'YS_ECOMMERCE_VERSION', '3.0.1' );
         $host = YSCacheEarly::host();
         $key = wp_salt( 'auth' );
 
@@ -326,40 +402,80 @@ namespace {
             '//evil.example/x/', '/wp-json/wc/store/', '/' . str_repeat( 'a', 600 ) . '/',
         ], $host, $exclude, 2000 ), 'Keep unique, servable, non-excluded paths' );
         expect_same( [ '/', '/shop/' ], Preload::sitePaths( [ '/', '/shop/', '/about/' ], $host, '', 2 ), 'Cap the number of paths' );
+        expect_same( [ '/%e6%89%8b%e5%b7%a5%e7%9a%82/', '/%e6%9b%b8/x/' ], Preload::sitePaths( [ 'https://store.example.test/手工皂/', '/書/x/' ], $host, '', 10 ), 'Percent-encode raw UTF-8 addresses the way browsers send them' );
         expect_same( true, Preload::excluded( '/Members/*', '/members' ), 'Match exclusions case-insensitively like YSCache' );
         expect_same( false, Preload::excluded( '/members/*', '/membership/' ), 'Do not over-match a wildcard base' );
 
-        // paths()：首頁、商店頁、文章頁、非空的商品分類與標籤、頁面（排除私有頁）、最近文章與商品。
+        // paths()：依重要性排列——首頁與商店頁、頁面（排除私有頁）、分類、商品（含 YS CART）、全部文章與其他內容類型、標籤。
         $directory = $root . '/storage';
         expect_same( true, Store::initialize( $directory ), 'Create the isolated early store' );
         YSCacheEarly::$directory = $directory;
         YSCache::$settings['exclude_paths'] = "/members/*";
         $GLOBALS['permalinks'] = [
-            8 => home_url( '/blog/' ), 20 => home_url( '/about/' ), 21 => home_url( '/members/' ), 22 => home_url( '/about/' ),
+            8 => home_url( '/blog/' ), 13 => home_url( '/store/' ), 20 => home_url( '/about/' ), 21 => home_url( '/members/' ), 22 => home_url( '/about/' ),
+            23 => home_url( '/my-cart/' ), 24 => home_url( '/basket/' ),
             30 => home_url( '/2026/11/hello/' ), 31 => home_url( '/?p=31' ), 40 => home_url( '/product/soap/' ), 41 => 'https://other.example.test/x/',
+            50 => home_url( '/portfolio/work/' ),
         ];
-        $GLOBALS['fixture_terms'] = [ 'product_cat' => [ new WP_Term( 'product_cat', 'soap' ) ], 'product_tag' => [ new WP_Term( 'product_tag', 'gift' ) ] ];
+        $GLOBALS['fixture_taxonomies'] = [
+            'category' => (object) [ 'name' => 'category', 'hierarchical' => true ],
+            'post_tag' => (object) [ 'name' => 'post_tag', 'hierarchical' => false ],
+            'post_format' => (object) [ 'name' => 'post_format', 'hierarchical' => false ],
+            'product_cat' => (object) [ 'name' => 'product_cat', 'hierarchical' => true ],
+            'product_tag' => (object) [ 'name' => 'product_tag', 'hierarchical' => false ],
+        ];
+        $GLOBALS['fixture_terms'] = [
+            'category' => [ new WP_Term( 'category', 'news' ) ], 'post_tag' => [ new WP_Term( 'post_tag', 'soap' ) ], 'post_format' => [ new WP_Term( 'post_format', 'aside' ) ],
+            'product_cat' => [ new WP_Term( 'product_cat', 'soap' ) ], 'product_tag' => [ new WP_Term( 'product_tag', 'gift' ) ],
+        ];
         $GLOBALS['fixture_posts'] = [
-            'page' => [ (object) [ 'ID' => 20 ], (object) [ 'ID' => 21 ], (object) [ 'ID' => 22 ] ],
+            // 13 是 YS CART 的商店頁（公開）；23、24 是 YS CART 購物車短代碼與 WooCommerce 購物車區塊頁（私有）。
+            'page' => [ (object) [ 'ID' => 20 ], (object) [ 'ID' => 21 ], (object) [ 'ID' => 22 ], (object) [ 'ID' => 13 ],
+                (object) [ 'ID' => 23, 'post_content' => '[ys_ec_cart]' ], (object) [ 'ID' => 24, 'post_content' => '<!-- wp:woocommerce/cart /-->' ] ],
             'post' => [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ],
             'product' => [ (object) [ 'ID' => 40 ], (object) [ 'ID' => 41 ] ],
+            'portfolio' => [ (object) [ 'ID' => 50 ] ],
         ];
-        $sitePaths = [ '/', '/shop/', '/blog/', '/product_cat/soap/', '/product_tag/gift/', '/about/', '/2026/11/hello/', '/product/soap/' ];
-        expect_same( $sitePaths, Preload::paths(), 'Collect the public pages to warm' );
-        expect_same( [ 5, 6, 7, 41 ], $GLOBALS['post_queries']['page']['exclude'], 'Exclude cart, checkout, account and YS CART pages' );
-        expect_same( 'ys\_ec\_page\_%\_id', $GLOBALS['wpdb_like'], 'Find every YS CART page option' );
-        foreach ( [ 'page' => 2000, 'post' => 50, 'product' => 2000 ] as $type => $limit ) {
+        $GLOBALS['hooks'] = [];
+        $sitePaths = [ '/', '/shop/', '/store/', '/blog/', '/about/', '/category/news/', '/product_cat/soap/', '/store/category/gift-box/',
+            '/product/soap/', '/store/%e4%b8%8a%e5%b8%9d-2/', '/store/%e6%9b%b8/', '/2026/11/hello/', '/portfolio/work/', '/post_tag/soap/', '/product_tag/gift/' ];
+        expect_same( $sitePaths, Preload::paths(), 'Collect the public pages to warm, most important first' );
+        expect_same( [ 5, 6, 7, 41, 42 ], $GLOBALS['post_queries']['page']['exclude'], 'Exclude cart, checkout, account and private YS CART pages, but not the YS CART shop' );
+        foreach ( [ 'page', 'post', 'product', 'portfolio' ] as $type ) {
             $query = $GLOBALS['post_queries'][ $type ];
-            expect_same( [ 'publish', false, $limit ], [ $query['post_status'], $query['has_password'], $query['numberposts'] ], 'Query published, unprotected ' . $type );
+            expect_same( [ 'publish', false, 200, 1 ], [ $query['post_status'], $query['has_password'], $query['numberposts'], $query['paged'] ], 'Query published, unprotected ' . $type . ' in batches' );
         }
-        expect_same( [ true, true ], [ $GLOBALS['term_queries'][0]['hide_empty'], $GLOBALS['term_queries'][1]['hide_empty'] ], 'Warm only non-empty product terms' );
+        expect_same( false, isset( $GLOBALS['post_queries']['hidden_type'] ) || isset( $GLOBALS['post_queries']['attachment'] ), 'Skip attachments and content types that cannot be viewed' );
+        expect_same( [ [ 'public' => true, 'publicly_queryable' => true ], 'objects' ], $GLOBALS['taxonomy_query'], 'Look up every public taxonomy' );
+        expect_same( [ 'category', 'product_cat', 'post_tag', 'product_tag' ], array_column( $GLOBALS['term_queries'], 'taxonomy' ), 'Warm categories before tags and skip post formats' );
+        expect_same( [ true ], array_values( array_unique( array_column( $GLOBALS['term_queries'], 'hide_empty' ) ) ), 'Warm only non-empty terms' );
+        expect_same( [ true, false ], $GLOBALS['ys_category_query'], 'List only visible YS CART categories' );
+        $sitemapHooks = array_values( array_filter( $GLOBALS['hooks'], static fn ( array $hook ): bool => $hook[1] === 'ys_ec_product_sitemap_limit' ) );
+        expect_same( [ 'filter', 'remove_filter' ], array_column( $sitemapHooks, 0 ), 'Cap the YS CART product sitemap only while reading it' );
+        expect_same( [ 2000, true ], [ ( $sitemapHooks[0][2] )(), $sitemapHooks[0][2] === $sitemapHooks[1][2] ], 'Ask YS CART for at most 2,000 products' );
+
+        // 全部文章都會列入（每批 200 篇）；超過 2,000 個網址時保留重要性較高的頁面、分類與商品。
+        foreach ( range( 1, 2100 ) as $i ) {
+            $GLOBALS['permalinks'][ 1000 + $i ] = home_url( '/post-' . $i . '/' );
+        }
+        $GLOBALS['fixture_posts']['post'] = array_map( static fn ( int $i ): object => (object) [ 'ID' => 1000 + $i ], range( 1, 450 ) );
+        $GLOBALS['post_pages'] = [];
+        $paths = Preload::paths();
+        expect_same( [ 1, 2, 3 ], $GLOBALS['post_pages']['post'], 'Query every post in batches of 200' );
+        expect_same( [ true, true ], [ in_array( '/post-1/', $paths, true ), in_array( '/post-450/', $paths, true ) ], 'Include older posts as well as recent ones' );
+        $GLOBALS['fixture_posts']['post'] = array_map( static fn ( int $i ): object => (object) [ 'ID' => 1000 + $i ], range( 1, 2100 ) );
+        $paths = Preload::paths();
+        expect_same( 2000, count( $paths ), 'Cap the list at 2,000 paths' );
+        expect_same( [ true, true, true, false, false ], [ in_array( '/category/news/', $paths, true ), in_array( '/store/%e6%9b%b8/', $paths, true ),
+            in_array( '/post-1/', $paths, true ), in_array( '/post-2000/', $paths, true ), in_array( '/product_tag/gift/', $paths, true ) ], 'Keep pages, categories and products ahead of the oldest posts and tags' );
+        $GLOBALS['fixture_posts']['post'] = [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ];
         $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/landing/', '/wp-admin/', 'https://store.example.test/campaign/', '/members/vip/', '/landing/' ];
         expect_same( [ '/', '/landing/', '/campaign/' ], Preload::paths(), 'Revalidate filtered paths' );
         unset( $GLOBALS['filters']['ys_cache_preload_paths'] );
 
         // 佇列檔：位於早期儲存區（網站目錄外），0600，去除重複並依序排列。
-        expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'full' => false, 'last_full' => null, 'total' => 0 ],
-            Preload::status(), 'Start with an empty queue' );
+        expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'full' => false, 'last_full' => null, 'total' => 0,
+            'skipped' => 0, 'notes' => [], 'coverage' => null ], Preload::status(), 'Start with an empty queue' );
         expect_same( true, Preload::writeQueue( $directory, [ '/a/', '/b/', '/a/', '/wp-admin/', 'https://store.example.test/c/' ], false ), 'Write the queue' );
         $state = Preload::readState( $directory );
         expect_same( [ '/a/' => 1, '/b/' => 1 ], $state['pending'], 'Store valid unique paths in order' );
@@ -420,6 +536,14 @@ namespace {
         $unchanged = Preload::normalize( $previous, $now, '0.2.0-beta.1' );
         expect_same( [ [ '/x/' => [ 1, 1 ] ], [ '/cool/' => $now + 100 ] ], [ $unchanged['attempts'], $unchanged['cooldown'] ], 'Keep verdicts written by the running version' );
         expect_same( [], Preload::normalize( array_diff_key( $previous, [ 'version' => true ] ), $now, '0.2.0-beta.2' )['cooldown'], 'A queue file from before versioning counts as another version' );
+        $noted = [ 'cooldown' => [ '/a/' => $now + 100 ], 'version' => 'v', 'notes' => [
+            '/a/' => [ 'status' => 301, 'location' => "https://x.example/\n", 'time' => $now ],
+            '/b/' => [ 'status' => 404, 'location' => '', 'time' => $now ],
+            '/c/' => [ 'status' => '301', 'location' => '', 'time' => $now ],
+        ], 'coverage' => [ 'at' => $now, 'paths' => 3, 'desktop' => 2, 'phone' => -1, 'skipped' => 0 ] ];
+        expect_same( [ '/a/' => [ 'time' => $now, 'status' => 301, 'location' => 'https://x.example/' ] ], Preload::normalize( $noted, $now, 'v' )['notes'], 'Keep clean skip reasons only for cooled-down paths' );
+        expect_same( [], Preload::normalize( $noted, $now, 'w' )['notes'], 'Forget skip reasons written by another plugin version' );
+        expect_same( null, Preload::normalize( $noted, $now, 'v' )['coverage'], 'Drop a damaged coverage record' );
         $full = Preload::withFull( $state, [ '/', '/x/', '/cool/', '/y/', '/wp-admin/' ], $now, $epoch );
         expect_same( [ '/x/' => 3, '/' => 4, '/y/' => 4 ], $full['pending'], 'Append unqueued paths outside their cooldown' );
         expect_same( [ false, $now, 5, $epoch ], [ $full['full'], $full['last_full'], $full['total'], $full['epoch'] ], 'Record the full refresh' );
@@ -456,7 +580,7 @@ namespace {
         $fetch = static function ( string $path, string $device ) use ( &$calls, $store ): array {
             $calls[] = $path . ' ' . $device;
             if ( $path === '/redirect/' ) {
-                return [ 'status' => 301, 'error' => '', 'seconds' => 0.1 ];
+                return [ 'status' => 301, 'error' => '', 'seconds' => 0.1, 'location' => 'https://jcsohp.org/' ];
             }
             if ( $path === '/uncacheable/' ) {
                 return [ 'status' => 200, 'error' => '', 'seconds' => 0.1 ];
@@ -474,13 +598,15 @@ namespace {
         $reset( [ '/fresh/', '/render/', '/redirect/', '/uncacheable/', '/stale/' ] );
         $summary = Preload::process( $directory, $fetch, $fresh, 40.0 );
         expect_same( [ '/render/ d', '/render/ m', '/redirect/ d', '/redirect/ m', '/uncacheable/ d', '/uncacheable/ m', '/stale/ d', '/stale/ m' ], $calls, 'Render only stale variants' );
-        expect_same( [ 5, 8, 4, '' ], [ $summary['checked'], $summary['requests'], $summary['rendered'], $summary['stopped'] ], 'Summarize the run' );
+        expect_same( [ 5, 8, 4, 2, '' ], [ $summary['checked'], $summary['requests'], $summary['rendered'], $summary['skipped'], $summary['stopped'] ], 'Summarize the run' );
         $state = Preload::readState( $directory );
         expect_same( [ '/uncacheable/' => 1 ], $state['pending'], 'Remove finished paths and keep the failed one' );
         expect_same( [ '/uncacheable/' => [ 1, 1 ] ], $state['attempts'], 'Count one attempt per device' );
         expect_same( [ true, false ], [ isset( $state['cooldown']['/redirect/'] ), isset( $state['cooldown']['/uncacheable/'] ) ], 'Give up on redirects immediately' );
         $status = Preload::status();
         expect_same( [ 1, 4, '/uncacheable/ (phone): HTTP 200, not cached' ], [ $status['pending'], $status['last_rendered'], $status['last_error'] ], 'Record the run result' );
+        expect_same( [ 1, 301, 'https://jcsohp.org/' ], [ $status['skipped'], $status['notes']['/redirect/']['status'] ?? null, $status['notes']['/redirect/']['location'] ?? null ],
+            'Show where a skipped page redirects instead of reporting an error' );
         expect_same( true, abs( $status['last_run'] - time() ) <= 2, 'Record the run time' );
         expect_same( true, $fresh( '/render/', 'd' ) && $fresh( '/render/', 'm' ) && $fresh( '/stale/', 'd' ), 'Fill both devices' );
 
@@ -489,8 +615,14 @@ namespace {
         expect_same( [ '/uncacheable/ d', '/uncacheable/ m' ], $calls, 'Retry a failed path once' );
         $state = Preload::readState( $directory );
         expect_same( [ [], [], true ], [ $state['pending'], $state['attempts'], isset( $state['cooldown']['/uncacheable/'] ) ], 'Give up after two attempts per device' );
+        expect_same( [ 200, '' ], [ $state['notes']['/uncacheable/']['status'] ?? null, $state['notes']['/uncacheable/']['location'] ?? null ], 'Remember why a page could not be cached' );
+        expect_same( false, isset( Preload::withQueued( $state, [ '/redirect/' ], false )['notes']['/redirect/'] ), 'A purge clears the skip reason' );
         expect_same( [ '/fresh/' => $state['seq'] + 1 ], Preload::withFull( $state, [ '/fresh/', '/redirect/', '/uncacheable/' ], time(), '' )['pending'], 'Skip cooled-down paths in a full refresh' );
         expect_same( true, isset( Preload::withQueued( $state, [ '/redirect/' ], false )['pending']['/redirect/'] ) && ! isset( Preload::withQueued( $state, [ '/redirect/' ], false )['cooldown']['/redirect/'] ), 'A purge clears the cooldown' );
+
+        $reset( [ '/redirect/' ] );
+        $summary = Preload::process( $directory, $fetch, $fresh, 40.0 );
+        expect_same( [ '', 2, '' ], [ $summary['error'], $summary['skipped'], Preload::status()['last_error'] ], 'A redirect is not a preload error' );
 
         $calls = [];
         $reset( [ '/fresh/', '/render/' ] );
@@ -533,7 +665,8 @@ namespace {
             expect_same( $stopped, $summary['stopped'], 'Stop decision for HTTP ' . $code );
             $state = Preload::readState( $directory );
             if ( $code === 404 ) {
-                expect_same( [ [], true ], [ $state['pending'], isset( $state['cooldown']['/status/'] ) ], 'Give up on missing pages at once' );
+                expect_same( [ [], true, 404 ], [ $state['pending'], isset( $state['cooldown']['/status/'] ), $state['notes']['/status/']['status'] ?? null ], 'Give up on missing pages at once' );
+                expect_same( '', $state['last_error'], 'A missing page is not a preload error' );
             } elseif ( $code === 503 ) {
                 expect_same( [ [ '/status/ d' ], [ '/next/', '/status/' ] ], [ $calls, array_keys( $state['pending'] ) ], 'Back off while the server is busy' );
             } else {
@@ -594,6 +727,9 @@ namespace {
         }
         $status = Preload::status();
         expect_same( [ 0, 6, '', 3 ], [ $status['pending'], $status['last_rendered'], $status['last_error'], $status['total'] ], 'Record the full preload' );
+        expect_same( [ 3, 3, 3, 0 ], [ $status['coverage']['paths'] ?? null, $status['coverage']['desktop'] ?? null, $status['coverage']['phone'] ?? null, $status['coverage']['skipped'] ?? null ],
+            'Measure the real coverage once the full preload finishes' );
+        expect_same( true, abs( ( $status['coverage']['at'] ?? 0 ) - time() ) <= 2, 'Record when the coverage was measured' );
         $GLOBALS['remote'] = [];
         Preload::run();
         expect_same( [], $GLOBALS['remote'], 'Do nothing while every page is fresh' );
@@ -604,8 +740,11 @@ namespace {
         expect_same( [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], array_column( $GLOBALS['remote'], 0 ), 'Re-render only the purged page' );
         $GLOBALS['remote'] = [];
         Store::invalidateAll( $directory );
+        $before = Preload::status()['coverage']['at'];
         Preload::run();
         expect_same( 6, count( $GLOBALS['remote'] ), 'Refill everything after a site-wide generation change' );
+        expect_same( [ 3, 3 ], [ Preload::status()['coverage']['desktop'], Preload::status()['coverage']['phone'] ], 'Measure the coverage again after the refill' );
+        expect_same( true, Preload::status()['coverage']['at'] >= $before, 'Keep the newest coverage measurement' );
         // 中文網址：WordPress 固定網址是小寫百分比編碼，回送時被 HTTP 函式庫改成大寫；仍要寫入，並由預載確認完成。
         $GLOBALS['remote'] = [];
         $chinese = '/%e6%89%8b%e5%b7%a5%e7%9a%82/';
@@ -654,6 +793,15 @@ namespace {
         expect_same( [ 'https://store.example.test/', 'https://store.example.test/', 'https://store.example.test/product/soap/', 'https://store.example.test/product/soap/' ],
             array_column( $GLOBALS['remote'], 0 ), 'Resume once both Ajax options are on, purged page first' );
         expect_same( [ 0, '' ], [ Preload::status()['pending'], Preload::status()['last_error'] ], 'Clear the pause message after a clean run' );
+
+        // 排程是否有被觸發：快取命中不會啟動 WP-Cron，停用 WP-Cron 的網站要由主機排程呼叫 wp-cron.php。
+        $GLOBALS['scheduled']['ys_cache_preload'] = 1000;
+        expect_same( [ 'next' => 1000, 'overdue' => 0, 'cron_disabled' => false ], Preload::schedule( 1600 ), 'A run due ten minutes ago is not overdue yet' );
+        expect_same( 3000, Preload::schedule( 4000 )['overdue'], 'Report how long the preload has been waiting for WP-Cron' );
+        unset( $GLOBALS['scheduled']['ys_cache_preload'] );
+        expect_same( [ 'next' => null, 'overdue' => 0, 'cron_disabled' => false ], Preload::schedule( 4000 ), 'Nothing is overdue without a schedule' );
+        define( 'DISABLE_WP_CRON', true );
+        expect_same( true, Preload::schedule( 4000 )['cron_disabled'], 'Report that WP-Cron is disabled on the site' );
 
         echo "Preload checks passed.\n";
     } finally {

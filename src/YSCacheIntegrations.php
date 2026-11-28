@@ -96,33 +96,41 @@ final class YSCacheIntegrations {
 			return true;
 		}
 
+		if ( defined( 'YS_ECOMMERCE_VERSION' ) && get_query_var( 'ys_ec_checkout_partition', '' ) !== '' ) {
+			return true;
+		}
+
+		return $post instanceof \WP_Post && self::privatePost( $post );
+	}
+
+	/**
+	 * 這篇內容屬於某位訪客：YS CART 的購物車、結帳、會員等頁面（設定的頁面或短代碼），
+	 * 或含 WooCommerce 購物車、結帳、帳戶的短代碼與區塊。寫入端不共用，預載也不排入。
+	 *
+	 * @param object $post WP_Post，或至少有 ID 與 post_content 的物件。
+	 */
+	public static function privatePost( object $post ): bool {
+		$id = (int) ( $post->ID ?? 0 );
+		$content = (string) ( $post->post_content ?? '' );
 		if ( defined( 'YS_ECOMMERCE_VERSION' ) ) {
-			if ( get_query_var( 'ys_ec_checkout_partition', '' ) !== '' ) {
-				return true;
-			}
-			if ( $post instanceof \WP_Post ) {
-				foreach ( self::YS_CART_PAGES as $page ) {
-					if ( (int) $post->ID === (int) get_option( 'ys_ec_page_' . $page . '_id', 0 )
-						|| has_shortcode( $post->post_content, 'ys_ec_' . $page ) ) {
-						return true;
-					}
+			foreach ( self::YS_CART_PAGES as $page ) {
+				if ( ( $id > 0 && $id === (int) get_option( 'ys_ec_page_' . $page . '_id', 0 ) ) || has_shortcode( $content, 'ys_ec_' . $page ) ) {
+					return true;
 				}
 			}
 		}
-
-		if ( $post instanceof \WP_Post && function_exists( 'WC' ) ) {
+		if ( function_exists( 'WC' ) ) {
 			foreach ( self::WC_DYNAMIC_SHORTCODES as $shortcode ) {
-				if ( has_shortcode( $post->post_content, $shortcode ) ) {
+				if ( has_shortcode( $content, $shortcode ) ) {
 					return true;
 				}
 			}
 			foreach ( self::WC_DYNAMIC_BLOCKS as $block ) {
-				if ( has_block( $block, $post ) ) {
+				if ( has_block( $block, $content ) ) {
 					return true;
 				}
 			}
 		}
-
 		return false;
 	}
 
@@ -654,11 +662,11 @@ final class YSCacheIntegrations {
 		foreach ( self::CLIENT_IP_HEADERS as $key ) {
 			foreach ( explode( ',', is_string( $server[ $key ] ?? null ) ? $server[ $key ] : '' ) as $ip ) {
 				$ip = trim( $ip );
-				if ( filter_var( $ip, FILTER_VALIDATE_IP ) === false || str_starts_with( $ip, '127.' ) || $ip === '::1' ) {
+				// 私有與保留位址（迴路、內部網路、代理）不是訪客身分：介紹路由器設定的文章印出 192.168.1.1 仍照常快取。
+				if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) === false ) {
 					continue;
 				}
-				// 印成屬性值或 JSON 字串的 IP；夾在其他文字裡的數字不算。
-				if ( preg_match( '~(["\'])\s*' . preg_quote( $ip, '~' ) . '\s*\1~', $html ) === 1 ) {
+				if ( self::printsAddress( $html, $ip ) ) {
 					return true;
 				}
 			}
@@ -674,9 +682,25 @@ final class YSCacheIntegrations {
 		return $printed;
 	}
 
-	/** 值（12 個字元以上）原樣、HTML 跳脫或 JSON 跳脫後出現在 HTML 裡；較短的值太常見，不視為訪客身分。 */
+	/**
+	 * 頁面印出這個 IP（屬性值、JSON 或一般文字皆算）。位址前後不能緊接著同一種位址的字元：
+	 * 198.51.100.230 或 1.198.51.100.23 裡的 198.51.100.23 不算，句尾的句點可以。
+	 */
+	private static function printsAddress( string $html, string $ip ): bool {
+		$quoted = preg_quote( $ip, '~' );
+		$pattern = str_contains( $ip, ':' )
+			? '~(?<![0-9a-f:])' . $quoted . '(?![0-9a-f:])~i'
+			: '~(?<![0-9])(?<![0-9]\.)' . $quoted . '(?![0-9])(?!\.[0-9])~';
+		return preg_match( $pattern, $html ) === 1;
+	}
+
+	/**
+	 * 值原樣、HTML 跳脫或 JSON 跳脫後出現在 HTML 裡。少於 12 個字元的值太常見（語言、步驟、旗標），不視為訪客身分；
+	 * 電子郵件地址再短也是個人資料，6 個字元以上就比對。
+	 */
 	private static function printsValue( string $html, string $value ): bool {
-		if ( strlen( $value ) < 12 ) {
+		$email = preg_match( '~\A[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+\z~', $value ) === 1;
+		if ( strlen( $value ) < ( $email ? 6 : 12 ) ) {
 			return false;
 		}
 		$json = substr( (string) json_encode( $value ), 1, -1 );

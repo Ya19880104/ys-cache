@@ -311,6 +311,55 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                                 echo esc_html( sprintf( __( 'Last preload error: %s', 'ys-cache' ), $preloadError ) );
                             ?></p>
                         <?php endif; ?>
+                        <?php
+                        $preloadCoverage = is_array( $preloadStatus['coverage'] ?? null ) ? $preloadStatus['coverage'] : null;
+                        $preloadSkipped = max( 0, (int) ( $preloadStatus['skipped'] ?? 0 ) );
+                        $preloadNotes = is_array( $preloadStatus['notes'] ?? null ) ? $preloadStatus['notes'] : [];
+                        ?>
+                        <?php if ( $preloadCoverage !== null && (int) $preloadCoverage['paths'] > 0 ) : ?>
+                            <p class="description" data-preload-coverage><?php
+                                echo esc_html( sprintf(
+                                    /* translators: 1: date and time, 2: number of public pages, 3: pages cached for desktop, 4: pages cached for phones. */
+                                    _n( 'Checked after the full preload (%1$s): of %2$s public page, %3$s is cached for desktop and %4$s for phones.', 'Checked after the full preload (%1$s): of %2$s public pages, %3$s are cached for desktop and %4$s for phones.', (int) $preloadCoverage['paths'], 'ys-cache' ),
+                                    wp_date( 'Y-m-d H:i', (int) $preloadCoverage['at'] ),
+                                    number_format_i18n( (int) $preloadCoverage['paths'] ),
+                                    number_format_i18n( (int) $preloadCoverage['desktop'] ),
+                                    number_format_i18n( (int) $preloadCoverage['phone'] )
+                                ) );
+                            ?></p>
+                        <?php endif; ?>
+                        <?php if ( $preloadSkipped > 0 ) : ?>
+                            <p class="description" data-preload-skipped><?php
+                                echo esc_html( sprintf(
+                                    /* translators: %s: number of pages. */
+                                    _n( '%s page redirects, no longer exists or cannot be cached. Preload checks it again after 6 hours or when it is purged.', '%s pages redirect, no longer exist or cannot be cached. Preload checks them again after 6 hours or when they are purged.', $preloadSkipped, 'ys-cache' ),
+                                    number_format_i18n( $preloadSkipped )
+                                ) );
+                            ?></p>
+                            <?php if ( $preloadNotes ) : ?>
+                                <ul class="ys-cache-preload-notes">
+                                    <?php foreach ( $preloadNotes as $notePath => $note ) : ?>
+                                        <li><code><?php echo esc_html( rawurldecode( (string) $notePath ) ); ?></code> <?php echo esc_html( is_array( $note ) ? YangSheep\Cache\Admin\YSCacheAdmin::preloadNote( $note ) : '' ); ?></li>
+                                    <?php endforeach; ?>
+                                </ul>
+                            <?php endif; ?>
+                        <?php endif; ?>
+                        <?php if ( is_array( $preloadSchedule ?? null ) && (int) $preloadSchedule['overdue'] > 0 ) : ?>
+                            <div class="notice notice-warning inline" data-preload-overdue>
+                                <p><?php
+                                    echo esc_html( sprintf(
+                                        /* translators: %s: how long, such as "2 hours". */
+                                        __( 'Preload has been waiting for WP-Cron for %s.', 'ys-cache' ),
+                                        human_time_diff( (int) $preloadSchedule['next'], time() )
+                                    ) );
+                                    echo ' ';
+                                    echo esc_html( ! empty( $preloadSchedule['cron_disabled'] )
+                                        ? __( 'WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php every minute, for example:', 'ys-cache' )
+                                        : __( 'WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:', 'ys-cache' ) );
+                                ?></p>
+                                <p><code><?php echo esc_html( '* * * * * curl -fsS -o /dev/null ' . site_url( 'wp-cron.php' ) ); ?></code></p>
+                            </div>
+                        <?php endif; ?>
                     <?php endif; ?>
                     <?php if ( $earlyStats !== null ) : ?>
                         <?php $earlyEntries = max( 0, (int) ( $earlyStats['entries'] ?? 0 ) ); ?>

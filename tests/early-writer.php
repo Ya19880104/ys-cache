@@ -566,6 +566,19 @@ namespace {
     expect_same( true, $identity( '<script>var visitor = {"ip":"198.51.100.23"};</script>', [], [ 'HTTP_X_FORWARDED_FOR' => '198.51.100.23, 10.0.0.1' ] ), 'The first forwarded address counts' );
     expect_same( false, $identity( '<p>Release 198.51.100.230 notes</p>', [], [ 'REMOTE_ADDR' => '198.51.100.23' ] ), 'An address inside other text is not a match' );
     expect_same( false, $identity( '<input value="127.0.0.1">', [], [ 'REMOTE_ADDR' => '127.0.0.1' ] ), 'A loopback proxy address is not a visitor identity' );
+    // 沒有加引號的 IP（例如印在段落或表格裡）也算；前後接著數字或另一段位址時不算，句尾的句點可以。
+    expect_same( true, $identity( '<p>Your IP: 198.51.100.23</p>', [], [ 'REMOTE_ADDR' => '198.51.100.23' ] ), 'A client IP printed as page text is that visitor\'s identity' );
+    expect_same( true, $identity( '<p>Connected from 198.51.100.23.</p>', [], [ 'REMOTE_ADDR' => '198.51.100.23' ] ), 'A sentence-ending period still ends the address' );
+    expect_same( true, $identity( '<td>2606:4700:4700::1111</td>', [], [ 'HTTP_CF_CONNECTING_IP' => '2606:4700:4700::1111' ] ), 'An IPv6 client address printed as text is an identity' );
+    expect_same( false, $identity( '<p>Version 1.198.51.100.23 notes</p>', [], [ 'REMOTE_ADDR' => '198.51.100.23' ] ), 'An address inside a longer dotted number is not a match' );
+    expect_same( false, $identity( '<p>2606:4700:4700::11112</p>', [], [ 'REMOTE_ADDR' => '2606:4700:4700::1111' ] ), 'An IPv6 address inside a longer one is not a match' );
+    // 私有與保留位址是代理或內部網路的位址，不是訪客身分：介紹路由器設定的文章印出 192.168.1.1 仍照常快取。
+    expect_same( false, $identity( '<p>Open 192.168.1.1 in the browser</p>', [], [ 'REMOTE_ADDR' => '192.168.1.1' ] ), 'A private proxy address is not a visitor identity' );
+    expect_same( false, $identity( '<p>Gateway 10.0.0.1</p>', [], [ 'HTTP_X_FORWARDED_FOR' => '10.0.0.1' ] ), 'A private forwarded address is not a visitor identity' );
+    // 電子郵件再短也是個人資料；其他少於 12 個字元的值太常見，不視為訪客身分。
+    expect_same( true, $identity( '<p>Hi a@b.co</p>', [], [], [ 'contact' => [ 'email' => 'a@b.co' ] ] ), 'A short email address kept in the session is an identity' );
+    expect_same( true, $identity( '<input type="email" value="amy@x.tw">', [ 'newsletter' => rawurlencode( 'amy@x.tw' ) ] ), 'A short email cookie printed in the page is an identity' );
+    expect_same( false, $identity( '<p>Write to us at hello@store.example.test</p>', [], [], [ 'step' => 'cart' ] ), 'Short session values that are not email addresses are ignored' );
     expect_same( true, $identity( '<input type="hidden" name="csrf" value="a8f3c2e9d1b7465f">', [], [], [ 'plugin' => [ 'csrf' => 'a8f3c2e9d1b7465f' ] ] ), 'A token kept in the PHP session and printed in the page belongs to one visitor' );
     expect_same( false, $identity( '<a href="https://store.example.test/landing/">Landing</a>', [], [], [ 'landing' => 'https://store.example.test/landing/' ] ), 'Session URLs are page addresses, not identities' );
     expect_same( false, $identity( '<p>Shared page</p>', [], [], [ 'csrf' => 'a8f3c2e9d1b7465f' ] ), 'Session values that are not printed do not matter' );

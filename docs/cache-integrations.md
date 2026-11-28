@@ -79,7 +79,7 @@ Cookies are checked against a deny-list. A request goes to WordPress when it car
 | --- | --- |
 | WordPress | `wordpress_logged_in_`, `wordpress_sec_`, `wp-postpass_`, `comment_author_`, `wordpressuser_`, `wordpresspass_`, and the site's actual login cookie names |
 | WooCommerce cart | `woocommerce_items_in_cart`, `woocommerce_cart_hash`, `wp_woocommerce_session_`, unless the cart option is on |
-| YS CART | `ys_ec_session`, `ys_ec_tks_`, `__Host-ys_ec_coupon_handoff` |
+| YS CART | `ys_ec_session` (unless YS CACHE verified the cart is empty, see below), `ys_ec_session_<scope>`, `ys_ec_tks_`, `__Host-ys_ec_coupon_handoff` |
 | Wishlists | `blc_products_wish_list` (Blocksy), `yith_wcwl_session_`, `tinv_wishlistkey` |
 | Currency and language | `woocommerce_current_currency`, `wmc_current_currency`, `woocs_current_currency`, `aelia_cs_selected_currency`, `wcml_client_currency`, `trp_language` |
 | Private store link | `woo-share` (WooCommerce coming soon) |
@@ -93,7 +93,11 @@ YS CACHE stores a desktop and a phone copy of each page. It chooses between them
 
 By default, shoppers with items in the cart go to WordPress. Turn on **Serve cached pages to shoppers with items in the cart** to serve them cached pages too. WooCommerce cart fragments then refresh the mini cart after the page loads. Leave the option off when the theme shows cart-dependent prices, discounts or messages on catalog pages.
 
+YS CART has only a session cookie and no cookie that says the cart has items, so a visitor who opened the cart once used to reach WordPress on every page. YS CACHE now checks the cart in every response that reaches PHP, such as pages, REST requests and redirects, with YS CART's read-only lookup. While the cart is empty, it sets `ys_cache_empty_cart`, a value derived from that session that does not contain the session itself, and the early cache serves the visitor cached pages. As soon as the cart has items or cannot be read, or the session changes, YS CACHE removes the cookie. The visitor then reaches WordPress again, so the header cart count is rendered fresh. A session that existed before this check gets one WordPress render first. Carts of other YS CART scopes (`ys_ec_session_<scope>`) still go to WordPress. A forged cookie only changes what its sender sees.
+
 Requests with `Authorization`, `X-WP-Nonce`, an AJAX `X-Requested-With: XMLHttpRequest` header, `Origin`, `Range`, a request body or a language override header go to WordPress. Reloads, `Cache-Control: no-cache` and `Pragma` request headers, and conditional requests can be served from the cache.
+
+Proxy headers that describe the request must agree with the site's hostname, HTTPS and port before a render is stored. These are `X-Forwarded-Host`, `X-Host`, `X-Original-Host`, `X-HTTP-Host-Override`, `X-Forwarded-Proto`, `X-Forwarded-Scheme`, `X-Scheme`, `X-Url-Scheme`, `X-Forwarded-Ssl`, `Front-End-Https`, `X-Forwarded-Port`, and the `host` and `proto` parts of `Forwarded`. A request whose headers disagree still receives the cached copy, but its render is never stored. A theme or plugin that trusts those headers could otherwise print another host or `http` links into the shared copy.
 
 ### How pages are stored
 
@@ -101,7 +105,9 @@ YS CACHE stores a page only from a clean WordPress render or a preload request. 
 
 The early cache caches first and excludes second. The response must be a complete `200` HTML page with an empty cart, no WooCommerce notice, and no private or `no-store` cache header from another plugin. Forms, login popups and WordPress guest nonces are cached like any other markup: a guest nonce is the same for every visitor, and each copy expires within half the nonce lifetime. Cookies set while rendering, such as a PHP session or an empty WooCommerce or YS CART session, go only to the visitor who triggered the render; the shared copy never carries a cookie. A render that may be stored runs without the visitor's `Referer`, like a preload render, so forms such as WPForms do not print where that visitor came from. For such a render, PHP sessions are opened without the fixed no-cache headers of `session.cache_limiter`, so only a private or `no-store` header that a plugin sends itself blocks the write.
 
-A render is not stored when it carries one visitor's state: a cookie for a login, a cart with items, a currency, a language or a wishlist, a name listed in **Cookie exclusions** or added with the `ys_cache_personal_response_cookies` filter, or any new cookie whose value is printed in the page. The page must also not print the visitor's own request values: a cookie value such as `_ga` or `_fbc` filled in by a form smart tag, the visitor's IP address, or a value kept in the PHP session, such as a CSRF token. The same page is then stored from a render without those values, such as a preload. A WooCommerce session created during the render also blocks the write when the page contains a `woocommerce-…-nonce` field or a Store API `Cart-Token`, because both belong to that session. YS CART guest tokens, PixelYourSite customer data and JetFormBuilder CSRF tokens block the write too. Searches, 404 pages, feeds, previews, password-protected content, and cart, checkout and account pages are never stored. Every visitor can read the shared copy, but no visitor's state is written into it.
+A render is not stored when it carries one visitor's state: a cookie for a login, a cart with items, a currency, a language or a wishlist, a name listed in **Cookie exclusions** or added with the `ys_cache_personal_response_cookies` filter, or any new cookie whose value is printed in the page. The page must also not print the visitor's own request values: a cookie value such as `_ga` or `_fbc` filled in by a form smart tag, the visitor's IP address in an attribute or as text, or a value kept in the PHP session, such as a CSRF token. Private and reserved addresses such as `192.168.1.1` belong to proxies and local networks, not to visitors, so a page that prints one is still stored. The same page is then stored from a render without those values, such as a preload. A WooCommerce session created during the render also blocks the write when the page contains a `woocommerce-…-nonce` field or a Store API `Cart-Token`, because both belong to that session. YS CART guest tokens, PixelYourSite customer data and JetFormBuilder CSRF tokens block the write too. Searches, 404 pages, feeds, previews, password-protected content, and cart, checkout and account pages are never stored. Every visitor can read the shared copy, but no visitor's state is written into it.
+
+These checks look for the visitor's own values in the page, so they have limits. They compare values of 12 characters or more, and email addresses of 6 or more. Shorter values, such as a first name kept in a session, and values the page transforms are not detected. Requests that carry a session or other unknown cookie never store a page, but they can read existing public copies. A membership or login plugin that shows a member's state from its own session cookie needs that cookie under **Exclusions → Cookie**. A plugin that personalises pages for anonymous visitors must send `Cache-Control: private` or `no-store`, or have its pages excluded.
 
 Copies stay outside the web root, compressed with gzip. Each hit checks the copy's integrity hash and replays the compatible security headers of the original response.
 
@@ -113,11 +119,11 @@ YS CACHE caps each copy at half of `nonce_life` minus five minutes, which is 42,
 
 ### Preload
 
-With **Preload public pages (desktop and phone)** on, WordPress Cron renders public pages in the background, so visitors rarely meet an empty cache. Preload covers the front page, the shop and blog pages, published products, non-empty product categories and tags, published pages other than cart, checkout, account and excluded paths, and the 50 most recent posts, up to 2,000 URLs. Adjust the list with the `ys_cache_preload_paths` filter. Preload requests each URL once as a desktop and once as a phone. Both User-Agents end in `YSCachePreload/1`. The requests carry no cookies and a signed `X-YS-Cache-Preload` header, so they always reach WordPress.
+With **Preload public pages (desktop and phone)** on, WordPress Cron renders public pages in the background, so visitors rarely meet an empty cache. Preload covers the front page, the WooCommerce and YS CART shop pages, the blog page, and published pages other than cart, checkout, account, private YS CART pages and excluded paths. It also covers non-empty terms of every public taxonomy, YS CART categories, published WooCommerce and YS CART products, and every published post and public custom post type. YS CART products come from its product sitemap, the same canonical URLs search engines see. Beyond 2,000 URLs, the list keeps the front page, pages, categories and products first, then the newest posts, then tags. Adjust the list with the `ys_cache_preload_paths` filter. Preload requests each URL once as a desktop and once as a phone. Both User-Agents end in `YSCachePreload/1`. The requests carry no cookies and a signed `X-YS-Cache-Preload` header, so they always reach WordPress.
 
-The job runs every minute. It sends one request at a time for up to 40 seconds per run and skips pages whose copy is still fresh: with a 10-hour lifetime, a copy is renewed once it has less than 90 minutes left. A run stops early when two responses take longer than 10 seconds, a request cannot connect, or the server answers with a status such as 403, 429 or 503. Each page gets up to two attempts per device. A page that fails on both devices is skipped by refresh passes for 6 hours, and a plugin update clears that record so fixed pages are retried right away. Saving the settings, turning preload on and site-wide purges queue every URL. A targeted purge queues only the cleared URLs. A refresh pass runs every half lifetime, between 5 minutes and 1 hour, so copies are renewed before they expire. **Cache settings → HTML cache** shows the queue, the last run, the last error and the stored copies.
+The job runs every minute. It sends one request at a time for up to 40 seconds per run and skips pages whose copy is still fresh: with a 10-hour lifetime, a copy is renewed once it has less than 90 minutes left. A run stops early when two responses take longer than 10 seconds, a request cannot connect, or the server answers with a status such as 403, 429 or 503. Each page gets up to two attempts per device. A page that fails on both devices is skipped by refresh passes for 6 hours, and a plugin update clears that record so fixed pages are retried right away. Redirects and missing pages are not errors: they are skipped at once, and the settings page lists them with the address they redirect to. Saving the settings, turning preload on and site-wide purges queue every URL. A targeted purge queues only the cleared URLs. A refresh pass runs every half lifetime, between 5 minutes and 1 hour, so copies are renewed before they expire. **Cache settings → HTML cache** shows the queue, the last run, the last error and the stored copies. After each full pass, it also shows how many public pages actually have a desktop and a phone copy, because an empty queue does not mean that every URL is cached.
 
-Early hits end before WordPress can start WP-Cron. When most visits are cached, trigger `wp-cron.php` from a server cron job every minute. The server must also reach the site's canonical HTTPS hostname.
+Early hits end before WordPress can start WP-Cron. When most visits are cached, trigger `wp-cron.php` from a server cron job every minute. The server must also reach the site's canonical HTTPS hostname. The settings page warns when the preload has waited for WP-Cron for more than 10 minutes, for example when `DISABLE_WP_CRON` is set and no server cron job calls `wp-cron.php`.
 
 ### Prefetch links on hover
 
@@ -306,7 +312,7 @@ Cookie 採排除清單。請求帶有名稱以下列前綴開頭的 Cookie 時�
 | --- | --- |
 | WordPress | `wordpress_logged_in_`、`wordpress_sec_`、`wp-postpass_`、`comment_author_`、`wordpressuser_`、`wordpresspass_`，以及網站實際使用的登入 Cookie 名稱 |
 | WooCommerce 購物車 | `woocommerce_items_in_cart`、`woocommerce_cart_hash`、`wp_woocommerce_session_`，開啟購物車選項時不排除 |
-| YS CART | `ys_ec_session`、`ys_ec_tks_`、`__Host-ys_ec_coupon_handoff` |
+| YS CART | `ys_ec_session`（YS CACHE 確認購物車是空的時除外，見下文）、`ys_ec_session_<scope>`、`ys_ec_tks_`、`__Host-ys_ec_coupon_handoff` |
 | 願望清單 | `blc_products_wish_list`（Blocksy）、`yith_wcwl_session_`、`tinv_wishlistkey` |
 | 幣別與語言 | `woocommerce_current_currency`、`wmc_current_currency`、`woocs_current_currency`、`aelia_cs_selected_currency`、`wcml_client_currency`、`trp_language` |
 | 私人商店連結 | `woo-share`（WooCommerce 即將推出） |
@@ -320,7 +326,11 @@ YS CACHE 會為每個頁面分別儲存桌機與手機版本，判斷方式與 W
 
 預設情況下，購物車內有商品的顧客會交給 WordPress。開啟「對購物車內有商品的顧客也送出快取頁面」後，這些顧客也會收到快取頁面，並在頁面載入後由 WooCommerce 購物車片段（cart fragments）更新迷你購物車。若佈景主題會在商品目錄頁顯示隨購物車變動的價格、折扣或訊息，請保持關閉。
 
+YS CART 只有工作階段 Cookie，沒有「購物車有商品」的 Cookie，所以開過一次購物車的訪客原本每一頁都會交給 WordPress。現在 YS CACHE 會在每個經過 PHP 的回應（頁面、REST 請求與轉址）以 YS CART 的唯讀查詢確認購物車。購物車是空的時，會設定 `ys_cache_empty_cart`。這個值由該工作階段導出，不含工作階段本身。提前快取看到相符的值，就送出快取頁面給這位訪客。購物車一有商品、無法讀取或換了工作階段，YS CACHE 就移除這個 Cookie。訪客回到 WordPress，頁首的購物車數量照常即時渲染。這項檢查上線前就已存在的工作階段，會先經過一次 WordPress 渲染。YS CART 其他購物車範圍（`ys_ec_session_<scope>`）仍交給 WordPress。偽造這個 Cookie 只會改變偽造者自己看到的頁面。
+
 帶有 `Authorization`、`X-WP-Nonce`、AJAX 的 `X-Requested-With: XMLHttpRequest`、`Origin`、`Range`、請求本文或語系覆寫標頭的請求會交給 WordPress。重新整理、`Cache-Control: no-cache` 與 `Pragma` 請求標頭，以及條件式請求都可以由快取送出。
+
+描述請求的代理標頭必須與網站的主機名稱、HTTPS 與連接埠一致，渲染結果才會寫入快取。這些標頭包括 `X-Forwarded-Host`、`X-Host`、`X-Original-Host`、`X-HTTP-Host-Override`、`X-Forwarded-Proto`、`X-Forwarded-Scheme`、`X-Scheme`、`X-Url-Scheme`、`X-Forwarded-Ssl`、`Front-End-Https`、`X-Forwarded-Port`，以及 `Forwarded` 的 `host` 與 `proto`。標頭不一致的請求仍可收到快取頁面，但這次渲染不會寫入。否則信任這些標頭的佈景主題或外掛，可能把別的主機或 `http` 連結寫進共用快取。
 
 #### 寫入條件
 
@@ -328,7 +338,9 @@ YS CACHE 只用乾淨的 WordPress 渲染結果或預載請求寫入快取。請
 
 提前快取採「先快取、再排除」。回應須為完整的 `200` HTML 頁面：購物車為空、沒有 WooCommerce 通知，且其他外掛沒有送出 private 或 `no-store` 快取標頭。表單、登入視窗與 WordPress 訪客 nonce 都和其他內容一樣快取：未登入訪客的 nonce 人人相同，而每份快取在 nonce 有效期的一半內就會到期。渲染時設定的 Cookie（例如 PHP session，或購物車是空的 WooCommerce、YS CART 工作階段）只會給觸發渲染的訪客，共用快取永遠不帶 Cookie。可能寫入快取的渲染和預載一樣不帶訪客的 `Referer`，WPForms 等表單因此不會印出這位訪客從哪裡來。這類渲染開啟 PHP session 時不送 `session.cache_limiter` 的固定禁止快取標頭，所以只有外掛自己送出的 private 或 `no-store` 標頭會阻止寫入。
 
-渲染帶有某位訪客的狀態時不會寫入：登入、購物車內有商品、幣別、語言或願望清單的 Cookie，「Cookie 排除」列出或透過 `ys_cache_personal_response_cookies` 篩選器加入的名稱，或任何新 Cookie 的值被印在頁面上。頁面也不能印出這位訪客自己的請求值：表單智慧標籤填入的 `_ga`、`_fbc` 等 Cookie 值、訪客 IP，或 PHP session 裡的值（例如 CSRF 權杖）。同一頁會改由沒有這些值的渲染（例如預載）寫入。渲染時建立的 WooCommerce 工作階段，若頁面含 `woocommerce-…-nonce` 欄位或 Store API 的 `Cart-Token` 也不會寫入，因為兩者都屬於該工作階段。YS CART 訪客權杖、PixelYourSite 的顧客資料與 JetFormBuilder 的 CSRF 權杖同樣不會寫入。搜尋、404、Feed、預覽、密碼保護內容、購物車、結帳和帳戶頁面一律不寫入。每位訪客都能讀取共用快取，但任何訪客的狀態都不會寫進去。
+渲染帶有某位訪客的狀態時不會寫入：登入、購物車內有商品、幣別、語言或願望清單的 Cookie，「Cookie 排除」列出或透過 `ys_cache_personal_response_cookies` 篩選器加入的名稱，或任何新 Cookie 的值被印在頁面上。頁面也不能印出這位訪客自己的請求值：表單智慧標籤填入的 `_ga`、`_fbc` 等 Cookie 值、印在屬性或內文中的訪客 IP，或 PHP session 裡的值（例如 CSRF 權杖）。`192.168.1.1` 這類私有與保留位址屬於代理與內部網路，不是訪客身分，頁面印出這類位址仍會寫入。同一頁會改由沒有這些值的渲染（例如預載）寫入。渲染時建立的 WooCommerce 工作階段，若頁面含 `woocommerce-…-nonce` 欄位或 Store API 的 `Cart-Token` 也不會寫入，因為兩者都屬於該工作階段。YS CART 訪客權杖、PixelYourSite 的顧客資料與 JetFormBuilder 的 CSRF 權杖同樣不會寫入。搜尋、404、Feed、預覽、密碼保護內容、購物車、結帳和帳戶頁面一律不寫入。每位訪客都能讀取共用快取，但任何訪客的狀態都不會寫進去。
+
+這些檢查是在頁面裡尋找訪客自己的值，因此有其限制：只比對 12 個字元以上的值，電子郵件地址則比對 6 個字元以上。較短的值（例如存在 session 裡的名字）或經頁面轉換過的值無法偵測。帶有 session 或其他未知 Cookie 的請求一律不會寫入，但可以讀取既有的公開快取。會員或登入外掛若以自己的 session Cookie 顯示會員狀態，須把該 Cookie 加入「排除 → Cookie」。替未登入訪客個人化頁面的外掛，須送出 `Cache-Control: private` 或 `no-store`，或將頁面加入排除。
 
 快取存放在網站目錄外並以 gzip 壓縮。每次命中都會檢查完整性雜湊，並重播原始回應中相容的安全標頭。
 
@@ -340,11 +352,11 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 
 #### 預載
 
-開啟「預載公開頁面（桌機與手機）」後，WordPress Cron 會在背景產生公開頁面，訪客很少遇到空的快取。預載範圍包括首頁、商店頁與文章列表頁、已發布商品、非空的商品分類與標籤、購物車、結帳、帳戶與排除路徑以外的已發布頁面，以及最近 50 篇文章，上限 2,000 個網址。可用 `ys_cache_preload_paths` 篩選器調整清單。每個網址各以桌機與手機請求一次，兩者的 User-Agent 都以 `YSCachePreload/1` 結尾。請求不帶 Cookie，並帶有簽章的 `X-YS-Cache-Preload` 標頭，因此一定會交給 WordPress。
+開啟「預載公開頁面（桌機與手機）」後，WordPress Cron 會在背景產生公開頁面，訪客很少遇到空的快取。預載範圍包括首頁、WooCommerce 與 YS CART 的商店頁、文章列表頁，以及購物車、結帳、帳戶、YS CART 私有頁與排除路徑以外的已發布頁面。也包括所有公開分類法中有內容的分類、YS CART 分類、已發布的 WooCommerce 與 YS CART 商品，以及全部已發布文章與公開的自訂內容類型。YS CART 商品網址取自它的商品 sitemap，與搜尋引擎看到的標準網址相同。超過 2,000 個網址時，優先保留首頁、頁面、分類與商品，其次是較新的文章，最後是標籤。可用 `ys_cache_preload_paths` 篩選器調整清單。每個網址各以桌機與手機請求一次，兩者的 User-Agent 都以 `YSCachePreload/1` 結尾。請求不帶 Cookie，並帶有簽章的 `X-YS-Cache-Preload` 標頭，因此一定會交給 WordPress。
 
-背景工作每分鐘執行，一次送出一個請求，每輪最多 40 秒，仍然新鮮的頁面會略過；以 10 小時效期為例，剩不到 90 分鐘時才重新產生。連續兩個回應超過 10 秒、連線失敗，或伺服器回應 403、429、503 等狀態時，該輪會提早結束。每個頁面的每種裝置最多嘗試兩次。兩種裝置都失敗的頁面，6 小時內的補件會略過；更新外掛時會清除這份紀錄，修正後的頁面馬上重新嘗試。儲存設定、開啟預載及全站清除後會排入所有網址。單頁清除只排入被清除的網址。另有補件每半個效期執行一次（介於 5 分鐘到 1 小時），頁面到期前就會換新。「快取設定 → HTML 快取」會顯示佇列、上次執行結果、最近一次錯誤與已儲存的快取。
+背景工作每分鐘執行，一次送出一個請求，每輪最多 40 秒，仍然新鮮的頁面會略過；以 10 小時效期為例，剩不到 90 分鐘時才重新產生。連續兩個回應超過 10 秒、連線失敗，或伺服器回應 403、429、503 等狀態時，該輪會提早結束。每個頁面的每種裝置最多嘗試兩次。兩種裝置都失敗的頁面，6 小時內的補件會略過；更新外掛時會清除這份紀錄，修正後的頁面馬上重新嘗試。轉址與不存在的頁面不算錯誤，會直接略過，設定頁會列出它們與轉址目標。儲存設定、開啟預載及全站清除後會排入所有網址。單頁清除只排入被清除的網址。另有補件每半個效期執行一次（介於 5 分鐘到 1 小時），頁面到期前就會換新。「快取設定 → HTML 快取」會顯示佇列、上次執行結果、最近一次錯誤與已儲存的快取。每次整批預載完成後，也會顯示實際有桌機與手機快取的公開頁面數，因為佇列清空不代表每個網址都已快取。
 
-提前命中會在 WordPress 啟動 WP-Cron 前結束。若多數造訪都命中快取，請用主機排程每分鐘呼叫 `wp-cron.php`。伺服器也必須能連線到網站的正式 HTTPS 主機名稱。
+提前命中會在 WordPress 啟動 WP-Cron 前結束。若多數造訪都命中快取，請用主機排程每分鐘呼叫 `wp-cron.php`。伺服器也必須能連線到網站的正式 HTTPS 主機名稱。預載等待 WP-Cron 超過 10 分鐘時，設定頁會顯示警告，例如網站設定了 `DISABLE_WP_CRON`，卻沒有主機排程呼叫 `wp-cron.php`。
 
 #### 滑鼠停留時預先抓取連結
 

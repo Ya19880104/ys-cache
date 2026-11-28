@@ -94,6 +94,7 @@ namespace {
         require YS_CACHE_DIR . 'src/YSCacheEarlyStore.php';
         require YS_CACHE_DIR . 'src/YSCacheEarlyRequest.php';
         require YS_CACHE_DIR . 'src/YSCacheEarly.php';
+        require YS_CACHE_DIR . 'src/YSCacheEmptyCart.php';
         define( 'DAY_IN_SECONDS', 86400 );
 
         $dropin = WP_CONTENT_DIR . '/advanced-cache.php';

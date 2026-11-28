@@ -112,7 +112,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,languages:array,writer_cookies:array,session_name:string}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,languages:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -153,6 +153,8 @@ final class YSCacheEarly {
             'default_language' => $default,
             'writer_cookies'   => array_values( array_filter( $writer, static fn ( $prefix ): bool => is_string( $prefix ) && $prefix !== '' ) ),
             'session_name'     => $session !== '' ? $session : 'PHPSESSID',
+            // YS CART 的空購物車工作階段：YSCacheEmptyCart 確認購物車是空的才發出標記，讀取器看到相符的標記就送出快取。
+            'empty_cart_sessions' => YSCacheEmptyCart::sessions(),
         ];
     }
 
@@ -235,6 +237,7 @@ final class YSCacheEarly {
             'language_slugs'   => $config['language_slugs'],
             'default_language' => $config['default_language'],
             'policy_file'      => self::policyFile(),
+            'empty_cart_sessions' => $config['empty_cart_sessions'],
         ];
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $restoreEmpty = is_file( $file ) && ( filesize( $file ) === 0 || str_contains( (string) file_get_contents( $file ), "// Restore empty drop-in\n" ) );

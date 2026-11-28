@@ -21,8 +21,15 @@ final class YSCachePreload {
     public const PHONE_AGENT = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1 YSCachePreload/1';
     public const MAX_PENDING = 4000;
     public const MAX_PATHS = 2000;
+    /** 下一次排程超過這麼久還沒執行，表示 WP-Cron 沒有被觸發。 */
+    public const OVERDUE_SECONDS = 600;
     private const DEVICES = [ 'd', 'm' ];
-    private const RECENT_POSTS = 50;
+    /** 列舉內容時每批查詢的篇數（全部文章都會列入，分批避免一次載入太多）。 */
+    private const QUERY_BATCH = 200;
+    /** 轉址與不存在的頁面：沒有內容可以快取，重試也不會改變，記錄原因而不算錯誤。 */
+    private const SKIP_STATUSES = [ 301, 302, 303, 307, 308, 404, 410 ];
+    private const MAX_NOTES = 200;
+    private const MAX_LOCATION_LENGTH = 200;
     private const BUDGET_SECONDS = 40.0;
     private const TIMEOUT = 20;
     private const SLOW_SECONDS = 10.0;
@@ -151,9 +158,11 @@ final class YSCachePreload {
     }
 
     /**
-     * 佇列概況。pending 為待處理路徑數；full 表示已要求整批預載、下一次執行才展開。
+     * 佇列概況。pending 為待處理路徑數；full 表示已要求整批預載、下一次執行才展開；
+     * skipped 為冷卻中（轉址、不存在或無法快取）的路徑數，notes 是其中最近的幾筆原因；
+     * coverage 是上次整批預載完成後實際檢查的覆蓋率（pending 為 0 不代表每個網址都已快取）。
      *
-     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,full:bool,last_full:?int,total:int}
+     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array}
      */
     public static function status(): array {
         $state = self::readState( YSCacheEarly::directory() );
@@ -165,6 +174,8 @@ final class YSCachePreload {
     }
 
     public static function summary( array $state ): array {
+        $notes = $state['notes'];
+        uasort( $notes, static fn ( array $a, array $b ): int => $b['time'] <=> $a['time'] );
         return [
             'pending'       => count( $state['pending'] ),
             'last_run'      => $state['last_run'] > 0 ? $state['last_run'] : null,
@@ -173,6 +184,26 @@ final class YSCachePreload {
             'full'          => $state['full'],
             'last_full'     => $state['last_full'] > 0 ? $state['last_full'] : null,
             'total'         => $state['total'],
+            'skipped'       => count( $state['cooldown'] ),
+            'notes'         => array_slice( $notes, 0, 5, true ),
+            'coverage'      => $state['coverage'],
+        ];
+    }
+
+    /**
+     * 預載排程是否有被觸發。快取命中不會執行 PHP，WP-Cron 也就不會啟動；網站停用 WP-Cron（DISABLE_WP_CRON）時
+     * 必須由主機排程每分鐘呼叫 wp-cron.php。下一次執行時間已過去超過 10 分鐘就回報逾時秒數。
+     *
+     * @return array{next:?int,overdue:int,cron_disabled:bool}
+     */
+    public static function schedule( ?int $now = null ): array {
+        $now ??= time();
+        $next = wp_next_scheduled( self::HOOK );
+        $next = is_int( $next ) && $next > 0 ? $next : null;
+        return [
+            'next'          => $next,
+            'overdue'       => $next !== null && $now - $next > self::OVERDUE_SECONDS ? $now - $next : 0,
+            'cron_disabled' => defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON,
         ];
     }
 
@@ -306,12 +337,13 @@ final class YSCachePreload {
             }
             $config = YSCacheEarly::config( $settings );
             $locale = (string) get_locale();
-            $fresh = static function ( string $path, string $device ) use ( $directory, $host, $config, $locale, $settings ): bool {
-                $server = self::server( $device, self::pathLocale( $path, $config, $locale ) ) + [ 'REQUEST_URI' => $path ];
-                $variant = YSCacheEarlyRequest::variant( $server, $config );
+            $variant = static fn ( string $path, string $device ): ?string => YSCacheEarlyRequest::variant(
+                self::server( $device, self::pathLocale( $path, $config, $locale ) ) + [ 'REQUEST_URI' => $path ], $config );
+            $fresh = static function ( string $path, string $device ) use ( $directory, $host, $settings, $variant ): bool {
+                $key = $variant( $path, $device );
                 // 依這個路徑自己的壽命（ttl_paths 可設較短）計算門檻，否則短壽命的頁面永遠不會被視為新鮮。
                 $threshold = self::timing( YSCacheEarly::ttl( $settings, $path ) )[1];
-                return $variant !== null && YSCacheEarlyStore::fresh( $directory, $host, $path, $variant, $threshold );
+                return $key !== null && YSCacheEarlyStore::fresh( $directory, $host, $path, $key, $threshold );
             };
             $fetch = static function ( string $path, string $device ) use ( $host, $config, $locale ): array {
                 $started = microtime( true );
@@ -320,9 +352,23 @@ final class YSCachePreload {
                 if ( is_wp_error( $response ) ) {
                     return [ 'status' => 0, 'error' => $response->get_error_message(), 'seconds' => $seconds ];
                 }
-                return [ 'status' => (int) wp_remote_retrieve_response_code( $response ), 'error' => '', 'seconds' => $seconds ];
+                $location = wp_remote_retrieve_header( $response, 'location' );
+                return [ 'status' => (int) wp_remote_retrieve_response_code( $response ), 'error' => '', 'seconds' => $seconds,
+                    'location' => is_string( $location ) ? $location : '' ];
             };
             self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ) );
+            // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
+            $state = self::readState( $directory );
+            if ( $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
+                $coverage = self::coverage( self::paths(), static function ( string $path, string $device ) use ( $directory, $host, $variant ): bool {
+                    $key = $variant( $path, $device );
+                    return $key !== null && YSCacheEarlyStore::cached( $directory, $host, $path, $key );
+                }, $state['cooldown'], time() );
+                self::mutate( $directory, static function ( array $state ) use ( $coverage ): array {
+                    $state['coverage'] = $coverage;
+                    return $state;
+                } );
+            }
         } finally {
             flock( $runLock, LOCK_UN );
             fclose( $runLock );
@@ -340,6 +386,25 @@ final class YSCachePreload {
         $plugin = \PixelYourSite\PYS();
         return is_object( $plugin ) && is_callable( [ $plugin, 'getOption' ] )
             && ( ! $plugin->getOption( 'server_event_use_ajax' ) || ! $plugin->getOption( 'server_static_event_use_ajax' ) );
+    }
+
+    /**
+     * 覆蓋率：候選路徑中桌機與手機版已有可送出副本的數量，以及冷卻中（轉址、不存在或無法快取）的路徑數。
+     *
+     * @param callable(string,string):bool $cached
+     * @return array{at:int,paths:int,desktop:int,phone:int,skipped:int}
+     */
+    public static function coverage( array $paths, callable $cached, array $cooldown, int $now ): array {
+        $counts = [ 0, 0 ];
+        $skipped = 0;
+        foreach ( $paths as $path ) {
+            $path = (string) $path;
+            foreach ( self::DEVICES as $index => $device ) {
+                $counts[ $index ] += $cached( $path, $device ) ? 1 : 0;
+            }
+            $skipped += isset( $cooldown[ $path ] ) ? 1 : 0;
+        }
+        return [ 'at' => $now, 'paths' => count( $paths ), 'desktop' => $counts[0], 'phone' => $counts[1], 'skipped' => $skipped ];
     }
 
     /** 已要求整批預載、距離上次整批超過一小時，或儲存區整體換代（全站清除）時，重新排入全部網址。 */
@@ -364,15 +429,16 @@ final class YSCachePreload {
      *
      * 每個路徑處理桌機與手機：已有剩餘 30 分鐘以上的新鮮項目就跳過，否則送一次預載請求。
      * 兩個裝置都新鮮或都已嘗試兩次就移出佇列；有兩個回應超過 10 秒、連線失敗或伺服器忙碌時提早結束。
+     * 轉址與不存在的頁面不算錯誤：直接放棄並記下原因（轉址記錄目標網址），管理頁據此列出。
      *
-     * @param callable(string,string):array{status:int,error:string,seconds:float} $fetch
-     * @param callable(string,string):bool                                       $fresh
-     * @return array{checked:int,requests:int,rendered:int,error:string,stopped:string}
+     * @param callable(string,string):array{status:int,error:string,seconds:float,location?:string} $fetch
+     * @param callable(string,string):bool                                                          $fresh
+     * @return array{checked:int,requests:int,rendered:int,skipped:int,error:string,stopped:string}
      */
     public static function process( string $directory, callable $fetch, callable $fresh, float $budget ): array {
         $started = microtime( true );
         $state = self::readState( $directory );
-        $summary = [ 'checked' => 0, 'requests' => 0, 'rendered' => 0, 'error' => '', 'stopped' => '' ];
+        $summary = [ 'checked' => 0, 'requests' => 0, 'rendered' => 0, 'skipped' => 0, 'error' => '', 'stopped' => '' ];
         $results = [];
         $slow = 0;
         foreach ( $state['pending'] as $path => $seq ) {
@@ -385,6 +451,7 @@ final class YSCachePreload {
             $attempts = $state['attempts'][ $path ] ?? [ 0, 0 ];
             $done = [ false, false ];
             $failed = false;
+            $note = null;
             $stop = '';
             foreach ( self::DEVICES as $index => $device ) {
                 if ( $fresh( $path, $device ) ) {
@@ -413,13 +480,16 @@ final class YSCachePreload {
                 if ( $status === 200 && $fresh( $path, $device ) ) {
                     $done[ $index ] = true;
                     $summary['rendered']++;
+                } elseif ( in_array( $status, self::SKIP_STATUSES, true ) ) {
+                    // 轉址與不存在的頁面沒有內容可以快取，重試也不會改變：不算錯誤，記下原因。
+                    $attempts[ $index ] = self::MAX_ATTEMPTS;
+                    $summary['skipped']++;
+                    $note = self::note( $status, (string) ( $response['location'] ?? '' ) );
                 } else {
                     $failed = true;
                     $summary['error'] = self::describe( $path, $device, $status, (string) ( $response['error'] ?? '' ) );
-                    if ( in_array( $status, [ 301, 302, 303, 307, 308, 404, 410 ], true ) ) {
-                        // 轉址與不存在的頁面重試也不會改變。
-                        $attempts[ $index ] = self::MAX_ATTEMPTS;
-                    } elseif ( $status === 0 || in_array( $status, [ 401, 403, 429, 502, 503, 504 ], true ) ) {
+                    $note = self::note( $status, '' );
+                    if ( $status === 0 || in_array( $status, [ 401, 403, 429, 502, 503, 504 ], true ) ) {
                         $stop = $stop !== '' ? $stop : 'error';
                     }
                 }
@@ -428,7 +498,7 @@ final class YSCachePreload {
                 }
             }
             $finished = ( $done[0] || $attempts[0] >= self::MAX_ATTEMPTS ) && ( $done[1] || $attempts[1] >= self::MAX_ATTEMPTS );
-            $results[] = [ $path, (int) $seq, $attempts, $finished, $finished && ! $done[0] && ! $done[1], $failed ];
+            $results[] = [ $path, (int) $seq, $attempts, $finished, $finished && ! $done[0] && ! $done[1], $failed, $note ];
             if ( $stop !== '' ) {
                 $summary['stopped'] = $stop;
                 break;
@@ -444,8 +514,8 @@ final class YSCachePreload {
         }
         self::mutate( $directory, static function ( array $state ) use ( $results, $summary ): array {
             $now = time();
-            foreach ( $results as [ $path, $seq, $attempts, $finished, $gaveUp, $failed ] ) {
-                $state = self::withResult( $state, $path, $seq, $attempts, $finished, $gaveUp, $failed, $now );
+            foreach ( $results as [ $path, $seq, $attempts, $finished, $gaveUp, $failed, $note ] ) {
+                $state = self::withResult( $state, $path, $seq, $attempts, $finished, $gaveUp, $failed, $now, $note );
             }
             if ( $summary !== null ) {
                 $state['last_run'] = $now;
@@ -461,14 +531,31 @@ final class YSCachePreload {
         return self::message( $path . ' (' . ( $device === 'm' ? 'phone' : 'desktop' ) . '): ' . $reason );
     }
 
+    /**
+     * 冷卻原因：HTTP 狀態（0 表示連線失敗），轉址另記目標網址。管理頁以這些欄位組出翻譯後的說明。
+     *
+     * @return array{status:int,location:string,time:int}
+     */
+    private static function note( int $status, string $location ): array {
+        $location = $status >= 300 && $status < 400 ? self::message( $location ) : '';
+        return [
+            'status'   => max( 0, min( 999, $status ) ),
+            'location' => strlen( $location ) > self::MAX_LOCATION_LENGTH ? substr( $location, 0, self::MAX_LOCATION_LENGTH ) : $location,
+            'time'     => 0,
+        ];
+    }
+
     private static function message( string $message ): string {
         $message = trim( (string) preg_replace( '~[\x00-\x1f\x7f]+~', ' ', $message ) );
         return strlen( $message ) > self::MAX_ERROR_LENGTH ? substr( $message, 0, self::MAX_ERROR_LENGTH ) : $message;
     }
 
     /**
-     * 要預載的網站路徑：首頁、商店頁、文章頁、非空的商品分類與標籤、頁面（排除購物車、結帳、帳戶、YS CART 頁面）、
-     * 最近 50 篇文章與已發布商品；去除排除路徑後最多 2,000 個，可用 ys_cache_preload_paths 調整。
+     * 要預載的網站路徑，依重要性排列（超過 2,000 個時保留前面的）：
+     * 首頁、商店頁（WooCommerce 與 YS CART）、文章列表頁 → 頁面（排除購物車、結帳、帳戶與 YS CART 私有頁）
+     * → 分類（商品分類、文章分類、YS CART 分類等階層分類）→ 商品（WooCommerce 與 YS CART）
+     * → 全部文章與其他可公開瀏覽的內容類型 → 標籤等非階層分類。
+     * 去除排除路徑後最多 2,000 個，可用 ys_cache_preload_paths 調整。
      */
     public static function paths(): array {
         $settings = YSCache::settings();
@@ -477,14 +564,78 @@ final class YSCachePreload {
         if ( function_exists( 'wc_get_page_permalink' ) ) {
             $urls[] = wc_get_page_permalink( 'shop' );
         }
+        array_push( $urls, ...self::ysCart( 'shop' ) );
         $postsPage = (int) get_option( 'page_for_posts' );
         if ( $postsPage > 0 && get_option( 'show_on_front' ) === 'page' ) {
             $urls[] = get_permalink( $postsPage );
         }
-        foreach ( [ 'product_cat', 'product_tag' ] as $taxonomy ) {
-            if ( ! taxonomy_exists( $taxonomy ) ) {
-                continue;
+        array_push( $urls, ...self::permalinks( 'page', self::privatePages(), 'menu_order', 'ASC' ) );
+        [ $categories, $tags ] = self::publicTaxonomies();
+        array_push( $urls, ...self::termLinks( $categories ), ...self::ysCart( 'categories' ) );
+        array_push( $urls, ...self::permalinks( 'product', [], 'date', 'DESC' ), ...self::ysCart( 'products' ) );
+        foreach ( self::contentTypes() as $type ) {
+            array_push( $urls, ...self::permalinks( $type, [], 'date', 'DESC' ) );
+        }
+        array_push( $urls, ...self::termLinks( $tags ) );
+        $exclude = (string) ( $settings['exclude_paths'] ?? '' );
+        $paths = apply_filters( 'ys_cache_preload_paths', self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ) );
+        return self::sitePaths( is_array( $paths ) ? $paths : [], $host, $exclude, self::MAX_PATHS );
+    }
+
+    /**
+     * 某種內容已發布、未設密碼的網址，依指定順序每批查詢 200 篇，最多 2,000 篇。
+     * 寫入端不會共用的私有頁（YS CART 頁面、WooCommerce 購物車與結帳區塊）不列入，避免每次預載都被拒絕。
+     */
+    private static function permalinks( string $type, array $exclude, string $orderby, string $order ): array {
+        if ( ! post_type_exists( $type ) ) {
+            return [];
+        }
+        $urls = [];
+        for ( $page = 1; count( $urls ) < self::MAX_PATHS; $page++ ) {
+            $posts = get_posts( [
+                'post_type'              => $type,
+                'post_status'            => 'publish',
+                'numberposts'            => self::QUERY_BATCH,
+                'paged'                  => $page,
+                'has_password'           => false,
+                'exclude'                => $exclude,
+                'orderby'                => $orderby,
+                'order'                  => $order,
+                'update_post_meta_cache' => false,
+            ] );
+            $posts = is_array( $posts ) ? $posts : [];
+            foreach ( $posts as $post ) {
+                if ( is_object( $post ) && ! YSCacheIntegrations::privatePost( $post ) ) {
+                    $urls[] = get_permalink( $post );
+                }
             }
+            if ( count( $posts ) < self::QUERY_BATCH ) {
+                break;
+            }
+        }
+        return $urls;
+    }
+
+    /**
+     * 可公開瀏覽的分類法，分成階層（分類）與非階層（標籤）兩組。文章格式（post_format）的彙整頁不列入。
+     *
+     * @return array{0:string[],1:string[]}
+     */
+    private static function publicTaxonomies(): array {
+        $groups = [ [], [] ];
+        foreach ( (array) get_taxonomies( [ 'public' => true, 'publicly_queryable' => true ], 'objects' ) as $taxonomy ) {
+            $name = is_object( $taxonomy ) ? ( $taxonomy->name ?? null ) : null;
+            if ( is_string( $name ) && $name !== '' && $name !== 'post_format' ) {
+                $groups[ empty( $taxonomy->hierarchical ) ? 1 : 0 ][] = $name;
+            }
+        }
+        return $groups;
+    }
+
+    /** 這些分類法中有內容的分類，依文章數由多到少。 */
+    private static function termLinks( array $taxonomies ): array {
+        $urls = [];
+        foreach ( $taxonomies as $taxonomy ) {
             $terms = get_terms( [
                 'taxonomy'               => $taxonomy,
                 'hide_empty'             => true,
@@ -499,50 +650,71 @@ final class YSCachePreload {
                 }
             }
         }
-        foreach ( [
-            [ 'page', self::MAX_PATHS, self::privatePages(), 'menu_order', 'ASC' ],
-            [ 'post', self::RECENT_POSTS, [], 'date', 'DESC' ],
-            [ 'product', self::MAX_PATHS, [], 'date', 'DESC' ],
-        ] as [ $type, $limit, $exclude, $orderby, $order ] ) {
-            if ( ! post_type_exists( $type ) ) {
-                continue;
-            }
-            $posts = get_posts( [
-                'post_type'              => $type,
-                'post_status'            => 'publish',
-                'numberposts'            => $limit,
-                'has_password'           => false,
-                'exclude'                => $exclude,
-                'orderby'                => $orderby,
-                'order'                  => $order,
-                'update_post_meta_cache' => false,
-            ] );
-            foreach ( is_array( $posts ) ? $posts : [] as $post ) {
-                $urls[] = get_permalink( $post );
-            }
-        }
-        $exclude = (string) ( $settings['exclude_paths'] ?? '' );
-        $paths = apply_filters( 'ys_cache_preload_paths', self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ) );
-        return self::sitePaths( is_array( $paths ) ? $paths : [], $host, $exclude, self::MAX_PATHS );
+        return $urls;
     }
 
-    /** WooCommerce 購物車、結帳、帳戶頁與 YS CART 的私有頁（ys_ec_page_*_id）。 */
+    /** 文章，以及其他可公開瀏覽的內容類型（頁面與商品另外列舉，附件不預載）。 */
+    private static function contentTypes(): array {
+        $types = [ 'post' ];
+        foreach ( (array) get_post_types( [ 'public' => true ], 'names' ) as $type ) {
+            if ( is_string( $type ) && ! in_array( $type, [ 'post', 'page', 'product', 'attachment' ], true ) && is_post_type_viewable( $type ) ) {
+                $types[] = $type;
+            }
+        }
+        return $types;
+    }
+
+    /**
+     * YS CART 的商店頁、可列出的分類與上架中的商品。商品與分類存在 YS CART 自己的資料表，不是 WordPress 文章；
+     * 商品網址取自 YS CART 的商品 sitemap，與搜尋引擎看到的標準網址相同。YS CART 不在或介面不同時略過。
+     */
+    private static function ysCart( string $what ): array {
+        $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+        try {
+            if ( $what === 'shop' ) {
+                return method_exists( $resolver, 'shop_url' ) ? [ (string) $resolver::shop_url() ] : [];
+            }
+            if ( $what === 'categories' ) {
+                $model = 'YangSheep\Ecommerce\Models\YSCategory';
+                $urls = [];
+                if ( method_exists( $model, 'get_all' ) && method_exists( $resolver, 'category_url' ) ) {
+                    foreach ( (array) $model::get_all( true, false ) as $category ) {
+                        $slug = is_object( $category ) ? ( $category->slug ?? null ) : null;
+                        if ( is_string( $slug ) && $slug !== '' && count( $urls ) < self::MAX_PATHS ) {
+                            $urls[] = (string) $resolver::category_url( $slug );
+                        }
+                    }
+                }
+                return $urls;
+            }
+            $service = 'YangSheep\Ecommerce\Services\YSProductSitemapService';
+            if ( ! method_exists( $service, 'build_sitemap' ) ) {
+                return [];
+            }
+            $limit = static fn (): int => self::MAX_PATHS;
+            add_filter( 'ys_ec_product_sitemap_limit', $limit, PHP_INT_MAX );
+            try {
+                $xml = (string) ( new $service() )->build_sitemap();
+            } finally {
+                remove_filter( 'ys_ec_product_sitemap_limit', $limit, PHP_INT_MAX );
+            }
+            preg_match_all( '~<loc>\s*([^<\s]+)\s*</loc>~', $xml, $matches );
+            return array_map( static fn ( string $loc ): string => html_entity_decode( $loc, ENT_QUOTES | ENT_XML1, 'UTF-8' ), $matches[1] );
+        } catch ( \Throwable $failure ) {
+            return [];
+        }
+    }
+
+    /** WooCommerce 購物車、結帳、帳戶頁與 YS CART 的私有頁。YS CART 的商店頁是公開頁面，照常預載。 */
     private static function privatePages(): array {
-        global $wpdb;
         $ids = [];
         if ( function_exists( 'wc_get_page_id' ) ) {
             foreach ( [ 'cart', 'checkout', 'myaccount' ] as $page ) {
                 $ids[] = (int) wc_get_page_id( $page );
             }
         }
-        if ( isset( $wpdb ) && is_object( $wpdb ) ) {
-            $values = $wpdb->get_col( $wpdb->prepare(
-                "SELECT option_value FROM {$wpdb->options} WHERE option_name LIKE %s",
-                $wpdb->esc_like( 'ys_ec_page_' ) . '%' . $wpdb->esc_like( '_id' )
-            ) );
-            foreach ( is_array( $values ) ? $values : [] as $value ) {
-                $ids[] = (int) $value;
-            }
+        foreach ( YSCacheIntegrations::YS_CART_PAGES as $page ) {
+            $ids[] = (int) get_option( 'ys_ec_page_' . $page . '_id', 0 );
         }
         return array_values( array_unique( array_filter( $ids, static fn ( int $id ): bool => $id > 0 ) ) );
     }
@@ -559,6 +731,8 @@ final class YSCachePreload {
             if ( ! is_string( $item ) || $item === '' ) {
                 continue;
             }
+            // 直接帶 UTF-8 中文的網址：轉成瀏覽器實際送出的百分比編碼。
+            $item = (string) preg_replace_callback( '~[\x80-\xff]~', static fn ( array $byte ): string => sprintf( '%%%02x', ord( $byte[0] ) ), $item );
             $path = $item[0] === '/' ? $item : self::sitePath( $item, $host );
             if ( $path === null || ! self::validPath( $path ) ) {
                 continue;
@@ -622,7 +796,7 @@ final class YSCachePreload {
         if ( $front ) {
             $seq = ++$state['seq'];
             foreach ( array_keys( $front ) as $path ) {
-                unset( $state['pending'][ $path ], $state['attempts'][ $path ], $state['cooldown'][ $path ] );
+                unset( $state['pending'][ $path ], $state['attempts'][ $path ], $state['cooldown'][ $path ], $state['notes'][ $path ] );
             }
             $state['pending'] = array_fill_keys( array_map( 'strval', array_keys( $front ) ), $seq ) + $state['pending'];
             $state = self::capped( $state );
@@ -653,17 +827,21 @@ final class YSCachePreload {
 
     /**
      * 記錄一個路徑的處理結果。路徑在處理期間被重新排入（序號不同）時保留新的排程。
-     * 完成就移出（兩個裝置都失敗時進入冷卻）；有失敗但未完成就移到最後；只是時間用完則留在原位。
+     * 完成就移出（兩個裝置都失敗時進入冷卻，並記下原因）；有失敗但未完成就移到最後；只是時間用完則留在原位。
      */
-    public static function withResult( array $state, string $path, int $seq, array $attempts, bool $finished, bool $gaveUp, bool $failed, int $now ): array {
+    public static function withResult( array $state, string $path, int $seq, array $attempts, bool $finished, bool $gaveUp, bool $failed, int $now, ?array $note = null ): array {
         if ( ( $state['pending'][ $path ] ?? null ) !== $seq ) {
             return $state;
         }
         $attempts = [ self::attempts( $attempts[0] ?? 0 ), self::attempts( $attempts[1] ?? 0 ) ];
         if ( $finished ) {
-            unset( $state['pending'][ $path ], $state['attempts'][ $path ] );
+            unset( $state['pending'][ $path ], $state['attempts'][ $path ], $state['notes'][ $path ] );
             if ( $gaveUp ) {
                 $state['cooldown'][ $path ] = $now + self::COOLDOWN_SECONDS;
+                if ( $note !== null ) {
+                    $state['notes'][ $path ] = [ 'time' => $now ] + $note;
+                    $state = self::trimmedNotes( $state );
+                }
             }
             return $state;
         }
@@ -675,6 +853,15 @@ final class YSCachePreload {
             unset( $state['attempts'][ $path ] );
         } else {
             $state['attempts'][ $path ] = $attempts;
+        }
+        return $state;
+    }
+
+    /** 冷卻原因最多保留 200 筆（最新的優先）。 */
+    private static function trimmedNotes( array $state ): array {
+        if ( count( $state['notes'] ) > self::MAX_NOTES ) {
+            uasort( $state['notes'], static fn ( array $a, array $b ): int => $b['time'] <=> $a['time'] );
+            $state['notes'] = array_slice( $state['notes'], 0, self::MAX_NOTES, true );
         }
         return $state;
     }
@@ -720,6 +907,8 @@ final class YSCachePreload {
             'total'         => self::number( $data['total'] ?? 0 ),
             'epoch'         => is_string( $data['epoch'] ?? null ) && preg_match( '~\A[a-f0-9]{32}\z~', $data['epoch'] ) ? $data['epoch'] : '',
             'version'       => $version,
+            'notes'         => [],
+            'coverage'      => self::coverageValue( $data['coverage'] ?? null ),
         ];
         foreach ( is_array( $data['pending'] ?? null ) ? $data['pending'] : [] as $path => $seq ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
@@ -748,7 +937,28 @@ final class YSCachePreload {
                 $state['cooldown'][ $path ] = $until;
             }
         }
-        return $state;
+        foreach ( is_array( $data['notes'] ?? null ) ? $data['notes'] : [] as $path => $note ) {
+            if ( is_string( $path ) && isset( $state['cooldown'][ $path ] ) && is_array( $note ) && is_int( $note['status'] ?? null )
+                && is_int( $note['time'] ?? null ) && $note['time'] > 0 && is_string( $note['location'] ?? null ) ) {
+                $state['notes'][ $path ] = [ 'time' => $note['time'] ] + self::note( $note['status'], $note['location'] );
+            }
+        }
+        return self::trimmedNotes( $state );
+    }
+
+    /** 覆蓋率紀錄：欄位都是非負整數才採用。 */
+    private static function coverageValue( $value ): ?array {
+        if ( ! is_array( $value ) ) {
+            return null;
+        }
+        $coverage = [];
+        foreach ( [ 'at', 'paths', 'desktop', 'phone', 'skipped' ] as $key ) {
+            if ( ! is_int( $value[ $key ] ?? null ) || $value[ $key ] < 0 ) {
+                return null;
+            }
+            $coverage[ $key ] = $value[ $key ];
+        }
+        return $coverage;
     }
 
     private static function number( $value ): int {

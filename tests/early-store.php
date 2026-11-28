@@ -123,6 +123,9 @@ try {
         }
     }
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, $category, $before, $headers, $html, 600, 'd' ), 'Do not publish an in-flight response from before the purge' );
+    // 覆蓋率統計只讀中繼資料：清除後的世代、別的變體與別的主機都不算已快取。
+    expect_same( [ false, true, false, false ], [ YSCacheEarlyStore::cached( $directory, $host, $category, 'd' ), YSCacheEarlyStore::cached( $directory, $host, $other, 'd' ),
+        YSCacheEarlyStore::cached( $directory, $host, $other, 'm' ), YSCacheEarlyStore::cached( $directory, 'other.example.test', $other, 'd' ) ], 'Count only current entries for coverage' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $other, 'd' ) ), 'Preserve unrelated paths on a scoped purge' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $path, 'm' ) ), 'Preserve other cached pages on a scoped purge' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $category, YSCacheEarlyStore::snapshot( $directory, $category ), $headers, $html, 600, 'd' ), 'Refill after a scoped purge' );
@@ -157,6 +160,7 @@ try {
     $decoded['expires'] = time() - 1;
     file_put_contents( $file, json_encode( $decoded, JSON_UNESCAPED_SLASHES ) . "\n" . $body );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $path, 'd' ), 'Do not serve an expired record' );
+    expect_same( false, YSCacheEarlyStore::cached( $directory, $host, $path, 'd' ), 'Do not count an expired record as cached' );
     $decoded = json_decode( $metadata, true, 8 );
     $decoded['path'] = '/wrong-path/';
     file_put_contents( $file, json_encode( $decoded, JSON_UNESCAPED_SLASHES ) . "\n" . $body );

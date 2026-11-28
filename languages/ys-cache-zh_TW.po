@@ -1290,3 +1290,52 @@ msgstr "每行輸入一個參數名稱。這些參數會和內建追蹤參數（
 
 msgid "With the early cache, X-YS-Cache-Engine: early means the page was sent before WordPress loaded. When a request goes to WordPress instead, X-YS-Cache-Early shows the reason, such as cookie, query, or miss."
 msgstr "使用提前快取時，X-YS-Cache-Engine: early 表示頁面在 WordPress 載入前送出。請求改由 WordPress 處理時，X-YS-Cache-Early 會顯示原因，例如 cookie、query 或 miss。"
+
+#. translators: 1: the address the page redirects to, 2: HTTP status code.
+#, php-format
+msgid "redirects to %1$s (HTTP %2$d)"
+msgstr "轉址到 %1$s（HTTP %2$d）"
+
+#. translators: %d: HTTP status code.
+#, php-format
+msgid "redirects (HTTP %d)"
+msgstr "轉址（HTTP %d）"
+
+#. translators: %d: HTTP status code.
+#, php-format
+msgid "no longer exists (HTTP %d)"
+msgstr "已不存在（HTTP %d）"
+
+msgid "was rendered but not cached: it is excluded, or the page carries visitor-specific content"
+msgstr "有回應但未寫入快取：被排除，或頁面含有訪客專屬的內容"
+
+msgid "did not respond"
+msgstr "沒有回應"
+
+#. translators: %d: HTTP status code.
+#, php-format
+msgid "answered HTTP %d"
+msgstr "回應 HTTP %d"
+
+#. translators: 1: date and time, 2: number of public pages, 3: pages cached for desktop, 4: pages cached for phones.
+#, php-format
+msgid "Checked after the full preload (%1$s): of %2$s public page, %3$s is cached for desktop and %4$s for phones."
+msgid_plural "Checked after the full preload (%1$s): of %2$s public pages, %3$s are cached for desktop and %4$s for phones."
+msgstr[0] "整批預載後檢查（%1$s）：%2$s 個公開頁面中，桌機已快取 %3$s 個、手機 %4$s 個。"
+
+#. translators: %s: number of pages.
+#, php-format
+msgid "%s page redirects, no longer exists or cannot be cached. Preload checks it again after 6 hours or when it is purged."
+msgid_plural "%s pages redirect, no longer exist or cannot be cached. Preload checks them again after 6 hours or when they are purged."
+msgstr[0] "%s 個頁面轉址、已不存在或無法快取，預載會在 6 小時後或清除該頁時再檢查。"
+
+#. translators: %s: how long, such as "2 hours".
+#, php-format
+msgid "Preload has been waiting for WP-Cron for %s."
+msgstr "預載已等待 WP-Cron %s。"
+
+msgid "WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php every minute, for example:"
+msgstr "本站停用了 WP-Cron（DISABLE_WP_CRON），必須由主機排程每分鐘呼叫 wp-cron.php，例如："
+
+msgid "WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:"
+msgstr "WP-Cron 只在請求進入 WordPress 時執行，快取命中的頁面不會觸發。請新增每分鐘呼叫 wp-cron.php 的主機排程，例如："

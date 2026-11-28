@@ -68,7 +68,33 @@ final class YSCacheAdmin {
         $earlyActive = YSCacheEarly::active( $settings );
         $earlyStats = $earlyActive ? YSCacheEarlyStore::stats( YSCacheEarly::directory() ) : null;
         $preloadStatus = ! empty( $settings['preload'] ) && self::preloadSupports( 'status' ) ? YSCachePreload::status() : null;
+        $preloadSchedule = $preloadStatus !== null && $earlyActive && self::preloadSupports( 'schedule' ) ? YSCachePreload::schedule() : null;
         require YS_CACHE_DIR . 'templates/admin/settings.php';
+    }
+
+    /** 冷卻中頁面的原因：轉址顯示目標網址，其他依 HTTP 狀態說明。 */
+    public static function preloadNote( array $note ): string {
+        $status = (int) ( $note['status'] ?? 0 );
+        $location = is_string( $note['location'] ?? null ) ? $note['location'] : '';
+        if ( $status >= 300 && $status < 400 ) {
+            return $location !== ''
+                /* translators: 1: the address the page redirects to, 2: HTTP status code. */
+                ? sprintf( __( 'redirects to %1$s (HTTP %2$d)', 'ys-cache' ), $location, $status )
+                /* translators: %d: HTTP status code. */
+                : sprintf( __( 'redirects (HTTP %d)', 'ys-cache' ), $status );
+        }
+        if ( $status === 404 || $status === 410 ) {
+            /* translators: %d: HTTP status code. */
+            return sprintf( __( 'no longer exists (HTTP %d)', 'ys-cache' ), $status );
+        }
+        if ( $status === 200 ) {
+            return __( 'was rendered but not cached: it is excluded, or the page carries visitor-specific content', 'ys-cache' );
+        }
+        if ( $status === 0 ) {
+            return __( 'did not respond', 'ys-cache' );
+        }
+        /* translators: %d: HTTP status code. */
+        return sprintf( __( 'answered HTTP %d', 'ys-cache' ), $status );
     }
 
     /** 預載類別可能尚未載入或版本不同，呼叫前先確認方法存在。 */

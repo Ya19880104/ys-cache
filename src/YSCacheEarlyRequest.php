@@ -42,6 +42,19 @@ final class YSCacheEarlyRequest {
         'pys_', 'last_pys', 'pysTrafficSource', 'last_pysTrafficSource', 'pbid', 'select_prod_list', 'productlist',
     ];
 
+    /**
+     * YS CACHE 的空購物車標記。YS CART 只有工作階段 cookie、沒有「購物車有商品」的 cookie，
+     * 所以由 YSCacheEmptyCart 在經過 PHP 的回應裡確認購物車是空的，才發出綁定這個工作階段的標記。
+     */
+    public const EMPTY_CART_COOKIE = 'ys_cache_empty_cart';
+
+    /** 代理轉送的主機標頭：主題或外掛可能信任它們組出網址。 */
+    private const FORWARDED_HOST_HEADERS = [ 'HTTP_X_FORWARDED_HOST', 'HTTP_X_HOST', 'HTTP_X_ORIGINAL_HOST', 'HTTP_X_HTTP_HOST_OVERRIDE' ];
+    /** 代理轉送的協定標頭，值必須是 https。 */
+    private const FORWARDED_SCHEME_HEADERS = [ 'HTTP_X_FORWARDED_PROTO', 'HTTP_X_FORWARDED_SCHEME', 'HTTP_X_SCHEME', 'HTTP_X_URL_SCHEME' ];
+    /** 代理轉送的 HTTPS 開關，值必須是 on。 */
+    private const FORWARDED_SSL_HEADERS = [ 'HTTP_X_FORWARDED_SSL', 'HTTP_FRONT_END_HTTPS' ];
+
     /** 會改變回應意義的請求標頭：帶有就交給 WordPress。 */
     private const UNSAFE_HEADERS = [
         'HTTP_AUTHORIZATION', 'REDIRECT_HTTP_AUTHORIZATION', 'PHP_AUTH_DIGEST', 'AUTH_TYPE', 'REMOTE_USER', 'REDIRECT_REMOTE_USER',
@@ -72,8 +85,9 @@ final class YSCacheEarlyRequest {
             return $path;
         }
         $deny = (array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() );
+        $emptyCarts = self::verifiedEmptyCarts( $cookies, $config );
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( ! is_string( $name ) || self::matches( $name, $deny ) ) {
+            if ( ! is_string( $name ) || ( ! isset( $emptyCarts[ $name ] ) && self::matches( $name, $deny ) ) ) {
                 return 'cookie';
             }
         }
@@ -85,7 +99,8 @@ final class YSCacheEarlyRequest {
     }
 
     /**
-     * 判斷這次 WordPress 渲染能否寫入共用快取：不能帶查詢字串、session 或狀態 cookie。
+     * 判斷這次 WordPress 渲染能否寫入共用快取：不能帶查詢字串、session 或狀態 cookie，
+     * 代理轉送的主機、協定與連接埠也必須與這次請求一致。
      *
      * @return array{path:string,variant:string}|null
      */
@@ -95,10 +110,11 @@ final class YSCacheEarlyRequest {
             return null;
         }
         $request = self::evaluate( $server, $cookies, $config );
-        if ( ! is_array( $request ) ) {
+        if ( ! is_array( $request ) || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return null;
         }
-        $allowed = (array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES );
+        // 工作階段已過期、只剩空購物車標記的訪客和一般訪客相同；帶著工作階段本身仍不寫入。
+        $allowed = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
         $session = (string) ( $config['session_name'] ?? 'PHPSESSID' );
         foreach ( array_keys( $cookies ) as $name ) {
             if ( (string) $name === $session || ! self::matches( (string) $name, $allowed ) ) {
@@ -157,6 +173,92 @@ final class YSCacheEarlyRequest {
         }
         // %E6 與 %e6 是同一個網址：讀取端與寫入端都用標準路徑，同一頁只存一份。
         return [ 'path' => YSCacheEarlyStore::canonicalPath( $path ) ];
+    }
+
+    /** 空購物車標記的值：由工作階段 cookie 的值導出（不含工作階段本身），換了工作階段就不再相符。 */
+    public static function emptyCartMarker( string $session ): string {
+        return substr( hash( 'sha256', 'ys-cache-empty-cart|' . $session ), 0, 32 );
+    }
+
+    /**
+     * 已確認購物車是空的工作階段 cookie 名稱（作為鍵）。設定 empty_cart_sessions 列出可以這樣確認的 cookie；
+     * 只有完全相同的名稱算數，YS CART 其他購物車範圍（ys_ec_session_<scope>）仍依排除清單略過。
+     *
+     * @return array<string,true>
+     */
+    private static function verifiedEmptyCarts( array $cookies, array $config ): array {
+        $marker = $cookies[ self::EMPTY_CART_COOKIE ] ?? null;
+        if ( ! is_string( $marker ) || ! preg_match( '~\A[a-f0-9]{32}\z~', $marker ) ) {
+            return [];
+        }
+        $verified = [];
+        foreach ( (array) ( $config['empty_cart_sessions'] ?? [] ) as $name ) {
+            $session = is_string( $name ) ? ( $cookies[ $name ] ?? null ) : null;
+            if ( is_string( $session ) && $session !== '' && hash_equals( self::emptyCartMarker( $session ), $marker ) ) {
+                $verified[ $name ] = true;
+            }
+        }
+        return $verified;
+    }
+
+    /**
+     * 代理轉送的主機、協定與連接埠與這次請求一致（沒有這些標頭也算一致）。
+     * 主題或外掛信任這些標頭組出網址時，不一致的渲染會把別的主機或 http 網址寫進共用快取。
+     */
+    public static function forwardedMatches( array $server, string $host ): bool {
+        $host = strtolower( $host );
+        if ( $host === '' ) {
+            return false;
+        }
+        $port = preg_match( '~:([0-9]{1,5})\z~', $host, $parts ) ? $parts[1] : '443';
+        foreach ( self::FORWARDED_HOST_HEADERS as $key ) {
+            foreach ( self::headerValues( $server, $key ) as $value ) {
+                if ( ! self::sameHost( $value, $host ) ) {
+                    return false;
+                }
+            }
+        }
+        foreach ( [ ...self::FORWARDED_SCHEME_HEADERS, ...self::FORWARDED_SSL_HEADERS ] as $key ) {
+            $expected = in_array( $key, self::FORWARDED_SSL_HEADERS, true ) ? 'on' : 'https';
+            $value = $server[ $key ] ?? '';
+            if ( $value !== '' && ( ! is_string( $value ) || strcasecmp( trim( $value ), $expected ) !== 0 ) ) {
+                return false;
+            }
+        }
+        $forwardedPort = $server['HTTP_X_FORWARDED_PORT'] ?? '';
+        if ( $forwardedPort !== '' && ( ! is_string( $forwardedPort ) || trim( $forwardedPort ) !== $port ) ) {
+            return false;
+        }
+        // RFC 7239：Forwarded: for=…;proto=https;host=example.com，可能有多段（每個代理一段）。
+        $forwarded = $server['HTTP_FORWARDED'] ?? '';
+        if ( $forwarded !== '' ) {
+            if ( ! is_string( $forwarded ) ) {
+                return false;
+            }
+            preg_match_all( '~(?:\A|[;,])\s*(host|proto)\s*=\s*("[^"]*"|[^;,\s]*)~i', $forwarded, $pairs, PREG_SET_ORDER );
+            foreach ( $pairs as $pair ) {
+                $value = trim( $pair[2], '"' );
+                if ( strcasecmp( $pair[1], 'proto' ) === 0 ? strcasecmp( $value, 'https' ) !== 0 : ! self::sameHost( $value, $host ) ) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** 逗號分隔的標頭值（每個代理一個）；空標頭沒有值。 */
+    private static function headerValues( array $server, string $key ): array {
+        $value = $server[ $key ] ?? '';
+        if ( $value === '' ) {
+            return [];
+        }
+        return is_string( $value ) ? array_map( 'trim', explode( ',', $value ) ) : [ '' ];
+    }
+
+    /** 轉送的主機與網站主機相同；網站使用預設的 443 連接埠時，寫明 :443 也算相同。 */
+    private static function sameHost( string $value, string $host ): bool {
+        $value = strtolower( trim( $value ) );
+        return $value === $host || ( ! str_contains( $host, ':' ) && $value === $host . ':443' );
     }
 
     /** 查詢字串只含追蹤參數時回傳 true；空查詢字串（`/?`）視為沒有參數。 */

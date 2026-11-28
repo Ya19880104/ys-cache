@@ -183,6 +183,30 @@ final class YSCacheEarlyStore {
         return self::readEntry( $directory, $host, $path, $variant, self::entryKey( $host, $path, $variant ) );
     }
 
+    /**
+     * 統計覆蓋率用：有這個路徑與變體、尚未過期且屬於目前世代的項目。只讀第一行的中繼資料，不讀也不驗證內容；
+     * 送出前仍由 read() 完整檢查。
+     */
+    public static function cached( string $directory, string $host, string $path, string $variant ): bool {
+        if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ) {
+            return false;
+        }
+        $directory = self::directory( $directory );
+        if ( $directory === null ) {
+            return false;
+        }
+        $host = strtolower( $host );
+        $path = self::canonicalPath( $path );
+        $key = self::entryKey( $host, $path, $variant );
+        $line = self::readHead( $directory . '/' . substr( $key, 0, 2 ) . '/' . $key . '.page' );
+        $data = $line === null || strlen( $line ) > self::MAX_METADATA ? null : json_decode( $line, true, 8 );
+        $now = time();
+        return is_array( $data ) && ( $data['format'] ?? null ) === self::FORMAT && ( $data['host'] ?? null ) === $host
+            && ( $data['path'] ?? null ) === $path && ( $data['variant'] ?? null ) === $variant
+            && is_int( $data['expires'] ?? null ) && $data['expires'] > $now && $data['expires'] <= $now + self::MAX_TTL
+            && is_array( $data['generation'] ?? null ) && $data['generation'] === self::generations( $directory, $path );
+    }
+
     /** 預載用：已有剩餘壽命至少 $minRemaining 秒的有效項目時回傳 true。 */
     public static function fresh( string $directory, string $host, string $path, string $variant, int $minRemaining ): bool {
         $entry = self::read( $directory, $host, $path, $variant );
