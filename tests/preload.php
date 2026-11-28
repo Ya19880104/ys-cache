@@ -95,6 +95,9 @@ namespace {
                     if ( $url === ( $GLOBALS['trp_throw'] ?? null ) ) {
                         throw new \RuntimeException( 'converter failure' );
                     }
+                    if ( $language === 'en_US' && ! empty( $GLOBALS['trp_other_domain'] ) ) {
+                        return (string) preg_replace( '~\Ahttps://[^/]+/~', 'https://en.example.test/', $url );
+                    }
                     return $language === 'en_US' ? (string) preg_replace( '~\A(https://[^/]+)/~', '$1/en/', $url ) : $url;
                 }
             };
@@ -524,6 +527,15 @@ namespace {
         $capped = Preload::paths();
         expect_same( [ 2000, '/', '/en/' ], [ count( $capped ), $capped[0], $capped[1] ], 'Translations share the 2,000-address cap' );
         expect_same( true, $GLOBALS['trp_calls'] <= 2002, 'Stop translating once the list is full: ' . $GLOBALS['trp_calls'] . ' conversions' );
+        // 被排除或在別的網域的翻譯不占名額：放得下的原網址照常列入。
+        YSCache::$settings['exclude_paths'] = "/members/*\n/en/*";
+        $excluded = Preload::paths();
+        expect_same( [ 2000, [] ], [ count( $excluded ), array_values( array_filter( $excluded, static fn ( string $path ): bool => str_starts_with( $path, '/en/' ) ) ) ],
+            'Excluded translations leave room for the original addresses' );
+        YSCache::$settings['exclude_paths'] = "/members/*";
+        $GLOBALS['trp_other_domain'] = true;
+        expect_same( 2000, count( Preload::paths() ), 'Translations on another domain leave room for the original addresses' );
+        $GLOBALS['trp_other_domain'] = false;
         $GLOBALS['fixture_posts']['post'] = [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ];
         $GLOBALS['trp_enabled'] = false;
 

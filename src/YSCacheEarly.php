@@ -39,8 +39,8 @@ final class YSCacheEarly {
             }
         } );
         add_action( 'upgrader_process_complete', static function (): void { self::invalidate(); }, 10, 0 );
-        // 外掛真的停用時，下一個請求重新判斷語言建議（逐頁停用外掛的工具不會觸發這個動作）。
-        add_action( 'deactivated_plugin', static function (): void { delete_option( self::LANGUAGES_OPTION ); }, 10, 0 );
+        // 啟用的外掛清單真的改變後（寫入之後才觸發，涵蓋靜默停用），下一個請求重新判斷語言建議；逐頁停用外掛的工具不會寫入這個選項。
+        add_action( 'update_option_active_plugins', static function (): void { delete_option( self::LANGUAGES_OPTION ); }, 10, 0 );
         // 一般內容編輯由 YSCacheInvalidation 依「自動清除」設定處理；隱藏內容（下架、設為私人、改密碼、刪除）不論設定都要清掉，
         // 讀取器在 WordPress 載入前送出，不會再檢查文章狀態或密碼。
         add_action( 'post_updated', static function ( $id, $after, $before ): void {
@@ -201,17 +201,59 @@ final class YSCacheEarly {
      * drop-in 的內容才不會在請求之間來回改寫、每次都清除全站快取。外掛真的停用時（deactivated_plugin）清掉這份紀錄。
      */
     private static function suggestionLanguages(): array {
-        if ( ! class_exists( '\YangSheep\TPAddons\Support\YSTPAddonsModules' ) || ! class_exists( '\TRP_Translate_Press' ) ) {
+        $modules = '\YangSheep\TPAddons\Support\YSTPAddonsModules';
+        if ( ! class_exists( $modules ) || ! class_exists( '\TRP_Translate_Press' ) ) {
             $saved = get_option( self::LANGUAGES_OPTION, [] );
-            return is_array( $saved ) ? self::validLanguages( $saved ) : [];
+            return is_array( $saved ) && is_array( $saved['languages'] ?? null ) && self::pluginsStillActive( (array) ( $saved['plugins'] ?? [] ) )
+                ? self::validLanguages( $saved['languages'] ) : [];
         }
         $settings = (array) get_option( 'trp_settings', [] );
-        $languages = \YangSheep\TPAddons\Support\YSTPAddonsModules::is_enabled( 'auto_detect' )
-            ? self::validLanguages( (array) ( $settings['publish-languages'] ?? [] ) ) : [];
-        if ( get_option( self::LANGUAGES_OPTION, [] ) !== $languages ) {
-            update_option( self::LANGUAGES_OPTION, $languages, true );
+        $languages = $modules::is_enabled( 'auto_detect' ) ? self::validLanguages( (array) ( $settings['publish-languages'] ?? [] ) ) : [];
+        $record = [ 'languages' => $languages, 'plugins' => self::pluginDirectories( [ '\TRP_Translate_Press', $modules ] ) ];
+        if ( get_option( self::LANGUAGES_OPTION, [] ) !== $record ) {
+            update_option( self::LANGUAGES_OPTION, $record, true );
         }
         return $languages;
+    }
+
+    /** 提供這些類別的外掛資料夾名稱；類別不在外掛目錄裡（例如 mu-plugin）時不列入。 */
+    private static function pluginDirectories( array $classes ): array {
+        $root = defined( 'WP_PLUGIN_DIR' ) ? rtrim( wp_normalize_path( WP_PLUGIN_DIR ), '/' ) . '/' : '';
+        $directories = [];
+        foreach ( $classes as $class ) {
+            $file = $root !== '' && class_exists( $class ) ? ( new \ReflectionClass( $class ) )->getFileName() : false;
+            $file = is_string( $file ) ? wp_normalize_path( $file ) : '';
+            if ( $file !== '' && str_starts_with( $file, $root ) ) {
+                $directories[] = explode( '/', substr( $file, strlen( $root ) ), 2 )[0];
+            }
+        }
+        return array_values( array_unique( array_filter( $directories, static fn ( string $directory ): bool => $directory !== '' ) ) );
+    }
+
+    /**
+     * 存下清單的外掛仍然啟用、資料夾也還在。讀取未經篩選的 active_plugins（逐頁停用外掛的工具是在讀取時篩選），
+     * 涵蓋靜默停用、直接刪除外掛資料夾，以及停用當下仍在執行的請求又把清單存回去的情況。無從判斷時沿用。
+     */
+    private static function pluginsStillActive( array $directories ): bool {
+        if ( $directories === [] ) {
+            return true;
+        }
+        if ( ! defined( 'WP_PLUGIN_DIR' ) || ! function_exists( 'wp_load_alloptions' ) ) {
+            return false;
+        }
+        $options = wp_load_alloptions();
+        $active = maybe_unserialize( $options['active_plugins'] ?? '' );
+        $active = is_array( $active ) ? array_filter( $active, 'is_string' ) : [];
+        foreach ( $directories as $directory ) {
+            if ( ! is_string( $directory ) || $directory === '' || ! is_dir( WP_PLUGIN_DIR . '/' . $directory ) ) {
+                return false;
+            }
+            $listed = array_filter( $active, static fn ( string $plugin ): bool => str_starts_with( $plugin, $directory . '/' ) );
+            if ( $listed === [] ) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static function validLanguages( array $codes ): array {

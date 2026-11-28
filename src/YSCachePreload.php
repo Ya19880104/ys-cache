@@ -637,16 +637,19 @@ final class YSCachePreload {
      */
     private static function withTranslations( array $paths, string $host, string $exclude ): array {
         // 逐一轉換，清單滿了就停，不替注定被截掉的網址查翻譯（沒有 TranslatePress 時每次呼叫都立即回傳空陣列）。
-        $items = [];
+        // 原網址與它的翻譯一起過濾後才計算名額：在別的網域、被排除、過長或重複的翻譯不占名額，放得下的原網址照常列入。
+        $accepted = [];
         foreach ( $paths as $path ) {
-            if ( count( $items ) >= self::MAX_PATHS ) {
+            if ( count( $accepted ) >= self::MAX_PATHS ) {
                 break;
             }
             $url = 'https://' . $host . $path;
-            $items[] = $path;
-            array_push( $items, ...( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) );
+            $group = [ $path, ...( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) ];
+            foreach ( self::sitePaths( $group, $host, $exclude, PHP_INT_MAX ) as $item ) {
+                $accepted[ $item ] = true;
+            }
         }
-        return self::sitePaths( $items, $host, $exclude, self::MAX_PATHS );
+        return array_slice( array_map( 'strval', array_keys( $accepted ) ), 0, self::MAX_PATHS );
     }
 
     /**
