@@ -53,6 +53,8 @@ final class YSCachePreload {
 
     private static ?bool $preloadRequest = null;
     private static bool $sessionSkipped = false;
+    /** 最近一次 paths() 遇到、但因為帶查詢字串而略過的本站網址。 */
+    private static array $queryUrls = [];
     /** 這次請求排入、shutdown 才寫入的路徑。 */
     private static array $queued = [];
     private static bool $queuedAll = false;
@@ -160,9 +162,10 @@ final class YSCachePreload {
     /**
      * 佇列概況。pending 為待處理路徑數；full 表示已要求整批預載、下一次執行才展開；
      * skipped 為冷卻中（轉址、不存在或無法快取）的路徑數，notes 是其中最近的幾筆原因；
-     * coverage 是上次整批預載完成後實際檢查的覆蓋率（pending 為 0 不代表每個網址都已快取）。
+     * coverage 是上次整批預載完成後實際檢查的覆蓋率（pending 為 0 不代表每個網址都已快取）；
+     * query 是整批預載時因為帶查詢字串而略過的本站網址數量與例子。
      *
-     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array}
+     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array}
      */
     public static function status(): array {
         $state = self::readState( YSCacheEarly::directory() );
@@ -187,6 +190,7 @@ final class YSCachePreload {
             'skipped'       => count( $state['cooldown'] ),
             'notes'         => array_slice( $notes, 0, 5, true ),
             'coverage'      => $state['coverage'],
+            'query'         => $state['query'],
         ];
     }
 
@@ -332,7 +336,12 @@ final class YSCachePreload {
             [ $refresh, $freshness ] = self::timing( YSCacheEarly::ttl( $settings, '/' ) );
             if ( self::fullDue( self::readState( $directory ), time(), $epoch, $refresh ) ) {
                 $paths = self::paths();
-                self::mutate( $directory, static fn ( array $state ): array => self::withFull( $state, $paths, time(), $epoch ) );
+                $query = self::$queryUrls;
+                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch ): array {
+                    $state = self::withFull( $state, $paths, time(), $epoch );
+                    $state['query'] = [ 'count' => count( $query ), 'examples' => array_slice( $query, 0, 5 ) ];
+                    return $state;
+                } );
                 YSCacheEarlyStore::prune( $directory, 2.0 );
             }
             $config = YSCacheEarly::config( $settings );
@@ -592,8 +601,51 @@ final class YSCachePreload {
             }
             array_push( $urls, ...$source( $room ) );
         }
-        $paths = apply_filters( 'ys_cache_preload_paths', self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ) );
+        self::$queryUrls = self::queryUrls( $urls, $host );
+        $list = self::withTranslations( self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ), $host, $exclude );
+        $paths = apply_filters( 'ys_cache_preload_paths', $list );
         return self::sitePaths( is_array( $paths ) ? $paths : [], $host, $exclude, self::MAX_PATHS );
+    }
+
+    /**
+     * 帶查詢字串的本站網址（例如 YS CART 的商品 slug 不是純英數字時，會以 ?product= 連結商品）。提前快取不能送出這種網址，
+     * 預載也略過；整批預載時記下數量與幾個例子，設定頁據此說明，而不是默默少掉這些頁面。
+     *
+     * @return string[] 路徑加查詢字串，不重複。
+     */
+    public static function queryUrls( array $items, string $host ): array {
+        $found = [];
+        foreach ( $items as $item ) {
+            if ( ! is_string( $item ) || ! str_contains( $item, '?' ) ) {
+                continue;
+            }
+            $parts = parse_url( $item );
+            if ( ! is_array( $parts ) || ! isset( $parts['query'] ) || strtolower( (string) ( $parts['scheme'] ?? '' ) ) !== 'https' ) {
+                continue;
+            }
+            $authority = strtolower( (string) ( $parts['host'] ?? '' ) ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' );
+            if ( $host !== '' && $authority === strtolower( $host ) ) {
+                $found[ self::message( ( $parts['path'] ?? '/' ) . '?' . $parts['query'] ) ] = true;
+            }
+        }
+        return array_map( 'strval', array_keys( $found ) );
+    }
+
+    /**
+     * TranslatePress 的翻譯網址緊跟在原網址後面：重要頁面的各語言版本先排入，一起受 2,000 個上限限制。
+     * 預載以頁面自己的語言送出 Accept-Language（pathLocale()），寫入的是各語言的基本版本。
+     */
+    private static function withTranslations( array $paths, string $host, string $exclude ): array {
+        $translations = YSCacheIntegrations::translatedUrls( array_map( static fn ( string $path ): string => 'https://' . $host . $path, $paths ) );
+        if ( $translations === [] ) {
+            return $paths;
+        }
+        $items = [];
+        foreach ( $paths as $path ) {
+            $items[] = $path;
+            array_push( $items, ...( $translations[ 'https://' . $host . $path ] ?? [] ) );
+        }
+        return self::sitePaths( $items, $host, $exclude, self::MAX_PATHS );
     }
 
     /**
@@ -928,6 +980,7 @@ final class YSCachePreload {
             'version'       => $version,
             'notes'         => [],
             'coverage'      => self::coverageValue( $data['coverage'] ?? null ),
+            'query'         => self::queryValue( $data['query'] ?? null ),
         ];
         foreach ( is_array( $data['pending'] ?? null ) ? $data['pending'] : [] as $path => $seq ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
@@ -963,6 +1016,20 @@ final class YSCachePreload {
             }
         }
         return self::trimmedNotes( $state );
+    }
+
+    /** 帶查詢字串而略過的網址紀錄：數量與最多 5 個例子。 */
+    private static function queryValue( $value ): ?array {
+        if ( ! is_array( $value ) || ! is_int( $value['count'] ?? null ) || $value['count'] < 0 || ! is_array( $value['examples'] ?? null ) ) {
+            return null;
+        }
+        $examples = [];
+        foreach ( $value['examples'] as $example ) {
+            if ( is_string( $example ) && $example !== '' && count( $examples ) < 5 ) {
+                $examples[] = self::message( $example );
+            }
+        }
+        return [ 'count' => $value['count'], 'examples' => $examples ];
     }
 
     /** 覆蓋率紀錄：欄位都是非負整數才採用。 */

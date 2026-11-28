@@ -319,13 +319,32 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                         <?php if ( $preloadCoverage !== null && (int) $preloadCoverage['paths'] > 0 ) : ?>
                             <p class="description" data-preload-coverage><?php
                                 echo esc_html( sprintf(
-                                    /* translators: 1: date and time, 2: number of public pages, 3: pages cached for desktop, 4: pages cached for phones. */
-                                    _n( 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public page.', 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public pages.', (int) $preloadCoverage['paths'], 'ys-cache' ),
+                                    /* translators: 1: date and time, 2: number of preload addresses, 3: addresses cached for desktop, 4: addresses cached for phones. */
+                                    _n( 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload address.', 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload addresses.', (int) $preloadCoverage['paths'], 'ys-cache' ),
                                     wp_date( 'Y-m-d H:i', (int) $preloadCoverage['at'] ),
                                     number_format_i18n( (int) $preloadCoverage['paths'] ),
                                     number_format_i18n( (int) $preloadCoverage['desktop'] ),
                                     number_format_i18n( (int) $preloadCoverage['phone'] )
                                 ) );
+                            ?></p>
+                        <?php endif; ?>
+                        <?php
+                        $preloadQuery = is_array( $preloadStatus['query'] ?? null ) ? $preloadStatus['query'] : null;
+                        $preloadQueryCount = $preloadQuery !== null ? max( 0, (int) $preloadQuery['count'] ) : 0;
+                        $preloadQueryExample = $preloadQueryCount > 0 && is_string( $preloadQuery['examples'][0] ?? null ) ? $preloadQuery['examples'][0] : '';
+                        ?>
+                        <?php if ( $preloadQueryCount > 0 && $preloadQueryExample !== '' ) : ?>
+                            <p class="description" data-preload-query><?php
+                                echo esc_html( sprintf(
+                                    /* translators: 1: number of addresses, 2: an example address with a query string. */
+                                    _n( '%1$s public address has a query string, for example %2$s, so WordPress renders it on every visit and preload skips it.', '%1$s public addresses have a query string, for example %2$s, so WordPress renders them on every visit and preload skips them.', $preloadQueryCount, 'ys-cache' ),
+                                    number_format_i18n( $preloadQueryCount ),
+                                    rawurldecode( $preloadQueryExample )
+                                ) );
+                                if ( preg_match( '~[?&](?:product|ys_ec_cat)=~', implode( ' ', array_filter( (array) $preloadQuery['examples'], 'is_string' ) ) ) ) {
+                                    echo ' ';
+                                    esc_html_e( 'YS CART links products and categories this way when their slug is not plain ASCII letters, digits and hyphens.', 'ys-cache' );
+                                }
                             ?></p>
                         <?php endif; ?>
                         <?php if ( $preloadSkipped > 0 ) : ?>

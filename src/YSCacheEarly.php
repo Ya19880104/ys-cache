@@ -127,11 +127,22 @@ final class YSCacheEarly {
                 $deny[] = constant( $constant );
             }
         }
+        $custom = [];
         foreach ( self::lines( $settings['exclude_cookies'] ?? '' ) as $name ) {
             if ( preg_match( '~\A[\x21-\x7e]{1,128}\z~', $name ) && ! str_contains( $name, '=' ) ) {
-                $deny[] = rtrim( $name, '*' );
+                $custom[] = rtrim( $name, '*' );
             }
         }
+        array_push( $deny, ...$custom );
+        // 管理員在「Cookie 排除」明列 YS CART 工作階段（或它的前綴）時，這些訪客一律交給 WordPress，不以空購物車標記放行。
+        $emptyCartSessions = array_values( array_filter( [ YSCacheEmptyCart::SESSION_COOKIE ], static function ( string $session ) use ( $custom ): bool {
+            foreach ( $custom as $prefix ) {
+                if ( $prefix !== '' && str_starts_with( $session, $prefix ) ) {
+                    return false;
+                }
+            }
+            return true;
+        } ) );
         $ignore = [];
         foreach ( self::lines( $settings['ignore_params'] ?? '' ) as $name ) {
             if ( preg_match( '~\A[a-zA-Z0-9_.\-\[\]]{1,64}\z~', $name ) ) {
@@ -154,9 +165,9 @@ final class YSCacheEarly {
             'writer_cookies'   => array_values( array_filter( $writer, static fn ( $prefix ): bool => is_string( $prefix ) && $prefix !== '' ) ),
             'session_name'     => $session !== '' ? $session : 'PHPSESSID',
             // YS CART 的空購物車工作階段：YSCacheEmptyCart 確認購物車是空的才發出標記，讀取器看到相符的標記就送出快取。
-            // 固定寫入，不依這次請求有沒有載入 YS CART：逐頁停用外掛的工具或 YS CART 自己的相容性檢查讓某些請求沒有 YS CART 時，
+            // 只依設定決定，不依這次請求有沒有載入 YS CART：逐頁停用外掛的工具或 YS CART 自己的相容性檢查讓某些請求沒有 YS CART 時，
             // drop-in 內容若跟著改變，每次切換都會重新同步並清除全站快取。沒有 YS CART 時不會有人發出標記。
-            'empty_cart_sessions' => [ YSCacheEmptyCart::SESSION_COOKIE ],
+            'empty_cart_sessions' => $emptyCartSessions,
         ];
     }
 

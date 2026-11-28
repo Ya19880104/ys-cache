@@ -123,6 +123,13 @@ namespace {
         expect_same( true, str_contains( $code, "'campaign_ref'" ) && str_contains( $code, "'ExampleBot'" ), 'The drop-in carries extra ignored parameters and excluded agents' );
         expect_same( false, str_contains( $code, "'woocommerce_items_in_cart'" ) && Early::sync( array_replace( $settings, [ 'serve_cart_visitors' => true ] ) ) && str_contains( (string) file_get_contents( $dropin ), "'woocommerce_items_in_cart'" ), 'Serving cart visitors removes the cart cookies from the deny list' );
         expect_same( true, Early::sync( $settings ), 'Restore the default cart policy' );
+        // YS CART 的空購物車工作階段固定寫入讀取器設定；管理員在 Cookie 排除明列它或它的前綴時，改為一律交給 WordPress。
+        expect_same( [ 'ys_ec_session' ], Early::config( $settings, true )['empty_cart_sessions'], 'Let the reader verify empty YS CART sessions' );
+        foreach ( [ "ys_ec_session\n", "ys_ec_*\n", "ys_ec_session*\n" ] as $optOut ) {
+            expect_same( [], Early::config( array_replace( $settings, [ 'exclude_cookies' => $optOut ] ), true )['empty_cart_sessions'], 'A cookie exclusion for the YS CART session opts out: ' . trim( $optOut ) );
+        }
+        expect_same( [ 'ys_ec_session' ], Early::config( array_replace( $settings, [ 'exclude_cookies' => "ys_ec_session_landing\n" ] ), true )['empty_cart_sessions'], 'A longer, unrelated exclusion keeps the default cart verified' );
+        Early::config( $settings, true );
         expect_same( 36000, Early::ttl( $settings, $path ), 'Keep the configured 10-hour lifetime' );
         expect_same( 42900, Early::ttl( array_replace( $settings, [ 'ttl_seconds' => 604800 ] ), $path ), 'Cap lifetimes inside the nonce window' );
         expect_same( true, Early::sync( $settings ), 'Repeated sync on the same installed gate is successful' );

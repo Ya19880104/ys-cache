@@ -48,6 +48,37 @@ final class YSCacheIntegrations {
 		],
 	];
 
+	/**
+	 * TranslatePress 各已發布語言的對應網址，以原網址為鍵；與原網址相同的不列入。TranslatePress 不在時回傳空陣列。
+	 *
+	 * @return array<string,string[]>
+	 */
+	public static function translatedUrls( array $urls ): array {
+		if ( ! is_callable( [ '\TRP_Translate_Press', 'get_trp_instance' ] ) ) {
+			return [];
+		}
+		$converter = \TRP_Translate_Press::get_trp_instance()->get_component( 'url_converter' );
+		if ( ! is_object( $converter ) || ! is_callable( [ $converter, 'get_url_for_language' ] ) ) {
+			return [];
+		}
+		$settings = (array) get_option( 'trp_settings', [] );
+		$languages = array_filter( (array) ( $settings['publish-languages'] ?? [] ),
+			static fn ( $language ): bool => is_string( $language ) && preg_match( '/\A[a-zA-Z0-9_-]{1,32}\z/', $language ) === 1 );
+		$translated = [];
+		foreach ( $urls as $url ) {
+			if ( ! is_string( $url ) ) {
+				continue;
+			}
+			foreach ( $languages as $language ) {
+				$variant = $converter->get_url_for_language( $language, $url, '' );
+				if ( is_string( $variant ) && $variant !== '' && $variant !== $url ) {
+					$translated[ $url ][] = $variant;
+				}
+			}
+		}
+		return $translated;
+	}
+
 	public static function cookiePrefixes(): array {
 		return [
 			'wordpress_logged_in_', 'wordpress_sec_', 'wp-postpass_', 'comment_author_',
@@ -595,9 +626,10 @@ final class YSCacheIntegrations {
 					return null;
 				}
 			}
+			// 與請求 cookie 相同的比對：原樣、HTML 或 JSON 跳脫後出現在頁面上；電子郵件 6 個字元以上，其他 12 個字元以上。
 			$value = trim( trim( $pair[1] ), '"' );
 			foreach ( array_unique( [ $value, rawurldecode( $value ) ] ) as $candidate ) {
-				if ( strlen( $candidate ) >= 12 && str_contains( $html, $candidate ) ) {
+				if ( self::printsValue( $html, $candidate ) ) {
 					return null;
 				}
 			}

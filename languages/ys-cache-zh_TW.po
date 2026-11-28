@@ -1317,11 +1317,11 @@ msgstr "沒有回應"
 msgid "answered HTTP %d"
 msgstr "回應 HTTP %d"
 
-#. translators: 1: date and time, 2: number of public pages, 3: pages cached for desktop, 4: pages cached for phones.
+#. translators: 1: date and time, 2: number of preload addresses, 3: addresses cached for desktop, 4: addresses cached for phones.
 #, php-format
-msgid "Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public page."
-msgid_plural "Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s public pages."
-msgstr[0] "整批預載後的覆蓋率（%1$s）：%2$s 個公開頁面中，桌機 %3$s 個、手機 %4$s 個已快取。"
+msgid "Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload address."
+msgid_plural "Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload addresses."
+msgstr[0] "整批預載後的覆蓋率（%1$s）：%2$s 個預載網址中，桌機 %3$s 個、手機 %4$s 個已快取。"
 
 #. translators: %s: number of pages.
 #, php-format
@@ -1339,3 +1339,12 @@ msgstr "本站停用了 WP-Cron（DISABLE_WP_CRON），必須由主機排程每�
 
 msgid "WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:"
 msgstr "WP-Cron 只在請求進入 WordPress 時執行，快取命中的頁面不會觸發。請新增每分鐘呼叫 wp-cron.php 的主機排程，例如："
+
+#. translators: 1: number of addresses, 2: an example address with a query string.
+#, php-format
+msgid "%1$s public address has a query string, for example %2$s, so WordPress renders it on every visit and preload skips it."
+msgid_plural "%1$s public addresses have a query string, for example %2$s, so WordPress renders them on every visit and preload skips them."
+msgstr[0] "%1$s 個公開網址帶有查詢字串（例如 %2$s），每次造訪都由 WordPress 渲染，預載也會略過。"
+
+msgid "YS CART links products and categories this way when their slug is not plain ASCII letters, digits and hyphens."
+msgstr "YS CART 的商品或分類 slug 不是純英文字母、數字與連字號時，會用這種網址連結。"

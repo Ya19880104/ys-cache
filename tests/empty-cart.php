@@ -108,6 +108,13 @@ namespace {
     expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => [ $session ] ], 0 ), 'An array session cookie is not a session' );
     expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => '' ], 0 ), 'An empty session cookie is not a session' );
 
+    // 不查購物車時的處理：早期快取未作用或 YS CART 執行中卻沒有唯讀查詢就移除；這次請求沒有執行 YS CART 就保持原樣。
+    expect_same( 'check', EmptyCart::plan( true, true, true ), 'Check the cart while YS CART runs with its read-only lookup' );
+    expect_same( 'check', EmptyCart::plan( true, false, true ), 'Check the cart whenever the read-only lookup is available' );
+    expect_same( 'delete', EmptyCart::plan( true, true, false ), 'Remove the marker when YS CART runs without the read-only lookup' );
+    expect_same( 'keep', EmptyCart::plan( true, false, false ), 'Keep the marker on requests where YS CART did not run' );
+    expect_same( [ 'delete', 'delete' ], [ EmptyCart::plan( false, true, true ), EmptyCart::plan( false, false, false ) ], 'Remove the marker while the early cache is off' );
+
     // 讀取器只接受 PHP 端為目前工作階段發出的標記。
     $config = [ 'host' => 'store.example.test', 'empty_cart_sessions' => EmptyCart::sessions() ];
     expect_same( [ 'ys_ec_session' ], $config['empty_cart_sessions'], 'Verify YS CART sessions while YS CART offers a read-only cart lookup' );

@@ -333,25 +333,9 @@ final class YSCache {
     }
 
     private static function translatedPurgeUrls( array $urls ): array {
-        if ( ! is_callable( [ '\TRP_Translate_Press', 'get_trp_instance' ] ) ) {
-            return $urls;
-        }
-        $translate = \TRP_Translate_Press::get_trp_instance()->get_component( 'url_converter' );
-        if ( ! is_callable( [ $translate, 'get_url_for_language' ] ) ) {
-            return $urls;
-        }
         $translated = $urls;
-        $settings = (array) get_option( 'trp_settings', [] );
-        foreach ( (array) ( $settings['publish-languages'] ?? [] ) as $language ) {
-            if ( ! is_string( $language ) || ! preg_match( '/\A[a-zA-Z0-9_-]{1,32}\z/', $language ) ) {
-                continue;
-            }
-            foreach ( $urls as $url ) {
-                $variant = $translate->get_url_for_language( $language, $url, '' );
-                if ( is_string( $variant ) ) {
-                    $translated[] = $variant;
-                }
-            }
+        foreach ( YSCacheIntegrations::translatedUrls( $urls ) as $variants ) {
+            array_push( $translated, ...$variants );
         }
         return $translated;
     }

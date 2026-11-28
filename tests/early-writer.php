@@ -539,6 +539,8 @@ namespace {
     expect_same( null, $shareable( [ 'Set-Cookie: fixture_visitor=9f8e7d6c5b4a39281706; path=/' ], $reflected ), 'A cookie value printed in the page makes it personal' );
     expect_same( null, $shareable( [ 'Set-Cookie: fixture_visitor=9f8e7d6c5b4a%3D39281706; path=/' ], fixture_page( '<p>9f8e7d6c5b4a=39281706</p>' ) ), 'Encoded cookie values are matched after decoding' );
     expect_same( [], $shareable( [ 'Set-Cookie: fixture_flag=yes; path=/' ], fixture_page( '<p>yes</p>' ) ), 'Short values are too common to count as a visitor identifier' );
+    expect_same( null, $shareable( [ 'Set-Cookie: member_email=jo%40ex.co; path=/' ], fixture_page( '<p>Signed up as jo@ex.co</p>' ) ), 'A short email cookie printed in the page makes it personal' );
+    expect_same( null, $shareable( [ 'Set-Cookie: fixture_visitor=9f8e7d6c5b4a%26x%3D1; path=/' ], fixture_page( '<p>9f8e7d6c5b4a&amp;x=1</p>' ) ), 'An HTML-escaped cookie value printed in the page makes it personal' );
     expect_same( null, $shareable( [ 'Set-Cookie: no-value' ] ), 'Malformed cookie headers are not shared' );
     expect_same( null, $shareable( [ 'Content-Type: text/html', 42 ] ), 'Malformed header lists are not shared' );
 

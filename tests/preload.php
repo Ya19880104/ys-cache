@@ -65,15 +65,35 @@ namespace YangSheep\Ecommerce\Models {
 }
 
 namespace YangSheep\Ecommerce\Services {
-    /** 測試用的 YS CART 商品 sitemap：中文 slug、大寫編碼、查詢字串形式與別的主機。 */
+    /** 測試用的 YS CART 商品 sitemap：英數 slug 是友善網址，中文 slug 由 YS CART 輸出成 ?product=，另有別的主機。 */
     final class YSProductSitemapService {
         public function build_sitemap(): string {
             return '<?xml version="1.0" encoding="UTF-8"?>' . "\n" . '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
-                . '<url><loc>https://store.example.test/store/%e4%b8%8a%e5%b8%9d-2/</loc><lastmod>2026-11-28T10:00:00+08:00</lastmod></url>'
-                . '<url><loc>https://store.example.test/store/%E6%9B%B8/</loc></url>'
+                . '<url><loc>https://store.example.test/store/ascii-gift/</loc><lastmod>2026-11-28T10:00:00+08:00</lastmod></url>'
+                . '<url><loc>https://store.example.test/store/?product=%e4%b8%8a%e5%b8%9d-2</loc></url>'
                 . '<url><loc>https://store.example.test/store/?product=12&amp;ref=x</loc></url>'
                 . '<url><loc>https://other.example.test/store/elsewhere/</loc></url>'
                 . '</urlset>';
+        }
+    }
+}
+
+namespace {
+    /** 測試用的 TranslatePress：開啟時把英文網址放在 /en/ 底下，預設語言維持原網址。 */
+    final class TRP_Translate_Press {
+        public static function get_trp_instance(): self {
+            return new self();
+        }
+
+        public function get_component( string $name ): ?object {
+            if ( empty( $GLOBALS['trp_enabled'] ) || $name !== 'url_converter' ) {
+                return null;
+            }
+            return new class {
+                public function get_url_for_language( string $language, string $url, string $processed ): string {
+                    return $language === 'en_US' ? (string) preg_replace( '~\A(https://[^/]+)/~', '$1/en/', $url ) : $url;
+                }
+            };
         }
     }
 }
@@ -204,7 +224,8 @@ namespace {
     }
 
     function get_option( string $name, $default = false ) {
-        return [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42' ][ $name ] ?? $default;
+        return [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42',
+            'trp_settings' => [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK' ] ][ $name ] ?? $default;
     }
 
     function get_permalink( $post ) {
@@ -442,7 +463,7 @@ namespace {
         ];
         $GLOBALS['hooks'] = [];
         $sitePaths = [ '/', '/shop/', '/store/', '/blog/', '/about/', '/category/news/', '/product_cat/soap/', '/store/category/gift-box/',
-            '/product/soap/', '/store/%e4%b8%8a%e5%b8%9d-2/', '/store/%e6%9b%b8/', '/2026/11/hello/', '/portfolio/work/', '/post_tag/soap/', '/product_tag/gift/' ];
+            '/product/soap/', '/store/ascii-gift/', '/2026/11/hello/', '/portfolio/work/', '/post_tag/soap/', '/product_tag/gift/' ];
         expect_same( $sitePaths, Preload::paths(), 'Collect the public pages to warm, most important first' );
         expect_same( [ 5, 6, 7, 41, 42 ], $GLOBALS['post_queries']['page']['exclude'], 'Exclude cart, checkout, account and private YS CART pages, but not the YS CART shop' );
         foreach ( [ 'page', 'post', 'product', 'portfolio' ] as $type ) {
@@ -476,16 +497,28 @@ namespace {
         expect_same( [ 10, false, [ 'category', 'product_cat' ] ], [ count( $GLOBALS['post_pages']['post'] ), isset( $GLOBALS['post_pages']['portfolio'] ), array_column( $GLOBALS['term_queries'], 'taxonomy' ) ],
             'Stop loading posts once the list is full and skip the sources after it' );
         expect_same( [ 'menu_order' => 'ASC', 'ID' => 'ASC' ], $GLOBALS['post_queries']['page']['orderby'], 'Break ties by ID so batch boundaries never repeat or skip a page' );
-        expect_same( [ true, true, true, false, false ], [ in_array( '/category/news/', $paths, true ), in_array( '/store/%e6%9b%b8/', $paths, true ),
+        expect_same( [ true, true, true, false, false ], [ in_array( '/category/news/', $paths, true ), in_array( '/store/ascii-gift/', $paths, true ),
             in_array( '/post-1/', $paths, true ), in_array( '/post-2000/', $paths, true ), in_array( '/product_tag/gift/', $paths, true ) ], 'Keep pages, categories and products ahead of the oldest posts and tags' );
         $GLOBALS['fixture_posts']['post'] = [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ];
+
+        // 帶查詢字串的本站網址（YS CART 以 ?product= 連結中文 slug 的商品）提前快取不能送出：預載略過，但記下來讓設定頁說明。
+        expect_same( [ '/store/?product=x', '/?p=2' ], Preload::queryUrls( [ 'https://store.example.test/store/?product=x', 'https://other.example.test/?p=1', '/relative/?x=1',
+            'https://store.example.test/plain/', 'http://store.example.test/?p=3', 'https://STORE.example.test/?p=2', 'https://store.example.test/store/?product=x' ], $host ), 'Collect same-site addresses that carry a query string' );
+
+        // TranslatePress：每個網址的各語言版本緊跟在後，重要頁面的翻譯先排入。
+        $GLOBALS['trp_enabled'] = true;
+        $translated = Preload::paths();
+        expect_same( [ '/', '/en/', '/shop/', '/en/shop/', '/store/', '/en/store/' ], array_slice( $translated, 0, 6 ), 'Interleave translated addresses after each page' );
+        expect_same( count( $sitePaths ) * 2, count( $translated ), 'Preload every page in every published language' );
+        $GLOBALS['trp_enabled'] = false;
+
         $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/landing/', '/wp-admin/', 'https://store.example.test/campaign/', '/members/vip/', '/landing/' ];
         expect_same( [ '/', '/landing/', '/campaign/' ], Preload::paths(), 'Revalidate filtered paths' );
         unset( $GLOBALS['filters']['ys_cache_preload_paths'] );
 
         // 佇列檔：位於早期儲存區（網站目錄外），0600，去除重複並依序排列。
         expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'full' => false, 'last_full' => null, 'total' => 0,
-            'skipped' => 0, 'notes' => [], 'coverage' => null ], Preload::status(), 'Start with an empty queue' );
+            'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null ], Preload::status(), 'Start with an empty queue' );
         expect_same( true, Preload::writeQueue( $directory, [ '/a/', '/b/', '/a/', '/wp-admin/', 'https://store.example.test/c/' ], false ), 'Write the queue' );
         $state = Preload::readState( $directory );
         expect_same( [ '/a/' => 1, '/b/' => 1 ], $state['pending'], 'Store valid unique paths in order' );
@@ -740,6 +773,8 @@ namespace {
         expect_same( [ 3, 3, 3, 0 ], [ $status['coverage']['paths'] ?? null, $status['coverage']['desktop'] ?? null, $status['coverage']['phone'] ?? null, $status['coverage']['skipped'] ?? null ],
             'Measure the real coverage once the full preload finishes' );
         expect_same( true, abs( ( $status['coverage']['at'] ?? 0 ) - time() ) <= 2, 'Record when the coverage was measured' );
+        expect_same( [ 4, '/store/?ys_ec_cat=query-only', '/store/?product=%e4%b8%8a%e5%b8%9d-2' ], [ $status['query']['count'] ?? null, $status['query']['examples'][0] ?? null, $status['query']['examples'][1] ?? null ],
+            'Report the addresses preload had to skip because of their query string' );
         $GLOBALS['remote'] = [];
         Preload::run();
         expect_same( [], $GLOBALS['remote'], 'Do nothing while every page is fresh' );
