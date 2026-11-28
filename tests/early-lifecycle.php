@@ -69,7 +69,27 @@ namespace {
     }
 
     function get_option( string $name, $default = false ) {
-        return $default;
+        return $GLOBALS['options'][ $name ] ?? $default;
+    }
+
+    function update_option( string $name, $value, $autoload = null ): bool {
+        $GLOBALS['options'][ $name ] = $value;
+        return true;
+    }
+
+    function delete_option( string $name ): bool {
+        unset( $GLOBALS['options'][ $name ] );
+        return true;
+    }
+
+    /** 測試用的 YS TP Addons 模組狀態與 TranslatePress（測試後段才以 class_alias 載入）。 */
+    final class FixtureTpModules {
+        public static function is_enabled( string $module ): bool {
+            return $module === 'auto_detect' && ! empty( $GLOBALS['tp_auto_detect'] );
+        }
+    }
+
+    final class FixtureTrp {
     }
 
     function expect_same( $expected, $actual, string $message ): void {
@@ -197,6 +217,25 @@ namespace {
         expect_same( $purges + 1, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'A matching drop-in causes no further purges' );
         Early::maybeUpgrade( array_replace( $settings, [ 'exclude_cookies' => "another_session_*\n" ] ) );
         expect_same( true, str_contains( (string) file_get_contents( $dropin ), "'another_session_'" ), 'A settings change reaches the drop-in without a manual save' );
+        Early::maybeUpgrade( $settings );
+
+        // 語言建議清單：這次請求沒有載入 TranslatePress 或 YS TP Addons 時沿用最近一次算出的清單，drop-in 不會來回改寫、清除全站。
+        $GLOBALS['options']['trp_settings'] = [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK', 'url-slugs' => [ 'zh_HK' => 'zh-hk', 'en_US' => 'en' ] ];
+        expect_same( [], Early::config( $settings, true )['languages'], 'No language variants before the translation plugins reported any' );
+        $GLOBALS['options'][ Early::LANGUAGES_OPTION ] = [ 'zh_HK', 'en_US' ];
+        expect_same( [ 'zh_HK', 'en_US' ], Early::config( $settings, true )['languages'], 'Reuse the saved language list on requests without the translation plugins' );
+        Early::maybeUpgrade( $settings );
+        $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
+        Early::maybeUpgrade( $settings );
+        expect_same( $purges, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'The saved list keeps the drop-in stable across requests' );
+        class_alias( FixtureTpModules::class, 'YangSheep\TPAddons\Support\YSTPAddonsModules' );
+        class_alias( FixtureTrp::class, 'TRP_Translate_Press' );
+        $GLOBALS['tp_auto_detect'] = true;
+        Early::maybeUpgrade( $settings );
+        expect_same( $purges, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'Loading the plugins with the same languages changes nothing' );
+        $GLOBALS['tp_auto_detect'] = false;
+        expect_same( [], Early::config( $settings, true )['languages'], 'Turning the language suggestion off empties the list' );
+        expect_same( [], $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ?? null, 'Save the new list for requests without the plugins' );
         Early::maybeUpgrade( $settings );
 
         expect_same( true, Early::sync( array_replace( $settings, [ 'early' => false ] ) ), 'Turning the early setting off detaches' );

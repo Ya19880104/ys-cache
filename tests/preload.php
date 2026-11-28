@@ -91,6 +91,10 @@ namespace {
             }
             return new class {
                 public function get_url_for_language( string $language, string $url, string $processed ): string {
+                    $GLOBALS['trp_calls'] = ( $GLOBALS['trp_calls'] ?? 0 ) + 1;
+                    if ( $url === ( $GLOBALS['trp_throw'] ?? null ) ) {
+                        throw new \RuntimeException( 'converter failure' );
+                    }
                     return $language === 'en_US' ? (string) preg_replace( '~\A(https://[^/]+)/~', '$1/en/', $url ) : $url;
                 }
             };
@@ -510,6 +514,17 @@ namespace {
         $translated = Preload::paths();
         expect_same( [ '/', '/en/', '/shop/', '/en/shop/', '/store/', '/en/store/' ], array_slice( $translated, 0, 6 ), 'Interleave translated addresses after each page' );
         expect_same( count( $sitePaths ) * 2, count( $translated ), 'Preload every page in every published language' );
+        // 轉換器對某個網址出錯時只略過那個網址的翻譯；清單滿了就不再轉換。
+        $GLOBALS['trp_throw'] = 'https://store.example.test/shop/';
+        $broken = Preload::paths();
+        expect_same( [ true, false, true ], [ in_array( '/shop/', $broken, true ), in_array( '/en/shop/', $broken, true ), in_array( '/en/store/', $broken, true ) ], 'Skip only the translation that failed' );
+        $GLOBALS['trp_throw'] = null;
+        $GLOBALS['fixture_posts']['post'] = array_map( static fn ( int $i ): object => (object) [ 'ID' => 1000 + $i ], range( 1, 2100 ) );
+        $GLOBALS['trp_calls'] = 0;
+        $capped = Preload::paths();
+        expect_same( [ 2000, '/', '/en/' ], [ count( $capped ), $capped[0], $capped[1] ], 'Translations share the 2,000-address cap' );
+        expect_same( true, $GLOBALS['trp_calls'] <= 2002, 'Stop translating once the list is full: ' . $GLOBALS['trp_calls'] . ' conversions' );
+        $GLOBALS['fixture_posts']['post'] = [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ];
         $GLOBALS['trp_enabled'] = false;
 
         $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/landing/', '/wp-admin/', 'https://store.example.test/campaign/', '/members/vip/', '/landing/' ];

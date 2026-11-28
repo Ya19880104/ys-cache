@@ -70,7 +70,12 @@ final class YSCacheIntegrations {
 				continue;
 			}
 			foreach ( $languages as $language ) {
-				$variant = $converter->get_url_for_language( $language, $url, '' );
+				// 轉換或它觸發的篩選器出錯時只略過這個網址的這個語言，不讓清除或預載整個中斷。
+				try {
+					$variant = $converter->get_url_for_language( $language, $url, '' );
+				} catch ( \Throwable $failure ) {
+					continue;
+				}
 				if ( is_string( $variant ) && $variant !== '' && $variant !== $url ) {
 					$translated[ $url ][] = $variant;
 				}

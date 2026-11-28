@@ -13,6 +13,8 @@ defined( 'ABSPATH' ) || exit;
 final class YSCacheEarly {
     private const MARK = "<?php\n// YS CACHE guest reader v1";
     private const NONCE_MARGIN = 300;
+    /** 最近一次算出的語言建議清單（見 suggestionLanguages()）。 */
+    public const LANGUAGES_OPTION = 'ys_cache_suggestion_languages';
     private static ?string $directory = null;
     private static ?array $config = null;
     private static ?bool $storeReady = null;
@@ -37,6 +39,8 @@ final class YSCacheEarly {
             }
         } );
         add_action( 'upgrader_process_complete', static function (): void { self::invalidate(); }, 10, 0 );
+        // 外掛真的停用時，下一個請求重新判斷語言建議（逐頁停用外掛的工具不會觸發這個動作）。
+        add_action( 'deactivated_plugin', static function (): void { delete_option( self::LANGUAGES_OPTION ); }, 10, 0 );
         // 一般內容編輯由 YSCacheInvalidation 依「自動清除」設定處理；隱藏內容（下架、設為私人、改密碼、刪除）不論設定都要清掉，
         // 讀取器在 WordPress 載入前送出，不會再檢查文章狀態或密碼。
         add_action( 'post_updated', static function ( $id, $after, $before ): void {
@@ -190,15 +194,28 @@ final class YSCacheEarly {
         return [ $slugs, $default ];
     }
 
-    /** YS TranslatePress Addons 依 Accept-Language 顯示語言建議時，以建議語言區分變體。 */
+    /**
+     * YS TranslatePress Addons 依 Accept-Language 顯示語言建議時，以建議語言區分變體。
+     *
+     * 逐頁停用外掛的工具可能讓某些請求沒有載入 TranslatePress 或 YS TP Addons：這時沿用最近一次算出的清單，
+     * drop-in 的內容才不會在請求之間來回改寫、每次都清除全站快取。外掛真的停用時（deactivated_plugin）清掉這份紀錄。
+     */
     private static function suggestionLanguages(): array {
-        if ( ! class_exists( '\YangSheep\TPAddons\Support\YSTPAddonsModules' ) || ! class_exists( '\TRP_Translate_Press' )
-            || ! \YangSheep\TPAddons\Support\YSTPAddonsModules::is_enabled( 'auto_detect' ) ) {
-            return [];
+        if ( ! class_exists( '\YangSheep\TPAddons\Support\YSTPAddonsModules' ) || ! class_exists( '\TRP_Translate_Press' ) ) {
+            $saved = get_option( self::LANGUAGES_OPTION, [] );
+            return is_array( $saved ) ? self::validLanguages( $saved ) : [];
         }
-        $settings = get_option( 'trp_settings', [] );
-        return array_values( array_filter( (array) ( $settings['publish-languages'] ?? [] ),
-            static fn ( $code ): bool => is_string( $code ) && preg_match( '/\A[a-zA-Z0-9_-]{1,32}\z/', $code ) === 1 ) );
+        $settings = (array) get_option( 'trp_settings', [] );
+        $languages = \YangSheep\TPAddons\Support\YSTPAddonsModules::is_enabled( 'auto_detect' )
+            ? self::validLanguages( (array) ( $settings['publish-languages'] ?? [] ) ) : [];
+        if ( get_option( self::LANGUAGES_OPTION, [] ) !== $languages ) {
+            update_option( self::LANGUAGES_OPTION, $languages, true );
+        }
+        return $languages;
+    }
+
+    private static function validLanguages( array $codes ): array {
+        return array_values( array_filter( $codes, static fn ( $code ): bool => is_string( $code ) && preg_match( '/\A[a-zA-Z0-9_-]{1,32}\z/', $code ) === 1 ) );
     }
 
     /**

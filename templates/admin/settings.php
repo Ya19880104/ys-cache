@@ -341,9 +341,9 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                                     number_format_i18n( $preloadQueryCount ),
                                     rawurldecode( $preloadQueryExample )
                                 ) );
-                                if ( preg_match( '~[?&](?:product|ys_ec_cat)=~', implode( ' ', array_filter( (array) $preloadQuery['examples'], 'is_string' ) ) ) ) {
+                                if ( defined( 'YS_ECOMMERCE_VERSION' ) && preg_match( '~[?&](?:product|ys_ec_cat)=~', implode( ' ', array_filter( (array) $preloadQuery['examples'], 'is_string' ) ) ) ) {
                                     echo ' ';
-                                    esc_html_e( 'YS CART links products and categories this way when their slug is not plain ASCII letters, digits and hyphens.', 'ys-cache' );
+                                    esc_html_e( 'YS CART links a product or category this way when its friendly links are turned off, or when its slug has characters other than lowercase letters, digits, hyphens and underscores, such as Chinese characters.', 'ys-cache' );
                                 }
                             ?></p>
                         <?php endif; ?>

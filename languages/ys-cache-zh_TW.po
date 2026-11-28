@@ -1346,5 +1346,5 @@ msgid "%1$s public address has a query string, for example %2$s, so WordPress re
 msgid_plural "%1$s public addresses have a query string, for example %2$s, so WordPress renders them on every visit and preload skips them."
 msgstr[0] "%1$s 個公開網址帶有查詢字串（例如 %2$s），每次造訪都由 WordPress 渲染，預載也會略過。"
 
-msgid "YS CART links products and categories this way when their slug is not plain ASCII letters, digits and hyphens."
-msgstr "YS CART 的商品或分類 slug 不是純英文字母、數字與連字號時，會用這種網址連結。"
+msgid "YS CART links a product or category this way when its friendly links are turned off, or when its slug has characters other than lowercase letters, digits, hyphens and underscores, such as Chinese characters."
+msgstr "YS CART 關閉商品或分類的友善連結，或 slug 含有小寫英文字母、數字、連字號與底線以外的字元（例如中文）時，會用這種網址連結。"

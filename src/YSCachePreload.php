@@ -636,14 +636,15 @@ final class YSCachePreload {
      * 預載以頁面自己的語言送出 Accept-Language（pathLocale()），寫入的是各語言的基本版本。
      */
     private static function withTranslations( array $paths, string $host, string $exclude ): array {
-        $translations = YSCacheIntegrations::translatedUrls( array_map( static fn ( string $path ): string => 'https://' . $host . $path, $paths ) );
-        if ( $translations === [] ) {
-            return $paths;
-        }
+        // 逐一轉換，清單滿了就停，不替注定被截掉的網址查翻譯（沒有 TranslatePress 時每次呼叫都立即回傳空陣列）。
         $items = [];
         foreach ( $paths as $path ) {
+            if ( count( $items ) >= self::MAX_PATHS ) {
+                break;
+            }
+            $url = 'https://' . $host . $path;
             $items[] = $path;
-            array_push( $items, ...( $translations[ 'https://' . $host . $path ] ?? [] ) );
+            array_push( $items, ...( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) );
         }
         return self::sitePaths( $items, $host, $exclude, self::MAX_PATHS );
     }
