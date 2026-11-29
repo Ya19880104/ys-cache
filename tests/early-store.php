@@ -231,6 +231,53 @@ try {
     expect_same( '', YSCacheEarlyStore::read( $directory, $host, '/race-page/', 'd' )['policy'] ?? null, 'Entries without a policy file store an empty digest' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/policy-page/', YSCacheEarlyStore::snapshot( $directory, '/policy-page/' ), $headers, $html, 600, 'd', 'not-a-digest' ), 'Reject malformed policy digests' );
 
+    // 另外快取的參數（YS CART 的 ?product= 等）：同一路徑的每組參數值各存一份；世代仍以路徑分組，清除路徑時一起失效。
+    foreach ( [ '', 'product=abc-soap', 'ys_ec_cat=soap&ys_ec_page=2', 'product=%e6%89%8b%e5%b7%a5%e7%9a%82', 'product=', 'a-b_c=1&b=%20' ] as $valid ) {
+        expect_same( true, YSCacheEarlyStore::validCacheQuery( $valid ), 'Accept the canonical query ' . $valid );
+    }
+    foreach ( [ 'ys_ec_page=2&ys_ec_cat=soap', 'product=a&product=b', 'Product=a', 'product=%E6', 'product=%zz', 'product=%e', 'product=a b', 'product',
+        'product=a&', '&product=a', 'product=a=b', 'product=' . str_repeat( 'a', 1100 ), str_repeat( 'n', 65 ) . '=1', "product=a\n" ] as $invalid ) {
+        expect_same( false, YSCacheEarlyStore::validCacheQuery( $invalid ), 'Reject a noncanonical query ' . json_encode( $invalid ) );
+    }
+    $shop = '/shop/';
+    $shopSnapshot = YSCacheEarlyStore::snapshot( $directory, $shop );
+    $productHtml = str_replace( 'Static fixture', 'Product fixture', $html );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, $shop, $shopSnapshot, $headers, $html, 600, 'd' ), 'Write the plain shop page' );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, $shop, $shopSnapshot, $headers, $productHtml, 600, 'd', '', null, 'product=abc-soap' ), 'Write a product variant of the shop page' );
+    expect_same( false, YSCacheEarlyStore::write( $directory, $host, $shop, $shopSnapshot, $headers, $productHtml, 600, 'd', '', null, 'product=b&a=1' ), 'Refuse a noncanonical query' );
+    expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $shop, 'd' ) ), 'The plain page keeps its own entry' );
+    expect_same( $productHtml, stored_html( YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=abc-soap' ) ), 'Read the product variant by its query' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=other' ), 'Another value has no entry' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'm', 'product=abc-soap' ), 'Devices stay separate for query variants' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'Product=abc-soap' ), 'Reading a noncanonical query never matches' );
+    expect_same( [ true, false, true, false ], [ YSCacheEarlyStore::cached( $directory, $host, $shop, 'd', null, 'product=abc-soap' ), YSCacheEarlyStore::cached( $directory, $host, $shop, 'd', null, 'product=other' ),
+        YSCacheEarlyStore::fresh( $directory, $host, $shop, 'd', 300, null, 'product=abc-soap' ), YSCacheEarlyStore::fresh( $directory, $host, $shop, 'd', 300, null, 'product=other' ) ], 'Coverage and preload see query variants' );
+    // 沒有參數的項目沿用原本的鍵與中繼資料（不寫 query 欄位），舊版寫入的項目照常讀得到。
+    $plainKey = hash( 'sha256', $host . "\n" . $shop . "\nd" );
+    [ $plainMeta ] = explode( "\n", (string) file_get_contents( $directory . '/' . substr( $plainKey, 0, 2 ) . '/' . $plainKey . '.page' ), 2 );
+    expect_same( false, array_key_exists( 'query', json_decode( $plainMeta, true, 8 ) ), 'Plain entries keep the original metadata' );
+    $queryKey = hash( 'sha256', $host . "\n" . $shop . "\nd\n?product=abc-soap" );
+    $queryFile = $directory . '/' . substr( $queryKey, 0, 2 ) . '/' . $queryKey . '.page';
+    [ $queryMeta, $queryBody ] = explode( "\n", (string) file_get_contents( $queryFile ), 2 );
+    $queryData = json_decode( $queryMeta, true, 8 );
+    expect_same( 'product=abc-soap', $queryData['query'] ?? null, 'Query entries record their query' );
+    $queryData['query'] = 'product=other';
+    file_put_contents( $queryFile, json_encode( $queryData, JSON_UNESCAPED_SLASHES ) . "\n" . $queryBody );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=abc-soap' ), 'Verify the embedded query even when the filename matches' );
+    expect_same( false, YSCacheEarlyStore::cached( $directory, $host, $shop, 'd', null, 'product=abc-soap' ), 'Coverage verifies the embedded query' );
+    unset( $queryData['query'] );
+    file_put_contents( $queryFile, json_encode( $queryData, JSON_UNESCAPED_SLASHES ) . "\n" . $queryBody );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=abc-soap' ), 'A query entry without its query is not served' );
+    $queryData['query'] = 'Product=x';
+    file_put_contents( $queryFile, json_encode( $queryData, JSON_UNESCAPED_SLASHES ) . "\n" . $queryBody );
+    YSCacheEarlyStore::prune( $directory, 10.0 );
+    expect_same( false, is_file( $queryFile ), 'Prune removes entries with a malformed query' );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, $shop, YSCacheEarlyStore::snapshot( $directory, $shop ), $headers, $productHtml, 600, 'd', '', null, 'product=abc-soap' ), 'Rewrite the product variant' );
+    YSCacheEarlyStore::prune( $directory, 10.0 );
+    expect_same( $productHtml, stored_html( YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=abc-soap' ) ), 'Prune keeps valid query entries' );
+    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, $shop ), 'Purge the shop path' );
+    expect_same( [ null, null ], [ YSCacheEarlyStore::read( $directory, $host, $shop, 'd' ), YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=abc-soap' ) ], 'Purging the path clears every query variant' );
+
     // 在 CLI 執行讀取器會直接返回，不送出也不刪除項目。
     $_SERVER = array_replace( $_SERVER, [ 'REQUEST_METHOD' => 'GET', 'HTTPS' => 'on', 'HTTP_HOST' => $host, 'REQUEST_URI' => $path ] );
     $gate = require dirname( __DIR__ ) . '/templates/early-cache.php';

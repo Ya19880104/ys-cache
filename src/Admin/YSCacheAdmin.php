@@ -172,7 +172,7 @@ final class YSCacheAdmin {
         $cdnChanged = ( $candidate['alias_hosts'] ?? [] ) !== ( $before['providers']['alias_hosts'] ?? [] ) ||
             $candidate['cdn'] !== ( $before['providers']['cdn'] ?? [] );
         // 會改變哪些請求可以快取的設定：變更後一併清除伺服器與 CDN 層。
-        $requestRules = array_flip( [ 'enabled', 'ttl_seconds', 'early', 'serve_cart_visitors', 'ignore_params', 'ttl_paths', 'public_cf7_paths', 'public_form_fragments', 'exclude_paths', 'exclude_cookies', 'exclude_agents' ] );
+        $requestRules = array_flip( [ 'enabled', 'ttl_seconds', 'early', 'serve_cart_visitors', 'ignore_params', 'cache_query_params', 'ttl_paths', 'public_cf7_paths', 'public_form_fragments', 'exclude_paths', 'exclude_cookies', 'exclude_agents' ] );
         $rulesChanged = array_intersect_key( $saved, $requestRules ) !== array_intersect_key( $before, $requestRules );
         $results = $wasDelegated && ( ! $delegated ||
             YSCacheEnhanceIntegration::fingerprint( $beforeEnhance ) !==

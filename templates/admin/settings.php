@@ -46,6 +46,7 @@ $earlyBlocked = ! empty( $settings['early'] ) && $localPurgeReady && ! $earlyAct
 $preloadStatus = isset( $preloadStatus ) && is_array( $preloadStatus ) ? $preloadStatus : null;
 $earlyStats = isset( $earlyStats ) && is_array( $earlyStats ) ? $earlyStats : null;
 $ignoreParams = is_string( $settings['ignore_params'] ?? null ) ? $settings['ignore_params'] : '';
+$cacheQueryParams = is_string( $settings['cache_query_params'] ?? null ) ? $settings['cache_query_params'] : '';
 $sections = [
     'settings' => [ __( 'Cache settings', 'ys-cache' ), 'admin-settings', [
         'html' => __( 'HTML cache', 'ys-cache' ),
@@ -337,14 +338,10 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                             <p class="description" data-preload-query><?php
                                 echo esc_html( sprintf(
                                     /* translators: 1: number of addresses, 2: an example address with a query string. */
-                                    _n( '%1$s public address has a query string, for example %2$s, so WordPress renders it on every visit and preload skips it.', '%1$s public addresses have a query string, for example %2$s, so WordPress renders them on every visit and preload skips them.', $preloadQueryCount, 'ys-cache' ),
+                                    _n( '%1$s public address has a query string that is not cached separately, for example %2$s, so WordPress renders it on every visit and preload skips it.', '%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them.', $preloadQueryCount, 'ys-cache' ),
                                     number_format_i18n( $preloadQueryCount ),
                                     rawurldecode( $preloadQueryExample )
                                 ) );
-                                if ( defined( 'YS_ECOMMERCE_VERSION' ) && preg_match( '~[?&](?:product|ys_ec_cat)=~', implode( ' ', array_filter( (array) $preloadQuery['examples'], 'is_string' ) ) ) ) {
-                                    echo ' ';
-                                    esc_html_e( 'YS CART links a product or category this way when its friendly links are turned off, or when its slug has characters other than lowercase letters, digits, hyphens and underscores, such as Chinese characters.', 'ys-cache' );
-                                }
                             ?></p>
                         <?php endif; ?>
                         <?php if ( $preloadSkipped > 0 ) : ?>
@@ -401,10 +398,25 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <p class="description" id="ys-cache-ignore-params-help"><?php
                 printf(
                     /* translators: %s: examples of built-in ignored tracking parameters. */
-                    esc_html__( 'Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page. Add only parameters that PHP never reads; referral, coupon, and currency links must reach WordPress.', 'ys-cache' ),
+                    esc_html__( 'Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page and removed before WordPress renders it, so a cached page never shows one visitor’s value. The address bar keeps them for tracking scripts. Add only parameters that PHP never needs; referral, coupon, and currency links must reach WordPress.', 'ys-cache' ),
                     implode( esc_html( wp_get_list_item_separator() ), array_map(
                         static fn ( string $name ): string => '<code>' . $name . '</code>',
                         [ 'utm_source', 'fbclid', 'gclid', 'gbraid', 'msclkid', 'ttclid', 'srsltid' ]
+                    ) )
+                );
+            ?></p>
+            <div class="ys-cache-grid ys-cache-asset-exclusions">
+                <label for="ys-cache-cache-query-params"><?php esc_html_e( 'Query parameters cached separately', 'ys-cache' ); ?>
+                    <textarea id="ys-cache-cache-query-params" name="cache_query_params" rows="3" maxlength="12000" placeholder="color" aria-describedby="ys-cache-cache-query-params-help"><?php echo esc_textarea( $cacheQueryParams ); ?></textarea>
+                </label>
+            </div>
+            <p class="description" id="ys-cache-cache-query-params-help"><?php
+                printf(
+                    /* translators: %s: YS CART query parameter names. */
+                    esc_html__( 'Enter one parameter name per line (lowercase letters, digits, hyphens and underscores). Each value is cached as its own page, like the cache query strings of WP Rocket. YS CART product, category and pagination parameters (%s) are always cached when the value points to existing content. Other query strings still reach WordPress.', 'ys-cache' ),
+                    implode( esc_html( wp_get_list_item_separator() ), array_map(
+                        static fn ( string $name ): string => '<code>' . $name . '</code>',
+                        \YangSheep\Cache\YSCacheEarlyRequest::YS_CART_QUERY_KEYS
                     ) )
                 );
             ?></p>

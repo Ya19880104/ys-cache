@@ -7,7 +7,7 @@ defined( 'ABSPATH' ) || exit;
 /**
  * 管理 wp-content/advanced-cache.php：WordPress 載入前，替所有公開網址送出已快取的完整 HTML。
  *
- * 送出規則與 WP Rocket 相同（cookie 排除清單、忽略追蹤參數、桌機與手機兩種變體）；
+ * 送出規則與 WP Rocket 相同（cookie 排除清單、忽略追蹤參數、另外快取的參數依值各存一份、桌機與手機兩種變體）；
  * 寫入規則較嚴格，見 YSCacheEarlyRequest::writerPath() 與 YSCache 的寫入檢查。
  */
 final class YSCacheEarly {
@@ -126,7 +126,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,languages:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,languages:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -163,6 +163,12 @@ final class YSCacheEarly {
                 $ignore[] = strtolower( $name );
             }
         }
+        $cacheQuery = YSCacheEarlyRequest::YS_CART_QUERY_KEYS;
+        foreach ( self::lines( $settings['cache_query_params'] ?? '' ) as $name ) {
+            if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) ) {
+                $cacheQuery[] = $name;
+            }
+        }
         $writer = (array) apply_filters( 'ys_cache_writer_cookie_prefixes', YSCacheEarlyRequest::ANALYTICS_COOKIES );
         $session = function_exists( 'session_name' ) ? (string) session_name() : '';
         $languages = self::suggestionLanguages();
@@ -173,6 +179,9 @@ final class YSCacheEarly {
             'deny_cookies'     => array_values( array_unique( array_filter( $deny, 'is_string' ) ) ),
             'deny_agents'      => self::lines( $settings['exclude_agents'] ?? '' ),
             'ignore_params'    => array_values( array_unique( $ignore ) ),
+            // 另外快取的參數：YS CART 固定的三個加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings）。
+            // 只依設定決定，drop-in 內容不隨請求改變。
+            'cache_query'      => array_values( array_unique( $cacheQuery ) ),
             'languages'        => $languages,
             'language_slugs'   => $slugs,
             'default_language' => $default,
@@ -327,6 +336,7 @@ final class YSCacheEarly {
             'deny_cookies'     => $config['deny_cookies'],
             'deny_agents'      => $config['deny_agents'],
             'ignore_params'    => $config['ignore_params'],
+            'cache_query'      => $config['cache_query'],
             'languages'        => $config['languages'],
             'language_slugs'   => $config['language_slugs'],
             'default_language' => $config['default_language'],
@@ -455,6 +465,10 @@ final class YSCacheEarly {
     public static function invalidate( ?string $path = null ): bool {
         if ( ! self::owned() ) {
             return true;
+        }
+        // 帶參數的網址屬於同一個路徑群組：清除路徑會連同所有另外快取的參數值一起失效。
+        if ( $path !== null ) {
+            $path = explode( '?', explode( '#', $path, 2 )[0], 2 )[0];
         }
         // 儲存區不會存放這種路徑（例如含 ; 或 %2f），沒有項目需要清除；不要因此卸下 drop-in。
         if ( $path !== null && ! YSCacheEarlyStore::purgeablePath( $path ) ) {

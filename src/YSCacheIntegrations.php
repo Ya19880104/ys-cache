@@ -723,6 +723,128 @@ final class YSCacheIntegrations {
 	}
 
 	/**
+	 * 讀取器拿掉的追蹤參數仍出現在頁面上：WordPress 看到的是乾淨網址，參數卻從別的來源被印出來（例如 wp-config.php 先存下原始網址）。
+	 * 這是這位訪客的值，不能共用。比對整段參數（utm_source=fb）與參數值，規則與 cookie 值相同（12 個字元以上，原樣、HTML 或 JSON 跳脫）：
+	 * fb 這類短值本身太常見不比對，但連同名稱的整段一定比對；gclid、fbclid 等長識別碼單獨出現也算。
+	 */
+	public static function printsStrippedQuery( string $html, string $stripped ): bool {
+		foreach ( $stripped === '' ? [] : explode( '&', $stripped ) as $segment ) {
+			$value = explode( '=', $segment, 2 )[1] ?? '';
+			foreach ( array_unique( [ $segment, urldecode( $segment ), $value, urldecode( $value ) ] ) as $form ) {
+				if ( self::printsValue( $html, $form ) ) {
+					return true;
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * 另外快取的參數值可以寫入共用快取。設定加入的參數比照 WP Rocket，每個值各存一份；
+	 * YS CART 的參數只接受它自己產生的寫法，而且指向存在的內容：
+	 * - product：可購買商品，值是 slug（sanitize_title() 後解碼，與 YSPageResolver::product_url() 相同）或數字 ID，頁面是 YS CART 商店頁；
+	 * - ys_ec_cat：可直達的分類，值是 slug 或數字 ID，頁面是 YS CART 商店頁；
+	 * - ys_ec_page：1 以上的整數，2 以上時頁面的分頁必須標示這一頁。
+	 * 大小寫不同、前置 0 等別名不另存，避免有人用大量別名把其他頁面擠出快取。YS CART 的限流訊息（操作太頻繁）不寫入。
+	 */
+	public static function queryVariantAllowed( string $query, string $html ): bool {
+		if ( $query === '' ) {
+			return true;
+		}
+		$values = [];
+		foreach ( explode( '&', $query ) as $pair ) {
+			[ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
+			$values[ $name ] = rawurldecode( $value );
+		}
+		$cart = array_intersect_key( $values, array_flip( YSCacheEarlyRequest::YS_CART_QUERY_KEYS ) );
+		if ( $cart === [] ) {
+			return true;
+		}
+		if ( ! defined( 'YS_ECOMMERCE_VERSION' ) || str_contains( $html, 'ys-ec-alert ys-ec-alert-error"><p>' ) ) {
+			return false;
+		}
+		if ( ( isset( $cart['product'] ) || isset( $cart['ys_ec_cat'] ) ) && ! self::ysCartShopPage() ) {
+			return false;
+		}
+		if ( isset( $cart['product'] ) && ! self::ysCartProduct( $cart['product'] ) ) {
+			return false;
+		}
+		if ( isset( $cart['ys_ec_cat'] ) && ! self::ysCartCategory( $cart['ys_ec_cat'] ) ) {
+			return false;
+		}
+		if ( isset( $cart['ys_ec_page'] ) ) {
+			$page = $cart['ys_ec_page'];
+			if ( ! self::canonicalId( $page ) || ( $page !== '1' && ! str_contains( $html, 'ys-ec-page-current">' . $page . '<' ) ) ) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/** 正整數的十進位寫法（沒有前置 0、正負號或空白）。 */
+	private static function canonicalId( string $value ): bool {
+		return preg_match( '~\A[1-9][0-9]{0,17}\z~', $value ) === 1;
+	}
+
+	/** 這次請求是 YS CART 商店頁：設定的商店頁，或內容含商店短代碼的頁面（YS CART 的商品與分類連結都指向這裡）。 */
+	private static function ysCartShopPage(): bool {
+		$resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+		$id = function_exists( 'get_queried_object_id' ) ? (int) get_queried_object_id() : 0;
+		if ( $id <= 0 || ! is_callable( [ $resolver, 'page_id' ] ) ) {
+			return false;
+		}
+		return $id === (int) $resolver::page_id( 'shop' )
+			|| ( is_callable( [ $resolver, 'shortcode_page_id' ] ) && $id === (int) $resolver::shortcode_page_id( 'shop' ) );
+	}
+
+	/** 依 YS CART 商品頁的解析順序找到可購買的商品，而且值是它自己產生的寫法。 */
+	private static function ysCartProduct( string $value ): bool {
+		$model = 'YangSheep\Ecommerce\Models\YSProduct';
+		if ( ! is_callable( [ $model, 'find' ] ) || ! is_callable( [ $model, 'find_by_slug' ] ) || ! is_callable( [ $model, 'is_purchasable' ] ) ) {
+			return false;
+		}
+		if ( ctype_digit( $value ) ) {
+			$product = self::canonicalId( $value ) ? $model::find( (int) $value ) : null;
+			return is_object( $product ) && (string) ( $product->id ?? '' ) === $value && $model::is_purchasable( $product );
+		}
+		$product = $value === '' ? null : $model::find_by_slug( $value );
+		if ( ! is_object( $product ) && $value !== '' ) {
+			$alternate = sanitize_title( $value );
+			$product = $alternate !== '' && $alternate !== $value ? $model::find_by_slug( $alternate ) : null;
+		}
+		return is_object( $product ) && $model::is_purchasable( $product )
+			&& rawurldecode( sanitize_title( (string) ( $product->slug ?? '' ) ) ) === $value;
+	}
+
+	/** 可直達（未刪除）的 YS CART 分類，值是它自己產生的寫法（slug 或數字 ID）。 */
+	private static function ysCartCategory( string $value ): bool {
+		global $wpdb;
+		$model = 'YangSheep\Ecommerce\Models\YSCategory';
+		if ( $value === '' || ! is_callable( [ $model, 'table' ] ) || ! is_callable( [ $model, 'reachable_sql' ] ) ) {
+			return false;
+		}
+		if ( ctype_digit( $value ) ) {
+			return self::canonicalId( $value ) && is_callable( [ $model, 'find_reachable' ] ) && is_object( $model::find_reachable( (int) $value ) );
+		}
+		$table = (string) $model::table();
+		$reachable = (string) $model::reachable_sql();
+		if ( ! is_object( $wpdb ) || ! preg_match( '~\A[A-Za-z0-9_]+\z~', $table ) ) {
+			return false;
+		}
+		$slugs = (array) $wpdb->get_col( $wpdb->prepare(
+			"SELECT slug FROM {$table} WHERE slug IN (%s, %s) AND {$reachable}", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+			$value,
+			sanitize_title( $value )
+		) );
+		foreach ( $slugs as $slug ) {
+			if ( is_string( $slug ) && ( $slug === $value || rawurldecode( sanitize_title( $slug ) ) === $value ) ) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
 	 * 可能屬於訪客本人的位址，回傳整理後的寫法；不是有效位址，或是代理與內部網路的位址時回傳 null。
 	 *
 	 * 只排除私有網段（10/8、172.16/12、192.168/16、fc00::/7）、迴路、未指定與鏈路本地位址，介紹路由器設定的文章印出

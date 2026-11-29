@@ -29,7 +29,7 @@ namespace YangSheep\Cache {
         }
 
         public static function config( array $settings ): array {
-            return [ 'host' => self::host() ];
+            return [ 'host' => self::host(), 'cache_query' => YSCacheEarlyRequest::YS_CART_QUERY_KEYS ];
         }
 
         public static function ttl( array $settings, string $path ): int {
@@ -279,7 +279,8 @@ namespace {
     function wp_remote_get( string $url, array $args ) {
         $GLOBALS['remote'][] = [ $url, $args ];
         $parts = parse_url( $url );
-        $sent = (string) preg_replace_callback( '~%[0-9a-f]{2}~i', static fn ( array $octet ): string => strtoupper( $octet[0] ), $parts['path'] );
+        $sent = (string) preg_replace_callback( '~%[0-9a-f]{2}~i', static fn ( array $octet ): string => strtoupper( $octet[0] ),
+            $parts['path'] . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' ) );
         $server = [
             'REQUEST_METHOD' => 'GET', 'HTTPS' => 'on', 'HTTP_HOST' => $parts['host'], 'REQUEST_URI' => $sent,
             'HTTP_USER_AGENT' => $args['user-agent'], 'HTTP_ACCEPT' => $args['headers']['Accept'],
@@ -289,10 +290,11 @@ namespace {
         if ( ! Preload::verify( $server, wp_salt( 'auth' ), time() ) ) {
             return [ 'response' => [ 'code' => 403 ] ];
         }
-        $writer = Request::writerPath( $server, $args['cookies'], [ 'host' => YSCacheEarly::host() ] );
+        $writer = Request::writerPath( $server + [ 'QUERY_STRING' => (string) ( explode( '?', $sent, 2 )[1] ?? '' ) ], $args['cookies'], YSCacheEarly::config( [] ) );
         if ( $writer !== null && ! in_array( $writer['path'], $GLOBALS['uncacheable'] ?? [], true ) ) {
             Store::write( YSCacheEarly::$directory, YSCacheEarly::host(), $writer['path'], Store::snapshot( YSCacheEarly::$directory, $writer['path'] ),
-                [ 'Content-Type: text/html; charset=UTF-8' ], '<!doctype html><html><body>' . $writer['path'] . '</body></html>', 36000, $writer['variant'], $GLOBALS['policy_digest'] ?? '' );
+                [ 'Content-Type: text/html; charset=UTF-8' ], '<!doctype html><html><body>' . $writer['path'] . '</body></html>', 36000, $writer['variant'], $GLOBALS['policy_digest'] ?? '',
+                null, $writer['query'] ?? '' );
         }
         return [ 'response' => [ 'code' => 200 ] ];
     }
@@ -364,6 +366,14 @@ namespace {
         expect_same( true, Preload::verify( $loopback, $key, $now ), 'Accept a loopback whose percent-encoding the HTTP library uppercased' );
         expect_same( Preload::sign( $lowerPath, $now, $key ), Preload::sign( $upperPath, $now, $key ), 'Sign the canonical path' );
         expect_same( false, Preload::verify( array_replace( $signed, [ 'REQUEST_URI' => '/Product/soap/' ] ), $key, $now ), 'Letter case outside percent-encoding is still another path' );
+        // YS CART 的 ?product= 等另外快取的參數：簽章綁定路徑加正規化的參數。
+        $productItem = '/store/?product=%e4%b8%8a%e5%b8%9d-2';
+        $productLoopback = [ 'REQUEST_METHOD' => 'GET', 'REQUEST_URI' => '/store/?product=%E4%B8%8A%E5%B8%9D-2', Request::PRELOAD_HEADER => Preload::sign( $productItem, $now, $key ) ];
+        expect_same( true, Preload::verify( $productLoopback, $key, $now ), 'Accept a signed product item even with uppercased encoding' );
+        expect_same( false, Preload::verify( array_replace( $productLoopback, [ 'REQUEST_URI' => '/store/?product=other' ] ), $key, $now ), 'The signature covers the parameter value' );
+        expect_same( false, Preload::verify( array_replace( $productLoopback, [ 'REQUEST_URI' => '/store/' ] ), $key, $now ), 'The signature covers the presence of the parameter' );
+        expect_same( false, Preload::verify( array_replace( $productLoopback, [ 'REQUEST_URI' => '/store/?ys_ec_page=2&ys_ec_cat=soap', Request::PRELOAD_HEADER => Preload::sign( '/store/?ys_ec_page=2&ys_ec_cat=soap', $now, $key ) ] ), $key, $now ),
+            'Reject a noncanonical (unsorted) query even when signed' );
 
         // register()：掛上排程、清除事件，並讓有效的預載請求不建立 PixelYourSite session（同一請求只判斷一次）。
         $_SERVER['REQUEST_METHOD'] = 'GET';
@@ -435,6 +445,13 @@ namespace {
         ], $host, $exclude, 2000 ), 'Keep unique, servable, non-excluded paths' );
         expect_same( [ '/', '/shop/' ], Preload::sitePaths( [ '/', '/shop/', '/about/' ], $host, '', 2 ), 'Cap the number of paths' );
         expect_same( [ '/%e6%89%8b%e5%b7%a5%e7%9a%82/', '/%e6%9b%b8/x/' ], Preload::sitePaths( [ 'https://store.example.test/手工皂/', '/書/x/' ], $host, '', 10 ), 'Percent-encode raw UTF-8 addresses the way browsers send them' );
+        // 查詢字串比照讀取器：另外快取的參數正規化後保留，追蹤參數拿掉，其他參數整個略過；排除規則只看路徑。
+        expect_same( [ '/store/?product=%e4%b8%8a%e5%b8%9d-2', '/store/?ys_ec_cat=soap&ys_ec_page=2', '/landing/', '/store/?product=a%20b' ], Preload::sitePaths( [
+            'https://store.example.test/store/?product=%E4%B8%8A%E5%B8%9D-2', 'https://store.example.test/store/?product=上帝-2',
+            '/store/?ys_ec_page=2&ys_ec_cat=soap', 'https://store.example.test/landing/?utm_source=fb', 'https://store.example.test/store/?product=a+b',
+            'https://store.example.test/store/?product=12&ref=x', 'https://store.example.test/?p=12', 'https://store.example.test/store/?product=x#reviews',
+            'https://store.example.test/members/?product=x', 'https://store.example.test/store/?product=a&product=b',
+        ], $host, '/members/*', 20 ), 'Keep cached parameters, strip tracking and skip other query strings' );
         expect_same( true, Preload::excluded( '/Members/*', '/members' ), 'Match exclusions case-insensitively like YSCache' );
         expect_same( false, Preload::excluded( '/members/*', '/membership/' ), 'Do not over-match a wildcard base' );
 
@@ -470,7 +487,8 @@ namespace {
         ];
         $GLOBALS['hooks'] = [];
         $sitePaths = [ '/', '/shop/', '/store/', '/blog/', '/about/', '/category/news/', '/product_cat/soap/', '/store/category/gift-box/',
-            '/product/soap/', '/store/ascii-gift/', '/2026/11/hello/', '/portfolio/work/', '/post_tag/soap/', '/product_tag/gift/' ];
+            '/store/?ys_ec_cat=query-only', '/product/soap/', '/store/ascii-gift/', '/store/?product=%e4%b8%8a%e5%b8%9d-2', '/2026/11/hello/', '/portfolio/work/',
+            '/post_tag/soap/', '/product_tag/gift/' ];
         expect_same( $sitePaths, Preload::paths(), 'Collect the public pages to warm, most important first' );
         expect_same( [ 5, 6, 7, 41, 42 ], $GLOBALS['post_queries']['page']['exclude'], 'Exclude cart, checkout, account and private YS CART pages, but not the YS CART shop' );
         foreach ( [ 'page', 'post', 'product', 'portfolio' ] as $type ) {
@@ -484,8 +502,8 @@ namespace {
         expect_same( [ true, false ], $GLOBALS['ys_category_query'], 'List only visible YS CART categories' );
         $sitemapHooks = array_values( array_filter( $GLOBALS['hooks'], static fn ( array $hook ): bool => $hook[1] === 'ys_ec_product_sitemap_limit' ) );
         expect_same( [ 'filter', 'remove_filter' ], array_column( $sitemapHooks, 0 ), 'Cap the YS CART product sitemap only while reading it' );
-        // 商品之前已有 9 個路徑（首頁、商店、文章列表、頁面、分類與 WooCommerce 商品），YS CART 只需要補滿剩下的名額。
-        expect_same( [ 1991, true ], [ ( $sitemapHooks[0][2] )(), $sitemapHooks[0][2] === $sitemapHooks[1][2] ], 'Ask YS CART only for the products that still fit' );
+        // 商品之前已有 10 個路徑（首頁、商店、文章列表、頁面、分類與 WooCommerce 商品），YS CART 只需要補滿剩下的名額。
+        expect_same( [ 1990, true ], [ ( $sitemapHooks[0][2] )(), $sitemapHooks[0][2] === $sitemapHooks[1][2] ], 'Ask YS CART only for the products that still fit' );
 
         // 全部文章都會列入（每批 200 篇）；超過 2,000 個網址時保留重要性較高的頁面、分類與商品。
         foreach ( range( 1, 2100 ) as $i ) {
@@ -508,9 +526,10 @@ namespace {
             in_array( '/post-1/', $paths, true ), in_array( '/post-2000/', $paths, true ), in_array( '/product_tag/gift/', $paths, true ) ], 'Keep pages, categories and products ahead of the oldest posts and tags' );
         $GLOBALS['fixture_posts']['post'] = [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ];
 
-        // 帶查詢字串的本站網址（YS CART 以 ?product= 連結中文 slug 的商品）提前快取不能送出：預載略過，但記下來讓設定頁說明。
-        expect_same( [ '/store/?product=x', '/?p=2' ], Preload::queryUrls( [ 'https://store.example.test/store/?product=x', 'https://other.example.test/?p=1', '/relative/?x=1',
-            'https://store.example.test/plain/', 'http://store.example.test/?p=3', 'https://STORE.example.test/?p=2', 'https://store.example.test/store/?product=x' ], $host ), 'Collect same-site addresses that carry a query string' );
+        // 帶其他查詢字串的本站網址提前快取不能送出：預載略過，但記下來讓設定頁說明。YS CART 的 ?product= 等另外快取的參數照常排入。
+        expect_same( [ '/?p=2', '/store/?product=x&ref=1' ], Preload::queryUrls( [ 'https://store.example.test/store/?product=x', 'https://other.example.test/?p=1', '/relative/?x=1',
+            'https://store.example.test/plain/', 'http://store.example.test/?p=3', 'https://STORE.example.test/?p=2', 'https://store.example.test/store/?product=x&ref=1',
+            'https://store.example.test/landing/?utm_source=fb' ], $host ), 'Collect same-site addresses whose query string cannot be cached' );
 
         // TranslatePress：每個網址的各語言版本緊跟在後，重要頁面的翻譯先排入。
         $GLOBALS['trp_enabled'] = true;
@@ -800,7 +819,7 @@ namespace {
         expect_same( [ 3, 3, 3, 0 ], [ $status['coverage']['paths'] ?? null, $status['coverage']['desktop'] ?? null, $status['coverage']['phone'] ?? null, $status['coverage']['skipped'] ?? null ],
             'Measure the real coverage once the full preload finishes' );
         expect_same( true, abs( ( $status['coverage']['at'] ?? 0 ) - time() ) <= 2, 'Record when the coverage was measured' );
-        expect_same( [ 4, '/store/?ys_ec_cat=query-only', '/store/?product=%e4%b8%8a%e5%b8%9d-2' ], [ $status['query']['count'] ?? null, $status['query']['examples'][0] ?? null, $status['query']['examples'][1] ?? null ],
+        expect_same( [ 2, '/store/?product=12&ref=x', '/?p=31' ], [ $status['query']['count'] ?? null, $status['query']['examples'][0] ?? null, $status['query']['examples'][1] ?? null ],
             'Report the addresses preload had to skip because of their query string' );
         $GLOBALS['remote'] = [];
         Preload::run();
@@ -827,6 +846,17 @@ namespace {
         expect_same( 2, count( $GLOBALS['remote'] ), 'Render a Chinese page once per device' );
         expect_same( true, $fresh( $chinese, 'd' ) && $fresh( $chinese, 'm' ), 'Store the Chinese page where visitors and preload look for it' );
         expect_same( [ 0, '' ], [ Preload::status()['pending'], Preload::status()['last_error'] ], 'No "not cached" report for percent-encoded paths' );
+        // YS CART 的 ?product= 商品：以「路徑?參數」排入，回送時帶著參數，寫入端依參數值存放，預載確認完成。
+        $GLOBALS['remote'] = [];
+        $productItem = '/store/?product=%e4%b8%8a%e5%b8%9d-2';
+        Preload::enqueuePaths( [ '/store/?product=%E4%B8%8A%E5%B8%9D-2', '/store/?ys_ec_page=2&ys_ec_cat=soap' ] );
+        Preload::persist();
+        expect_same( [ $productItem ], array_keys( Preload::readState( $directory )['pending'] ), 'Queue the canonical product item and drop a noncanonical query' );
+        Preload::run();
+        expect_same( [ 'https://store.example.test' . $productItem, 'https://store.example.test' . $productItem ], array_column( $GLOBALS['remote'], 0 ), 'Request the product URL once per device' );
+        $freshQuery = static fn ( string $device ): bool => Store::fresh( $directory, $host, '/store/', $variant( $device ), 1800, null, 'product=%e4%b8%8a%e5%b8%9d-2' );
+        expect_same( [ true, true, false ], [ $freshQuery( 'd' ), $freshQuery( 'm' ), $fresh( '/store/', 'd' ) ], 'Store the product variant, not the plain shop page' );
+        expect_same( [ 0, '' ], [ Preload::status()['pending'], Preload::status()['last_error'] ], 'Product items finish without a "not cached" report' );
         $GLOBALS['remote'] = [];
         $GLOBALS['uncacheable'] = [ '/product/soap/' ];
         Store::invalidatePath( $directory, '/product/soap/' );

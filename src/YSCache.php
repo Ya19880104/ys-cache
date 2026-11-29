@@ -49,6 +49,10 @@ final class YSCache {
             YSCacheEarly::maybeUpgrade( self::settings() );
         }, 1, 0 );
 
+        // 讀取器拿掉了追蹤參數（YS_CACHE_STRIPPED_QUERY）：WordPress 轉址到本站時補回，廣告歸因不會在轉址時遺失。
+        if ( defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
+            add_filter( 'wp_redirect', [ self::class, 'restoreStrippedQuery' ], PHP_INT_MAX );
+        }
         add_action( 'init', [ $this, 'holdExternalHtml' ], 0, 0 );
         add_action( 'parse_request', [ $this, 'captureGeneration' ], 0, 0 );
         add_action( 'wp', [ $this, 'protectCartHeaders' ], PHP_INT_MAX );
@@ -63,6 +67,14 @@ final class YSCache {
 
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ] ) )->register();
         YSCacheEnhancePurge::register();
+    }
+
+    /** wp_redirect 篩選器：轉到本站的網址補回讀取器拿掉的追蹤參數（wp_redirect() 之後仍會以 wp_sanitize_redirect() 清理）。 */
+    public static function restoreStrippedQuery( $location ) {
+        if ( ! is_string( $location ) || ! defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
+            return $location;
+        }
+        return YSCacheEarlyRequest::restoreQuery( $location, (string) YS_CACHE_STRIPPED_QUERY, (string) wp_parse_url( home_url( '/' ), PHP_URL_HOST ) );
     }
 
     public static function settings( bool $fresh = false ): array {
@@ -195,6 +207,7 @@ final class YSCache {
             'preload'         => ! empty( $settings['preload'] ),
             'prefetch'        => ! empty( $settings['prefetch'] ),
             'ignore_params'   => self::lines( $settings['ignore_params'] ?? '' ),
+            'cache_query_params' => self::queryNames( $settings['cache_query_params'] ?? '' ),
             // 0.1 版的路徑清單、pixel shell 與 guest template 已停用，只保留欄位供遷移判斷。
             'early_paths'     => '',
             'early_pixel_shell' => false,
@@ -211,6 +224,18 @@ final class YSCache {
                 is_array( $before['providers'] ) ? $before['providers'] : []
             ),
         ];
+    }
+
+    /** 另外快取的參數名稱：每行一個，只接受小寫英數、底線與連字號（與 $_GET 的名稱完全相同才算），去除重複。 */
+    private static function queryNames( $value ): string {
+        $names = [];
+        foreach ( preg_split( '/\R/', self::lines( $value ) ) ?: [] as $name ) {
+            $name = trim( $name );
+            if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) ) {
+                $names[ $name ] = true;
+            }
+        }
+        return implode( "\n", array_keys( $names ) );
     }
 
     private static function lines( $value ): string {
@@ -343,7 +368,7 @@ final class YSCache {
     public function captureGeneration(): void {
         $settings = self::settings();
         if ( YSCacheEarly::active( $settings ) ) {
-            // 只有乾淨請求（無查詢字串、無 session 或狀態 cookie）的渲染可以寫入早期快取。
+            // 只有乾淨請求（無 session 或狀態 cookie；查詢字串只剩另外快取的參數）的渲染可以寫入早期快取。
             $request = YSCacheEarlyRequest::writerPath( $_SERVER, $_COOKIE, YSCacheEarly::config( $settings ) );
             // 帶預載標頭卻沒有有效簽章的請求可以跳過讀取器，但不能覆寫共用快取。
             $forged = isset( $_SERVER[ YSCacheEarlyRequest::PRELOAD_HEADER ] ) && ! YSCachePreload::isPreloadRequest();
@@ -357,12 +382,13 @@ final class YSCache {
                 add_filter( 'pys_skip_session', '__return_true', PHP_INT_MAX );
             }
         }
-        if ( in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) && empty( $_SERVER['QUERY_STRING'] ) ) {
+        // 早期快取的另外快取參數（例如 ?product=）與路徑共用群組世代，同樣要記下渲染開始時的世代。
+        if ( in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) && ( empty( $_SERVER['QUERY_STRING'] ) || $this->earlyRequest !== null ) ) {
             // A render that began before a save can never repopulate the new generation.
             if ( self::delegatesToCloud( $settings ) ) {
                 $this->requestGeneration = YSCacheSettingsRepo::generation();
             } elseif ( self::usesLocalHtml( $settings ) || self::usesLiteSpeed( $settings ) || self::usesNginx( $settings ) || self::hasEdgeHtml( $settings ) ) {
-                $this->requestPageGenerations = YSCacheSettingsRepo::pageGenerations( (string) ( $_SERVER['REQUEST_URI'] ?? '/' ) );
+                $this->requestPageGenerations = YSCacheSettingsRepo::pageGenerations( self::requestPath() );
             }
         }
     }
@@ -1016,6 +1042,9 @@ final class YSCache {
         return self::isCompleteHtml( $html ) && YSCacheIntegrations::shareableHtml( $html ) &&
             ! YSCacheIntegrations::printsRequestIdentity( $html, $_COOKIE, YSCachePreload::isPreloadRequest() ? [] : $_SERVER,
                 isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) &&
+            // 讀取器拿掉的追蹤參數仍出現在頁面上（例如 wp-config.php 先存下了原始網址）：這是這位訪客的值，不寫入。
+            ! YSCacheIntegrations::printsStrippedQuery( $html, defined( 'YS_CACHE_STRIPPED_QUERY' ) ? (string) YS_CACHE_STRIPPED_QUERY : '' ) &&
+            YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ), $html ) &&
             ! self::trackingSuppressed( $html ) && apply_filters( 'ys_cache_allow_html', true, $html );
     }
 
@@ -1121,7 +1150,7 @@ final class YSCache {
         if ( $this->requestGenerationUnchanged() ) {
             YSCacheEarlyStore::write( YSCacheEarly::directory(), YSCacheEarly::host(), $path, $this->earlySnapshot, $headers,
                 $html, $ttl, $this->earlyRequest['variant'], $this->earlyPolicy,
-                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null );
+                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, (string) ( $this->earlyRequest['query'] ?? '' ) );
         }
     }
 
@@ -1212,8 +1241,14 @@ final class YSCache {
 
     private function requestGenerationUnchanged(): bool {
         return $this->requestPageGenerations !== null
-            ? $this->requestPageGenerations === YSCacheSettingsRepo::pageGenerations( (string) ( $_SERVER['REQUEST_URI'] ?? '/' ) )
+            ? $this->requestPageGenerations === YSCacheSettingsRepo::pageGenerations( self::requestPath() )
             : $this->requestGeneration === YSCacheSettingsRepo::generation();
+    }
+
+    /** 這次請求的路徑（不含查詢字串）：頁面世代以路徑分組。 */
+    private static function requestPath(): string {
+        $path = explode( '?', (string) ( $_SERVER['REQUEST_URI'] ?? '/' ), 2 )[0];
+        return $path === '' ? '/' : $path;
     }
 
     public function renderCachedPage(): void {

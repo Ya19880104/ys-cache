@@ -54,10 +54,20 @@ return static function ( $config = null ): void {
         header( 'X-YS-Cache-Early: ' . $request );
         return;
     }
-    $entry = YSCacheEarlyStore::read( (string) ( $config['directory'] ?? '' ), (string) $config['host'], $request['path'], $request['variant'] );
-    if ( $entry === null ) {
+    // 交給 WordPress 渲染（未命中、安全政策改變、無法解壓）：先拿掉追蹤參數，渲染的就是乾淨網址，
+    // 寫入共用快取的頁面不會印出這位訪客的追蹤值（命中時本來就不執行 PHP）。瀏覽器網址列仍保留參數，前端追蹤照常讀取。
+    // 拿掉的段落記在 YS_CACHE_STRIPPED_QUERY：WordPress 轉址時補回，寫入前也確認頁面沒有從其他來源印出這些值。
+    $handoff = static function ( string $reason ) use ( $quietSession, $request ): void {
         $quietSession();
-        header( 'X-YS-Cache-Early: miss' );
+        $stripped = YSCacheEarlyRequest::stripQuery( $_SERVER, $_GET, $_REQUEST, (array) ( $request['strip'] ?? [] ) );
+        if ( $stripped !== '' && ! defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
+            define( 'YS_CACHE_STRIPPED_QUERY', $stripped );
+        }
+        header( 'X-YS-Cache-Early: ' . $reason );
+    };
+    $entry = YSCacheEarlyStore::read( (string) ( $config['directory'] ?? '' ), (string) $config['host'], $request['path'], $request['variant'], (string) ( $request['query'] ?? '' ) );
+    if ( $entry === null ) {
+        $handoff( 'miss' );
         return;
     }
     // 重播的安全標頭必須來自目前的主機安全政策：每份項目記錄寫入時的政策檔雜湊，政策改變後舊項目交回 WordPress 重新產生，
@@ -65,8 +75,7 @@ return static function ( $config = null ): void {
     $policy = (string) ( $config['policy_file'] ?? '' );
     $digest = $policy !== '' && is_file( $policy ) ? (string) @hash_file( 'sha256', $policy ) : '';
     if ( $digest !== $entry['policy'] ) {
-        $quietSession();
-        header( 'X-YS-Cache-Early: policy' );
+        $handoff( 'policy' );
         return;
     }
 
@@ -80,8 +89,7 @@ return static function ( $config = null ): void {
         if ( ! $gzip ) {
             $body = @gzdecode( $body );
             if ( ! is_string( $body ) || $body === '' ) {
-                $quietSession();
-                header( 'X-YS-Cache-Early: miss' );
+                $handoff( 'miss' );
                 return;
             }
         }

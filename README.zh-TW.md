@@ -15,7 +15,7 @@ YS CACHE 是 WordPress 的訪客 HTML 快取外掛，支援單頁與全站清除
 
 - **HTML、路徑與表單。** 登入、結帳、購物車工作階段、預覽與私人回應會繞過快取。在「快取設定 → 排除」填寫 `/en/contact/` 等公開路徑。`/news/* 300` 可縮短符合快取條件的 HTML 效期，WordPress nonce 更新及回應檢查也可能讓它提早到期。外掛會偵測頁面內容、版型編輯器、小工具或頁尾實際輸出的表單。 [路徑及縮短效期](docs/cache-integrations.md#路徑規則與縮短快取效期)
 - **表單頁。** 在「公開表單路徑（Beta）」填入聯絡頁及各語系路徑。符合條件的簡單表單頁可使用最多五分鐘的本機 HTML 快取。WPForms Lite、Fluent Forms 與 JetFormBuilder 會為每位訪客重新產生欄位，Contact Form 7 則可重用公開表單內容。 [支援版本及設定](docs/cache-integrations.md#表單和快取效期)
-- **提前快取。** 啟用本機 HTML 快取後，所有公開頁面都可在 WordPress 載入前送出。已登入的使用者，以及有購物車、願望清單、幣別選擇或已儲存留言者資料的訪客，會交由 WordPress 處理。`utm_*`、`fbclid`、`gclid` 等追蹤參數不影響命中，桌機與手機版本分開快取。只有乾淨的渲染結果會寫入快取，預載會在背景補回頁面，每份快取最長 12 小時就會到期，確保訪客 nonce 仍然有效。相關開關位於「快取設定 → HTML 快取」。 [提前快取規則、標頭與驗證](docs/cache-integrations.md#提前快取)
+- **提前快取。** 啟用本機 HTML 快取後，所有公開頁面都可在 WordPress 載入前送出。已登入的使用者，以及有購物車、願望清單、幣別選擇或已儲存留言者資料的訪客，會交由 WordPress 處理。`utm_*`、`fbclid`、`gclid` 等追蹤參數不影響命中，並在 WordPress 渲染前拿掉，廣告著陸頁也照常快取。YS CART 的商品、分類與分頁參數，以及自行加入的參數，依參數值各存一份。桌機與手機版本分開快取。只有乾淨的渲染結果會寫入快取，預載會在背景補回頁面，每份快取最長 12 小時就會到期，確保訪客 nonce 仍然有效。相關開關位於「快取設定 → HTML 快取」。 [提前快取規則、標頭與驗證](docs/cache-integrations.md#提前快取)
 - **PixelYourSite。** 含 PixelYourSite 輸出的頁面和其他頁面一樣整頁快取（與 WP Rocket 相同），不需要更改 PixelYourSite 的任何設定。它的 Cookie（包含 `PHPSESSID`）不會讓訪客略過快取。 [PixelYourSite 與快取](docs/cache-integrations.md#pixelyoursite-設定)
 - **CSS 與 JavaScript。** CSS 壓縮、JS 壓縮及延後執行 JS 可各自啟用，預設關閉。排除規則可填代號或路徑。要延後執行某支腳本，請明確填入它在 WordPress 的註冊代號，並測試會用到它的功能。
 - **自動清除。** 儲存商品或文章時，會清除該頁、所屬彙整頁與首頁；WooCommerce 庫存變更只清受影響的頁面。選單、小工具、佈景主題與折扣規則變更會清除全站。本機快取立即清除，並由預載重新產生。WordPress Cron 在背景合併相近的變更，先清來源，再依 CDN 層排序清除。暫時失敗會在 24 小時內逐步拉長重試間隔。如果 Cron 延遲，會在恢復執行時做最後一次清除嘗試。CDN 層可跟隨主設定或僅手動清除。

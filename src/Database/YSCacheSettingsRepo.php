@@ -41,6 +41,8 @@ final class YSCacheSettingsRepo {
             'preload'         => true,
             'prefetch'        => true,
             'ignore_params'   => '',
+            // 另外快取的查詢參數（每行一個）：依參數值各存一份；YS CART 的商品、分類與分頁參數固定列入。
+            'cache_query_params' => '',
             // 0.1 版設定，只在遷移時讀取。
             'early_paths'     => '',
             'early_pixel_shell' => false,

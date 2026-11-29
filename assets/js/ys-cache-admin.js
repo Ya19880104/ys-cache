@@ -269,6 +269,7 @@
                 preload: field('preload'),
                 prefetch: field('prefetch'),
                 ignore_params: field('ignore_params'),
+                cache_query_params: field('cache_query_params'),
                 exclude_cookies: field('exclude_cookies'),
                 exclude_agents: field('exclude_agents'),
                 ttl_paths: field('ttl_paths'),

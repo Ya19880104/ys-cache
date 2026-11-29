@@ -8,12 +8,14 @@ defined( 'ABSPATH' ) || exit;
  * 早期 drop-in 與 WordPress 寫入端共用的頁面儲存區（格式 3）。
  *
  * - 位於網站目錄外，目錄 0700、檔案 0600，並檢查擁有者與硬連結數。
- * - 每個 (主機, 路徑, 變體) 一份 gzip 壓縮的完整 HTML，連同允許重播的安全標頭與完整性雜湊。
+ * - 每個 (主機, 路徑, 變體, 另外快取的參數) 一份 gzip 壓縮的完整 HTML，連同允許重播的安全標頭與完整性雜湊。
  * - 全站世代（.epoch）與「群組」世代標記：群組是去掉結尾 /page/N/ 的路徑，清除分類時連同分頁一起失效。
  * - 讀取不加鎖（所有寫入都以 rename 原子替換）；寫入與清除使用排他鎖，寫入前重新比對渲染前的世代快照。
  */
 final class YSCacheEarlyStore {
     public const MAX_TTL = 43200;
+    /** 另外快取參數正規化後的長度上限（見 YSCacheEarlyRequest::queryParts()）。 */
+    public const MAX_QUERY_LENGTH = 1024;
     private const FORMAT = 4;
     private const MAX_HTML = 2097152;
     private const MAX_STORED = 1048576;
@@ -56,6 +58,24 @@ final class YSCacheEarlyStore {
         return str_contains( $path, '%' )
             ? (string) preg_replace_callback( '/%[0-9A-Fa-f]{2}/', static fn ( array $octet ): string => strtolower( $octet[0] ), $path )
             : $path;
+    }
+
+    /**
+     * 另外快取參數的正規化查詢字串：空字串，或 name=value 以 & 相連，名稱只含 [a-z0-9_-]、依名稱排序，
+     * 值以小寫十六進位百分比編碼（YSCacheEarlyRequest::queryParts() 產生的格式）。
+     */
+    public static function validCacheQuery( string $query ): bool {
+        if ( $query === '' ) {
+            return true;
+        }
+        if ( strlen( $query ) > self::MAX_QUERY_LENGTH || preg_match( '~%(?![0-9a-f]{2})~', $query )
+            || ! preg_match( '#\A[a-z0-9_-]{1,64}=[A-Za-z0-9._~%-]*(?:&[a-z0-9_-]{1,64}=[A-Za-z0-9._~%-]*)*\z#', $query ) ) {
+            return false;
+        }
+        $names = array_map( static fn ( string $pair ): string => explode( '=', $pair, 2 )[0], explode( '&', $query ) );
+        $sorted = $names;
+        sort( $sorted, SORT_STRING );
+        return $names === $sorted && count( array_unique( $names ) ) === count( $names );
     }
 
     /** 這個路徑可能有快取項目（能被清除）；不合格的路徑從來不會被寫入。 */
@@ -109,9 +129,11 @@ final class YSCacheEarlyStore {
      *
      * @param string     $policy    渲染開始時的主機安全政策檔雜湊；讀取時與當下的政策比對，政策改變後舊項目自動失效。
      * @param float|null $startedAt 請求開始時間（REQUEST_TIME_FLOAT）。之後若有清除，WordPress 可能已讀入清除前的設定，不寫入。
+     * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組。
      */
-    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null ): bool {
+    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '' ): bool {
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
+            ! self::validCacheQuery( $query ) ||
             $ttl < 1 || ! self::validHtml( $html ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $policy ) ) {
             return false;
         }
@@ -125,12 +147,14 @@ final class YSCacheEarlyStore {
             return false;
         }
         $host = strtolower( $host );
-        $key = self::entryKey( $host, $path, $variant );
+        $key = self::entryKey( $host, $path, $variant, $query );
         $now = time();
+        // 沒有參數的項目不寫 query 欄位，與舊版寫入的項目格式相同。
         $metadata = json_encode( [
             'format' => self::FORMAT,
             'host' => $host,
             'path' => $path,
+        ] + ( $query === '' ? [] : [ 'query' => $query ] ) + [
             'variant' => $variant,
             'generation' => $snapshot,
             'created' => $now,
@@ -170,8 +194,8 @@ final class YSCacheEarlyStore {
      *
      * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int}|null
      */
-    public static function read( string $directory, string $host, string $path, string $variant ): ?array {
-        if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ) {
+    public static function read( string $directory, string $host, string $path, string $variant, string $query = '' ): ?array {
+        if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) || ! self::validCacheQuery( $query ) ) {
             return null;
         }
         $directory = self::directory( $directory );
@@ -180,15 +204,15 @@ final class YSCacheEarlyStore {
         }
         $host = strtolower( $host );
         $path = self::canonicalPath( $path );
-        return self::readEntry( $directory, $host, $path, $variant, self::entryKey( $host, $path, $variant ) );
+        return self::readEntry( $directory, $host, $path, $variant, $query, self::entryKey( $host, $path, $variant, $query ) );
     }
 
     /**
      * 統計覆蓋率用：有這個路徑與變體、尚未過期且屬於目前世代的項目（指定 $policy 時安全政策也要相同，讀取器才會送出）。
      * 只讀第一行的中繼資料，不讀也不驗證內容；送出前仍由 read() 完整檢查。
      */
-    public static function cached( string $directory, string $host, string $path, string $variant, ?string $policy = null ): bool {
-        if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ) {
+    public static function cached( string $directory, string $host, string $path, string $variant, ?string $policy = null, string $query = '' ): bool {
+        if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) || ! self::validCacheQuery( $query ) ) {
             return false;
         }
         $directory = self::directory( $directory );
@@ -197,24 +221,24 @@ final class YSCacheEarlyStore {
         }
         $host = strtolower( $host );
         $path = self::canonicalPath( $path );
-        $key = self::entryKey( $host, $path, $variant );
+        $key = self::entryKey( $host, $path, $variant, $query );
         $line = self::readHead( $directory . '/' . substr( $key, 0, 2 ) . '/' . $key . '.page' );
         $data = $line === null || strlen( $line ) > self::MAX_METADATA ? null : json_decode( $line, true, 8 );
         $now = time();
         return is_array( $data ) && ( $data['format'] ?? null ) === self::FORMAT && ( $data['host'] ?? null ) === $host
-            && ( $data['path'] ?? null ) === $path && ( $data['variant'] ?? null ) === $variant
+            && ( $data['path'] ?? null ) === $path && ( $data['query'] ?? '' ) === $query && ( $data['variant'] ?? null ) === $variant
             && is_int( $data['expires'] ?? null ) && $data['expires'] > $now && $data['expires'] <= $now + self::MAX_TTL
             && is_array( $data['generation'] ?? null ) && $data['generation'] === self::generations( $directory, $path )
             && ( $policy === null || ( $data['policy'] ?? null ) === $policy );
     }
 
     /** 預載用：已有剩餘壽命至少 $minRemaining 秒的有效項目時回傳 true（指定 $policy 時安全政策也要相同）。 */
-    public static function fresh( string $directory, string $host, string $path, string $variant, int $minRemaining, ?string $policy = null ): bool {
-        $entry = self::read( $directory, $host, $path, $variant );
+    public static function fresh( string $directory, string $host, string $path, string $variant, int $minRemaining, ?string $policy = null, string $query = '' ): bool {
+        $entry = self::read( $directory, $host, $path, $variant, $query );
         return $entry !== null && $entry['expires'] - time() >= $minRemaining && ( $policy === null || $entry['policy'] === $policy );
     }
 
-    private static function readEntry( string $directory, string $host, string $path, string $variant, string $key ): ?array {
+    private static function readEntry( string $directory, string $host, string $path, string $variant, string $query, string $key ): ?array {
         $bucket = $directory . '/' . substr( $key, 0, 2 );
         $record = self::readFile( $bucket . '/' . $key . '.page', self::MAX_METADATA + self::MAX_STORED + 1 );
         $newline = $record === null ? false : strpos( $record, "\n" );
@@ -224,7 +248,8 @@ final class YSCacheEarlyStore {
         $data = json_decode( substr( $record, 0, $newline ), true, 8 );
         $now = time();
         if ( ! is_array( $data ) || ( $data['format'] ?? null ) !== self::FORMAT ||
-            ( $data['host'] ?? null ) !== $host || ( $data['path'] ?? null ) !== $path || ( $data['variant'] ?? null ) !== $variant ||
+            ( $data['host'] ?? null ) !== $host || ( $data['path'] ?? null ) !== $path || ( $data['query'] ?? '' ) !== $query ||
+            ( $data['variant'] ?? null ) !== $variant ||
             ! is_int( $data['created'] ?? null ) || ! is_int( $data['expires'] ?? null ) ||
             $data['expires'] <= $now || $data['expires'] > $now + self::MAX_TTL || $data['created'] > $now + 60 ||
             ! is_array( $data['generation'] ?? null ) || $data['generation'] !== self::generations( $directory, $path ) ||
@@ -321,6 +346,7 @@ final class YSCacheEarlyStore {
                 $stale = ! is_array( $data ) || ( $data['format'] ?? null ) !== self::FORMAT ||
                     ! is_int( $data['expires'] ?? null ) || $data['expires'] <= time() ||
                     ! is_string( $data['path'] ?? null ) || ! self::validRequestPath( $data['path'] ) ||
+                    ! is_string( $data['query'] ?? '' ) || ! self::validCacheQuery( $data['query'] ?? '' ) ||
                     $data['generation'] !== self::generations( $directory, $data['path'] );
                 if ( $stale && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
                     $removed++;
@@ -393,8 +419,9 @@ final class YSCacheEarlyStore {
         return self::replace( $directory . '/.epoch', bin2hex( random_bytes( 16 ) ) );
     }
 
-    private static function entryKey( string $host, string $path, string $variant ): string {
-        return hash( 'sha256', $host . "\n" . $path . "\n" . $variant );
+    /** 路徑不含 ? 與換行，參數接在變體之後也不會與其他項目混淆；沒有參數的鍵與舊版相同。 */
+    private static function entryKey( string $host, string $path, string $variant, string $query = '' ): string {
+        return hash( 'sha256', $host . "\n" . $path . "\n" . $variant . ( $query === '' ? '' : "\n?" . $query ) );
     }
 
     /**

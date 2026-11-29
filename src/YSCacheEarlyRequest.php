@@ -25,6 +25,13 @@ final class YSCacheEarlyRequest {
     /** 以這些前綴開頭的參數一律視為追蹤參數。 */
     public const IGNORED_PARAM_PREFIXES = [ 'utm_', 'hsa_', 'mtm_', 'pk_', 'sfmc_', 'trk_' ];
 
+    /**
+     * YS CART 前台頁面讀取的參數（商品、分類、分頁）：一律另外快取，依參數值各存一份。
+     * 固定列入、不看這次請求有沒有載入 YS CART，drop-in 內容才不會隨請求改變；寫入前由 YSCacheIntegrations::queryVariantAllowed()
+     * 確認參數值是 YS CART 自己產生的寫法、指向存在的內容。沒有 YS CART 時這些網址照常交給 WordPress，不寫入。
+     */
+    public const YS_CART_QUERY_KEYS = [ 'product', 'ys_ec_cat', 'ys_ec_page' ];
+
     /** 會改變頁面內容或代表私有狀態的 cookie 名稱前綴：帶有就不送快取。 */
     public const DENY_COOKIES = [
         'wordpress_logged_in_', 'wordpress_sec_', 'wp-postpass_', 'comment_author_', 'wordpressuser_', 'wordpresspass_',
@@ -95,22 +102,30 @@ final class YSCacheEarlyRequest {
             return 'cookie';
         }
         $variant = self::variant( $server, $config );
-        return $variant === null ? 'header' : [ 'path' => $path['path'], 'variant' => $variant ];
+        if ( $variant === null ) {
+            return 'header';
+        }
+        // query：另外快取參數的正規化字串（有才帶）；strip：讀取器交回 WordPress 前要拿掉的追蹤參數段落（有才帶）。
+        return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true ] );
     }
 
     /**
-     * 判斷這次 WordPress 渲染能否寫入共用快取：不能帶查詢字串、session 或狀態 cookie，
+     * 判斷這次 WordPress 渲染能否寫入共用快取：不能帶 session 或狀態 cookie，查詢字串只能是另外快取的參數
+     * （追蹤參數應已由讀取器拿掉；還留著就不寫入，頁面可能印出了這位訪客的追蹤值），
      * 代理轉送的主機、協定與連接埠也必須與這次請求一致。
      *
-     * @return array{path:string,variant:string}|null
+     * @return array{path:string,variant:string,query?:string}|null
      */
     public static function writerPath( array $server, array $cookies, array $config ): ?array {
         $uri = (string) ( $server['REQUEST_URI'] ?? '' );
-        if ( str_contains( $uri, '?' ) || ( isset( $server['QUERY_STRING'] ) && $server['QUERY_STRING'] !== '' ) ) {
+        $mark = strpos( $uri, '?' );
+        $query = $mark === false ? '' : substr( $uri, $mark + 1 );
+        // 伺服器回報的查詢字串必須與網址相同（讀取器拿掉追蹤參數時兩者一起改）。
+        if ( isset( $server['QUERY_STRING'] ) && (string) $server['QUERY_STRING'] !== $query ) {
             return null;
         }
         $request = self::evaluate( $server, $cookies, $config );
-        if ( ! is_array( $request ) || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
+        if ( ! is_array( $request ) || ! empty( $request['strip'] ) || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return null;
         }
         // 工作階段已過期、只剩空購物車標記的訪客和一般訪客相同；帶著工作階段本身仍不寫入。
@@ -145,7 +160,8 @@ final class YSCacheEarlyRequest {
         if ( ! YSCacheEarlyStore::validRequestPath( $path ) ) {
             return 'path';
         }
-        if ( $mark !== false && ! self::onlyIgnoredParams( substr( $uri, $mark + 1 ), (array) ( $config['ignore_params'] ?? [] ) ) ) {
+        $query = $mark === false ? [ 'query' => '', 'strip' => [] ] : self::queryParts( substr( $uri, $mark + 1 ), $config );
+        if ( $query === null ) {
             return 'query';
         }
         foreach ( self::UNSAFE_HEADERS as $name ) {
@@ -172,7 +188,164 @@ final class YSCacheEarlyRequest {
             }
         }
         // %E6 與 %e6 是同一個網址：讀取端與寫入端都用標準路徑，同一頁只存一份。
-        return [ 'path' => YSCacheEarlyStore::canonicalPath( $path ) ];
+        $request = [ 'path' => YSCacheEarlyStore::canonicalPath( $path ) ];
+        if ( $query['query'] !== '' ) {
+            $request['query'] = $query['query'];
+        }
+        if ( $query['strip'] !== [] ) {
+            $request['strip'] = $query['strip'];
+        }
+        return $request;
+    }
+
+    /**
+     * 查詢字串怎麼處理，比照 WP Rocket 與 WP Fastest Cache 的允許清單：
+     * - 追蹤參數（內建清單與設定的 ignore_params）不影響快取鍵。讀取器在 WordPress 載入前把它們拿掉，
+     *   未命中時渲染的是乾淨網址，存進去的頁面不會印出這位訪客的追蹤值；瀏覽器網址列仍保留參數。
+     * - 另外快取的參數（cache_query：YS CART 的 product 等，以及設定的參數）依參數值各存一份。
+     *   同一參數同時列在兩邊時，以另外快取為準（內容參數不能被當成追蹤參數送錯頁）。
+     * - 其他參數一律交給 WordPress，不讀也不寫：可能是加入購物車、搜尋、預覽或一次性權杖。
+     *
+     * @return array{query:string,strip:string[]}|null query 是正規化後的另外快取參數（依名稱排序、值重新編碼成小寫十六進位），
+     *                                                 strip 是要拿掉的追蹤參數原始段落；不能快取時回傳 null。
+     */
+    public static function queryParts( string $query, array $config ): ?array {
+        if ( strlen( $query ) > 4096 ) {
+            return null;
+        }
+        $keys = array_values( array_filter( (array) ( $config['cache_query'] ?? [] ), 'is_string' ) );
+        $extra = (array) ( $config['ignore_params'] ?? [] );
+        $cached = [];
+        $strip = [];
+        foreach ( explode( '&', $query ) as $pair ) {
+            if ( $pair === '' ) {
+                continue;
+            }
+            [ $rawName, $rawValue ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
+            // 與 PHP 填入 $_GET 相同的解碼方式（+ 為空白、解 %XX），應用程式看到相同參數的網址才對應同一份快取。
+            $name = urldecode( $rawName );
+            if ( in_array( $name, $keys, true ) ) {
+                $value = urldecode( $rawValue );
+                // 同一參數出現兩次（PHP 取最後一個）、值過長、不是 UTF-8 或含控制字元時不快取。
+                if ( isset( $cached[ $name ] ) || strlen( $value ) > 512 || preg_match( '//u', $value ) !== 1
+                    || preg_match( '~[\x00-\x1f\x7f]~', $value ) ) {
+                    return null;
+                }
+                $cached[ $name ] = $value;
+                continue;
+            }
+            $lower = strtolower( rawurldecode( str_replace( '+', ' ', $rawName ) ) );
+            if ( $lower !== '' && ( in_array( $lower, self::IGNORED_PARAMS, true ) || in_array( $lower, $extra, true )
+                || self::matches( $lower, self::IGNORED_PARAM_PREFIXES ) ) ) {
+                $strip[] = $pair;
+                continue;
+            }
+            return null;
+        }
+        ksort( $cached, SORT_STRING );
+        $parts = [];
+        foreach ( $cached as $name => $value ) {
+            $parts[] = $name . '=' . YSCacheEarlyStore::canonicalPath( rawurlencode( $value ) );
+        }
+        $canonical = implode( '&', $parts );
+        return strlen( $canonical ) > YSCacheEarlyStore::MAX_QUERY_LENGTH ? null : [ 'query' => $canonical, 'strip' => $strip ];
+    }
+
+    /**
+     * 讀取器把請求交回 WordPress 渲染前，拿掉追蹤參數的原始段落：REQUEST_URI、QUERY_STRING（與 REDIRECT_QUERY_STRING）、
+     * $_GET 與 $_REQUEST 一起改，WordPress、主題與外掛看到的就是乾淨網址，存進共用快取的頁面不會印出這位訪客的追蹤值。
+     * 伺服器回報的查詢字串與網址不同時不改它（寫入端看到不一致就不寫入）。
+     *
+     * @return string 拿掉的段落（以 & 相連）；沒有可拿掉的段落時回傳空字串，什麼都不改。
+     */
+    public static function stripQuery( array &$server, array &$get, array &$request, array $segments ): string {
+        $uri = (string) ( $server['REQUEST_URI'] ?? '' );
+        $mark = strpos( $uri, '?' );
+        $segments = array_values( array_filter( $segments, static fn ( $segment ): bool => is_string( $segment ) && $segment !== '' ) );
+        if ( $mark === false || $segments === [] ) {
+            return '';
+        }
+        $original = substr( $uri, $mark + 1 );
+        $query = self::withoutSegments( $original, $segments );
+        $server['REQUEST_URI'] = substr( $uri, 0, $mark ) . ( $query === '' ? '' : '?' . $query );
+        foreach ( [ 'QUERY_STRING', 'REDIRECT_QUERY_STRING' ] as $key ) {
+            if ( isset( $server[ $key ] ) && $server[ $key ] === $original ) {
+                $server[ $key ] = $query;
+            }
+        }
+        // CGI 開啟 register_argc_argv 時，argv 是以 + 切開的查詢字串。
+        if ( isset( $server['argv'] ) && is_array( $server['argv'] ) && implode( '+', $server['argv'] ) === $original ) {
+            $server['argv'] = $query === '' ? [] : explode( '+', $query );
+            $server['argc'] = count( $server['argv'] );
+        }
+        // 以 PHP 自己的解析取得參數名稱（與 $_GET 相同的解碼與 . → _ 轉換），只動這些名稱；
+        // $_REQUEST 只在值確實來自 $_GET 時才改（request_order 含 C 時同名 cookie 可能蓋過它）。
+        $removed = [];
+        $kept = [];
+        parse_str( implode( '&', $segments ), $removed );
+        parse_str( $query, $kept );
+        $before = $get;
+        foreach ( array_keys( $removed ) as $name ) {
+            $fromGet = array_key_exists( $name, $request ) && array_key_exists( $name, $before ) && $request[ $name ] === $before[ $name ];
+            if ( array_key_exists( $name, $kept ) ) {
+                $get[ $name ] = $kept[ $name ];
+                if ( $fromGet ) {
+                    $request[ $name ] = $kept[ $name ];
+                }
+                continue;
+            }
+            unset( $get[ $name ] );
+            if ( $fromGet ) {
+                unset( $request[ $name ] );
+            }
+        }
+        return implode( '&', $segments );
+    }
+
+    /**
+     * 讀取器拿掉追蹤參數後 WordPress 轉址（例如補上結尾斜線）：轉到本站的網址補回這些段落，廣告與電子報的歸因不會在轉址時遺失。
+     * 外站網址、非 http(s) 網址與已經帶著這些段落的網址不變；段落接在原本的查詢字串後、#片段之前。
+     *
+     * @param string $host 網站主機（不含連接埠）；網址沒有主機（相對網址）時視為本站。
+     */
+    public static function restoreQuery( string $location, string $stripped, string $host ): string {
+        if ( $location === '' || $stripped === '' ) {
+            return $location;
+        }
+        $parts = parse_url( $location );
+        if ( ! is_array( $parts ) || ( isset( $parts['scheme'] ) && ! in_array( strtolower( $parts['scheme'] ), [ 'http', 'https' ], true ) )
+            || ( isset( $parts['host'] ) && strcasecmp( $parts['host'], $host ) !== 0 )
+            || ( ! isset( $parts['host'] ) && ( isset( $parts['scheme'] ) || str_starts_with( $location, '//' ) ) ) ) {
+            return $location;
+        }
+        $hash = strpos( $location, '#' );
+        $fragment = $hash === false ? '' : substr( $location, $hash );
+        $base = $hash === false ? $location : substr( $location, 0, $hash );
+        $mark = strpos( $base, '?' );
+        $present = $mark === false ? [] : explode( '&', substr( $base, $mark + 1 ) );
+        $missing = array_values( array_filter( explode( '&', $stripped ), static fn ( string $segment ): bool => $segment !== '' && ! in_array( $segment, $present, true ) ) );
+        if ( $missing === [] ) {
+            return $location;
+        }
+        $joiner = $mark === false ? '?' : ( str_ends_with( $base, '?' ) || str_ends_with( $base, '&' ) ? '' : '&' );
+        return $base . $joiner . implode( '&', $missing ) . $fragment;
+    }
+
+    /** 從查詢字串拿掉這些原始段落，其他段落保留原順序與原位元組。 */
+    public static function withoutSegments( string $query, array $segments ): string {
+        $remove = array_count_values( array_filter( $segments, 'is_string' ) );
+        $kept = [];
+        foreach ( explode( '&', $query ) as $pair ) {
+            if ( $pair === '' ) {
+                continue;
+            }
+            if ( ( $remove[ $pair ] ?? 0 ) > 0 ) {
+                $remove[ $pair ]--;
+                continue;
+            }
+            $kept[] = $pair;
+        }
+        return implode( '&', $kept );
     }
 
     /** 空購物車標記的值：由工作階段 cookie 的值導出（不含工作階段本身），換了工作階段就不再相符。 */

@@ -38,10 +38,13 @@ $server = null;
 try {
     expect_same( true, YSCacheEarlyStore::initialize( $directory ), 'Initialize the store' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/hello/', YSCacheEarlyStore::snapshot( $directory, '/hello/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ) ), 'Seed the desktop entry under the current security policy' );
+    $productHtml = str_replace( 'Cached product list', 'Cached product detail', $html );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/shop/', YSCacheEarlyStore::snapshot( $directory, '/shop/' ), $headers, $productHtml, 600, 'd', hash_file( 'sha256', $policy ), null, 'product=abc-soap' ), 'Seed a YS CART product variant' );
 
     $env = array_merge( getenv(), [
         'YS_TEST_ABSPATH' => ABSPATH, 'YS_TEST_DIRECTORY' => $directory, 'YS_TEST_HOST' => $host,
         'YS_TEST_POLICY' => $policy, 'YS_TEST_DIGEST' => hash_file( 'sha256', $policy ),
+        'YS_TEST_CACHE_QUERY' => 'product,ys_ec_cat,ys_ec_page',
     ] );
     $command = [ PHP_BINARY, '-S', $host, __DIR__ . '/fixtures/early-router.php' ];
     $server = proc_open( $command, [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $root . '/server.log', 'a' ], 2 => [ 'file', $root . '/server.log', 'a' ] ], $pipes, __DIR__, $env );
@@ -108,6 +111,31 @@ try {
     $tracked = $fetch( '/hello/?utm_source=fb&fbclid=abc', [ 'Cookie: _ga=GA1.1.1.1; PHPSESSID=abc; pys_first_visit=1' ] );
     expect_same( 'HIT', $header( $tracked, 'x-ys-cache' ), 'Serve ad landings with analytics cookies' );
 
+    // 未命中的廣告著陸頁：讀取器拿掉追蹤參數再交給 WordPress，WordPress 看到的是乾淨網址，渲染後存成乾淨網址的副本。
+    $seen = static fn ( array $response, string $name ): ?string => isset( $response['headers'][ $name ][0] ) ? rawurldecode( $response['headers'][ $name ][0] ) : null;
+    $landing = $fetch( '/landing/?utm_source=fb&utm_campaign=spring+sale&fbclid=IwAR0abc' );
+    expect_same( 'WORDPRESS', $landing['body'], 'Render a missing ad landing in WordPress' );
+    expect_same( 'miss', $header( $landing, 'x-ys-cache-early' ), 'Report the miss' );
+    expect_same( [ '/landing/', '', '[]' ], [ $seen( $landing, 'x-test-uri' ), $seen( $landing, 'x-test-query' ), $seen( $landing, 'x-test-get' ) ], 'WordPress renders the clean URL' );
+    expect_same( false, str_contains( (string) $seen( $landing, 'x-test-request' ), 'utm_' ), 'Tracking parameters leave $_REQUEST too' );
+    expect_same( 'utm_source=fb&utm_campaign=spring+sale&fbclid=IwAR0abc', $seen( $landing, 'x-test-stripped' ), 'Record the stripped segments for redirects and the print check' );
+
+    // YS CART 的商品網址依參數值各存一份；追蹤參數照樣不影響命中，其他值各自未命中。
+    $product = $fetch( '/shop/?product=abc-soap' );
+    expect_same( [ 'HIT', $productHtml ], [ $header( $product, 'x-ys-cache' ), $product['body'] ], 'Serve the product variant' );
+    expect_same( 'HIT', $header( $fetch( '/shop/?utm_source=line&product=abc-soap' ), 'x-ys-cache' ), 'Serve the product variant to ad traffic' );
+    $otherProduct = $fetch( '/shop/?product=lavender&gclid=Cj0K' );
+    expect_same( 'miss', $header( $otherProduct, 'x-ys-cache-early' ), 'Another product is its own entry' );
+    expect_same( [ '/shop/?product=lavender', 'product=lavender', '{"product":"lavender"}', 'gclid=Cj0K' ],
+        [ $seen( $otherProduct, 'x-test-uri' ), $seen( $otherProduct, 'x-test-query' ), $seen( $otherProduct, 'x-test-get' ), $seen( $otherProduct, 'x-test-stripped' ) ], 'Keep the product parameter and strip only tracking' );
+    expect_same( 'miss', $header( $fetch( '/shop/' ), 'x-ys-cache-early' ), 'The plain shop page is its own entry' );
+
+    // 不送快取的請求原樣交給 WordPress（登入者、功能參數），追蹤參數照常保留。
+    $bypassed = $fetch( '/landing/?utm_source=fb', [ 'Cookie: wordpress_logged_in_abc=1' ] );
+    expect_same( [ 'cookie', '/landing/?utm_source=fb', '-' ], [ $header( $bypassed, 'x-ys-cache-early' ), $seen( $bypassed, 'x-test-uri' ), $seen( $bypassed, 'x-test-stripped' ) ], 'Leave bypassed requests untouched' );
+    $functional = $fetch( '/landing/?add-to-cart=12&utm_source=fb' );
+    expect_same( [ 'query', '/landing/?add-to-cart=12&utm_source=fb' ], [ $header( $functional, 'x-ys-cache-early' ), $seen( $functional, 'x-test-uri' ) ], 'Leave functional queries untouched' );
+
     $loggedIn = $fetch( '/hello/', [ 'Cookie: wordpress_logged_in_abc=1' ] );
     expect_same( 'WORDPRESS', $loggedIn['body'], 'Logged-in users go to WordPress' );
     expect_same( 'cookie', $header( $loggedIn, 'x-ys-cache-early' ), 'Explain the bypass' );
@@ -116,9 +144,10 @@ try {
     expect_same( 'query', $header( $fetch( '/hello/?add-to-cart=12' ), 'x-ys-cache-early' ), 'Functional queries go to WordPress' );
 
     file_put_contents( $policy, "<?php // changed security policy\n" );
-    $changed = $fetch( '/hello/' );
+    $changed = $fetch( '/hello/?utm_medium=cpc' );
     expect_same( 'policy', $header( $changed, 'x-ys-cache-early' ), 'Stop replaying headers after the security policy changes' );
     expect_same( 'WORDPRESS', $changed['body'], 'Fall back to WordPress on policy change' );
+    expect_same( [ '/hello/', 'utm_medium=cpc' ], [ rawurldecode( (string) $header( $changed, 'x-test-uri' ) ), rawurldecode( (string) $header( $changed, 'x-test-stripped' ) ) ], 'Strip tracking before re-rendering under the new policy' );
 
     echo "Early reader HTTP checks passed.\n";
 } finally {

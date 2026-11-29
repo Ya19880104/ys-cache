@@ -1285,8 +1285,15 @@ msgid "Additional ignored query parameters"
 msgstr "額外忽略的查詢參數"
 
 #, php-format
-msgid "Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page. Add only parameters that PHP never reads; referral, coupon, and currency links must reach WordPress."
-msgstr "每行輸入一個參數名稱。這些參數會和內建追蹤參數（例如 %s）一樣，在查找快取頁面時忽略。只加入 PHP 不會讀取的參數；推薦、優惠券和幣別連結必須交由 WordPress 處理。"
+msgid "Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page and removed before WordPress renders it, so a cached page never shows one visitor’s value. The address bar keeps them for tracking scripts. Add only parameters that PHP never needs; referral, coupon, and currency links must reach WordPress."
+msgstr "每行輸入一個參數名稱。這些參數會和內建追蹤參數（例如 %s）一樣，在查找快取頁面時忽略，並在 WordPress 渲染前拿掉，快取頁面不會帶有某位訪客的值。網址列仍保留參數，供追蹤程式讀取。只加入 PHP 不需要的參數；推薦、優惠券和幣別連結必須交由 WordPress 處理。"
+
+msgid "Query parameters cached separately"
+msgstr "另外快取的查詢參數"
+
+#, php-format
+msgid "Enter one parameter name per line (lowercase letters, digits, hyphens and underscores). Each value is cached as its own page, like the cache query strings of WP Rocket. YS CART product, category and pagination parameters (%s) are always cached when the value points to existing content. Other query strings still reach WordPress."
+msgstr "每行輸入一個參數名稱（小寫英文字母、數字、連字號與底線）。每個參數值各存成一個頁面，與 WP Rocket 的 cache query strings 相同。YS CART 的商品、分類與分頁參數（%s）一律另外快取，參數值須指向存在的內容。其他查詢字串仍交由 WordPress 處理。"
 
 msgid "With the early cache, X-YS-Cache-Engine: early means the page was sent before WordPress loaded. When a request goes to WordPress instead, X-YS-Cache-Early shows the reason, such as cookie, query, or miss."
 msgstr "使用提前快取時，X-YS-Cache-Engine: early 表示頁面在 WordPress 載入前送出。請求改由 WordPress 處理時，X-YS-Cache-Early 會顯示原因，例如 cookie、query 或 miss。"
@@ -1342,9 +1349,7 @@ msgstr "WP-Cron 只在請求進入 WordPress 時執行，快取命中的頁面�
 
 #. translators: 1: number of addresses, 2: an example address with a query string.
 #, php-format
-msgid "%1$s public address has a query string, for example %2$s, so WordPress renders it on every visit and preload skips it."
-msgid_plural "%1$s public addresses have a query string, for example %2$s, so WordPress renders them on every visit and preload skips them."
-msgstr[0] "%1$s 個公開網址帶有查詢字串（例如 %2$s），每次造訪都由 WordPress 渲染，預載也會略過。"
+msgid "%1$s public address has a query string that is not cached separately, for example %2$s, so WordPress renders it on every visit and preload skips it."
+msgid_plural "%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them."
+msgstr[0] "%1$s 個公開網址帶有未另外快取的查詢字串（例如 %2$s），每次造訪都由 WordPress 渲染，預載也會略過。"
 
-msgid "YS CART links a product or category this way when its friendly links are turned off, or when its slug has characters other than lowercase letters, digits, hyphens and underscores, such as Chinese characters."
-msgstr "YS CART 關閉商品或分類的友善連結，或 slug 含有小寫英文字母、數字、連字號與底線以外的字元（例如中文）時，會用這種網址連結。"

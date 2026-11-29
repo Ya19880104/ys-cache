@@ -114,8 +114,9 @@ final class YSCachePreload {
     /** 排入指定的網站路徑（例如 /product/soap/），優先於整批預載處理。 */
     public static function enqueuePaths( array $paths ): void {
         foreach ( $paths as $path ) {
-            if ( is_string( $path ) && self::validPath( $path ) ) {
-                self::$queued[ YSCacheEarlyStore::canonicalPath( $path ) ] = true;
+            $path = is_string( $path ) ? YSCacheEarlyStore::canonicalPath( $path ) : '';
+            if ( $path !== '' && self::validPath( $path ) ) {
+                self::$queued[ $path ] = true;
             }
         }
         if ( self::$queued ) {
@@ -226,17 +227,17 @@ final class YSCachePreload {
     }
 
     /**
-     * 簽章：<unix>.<HMAC-SHA256("ys-cache-preload|<unix>|<標準路徑>")>。
+     * 簽章：<unix>.<HMAC-SHA256("ys-cache-preload|<unix>|<標準路徑>")>。路徑可帶另外快取的參數（/shop/?product=...）。
      * 以標準路徑簽章：WordPress 的 HTTP 函式庫送出前會把 %e6 改成 %E6，伺服器端收到的寫法不同但仍是同一個網址。
      */
     public static function sign( string $path, int $time, string $key ): string {
         return $time . '.' . hash_hmac( 'sha256', 'ys-cache-preload|' . $time . '|' . YSCacheEarlyStore::canonicalPath( $path ), $key );
     }
 
-    /** 驗證預載標頭：300 秒內、GET 或 HEAD、無查詢字串，且簽章對應這次的請求路徑。 */
+    /** 驗證預載標頭：300 秒內、GET 或 HEAD、查詢字串只能是正規化的另外快取參數，且簽章對應這次的請求網址。 */
     public static function verify( array $server, string $key, int $now ): bool {
         $token = $server[ YSCacheEarlyRequest::PRELOAD_HEADER ] ?? null;
-        $path = (string) ( $server['REQUEST_URI'] ?? '' );
+        $path = YSCacheEarlyStore::canonicalPath( (string) ( $server['REQUEST_URI'] ?? '' ) );
         if ( ! is_string( $token ) || $key === '' || ! preg_match( '~\A([0-9]{1,12})\.([a-f0-9]{64})\z~D', $token, $parts ) ||
             abs( $now - (int) $parts[1] ) > self::TOKEN_WINDOW ||
             ! in_array( $server['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) || ! self::validPath( $path ) ) {
@@ -350,11 +351,12 @@ final class YSCachePreload {
             $policy = YSCacheEarly::policyDigest();
             $variant = static fn ( string $path, string $device ): ?string => YSCacheEarlyRequest::variant(
                 self::server( $device, self::pathLocale( $path, $config, $locale ) ) + [ 'REQUEST_URI' => $path ], $config );
-            $fresh = static function ( string $path, string $device ) use ( $directory, $host, $settings, $variant, $policy ): bool {
+            $fresh = static function ( string $item, string $device ) use ( $directory, $host, $settings, $variant, $policy ): bool {
+                [ $path, $query ] = self::split( $item );
                 $key = $variant( $path, $device );
                 // 依這個路徑自己的壽命（ttl_paths 可設較短）計算門檻，否則短壽命的頁面永遠不會被視為新鮮。
                 $threshold = self::timing( YSCacheEarly::ttl( $settings, $path ) )[1];
-                return $key !== null && YSCacheEarlyStore::fresh( $directory, $host, $path, $key, $threshold, $policy );
+                return $key !== null && YSCacheEarlyStore::fresh( $directory, $host, $path, $key, $threshold, $policy, $query );
             };
             $fetch = static function ( string $path, string $device ) use ( $host, $config, $locale ): array {
                 $started = microtime( true );
@@ -371,9 +373,10 @@ final class YSCachePreload {
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
             $state = self::readState( $directory );
             if ( $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
-                $coverage = self::coverage( self::paths(), static function ( string $path, string $device ) use ( $directory, $host, $variant, $policy ): bool {
+                $coverage = self::coverage( self::paths(), static function ( string $item, string $device ) use ( $directory, $host, $variant, $policy ): bool {
+                    [ $path, $query ] = self::split( $item );
                     $key = $variant( $path, $device );
-                    return $key !== null && YSCacheEarlyStore::cached( $directory, $host, $path, $key, $policy );
+                    return $key !== null && YSCacheEarlyStore::cached( $directory, $host, $path, $key, $policy, $query );
                 }, $state['cooldown'], time() );
                 self::mutate( $directory, static function ( array $state ) use ( $coverage ): array {
                     $state['coverage'] = $coverage;
@@ -566,7 +569,8 @@ final class YSCachePreload {
      * 首頁、商店頁（WooCommerce 與 YS CART）、文章列表頁 → 頁面（排除購物車、結帳、帳戶與 YS CART 私有頁）
      * → 分類（商品分類、文章分類、YS CART 分類等階層分類）→ 商品（WooCommerce 與 YS CART）
      * → 全部文章與其他可公開瀏覽的內容類型 → 標籤等非階層分類。
-     * 去除排除路徑後最多 2,000 個，可用 ys_cache_preload_paths 調整。
+     * 去除排除路徑後最多 2,000 個，可用 ys_cache_preload_paths 調整。YS CART 以 ?product=、?ys_ec_cat= 連結的商品與分類
+     * 以「路徑?參數」排入（另外快取的參數）；其他帶查詢字串的網址略過並記下。
      */
     public static function paths(): array {
         $settings = YSCache::settings();
@@ -608,15 +612,16 @@ final class YSCachePreload {
     }
 
     /**
-     * 帶查詢字串的本站網址（例如 YS CART 的商品 slug 不是純英數字時，會以 ?product= 連結商品）。提前快取不能送出這種網址，
+     * 帶查詢字串、但不是只有另外快取參數的本站網址（例如 ?p=12，或 YS CART 商品網址多帶了其他參數）。提前快取不能送出這種網址，
      * 預載也略過；整批預載時記下數量與幾個例子，設定頁據此說明，而不是默默少掉這些頁面。
      *
      * @return string[] 路徑加查詢字串，不重複。
      */
-    public static function queryUrls( array $items, string $host ): array {
+    public static function queryUrls( array $items, string $host, ?array $config = null ): array {
+        $config ??= YSCacheEarly::config( YSCache::settings() );
         $found = [];
         foreach ( $items as $item ) {
-            if ( ! is_string( $item ) || ! str_contains( $item, '?' ) ) {
+            if ( ! is_string( $item ) || ! str_contains( $item, '?' ) || self::sitePaths( [ $item ], $host, '', 1, $config ) !== [] ) {
                 continue;
             }
             $parts = parse_url( $item );
@@ -795,9 +800,11 @@ final class YSCachePreload {
     }
 
     /**
-     * 把網址或路徑轉成本站可早期送出的路徑：只接受 https、同主機、無查詢字串，並排除設定的路徑。
+     * 把網址或路徑轉成本站可早期送出的預載項目：只接受 https、同主機，並排除設定的路徑。查詢字串比照讀取器：
+     * 追蹤參數拿掉，另外快取的參數正規化後保留（路徑?參數），其他參數整個略過。
      */
-    public static function sitePaths( array $items, string $host, string $excludePaths, int $limit ): array {
+    public static function sitePaths( array $items, string $host, string $excludePaths, int $limit, ?array $config = null ): array {
+        $config ??= YSCacheEarly::config( YSCache::settings() );
         $paths = [];
         foreach ( $items as $item ) {
             if ( count( $paths ) >= $limit ) {
@@ -808,13 +815,14 @@ final class YSCachePreload {
             }
             // 直接帶 UTF-8 中文的網址：轉成瀏覽器實際送出的百分比編碼。
             $item = (string) preg_replace_callback( '~[\x80-\xff]~', static fn ( array $byte ): string => sprintf( '%%%02x', ord( $byte[0] ) ), $item );
-            $path = $item[0] === '/' ? $item : self::sitePath( $item, $host );
-            if ( $path === null || ! self::validPath( $path ) ) {
+            $mark = strpos( $item, '?' );
+            $base = $mark === false ? $item : substr( $item, 0, $mark );
+            $path = $base !== '' && $base[0] === '/' ? $base : self::sitePath( $base, $host );
+            $path = $path === null || str_contains( $item, '#' ) ? null : self::canonicalItem( $path . ( $mark === false ? '' : substr( $item, $mark ) ), $config );
+            if ( $path === null ) {
                 continue;
             }
-            // 與早期儲存區相同的標準路徑：大小寫不同的百分比編碼只排入一次。
-            $path = YSCacheEarlyStore::canonicalPath( $path );
-            if ( ! isset( $paths[ $path ] ) && ! self::excluded( $excludePaths, $path ) ) {
+            if ( ! isset( $paths[ $path ] ) && ! self::excluded( $excludePaths, self::split( $path )[0] ) ) {
                 $paths[ $path ] = true;
             }
         }
@@ -851,8 +859,37 @@ final class YSCachePreload {
         return false;
     }
 
+    /**
+     * 預載項目：可早期送出的路徑，或「路徑?另外快取的參數」（YSCacheEarlyStore::validCacheQuery() 的正規化寫法）。
+     */
     private static function validPath( string $path ): bool {
-        return strlen( $path ) <= self::MAX_PATH_LENGTH && YSCacheEarlyStore::validRequestPath( $path );
+        [ $base, $query ] = self::split( $path );
+        return strlen( $base ) <= self::MAX_PATH_LENGTH && YSCacheEarlyStore::validRequestPath( $base )
+            && ( ! str_contains( $path, '?' ) || ( $query !== '' && YSCacheEarlyStore::validCacheQuery( $query ) ) );
+    }
+
+    /**
+     * 預載項目拆成路徑與另外快取的參數（沒有時為空字串）。
+     *
+     * @return array{0:string,1:string}
+     */
+    public static function split( string $item ): array {
+        $parts = explode( '?', $item, 2 );
+        return [ $parts[0], $parts[1] ?? '' ];
+    }
+
+    /** 路徑（可帶查詢字串）轉成標準預載項目：百分比編碼小寫、追蹤參數拿掉、另外快取的參數正規化；其他參數回傳 null。 */
+    private static function canonicalItem( string $item, array $config ): ?string {
+        [ $base, $query ] = self::split( $item );
+        if ( str_contains( $item, '?' ) ) {
+            $parts = YSCacheEarlyRequest::queryParts( $query, $config );
+            if ( $parts === null ) {
+                return null;
+            }
+            $query = $parts['query'];
+        }
+        $item = YSCacheEarlyStore::canonicalPath( $base ) . ( $query === '' ? '' : '?' . $query );
+        return self::validPath( $item ) ? $item : null;
     }
 
     /** 把路徑寫入佇列：指定路徑放在最前面並重設嘗試次數；$full 要求下一次執行展開全部網址。 */

@@ -50,15 +50,97 @@ foreach ( [
     expect_same( true, is_array( $hit( array_replace( $request, $override ) ) ), 'Serve reloads, referrals, prefetch and in-app browsers: ' . json_encode( $override ) );
 }
 
-// 追蹤參數不影響命中；其他參數一律交給 WordPress。
-foreach ( [ '?utm_source=fb&utm_medium=cpc', '?fbclid=IwAR0abc', '?gclid=Cj0K&gbraid=1', '?srsltid=AfmBOo', '?mibextid=Zxz2cZ', '?UTM_Campaign=x', '?ttclid=1&_gl=1*abc' ] as $query ) {
+// 追蹤參數不影響快取鍵：命中時送出乾淨網址的副本；未命中時讀取器依 strip 拿掉這些原始段落再交給 WordPress，
+// 存進去的是乾淨網址的渲染。其他參數一律交給 WordPress。
+foreach ( [
+    '?utm_source=fb&utm_medium=cpc' => [ 'utm_source=fb', 'utm_medium=cpc' ],
+    '?fbclid=IwAR0abc' => [ 'fbclid=IwAR0abc' ],
+    '?gclid=Cj0K&gbraid=1' => [ 'gclid=Cj0K', 'gbraid=1' ],
+    '?srsltid=AfmBOo' => [ 'srsltid=AfmBOo' ],
+    '?mibextid=Zxz2cZ' => [ 'mibextid=Zxz2cZ' ],
+    '?UTM_Campaign=x' => [ 'UTM_Campaign=x' ],
+    '?ttclid=1&_gl=1*abc' => [ 'ttclid=1', '_gl=1*abc' ],
+    '?&utm_source=a+b&' => [ 'utm_source=a+b' ],
+    '?utm%5Fsource=x' => [ 'utm%5Fsource=x' ],
+] as $query => $strip ) {
     $tracked = $hit( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/' . $query ] ) );
-    expect_same( [ 'path' => '/product/starset/', 'variant' => 'd' ], $tracked, 'Map tracking parameters onto the clean page: ' . $query );
+    expect_same( [ 'path' => '/product/starset/', 'variant' => 'd', 'strip' => $strip ], $tracked, 'Map tracking parameters onto the clean page: ' . $query );
 }
-foreach ( [ '?add-to-cart=12', '?orderby=price', '?s=soap', '?utm_source=fb&page=2', '?preview=true', '?p=12', '?wc-ajax=get_refreshed_fragments', '?ys_cache_pixel=script' ] as $query ) {
+foreach ( [ '?add-to-cart=12', '?orderby=price', '?s=soap', '?utm_source=fb&page=2', '?preview=true', '?p=12', '?wc-ajax=get_refreshed_fragments', '?ys_cache_pixel=script',
+    '?product=abc', '?utm.source=x', '?utm source=x' ] as $query ) {
     expect_same( 'query', $hit( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/' . $query ] ) ), 'Bypass functional query strings: ' . $query );
 }
-expect_same( true, is_array( $hit( array_replace( $request, [ 'REQUEST_URI' => '/?campaign_ref=x' ] ), [], $config + [ 'ignore_params' => [ 'campaign_ref' ] ] ) ), 'Honor configured extra ignored parameters' );
+expect_same( [ 'campaign_ref=x' ], $hit( array_replace( $request, [ 'REQUEST_URI' => '/?campaign_ref=x' ] ), [], $config + [ 'ignore_params' => [ 'campaign_ref' ] ] )['strip'] ?? null, 'Honor configured extra ignored parameters' );
+
+// 另外快取的參數（YS CART 的 product、ys_ec_cat、ys_ec_page 與設定的參數）：依參數值各存一份。
+// 鍵與 PHP 填入 $_GET 的解碼方式相同（+ 是空白、%XX 不分大小寫），依名稱排序、值重新編碼成小寫十六進位。
+$queryConfig = $config + [ 'cache_query' => [ 'product', 'ys_ec_cat', 'ys_ec_page', 'color' ] ];
+$variantOf = static fn ( string $uri, ?array $settings = null ) => $hit( array_replace( $request, [ 'REQUEST_URI' => $uri ] ), [], $settings ?? $queryConfig );
+expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'product=abc-soap' ], $variantOf( '/shop/?product=abc-soap' ), 'Cache a YS CART product link per value' );
+foreach ( [ '/shop/?product=%E6%89%8B%E5%B7%A5%E7%9A%82', '/shop/?product=%e6%89%8b%e5%b7%a5%e7%9a%82', "/shop/?product=\u{624B}\u{5DE5}\u{7682}", '/shop/?%70roduct=%E6%89%8B%E5%B7%A5%E7%9A%82' ] as $uri ) {
+    expect_same( 'product=%e6%89%8b%e5%b7%a5%e7%9a%82', $variantOf( $uri )['query'] ?? null, 'Every spelling PHP decodes to the same value shares one key: ' . $uri );
+}
+expect_same( 'product=a%20b', $variantOf( '/shop/?product=a+b' )['query'] ?? null, 'A plus sign is a space, as in $_GET' );
+expect_same( 'product=a%20b', $variantOf( '/shop/?product=a%20b' )['query'] ?? null, 'An encoded space shares the key' );
+expect_same( 'ys_ec_cat=soap&ys_ec_page=2', $variantOf( '/shop/?ys_ec_page=2&ys_ec_cat=soap' )['query'] ?? null, 'Sort parameters by name' );
+expect_same( 'ys_ec_cat=soap&ys_ec_page=2', $variantOf( '/shop/?&ys_ec_cat=soap&&ys_ec_page=2&' )['query'] ?? null, 'Ignore empty segments' );
+expect_same( 'product=', $variantOf( '/shop/?product' )['query'] ?? null, 'A bare name is an empty value' );
+expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'product=abc', 'strip' => [ 'utm_source=fb', 'fbclid=x' ] ], $variantOf( '/shop/?utm_source=fb&product=abc&fbclid=x' ), 'Strip tracking parameters around a cached parameter' );
+expect_same( 'product=abc', $variantOf( '/shop/?product=abc', $queryConfig + [ 'ignore_params' => [ 'product' ] ] )['query'] ?? null, 'A cached parameter wins over the same ignored name' );
+foreach ( [
+    '/shop/?product=a&product=b' => 'A repeated parameter (PHP keeps the last one)',
+    '/shop/?product=a&orderby=price' => 'Any other parameter',
+    '/shop/?Product=a' => 'Names are case-sensitive in $_GET',
+    '/shop/?product[]=a' => 'Array syntax',
+    '/shop/?product%5B%5D=a' => 'Encoded array syntax',
+    '/shop/?product=%ff' => 'Invalid UTF-8',
+    '/shop/?product=a%0Ab' => 'Control characters',
+    '/shop/?product=' . str_repeat( 'a', 513 ) => 'Values over 512 bytes',
+    '/shop/?product=' . str_repeat( '%e6%89%8b', 120 ) => 'Canonical queries over the store limit',
+] as $uri => $reason ) {
+    expect_same( 'query', $variantOf( $uri ), 'Bypass: ' . $reason );
+}
+expect_same( 'query', $variantOf( '/shop/?x=' . str_repeat( 'a', 4100 ) ), 'Bypass oversized query strings' );
+
+// 只拿掉追蹤參數的原始段落，其他段落保留原本的順序與位元組。
+expect_same( 'product=abc', Request::withoutSegments( 'utm_source=fb&product=abc&utm_medium=x', [ 'utm_source=fb', 'utm_medium=x' ] ), 'Remove tracking segments' );
+expect_same( 'b=2&a=%41', Request::withoutSegments( 'b=2&utm_source=fb&a=%41', [ 'utm_source=fb' ] ), 'Keep the other segments untouched' );
+expect_same( '', Request::withoutSegments( 'utm_source=fb&&utm_source=fb', [ 'utm_source=fb', 'utm_source=fb' ] ), 'Remove repeated segments one by one' );
+expect_same( 'utm_source=fb', Request::withoutSegments( 'utm_source=fb&utm_source=fb', [ 'utm_source=fb' ] ), 'Remove only as many copies as listed' );
+
+// 讀取器交回 WordPress 前拿掉追蹤參數：網址、伺服器回報的查詢字串、$_GET 與 $_REQUEST 一起改。
+$server = [ 'REQUEST_URI' => '/shop/?utm_source=fb&product=abc&utm.medium=x', 'QUERY_STRING' => 'utm_source=fb&product=abc&utm.medium=x',
+    'REDIRECT_QUERY_STRING' => 'utm_source=fb&product=abc&utm.medium=x', 'argv' => [ 'utm_source=fb&product=abc&utm.medium=x' ], 'argc' => 1 ];
+$get = [ 'utm_source' => 'fb', 'product' => 'abc', 'utm_medium' => 'x' ];
+$requestVars = $get + [ 'consent' => 'yes' ];
+expect_same( 'utm_source=fb&utm.medium=x', Request::stripQuery( $server, $get, $requestVars, [ 'utm_source=fb', 'utm.medium=x' ] ), 'Report the stripped segments' );
+expect_same( [ 'REQUEST_URI' => '/shop/?product=abc', 'QUERY_STRING' => 'product=abc', 'REDIRECT_QUERY_STRING' => 'product=abc', 'argv' => [ 'product=abc' ], 'argc' => 1 ], $server, 'Rewrite the request address' );
+expect_same( [ [ 'product' => 'abc' ], [ 'product' => 'abc', 'consent' => 'yes' ] ], [ $get, $requestVars ], 'Remove the parameters, including PHP-mangled names, from $_GET and $_REQUEST' );
+$server = [ 'REQUEST_URI' => '/landing/?gclid=Cj0K', 'QUERY_STRING' => 'q=/landing/&gclid=Cj0K' ];
+$get = [ 'q' => '/landing/', 'gclid' => 'Cj0K' ];
+$requestVars = [ 'gclid' => 'from-a-cookie' ];
+Request::stripQuery( $server, $get, $requestVars, [ 'gclid=Cj0K' ] );
+expect_same( [ '/landing/', 'q=/landing/&gclid=Cj0K', [ 'q' => '/landing/' ], [ 'gclid' => 'from-a-cookie' ] ], [ $server['REQUEST_URI'], $server['QUERY_STRING'], $get, $requestVars ],
+    'Leave a server query that differs from the URL (the writer then refuses) and $_REQUEST values that came from elsewhere' );
+$untouched = [ 'REQUEST_URI' => '/plain/' ];
+$noGet = [];
+expect_same( '', Request::stripQuery( $untouched, $noGet, $noGet, [ 'utm_source=x' ] ), 'Nothing to strip without a query' );
+
+// WordPress 轉址時補回拿掉的追蹤參數，只限本站網址。
+foreach ( [
+    [ 'https://store.example.test/shop/', 'https://store.example.test/shop/?utm_source=fb&fbclid=x' ],
+    [ '/shop/', '/shop/?utm_source=fb&fbclid=x' ],
+    [ 'https://STORE.example.test/shop/?product=abc#reviews', 'https://STORE.example.test/shop/?product=abc&utm_source=fb&fbclid=x#reviews' ],
+    [ '/shop/?', '/shop/?utm_source=fb&fbclid=x' ],
+    [ '/shop/?utm_source=fb', '/shop/?utm_source=fb&fbclid=x' ],
+    [ 'https://elsewhere.example/', 'https://elsewhere.example/' ],
+    [ '//elsewhere.example/', '//elsewhere.example/' ],
+    [ 'javascript:alert(1)', 'javascript:alert(1)' ],
+    [ '/shop/?fbclid=x&utm_source=fb', '/shop/?fbclid=x&utm_source=fb' ],
+] as [ $location, $expected ] ) {
+    expect_same( $expected, Request::restoreQuery( $location, 'utm_source=fb&fbclid=x', 'store.example.test' ), 'Restore tracking on redirects: ' . $location );
+}
+expect_same( '/shop/', Request::restoreQuery( '/shop/', '', 'store.example.test' ), 'Nothing to restore without stripped segments' );
 
 // cookie 採排除清單：分析、session 與瀏覽紀錄 cookie 不影響送出。
 $analytics = [ '_ga' => 'GA1.1.1.1', '_ga_ABC' => 'x', '_fbp' => 'fb.1', '_fbc' => 'fb.1.x', 'PHPSESSID' => 'abc', 'pbid' => 'x', 'pys_first_visit' => '1',
@@ -207,8 +289,13 @@ expect_same( 'm', Request::writerPath( array_replace( $request, [ 'HTTP_USER_AGE
 expect_same( null, Request::writerPath( $request, [ 'PHPSESSID' => 'abc' ], $config ), 'Never write from a PHP session' );
 expect_same( null, Request::writerPath( $request, [ 'woocommerce_recently_viewed' => '12' ], $config ), 'Never write with visitor history' );
 expect_same( null, Request::writerPath( $request, [ 'woocommerce_items_in_cart' => '1' ], $cartAllowed ), 'Never write with a cart even when serving cart visitors' );
-expect_same( null, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/?utm_source=fb' ] ), [], $config ), 'Never write from a tracked URL (forms echo the query)' );
+expect_same( null, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/?utm_source=fb' ] ), [], $config ), 'Never write while tracking parameters are still in the request (the reader strips them first)' );
 expect_same( null, Request::writerPath( array_replace( $request, [ 'QUERY_STRING' => 'x=1' ] ), [], $config ), 'Never write when the server reports a query' );
+$productRequest = array_replace( $request, [ 'REQUEST_URI' => '/shop/?product=%E6%89%8B', 'QUERY_STRING' => 'product=%E6%89%8B' ] );
+expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'product=%e6%89%8b' ], Request::writerPath( $productRequest, [], $queryConfig ), 'Write a cached parameter under its canonical query' );
+expect_same( null, Request::writerPath( $productRequest, [], $config ), 'Never write a parameter that is not cached' );
+expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'QUERY_STRING' => 'product=other' ] ), [], $queryConfig ), 'Never write when the server query differs from the URL' );
+expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=abc&utm_source=fb', 'QUERY_STRING' => 'product=abc&utm_source=fb' ] ), [], $queryConfig ), 'Never write with tracking parameters left beside a cached one' );
 expect_same( null, Request::writerPath( $request, [ 'mysess' => '1' ], $config + [ 'session_name' => 'mysess', 'writer_cookies' => [ 'mysess' ] ] ), 'Never write from the configured session cookie' );
 
 // 百分比編碼的大小寫不影響網址（RFC 3986）：WordPress 的連結是小寫，WordPress 的 HTTP 函式庫、Google 與通訊軟體常送大寫。
@@ -216,7 +303,7 @@ expect_same( null, Request::writerPath( $request, [ 'mysess' => '1' ], $config +
 $upperEncoded = '/product-category/%E6%89%8B%E5%B7%A5%E7%9A%82/';
 $lowerEncoded = '/product-category/%e6%89%8b%e5%b7%a5%e7%9a%82/';
 expect_same( [ 'path' => $lowerEncoded, 'variant' => 'd' ], $hit( array_replace( $request, [ 'REQUEST_URI' => $upperEncoded ] ) ), 'Serve uppercase percent-encoding from the canonical path' );
-expect_same( [ 'path' => $lowerEncoded, 'variant' => 'd' ], $hit( array_replace( $request, [ 'REQUEST_URI' => $lowerEncoded . '?fbclid=abc' ] ) ), 'The WordPress link keeps its path' );
+expect_same( [ 'path' => $lowerEncoded, 'variant' => 'd', 'strip' => [ 'fbclid=abc' ] ], $hit( array_replace( $request, [ 'REQUEST_URI' => $lowerEncoded . '?fbclid=abc' ] ) ), 'The WordPress link keeps its path' );
 expect_same( $lowerEncoded, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => $upperEncoded ] ), [], $config )['path'] ?? null, 'Write uppercase percent-encoding under the canonical path' );
 expect_same( '/a%2db/', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/a%2Db/' ] ), [], $config )['path'] ?? null, 'Never decode an octet into another address' );
 expect_same( '/Soap/', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/Soap/' ] ), [], $config )['path'] ?? null, 'Letter case outside percent-encoding is kept' );

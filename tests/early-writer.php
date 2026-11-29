@@ -67,6 +67,8 @@ namespace {
         // TLS 由前端代理終止。
         $_SERVER['HTTPS'] = 'on';
         $path = (string) parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
+        // 模擬 wp-config.php 在讀取器之前存下原始網址（之後由 /raw-uri/ 印出）。
+        $GLOBALS['fixture_raw_uri'] = (string) $_SERVER['REQUEST_URI'];
 
         // wp-settings.php 在 WordPress 載入前執行 advanced-cache.php。
         if ( ! str_starts_with( $path, '/__' ) && is_file( WP_CONTENT_DIR . '/advanced-cache.php' ) ) {
@@ -82,6 +84,9 @@ namespace {
         function add_filter( string $hook, $callback, ...$args ) {
             if ( $hook === 'pys_skip_session' ) {
                 header( 'X-Fixture-Pys-Skip-Session: ' . ( $callback === '__return_true' ? 'yes' : 'other' ) );
+            }
+            if ( $hook === 'wp_redirect' && $callback === [ 'YangSheep\Cache\YSCache', 'restoreStrippedQuery' ] ) {
+                header( 'X-Fixture-Redirect-Filter: yes' );
             }
             return true;
         }
@@ -168,6 +173,13 @@ namespace {
                 return 1;
             }
             public function query( string $query ): int { return 0; }
+            /** YS CART 分類：soap 可直達，gone 已刪除（is_active = 0）；比照 MySQL 預設定序不分大小寫。 */
+            public function get_col( string $query ): array {
+                if ( ! str_contains( $query, 'ys_ec_categories' ) ) {
+                    return [];
+                }
+                return array_values( array_filter( [ 'soap' ], static fn ( string $slug ): bool => stripos( $query, "'" . $slug . "'" ) !== false ) );
+            }
         };
 
         // 預載、失效收集與 CDN 佇列各有自己的測試；這裡只記錄寫入端如何呼叫它們。
@@ -206,10 +218,14 @@ namespace {
         }
         if ( $path === '/__inspect/' ) {
             $entry = YangSheep\Cache\YSCacheEarlyStore::read( YangSheep\Cache\YSCacheEarly::directory(), YangSheep\Cache\YSCacheEarly::host(),
-                (string) $_GET['path'], (string) ( $_GET['variant'] ?? 'd' ) );
+                (string) $_GET['path'], (string) ( $_GET['variant'] ?? 'd' ), (string) ( $_GET['query'] ?? '' ) );
             header( 'Content-Type: application/json' );
             echo json_encode( $entry === null ? null : [ 'headers' => $entry['headers'], 'html' => gzdecode( $entry['body'] ),
                 'ttl' => $entry['expires'] - $entry['created'] ] );
+            return;
+        }
+        if ( $path === '/__purge-page/' ) {
+            echo YangSheep\Cache\Database\YSCacheSettingsRepo::invalidatePage( (string) $_GET['path'] ) ? 'ok' : 'failed';
             return;
         }
         if ( $path === '/__stock/' ) {
@@ -331,8 +347,64 @@ namespace {
             class_alias( FixtureYsCartHandler::class, 'YangSheep\Ecommerce\Handlers\YSCartHandler' );
         }
 
+        if ( $path === '/shop/' || $path === '/landing-grid/' ) {
+            // YS CART：商店頁（ID 5）的 ?product=、?ys_ec_cat=、?ys_ec_page=。
+            define( 'YS_ECOMMERCE_VERSION', 'fixture' );
+            function get_query_var( $name, $default = '' ) { return $default; }
+            function get_queried_object_id() { return $GLOBALS['path'] === '/shop/' ? 5 : 9; }
+            function sanitize_title( $title ) {
+                $title = strtolower( trim( (string) $title ) );
+                $title = (string) preg_replace_callback( '~[\x80-\xff]~', static fn ( array $byte ): string => sprintf( '%%%02x', ord( $byte[0] ) ), $title );
+                return trim( (string) preg_replace( '~[^a-z0-9%_-]+~', '-', $title ), '-' );
+            }
+            final class FixtureYsPageResolver {
+                public static function page_id( string $slug ): int { return $slug === 'shop' ? 5 : 0; }
+                public static function shortcode_page_id( string $slug ): int { return 0; }
+            }
+            class_alias( FixtureYsPageResolver::class, 'YangSheep\Ecommerce\Services\Setup\YSPageResolver' );
+            final class FixtureYsProduct {
+                private const ROWS = [
+                    [ 'id' => 42, 'slug' => 'abc-soap', 'status' => 'publish' ],
+                    [ 'id' => 43, 'slug' => '%e6%89%8b%e5%b7%a5%e7%9a%82', 'status' => 'hidden' ],
+                    [ 'id' => 44, 'slug' => 'draft-soap', 'status' => 'draft' ],
+                ];
+                public static function find( int $id ): ?object {
+                    foreach ( self::ROWS as $row ) {
+                        if ( $row['id'] === $id ) {
+                            return (object) $row;
+                        }
+                    }
+                    return null;
+                }
+                // MySQL 預設定序不分大小寫。
+                public static function find_by_slug( string $slug ): ?object {
+                    foreach ( self::ROWS as $row ) {
+                        if ( strcasecmp( $row['slug'], $slug ) === 0 ) {
+                            return (object) $row;
+                        }
+                    }
+                    return null;
+                }
+                public static function is_purchasable( ?object $product ): bool {
+                    return $product !== null && in_array( $product->status, [ 'publish', 'hidden' ], true );
+                }
+            }
+            class_alias( FixtureYsProduct::class, 'YangSheep\Ecommerce\Models\YSProduct' );
+            final class FixtureYsCategory {
+                public static function table(): string { return 'wp_ys_ec_categories'; }
+                public static function reachable_sql( string $alias = '' ): string { return 'is_active = 1'; }
+                public static function find_reachable( int $id ): ?object { return $id === 7 ? (object) [ 'id' => 7, 'slug' => 'soap' ] : null; }
+            }
+            class_alias( FixtureYsCategory::class, 'YangSheep\Ecommerce\Models\YSCategory' );
+        }
+
         $cache = YangSheep\Cache\YSCache::instance();
         $cache->captureGeneration();
+        if ( $path === '/redirect-canonical/' ) {
+            // wp_redirect() 套用 wp_redirect 篩選器後送出 Location（例如 WordPress 補上結尾斜線的標準轉址）。
+            header( 'Location: ' . YangSheep\Cache\YSCache::restoreStrippedQuery( 'https://' . FIXTURE_HOST . '/redirect-target/' ), true, 301 );
+            return;
+        }
         header( 'Content-Type: text/html; charset=UTF-8' );
         header( 'Strict-Transport-Security: max-age=63072000' );
         header( 'X-Frame-Options: SAMEORIGIN' );
@@ -425,6 +497,16 @@ namespace {
             echo fixture_page( '<p>原始內容</p>' . pixel_markup( pixel_options( [ 'ajaxForServerEvent' => '0' ] ) ) );
         } elseif ( $path === '/pixel-bot/' ) {
             echo fixture_page( '<p>PixelYourSite skipped its tracking code for this crawler.</p>' );
+        } elseif ( $path === '/ad-landing/' ) {
+            // WordPress 看到的網址與參數（讀取器拿掉追蹤參數之後）。
+            echo fixture_page( '<p>原始內容 ' . htmlspecialchars( (string) $_SERVER['REQUEST_URI'] . ' ' . json_encode( $_GET ) ) . '</p>' );
+        } elseif ( $path === '/raw-uri/' ) {
+            echo fixture_page( '<link rel="alternate" href="https://' . FIXTURE_HOST . htmlspecialchars( $GLOBALS['fixture_raw_uri'] ) . '">' );
+        } elseif ( $path === '/shop/' || $path === '/landing-grid/' ) {
+            $page = (string) ( $_GET['ys_ec_page'] ?? '' );
+            echo fixture_page( '<p>原始內容 ' . htmlspecialchars( $path . ' ' . (string) ( $_GET['product'] ?? '' ) ) . '</p>'
+                . ( $page === '2' ? '<div class="ys-ec-pagination"><span class="ys-ec-page-link ys-ec-page-current">2</span></div>' : '' )
+                . ( $page === '3' ? '<div class="ys-ec-alert ys-ec-alert-error"><p>操作太頻繁，請稍後再試。</p></div>' : '' ) );
         } elseif ( $path === '/reflected-cookie/' ) {
             echo fixture_page( '<input type="hidden" name="visitor" value="9f8e7d6c5b4a39281706">' );
         } elseif ( $path === '/wpforms-page/' ) {
@@ -607,7 +689,7 @@ namespace {
     mkdir( $root . '/storage', 0700 );
     file_put_contents( $root . '/db.json', json_encode( [ 'generation' => '1', 'settings' => json_encode( [
         'enabled' => true, 'early' => true, 'auto_detect' => false, 'auto_purge' => true, 'ttl_seconds' => 36000,
-        'exclude_paths' => '/private-page/', 'public_cf7_paths' => '/contact/', 'providers' => [], 'assets' => [],
+        'exclude_paths' => '/private-page/', 'public_cf7_paths' => '/contact/', 'providers' => [], 'assets' => [], 'cache_query_params' => "color\nBad Name",
     ] ) ] ) );
     $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
     $address = stream_socket_get_name( $probe, false );
@@ -640,8 +722,8 @@ namespace {
         return [ 'status' => $status, 'headers' => $headers, 'body' => substr( $response, $size ) ];
     };
     $header = static fn ( array $response, string $name ): string => implode( ', ', $response['headers'][ $name ] ?? [] );
-    $stored = static function ( string $path, string $variant = 'd' ) use ( $fetch ): ?array {
-        return json_decode( $fetch( '/__inspect/?' . http_build_query( [ 'path' => $path, 'variant' => $variant ] ) )['body'], true );
+    $stored = static function ( string $path, string $variant = 'd', string $query = '' ) use ( $fetch ): ?array {
+        return json_decode( $fetch( '/__inspect/?' . http_build_query( [ 'path' => $path, 'variant' => $variant, 'query' => $query ] ) )['body'], true );
     };
     $bypassed = static function ( array $response, string $label ) use ( $header ): void {
         expect_same( 'BYPASS', $header( $response, 'x-ys-cache' ), $label . ' is not written' );
@@ -686,6 +768,66 @@ namespace {
         expect_same( $miss['body'], $hit['body'], 'The hit body equals the rendered page' );
         expect_same( 304, $fetch( '/clean/', [ 'If-None-Match: ' . $header( $hit, 'etag' ) ] )['status'], 'Conditional reloads are answered early' );
         expect_same( 'HIT', $header( $fetch( '/clean/?utm_source=newsletter&fbclid=abc' ), 'x-ys-cache' ), 'Tracking parameters share the clean entry' );
+
+        // 帶追蹤參數的著陸頁未命中：讀取器拿掉參數後交給 WordPress，渲染結果存成乾淨網址的副本（先快取，不因 utm 而不寫入）。
+        $landing = $fetch( '/ad-landing/?utm_source=fb&utm_campaign=spring&fbclid=IwAR0abcdefghijklmnop' );
+        expect_same( [ 'MISS', 'miss' ], [ $header( $landing, 'x-ys-cache' ), $header( $landing, 'x-ys-cache-early' ) ], 'A tracked landing renders as a candidate' );
+        expect_same( true, str_contains( $landing['body'], '/ad-landing/ []' ), 'WordPress renders the clean URL without the tracking parameters' );
+        $landingEntry = $stored( '/ad-landing/' );
+        expect_same( true, is_array( $landingEntry ) && str_contains( $landingEntry['html'], '/ad-landing/ []' ) && ! str_contains( $landingEntry['html'], 'IwAR0' ), 'Store the clean render under the clean URL' );
+        expect_same( 'HIT', $header( $fetch( '/ad-landing/' ), 'x-ys-cache' ), 'The clean URL hits the entry written from ad traffic' );
+        expect_same( 'HIT', $header( $fetch( '/ad-landing/?gclid=Cj0KCQiA' ), 'x-ys-cache' ), 'Other ad traffic hits the same entry' );
+        // 頁面仍從別處印出這位訪客的追蹤值（wp-config.php 先存下原始網址）：不寫入；乾淨的渲染照常寫入。
+        $bypassed( $fetch( '/raw-uri/?fbclid=IwAR0abcdefghijklmnop' ), 'A page that prints a stripped click id' );
+        $bypassed( $fetch( '/raw-uri/?utm_source=fb' ), 'A page that prints a stripped tracking segment' );
+        expect_same( null, $stored( '/raw-uri/' ), 'A render that printed a stripped value is not stored' );
+        expect_same( 'MISS', $header( $fetch( '/raw-uri/' ), 'x-ys-cache' ), 'A clean render of that page is a candidate' );
+        expect_same( true, is_array( $stored( '/raw-uri/' ) ), 'The clean render of that page is stored' );
+        // WordPress 轉址時補回拿掉的追蹤參數（例如補上結尾斜線），廣告歸因不會在轉址時遺失。
+        $redirect = $fetch( '/redirect-canonical/?utm_source=fb&fbclid=IwAR0abc' );
+        expect_same( [ 301, 'https://' . FIXTURE_HOST . '/redirect-target/?utm_source=fb&fbclid=IwAR0abc', 'yes' ],
+            [ $redirect['status'], $header( $redirect, 'location' ), $header( $redirect, 'x-fixture-redirect-filter' ) ], 'Restore tracking parameters on same-site redirects' );
+        expect_same( [ 'https://' . FIXTURE_HOST . '/redirect-target/', '' ], [ $header( $fetch( '/redirect-canonical/' ), 'location' ), $header( $fetch( '/redirect-canonical/' ), 'x-fixture-redirect-filter' ) ],
+            'Leave redirects alone when nothing was stripped' );
+
+        // YS CART 的 ?product=、?ys_ec_cat=、?ys_ec_page= 與設定的參數：依參數值各存一份。
+        foreach ( [
+            '/shop/?product=abc-soap' => 'product=abc-soap',
+            '/shop/?product=42' => 'product=42',
+            '/shop/?product=%E6%89%8B%E5%B7%A5%E7%9A%82' => 'product=%e6%89%8b%e5%b7%a5%e7%9a%82',
+            '/shop/?ys_ec_cat=soap' => 'ys_ec_cat=soap',
+            '/shop/?ys_ec_page=2&utm_source=line' => 'ys_ec_page=2',
+            '/shop/?ys_ec_page=1' => 'ys_ec_page=1',
+            '/clean-color/?color=red' => 'color=red',
+        ] as $uri => $query ) {
+            expect_same( 'MISS', $header( $fetch( $uri ), 'x-ys-cache' ), 'A cached parameter renders as a candidate: ' . $uri );
+            expect_same( true, is_array( $stored( (string) parse_url( $uri, PHP_URL_PATH ), 'd', $query ) ), 'Store it under the canonical query: ' . $uri );
+            expect_same( 'HIT', $header( $fetch( $uri ), 'x-ys-cache' ), 'Serve it early: ' . $uri );
+        }
+        expect_same( 'HIT', $header( $fetch( '/shop/?product=%e6%89%8b%e5%b7%a5%e7%9a%82' ), 'x-ys-cache' ), 'Another spelling of the same value hits the entry' );
+        expect_same( [ null, null ], [ $stored( '/shop/' ), $stored( '/clean-color/' ) ], 'Parameter variants never fill the plain page' );
+        expect_same( 'MISS', $header( $fetch( '/clean-color/?color=blue' ), 'x-ys-cache' ), 'Each value of a configured parameter is its own page' );
+        foreach ( [
+            '/shop/?product=ABC-soap' => [ 'A letter-case alias of a product slug', 'product=ABC-soap' ],
+            '/shop/?product=042' => [ 'A zero-padded product id', 'product=042' ],
+            '/shop/?product=missing-soap' => [ 'A product that does not exist', 'product=missing-soap' ],
+            '/shop/?product=draft-soap' => [ 'A product that cannot be bought', 'product=draft-soap' ],
+            '/shop/?ys_ec_cat=gone' => [ 'A deleted category', 'ys_ec_cat=gone' ],
+            '/shop/?ys_ec_page=9' => [ 'A page number past the last page', 'ys_ec_page=9' ],
+            '/shop/?ys_ec_page=3' => [ 'The YS CART rate-limit message', 'ys_ec_page=3' ],
+            '/landing-grid/?product=abc-soap' => [ 'A product parameter outside the shop page', 'product=abc-soap' ],
+            '/no-cart/?product=abc-soap' => [ 'A product parameter without YS CART', 'product=abc-soap' ],
+        ] as $uri => [ $label, $query ] ) {
+            $bypassed( $fetch( $uri ), $label );
+            expect_same( null, $stored( (string) parse_url( $uri, PHP_URL_PATH ), 'd', $query ), $label . ' is not stored' );
+        }
+        $bypassed( $fetch( '/clean-color/?Bad%20Name=x' ), 'A parameter name the settings rejected' );
+        expect_same( 'query', $header( $fetch( '/clean-color/?Bad%20Name=x' ), 'x-ys-cache-early' ), 'Rejected names never reach the reader configuration' );
+        // 清除路徑時，所有參數值一起失效（帶參數的網址清除的也是整個路徑）。
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/shop/?product=abc-soap' ] ) )['body'], 'Purge a product URL' );
+        expect_same( [ null, null, null ], [ $stored( '/shop/', 'd', 'product=abc-soap' ), $stored( '/shop/', 'd', 'product=42' ), $stored( '/shop/', 'd', 'ys_ec_page=2' ) ],
+            'Purging the product URL clears every parameter value of the shop path' );
+        $nextSecond();
 
         // 手機與桌機分開存放。
         expect_same( 'MISS', $header( $fetch( '/clean/', [ 'User-Agent: ' . FIXTURE_PHONE ] ), 'x-ys-cache' ), 'The phone variant renders separately' );

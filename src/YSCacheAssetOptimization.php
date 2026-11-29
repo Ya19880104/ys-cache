@@ -62,7 +62,7 @@ final class YSCacheAssetOptimization {
         $allowed = false;
         if ( is_admin() || wp_doing_ajax() || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ||
             ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' ||
-            ! empty( $_SERVER['QUERY_STRING'] ) || ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) ||
+            ! self::cacheableQuery() || ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) ||
             ! empty( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) || isset( $_SERVER['PHP_AUTH_USER'] ) ||
             is_user_logged_in() || is_feed() || is_preview() || is_search() || is_404() || is_customize_preview() ||
             ( is_singular() && post_password_required() ) || YSCacheIntegrations::bypass() ) {
@@ -76,6 +76,19 @@ final class YSCacheAssetOptimization {
             }
         }
         return $allowed = true;
+    }
+
+    /**
+     * 沒有查詢字串，或只剩另外快取的參數（例如 YS CART 的 ?product=）：這些頁面與乾淨網址一樣寫入共用快取，資源最佳化也一致。
+     * 追蹤參數已由早期讀取器拿掉；其他參數（預覽、頁面編輯器、搜尋）照舊不最佳化。
+     */
+    private static function cacheableQuery(): bool {
+        $query = (string) ( $_SERVER['QUERY_STRING'] ?? '' );
+        if ( $query === '' ) {
+            return true;
+        }
+        $parts = YSCacheEarlyRequest::queryParts( $query, YSCacheEarly::config( YSCache::settings() ) );
+        return $parts !== null && $parts['strip'] === [];
     }
 
     public static function minifyStyle( string $tag, string $handle, string $source ): string {
