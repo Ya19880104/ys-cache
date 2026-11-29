@@ -39,8 +39,8 @@ final class YSCacheEarly {
             }
         } );
         add_action( 'upgrader_process_complete', static function (): void { self::invalidate(); }, 10, 0 );
-        // 啟用的外掛清單真的改變後（寫入之後才觸發，涵蓋靜默停用），下一個請求重新判斷語言建議；逐頁停用外掛的工具不會寫入這個選項。
-        add_action( 'update_option_active_plugins', static function (): void { delete_option( self::LANGUAGES_OPTION ); }, 10, 0 );
+        // 啟用的外掛清單寫入之後（涵蓋靜默停用）：有外掛被移除才讓下一個請求重新判斷語言建議。逐頁停用外掛的工具不會寫入這個選項。
+        add_action( 'update_option_active_plugins', [ self::class, 'activePluginsChanged' ], 10, 2 );
         // 一般內容編輯由 YSCacheInvalidation 依「自動清除」設定處理；隱藏內容（下架、設為私人、改密碼、刪除）不論設定都要清掉，
         // 讀取器在 WordPress 載入前送出，不會再檢查文章狀態或密碼。
         add_action( 'post_updated', static function ( $id, $after, $before ): void {
@@ -55,6 +55,16 @@ final class YSCacheEarly {
                 self::invalidateUrl( get_permalink( $post ) );
             }
         }, 10, 2 );
+    }
+
+    /**
+     * active_plugins 寫入之後：有外掛被移除（停用、靜默停用）時清掉語言建議紀錄。單純啟用或調整載入順序時保留，
+     * 紀錄裡的外掛仍然啟用，清掉只會讓部分頁面不載入翻譯外掛的網站多改寫兩次 drop-in、多清兩次全站。
+     */
+    public static function activePluginsChanged( $old, $new ): void {
+        if ( array_diff( array_filter( (array) $old, 'is_string' ), array_filter( (array) $new, 'is_string' ) ) !== [] ) {
+            delete_option( self::LANGUAGES_OPTION );
+        }
     }
 
     private static function invalidateUrl( $url ): void {
@@ -239,7 +249,9 @@ final class YSCacheEarly {
 
     /**
      * 存下清單的外掛仍然啟用、資料夾也還在。讀取未經篩選的 active_plugins（逐頁停用外掛的工具是在讀取時篩選），
-     * 涵蓋靜默停用、直接刪除外掛資料夾，以及停用當下仍在執行的請求又把清單存回去的情況。無從判斷時沿用。
+     * 涵蓋靜默停用與直接刪除外掛資料夾；停用當下仍在執行、還看到舊外掛清單的請求存回的紀錄，也會在這裡被擋下。
+     * 例外：那個請求若已重讀到新清單（例如持久物件快取），存回的紀錄會略過剛停用的外掛，沿用到下一次 active_plugins 變更；
+     * 這段期間只是維持停用前的語言建議分流，共用副本不受影響。無從判斷時沿用。
      */
     private static function pluginsStillActive( array $directories ): bool {
         if ( $directories === [] ) {

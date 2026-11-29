@@ -268,6 +268,11 @@ namespace {
         expect_same( [], Early::config( $settings, true )['languages'], 'Turning the language suggestion off empties the list' );
         expect_same( [ 'languages' => [], 'plugins' => [ 'translatepress-multilingual' ] ], $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ?? null, 'Save the new list for requests without the plugins' );
         Early::maybeUpgrade( $settings );
+        // 單純啟用或調整外掛順序時保留紀錄；有外掛被移除才清掉，讓下一個請求重新判斷。
+        Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ], [ 'b/b.php', 'a/a.php', 'c/c.php' ] );
+        expect_same( true, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Keep the record when plugins are only added or reordered' );
+        Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ], [ 'b/b.php' ] );
+        expect_same( false, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Clear the record when a plugin is removed' );
 
         expect_same( true, Early::sync( array_replace( $settings, [ 'early' => false ] ) ), 'Turning the early setting off detaches' );
         expect_same( false, Early::owned(), 'No owned reader remains when early serving is off' );
