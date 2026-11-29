@@ -198,7 +198,8 @@ final class YSCacheEarly {
      * YS TranslatePress Addons 依 Accept-Language 顯示語言建議時，以建議語言區分變體。
      *
      * 逐頁停用外掛的工具可能讓某些請求沒有載入 TranslatePress 或 YS TP Addons：這時沿用最近一次算出的清單，
-     * drop-in 的內容才不會在請求之間來回改寫、每次都清除全站快取。外掛真的停用時（deactivated_plugin）清掉這份紀錄。
+     * drop-in 的內容才不會在請求之間來回改寫、每次都清除全站快取。啟用的外掛清單改變（update_option_active_plugins）時清掉這份紀錄，
+     * 沿用前也確認提供清單的外掛仍然啟用、資料夾還在（pluginsStillActive()）。
      */
     private static function suggestionLanguages(): array {
         $modules = '\YangSheep\TPAddons\Support\YSTPAddonsModules';
@@ -216,18 +217,24 @@ final class YSCacheEarly {
         return $languages;
     }
 
-    /** 提供這些類別的外掛資料夾名稱；類別不在外掛目錄裡（例如 mu-plugin）時不列入。 */
+    /**
+     * 提供這些類別的外掛資料夾名稱。以 WordPress 的 plugin_basename() 取得（符號連結的外掛資料夾會換回 active_plugins 裡的名稱），
+     * 而且只記下現在就通過 pluginsStillActive() 的資料夾：大小寫不同、由 mu-plugin 載入或無法對應的外掛不記下，沿用時不檢查，
+     * 檢查只會在外掛清單或資料夾真的改變後才失敗。
+     */
     private static function pluginDirectories( array $classes ): array {
-        $root = defined( 'WP_PLUGIN_DIR' ) ? rtrim( wp_normalize_path( WP_PLUGIN_DIR ), '/' ) . '/' : '';
         $directories = [];
         foreach ( $classes as $class ) {
-            $file = $root !== '' && class_exists( $class ) ? ( new \ReflectionClass( $class ) )->getFileName() : false;
-            $file = is_string( $file ) ? wp_normalize_path( $file ) : '';
-            if ( $file !== '' && str_starts_with( $file, $root ) ) {
-                $directories[] = explode( '/', substr( $file, strlen( $root ) ), 2 )[0];
+            $file = function_exists( 'plugin_basename' ) && class_exists( $class ) ? ( new \ReflectionClass( $class ) )->getFileName() : false;
+            if ( ! is_string( $file ) || $file === '' ) {
+                continue;
+            }
+            $parts = explode( '/', plugin_basename( $file ), 2 );
+            if ( count( $parts ) === 2 && preg_match( '~\A[^\\\\:/]+\z~', $parts[0] ) && self::pluginsStillActive( [ $parts[0] ] ) ) {
+                $directories[] = $parts[0];
             }
         }
-        return array_values( array_unique( array_filter( $directories, static fn ( string $directory ): bool => $directory !== '' ) ) );
+        return array_values( array_unique( $directories ) );
     }
 
     /**
@@ -243,12 +250,15 @@ final class YSCacheEarly {
         }
         $options = wp_load_alloptions();
         $active = maybe_unserialize( $options['active_plugins'] ?? '' );
-        $active = is_array( $active ) ? array_filter( $active, 'is_string' ) : [];
         foreach ( $directories as $directory ) {
             if ( ! is_string( $directory ) || $directory === '' || ! is_dir( WP_PLUGIN_DIR . '/' . $directory ) ) {
                 return false;
             }
-            $listed = array_filter( $active, static fn ( string $plugin ): bool => str_starts_with( $plugin, $directory . '/' ) );
+            // active_plugins 沒有自動載入（或被其他層移出 alloptions）時無從判斷：只確認資料夾還在。
+            if ( ! is_array( $active ) ) {
+                continue;
+            }
+            $listed = array_filter( $active, static fn ( $plugin ): bool => is_string( $plugin ) && str_starts_with( $plugin, $directory . '/' ) );
             if ( $listed === [] ) {
                 return false;
             }

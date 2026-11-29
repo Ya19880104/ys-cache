@@ -91,14 +91,11 @@ namespace {
         return is_string( $value ) && $value !== '' ? @unserialize( $value, [ 'allowed_classes' => false ] ) : $value;
     }
 
-    /** 測試用的 YS TP Addons 模組狀態與 TranslatePress（測試後段才以 class_alias 載入）。 */
-    final class FixtureTpModules {
-        public static function is_enabled( string $module ): bool {
-            return $module === 'auto_detect' && ! empty( $GLOBALS['tp_auto_detect'] );
-        }
-    }
-
-    final class FixtureTrp {
+    /** 與 WordPress 相同：外掛目錄裡的檔案回傳相對路徑，其他檔案回傳去掉前後斜線的完整路徑。 */
+    function plugin_basename( string $file ): string {
+        $file = str_replace( '\\', '/', $file );
+        $root = defined( 'WP_PLUGIN_DIR' ) ? rtrim( str_replace( '\\', '/', WP_PLUGIN_DIR ), '/' ) . '/' : null;
+        return trim( $root !== null && str_starts_with( $file, $root ) ? substr( $file, strlen( $root ) ) : $file, '/' );
     }
 
     function expect_same( $expected, $actual, string $message ): void {
@@ -245,20 +242,31 @@ namespace {
         expect_same( [ 'zh_HK', 'en_US' ], Early::config( $settings, true )['languages'], 'Reuse the list while its plugins stay active, even when a request filters them out' );
         $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'ys-cache/ys-cache.php' ] ) ];
         expect_same( [], Early::config( $settings, true )['languages'], 'Drop the list once its plugin is no longer active' );
+        // active_plugins 沒有自動載入時無從判斷：資料夾還在就沿用，不讓 drop-in 來回改寫。
+        $GLOBALS['alloptions'] = [];
+        expect_same( [ 'zh_HK', 'en_US' ], Early::config( $settings, true )['languages'], 'Reuse the list when the plugin list cannot be read' );
         $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'translatepress-multilingual/index.php' ] ) ];
         rmdir( WP_PLUGIN_DIR . '/translatepress-multilingual' );
         expect_same( [], Early::config( $settings, true )['languages'], 'Drop the list once its plugin folder is gone' );
         $GLOBALS['options'][ Early::LANGUAGES_OPTION ] = [ 'languages' => [ 'zh_HK', 'en_US' ], 'plugins' => [] ];
         Early::maybeUpgrade( $settings );
         $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
-        class_alias( FixtureTpModules::class, 'YangSheep\TPAddons\Support\YSTPAddonsModules' );
-        class_alias( FixtureTrp::class, 'TRP_Translate_Press' );
+        // 外掛類別從外掛目錄載入：只記下現在就列在 active_plugins 的資料夾。由 mu-plugin 強制載入、沒有列在清單裡的外掛不記下，沿用時也不檢查。
+        expect_same( true, mkdir( WP_PLUGIN_DIR . '/translatepress-multilingual', 0700, true ) && mkdir( WP_PLUGIN_DIR . '/ys-tp-forced', 0700, true ), 'Create the plugin file fixtures' );
+        file_put_contents( WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php', "<?php\nfinal class FixtureTrpPlugin {}\n" );
+        file_put_contents( WP_PLUGIN_DIR . '/ys-tp-forced/fixture-modules.php', "<?php\nfinal class FixtureTpModulesPlugin { public static function is_enabled( string \$module ): bool { return \$module === 'auto_detect' && ! empty( \$GLOBALS['tp_auto_detect'] ); } }\n" );
+        require WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php';
+        require WP_PLUGIN_DIR . '/ys-tp-forced/fixture-modules.php';
+        class_alias( 'FixtureTpModulesPlugin', 'YangSheep\TPAddons\Support\YSTPAddonsModules' );
+        class_alias( 'FixtureTrpPlugin', 'TRP_Translate_Press' );
         $GLOBALS['tp_auto_detect'] = true;
         Early::maybeUpgrade( $settings );
         expect_same( $purges, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'Loading the plugins with the same languages changes nothing' );
+        expect_same( [ 'languages' => [ 'zh_HK', 'en_US' ], 'plugins' => [ 'translatepress-multilingual' ] ], $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ?? null,
+            'Record only plugin folders that are listed as active right now' );
         $GLOBALS['tp_auto_detect'] = false;
         expect_same( [], Early::config( $settings, true )['languages'], 'Turning the language suggestion off empties the list' );
-        expect_same( [ 'languages' => [], 'plugins' => [] ], $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ?? null, 'Save the new list for requests without the plugins' );
+        expect_same( [ 'languages' => [], 'plugins' => [ 'translatepress-multilingual' ] ], $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ?? null, 'Save the new list for requests without the plugins' );
         Early::maybeUpgrade( $settings );
 
         expect_same( true, Early::sync( array_replace( $settings, [ 'early' => false ] ) ), 'Turning the early setting off detaches' );
