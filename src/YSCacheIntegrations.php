@@ -797,12 +797,13 @@ final class YSCacheIntegrations {
 	 *   這兩個參數只接受 YS CART 商店頁，而且不是友善網址的商品或分類頁（YS CART 在那裡以網址裡的 slug 為準）；
 	 * - ys_ec_page：頁面上 YS CART 的分頁把這一頁標示為目前頁（包含第 1 頁）。比對完整的分頁標記（含 class），訪客留言無法偽造。
 	 * YS CART 啟用時，帶參數的頁面若是 YS CART 的限流訊息（操作太頻繁）一律不寫入，只有設定參數的頁面也一樣。
+	 * 沒有傳入 $html 時只檢查不必看頁面內容的條件：寫入端在渲染前先排除不會寫入的請求，寫入前再以完整頁面檢查一次。
 	 */
-	public static function queryVariantAllowed( string $query, string $html ): bool {
+	public static function queryVariantAllowed( string $query, ?string $html = null ): bool {
 		if ( $query === '' ) {
 			return true;
 		}
-		if ( defined( 'YS_ECOMMERCE_VERSION' ) && str_contains( $html, 'ys-ec-alert ys-ec-alert-error"><p>' ) ) {
+		if ( $html !== null && defined( 'YS_ECOMMERCE_VERSION' ) && str_contains( $html, 'ys-ec-alert ys-ec-alert-error"><p>' ) ) {
 			return false;
 		}
 		$values = [];
@@ -828,7 +829,7 @@ final class YSCacheIntegrations {
 			return false;
 		}
 		return ! isset( $cart['ys_ec_page'] ) || ( self::canonicalId( $cart['ys_ec_page'] )
-			&& str_contains( $html, '<span class="ys-ec-page-link ys-ec-page-current">' . $cart['ys_ec_page'] . '</span>' ) );
+			&& ( $html === null || str_contains( $html, '<span class="ys-ec-page-link ys-ec-page-current">' . $cart['ys_ec_page'] . '</span>' ) ) );
 	}
 
 	/** 正整數的十進位寫法（沒有前置 0、正負號或空白）。 */

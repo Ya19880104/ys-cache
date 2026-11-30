@@ -44,6 +44,7 @@ $mainFiles = @(
     'src/Migration/YSCacheImportSettings.php',
     'src/Migration/YSCacheMigrationState.php',
     'src/YSCache.php',
+    'src/YSCacheAliases.php',
     'src/YSCacheAssetOptimization.php',
     'src/YSCacheCdnDiscovery.php',
     'src/YSCacheEarly.php',

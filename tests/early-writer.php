@@ -901,6 +901,11 @@ namespace {
             $bypassed( $fetch( $uri ), $label );
             expect_same( null, $stored( (string) parse_url( $uri, PHP_URL_PATH ), 'd', $query ), $label . ' is not stored' );
         }
+        // YS CART 沒有載入時，?product= 屬於其他外掛（例如 WooCommerce、表單頁）：不是寫入候選，保留 Referer 與 PixelYourSite 的 session。
+        $foreignProduct = $fetch( '/wpforms-page/?product=hoodie', [ 'Referer: https://www.google.com/search?q=hoodie' ] );
+        $bypassed( $foreignProduct, 'A product parameter of another plugin' );
+        expect_same( [ '', true ], [ $header( $foreignProduct, 'x-fixture-pys-skip-session' ), str_contains( $foreignProduct['body'], 'value="https://www.google.com/search?q=hoodie"' ) ],
+            'A render that is never stored keeps its Referer and PixelYourSite session' );
         $bypassed( $fetch( '/clean-color/?Bad%20Name=x' ), 'A parameter name the settings rejected' );
         expect_same( 'query', $header( $fetch( '/clean-color/?Bad%20Name=x' ), 'x-ys-cache-early' ), 'Rejected names never reach the reader configuration' );
         // 清除路徑時，所有參數值一起失效（帶參數的網址清除的也是整個路徑）。

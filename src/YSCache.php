@@ -375,6 +375,14 @@ final class YSCache {
             if ( $request !== null && ! YSCacheEarlyRequest::queryMatches( (string) ( $request['query'] ?? '' ), (array) wp_unslash( $_GET ) ) ) {
                 $request = null;
             }
+            // YS CART 沒有載入時，product 等參數屬於其他外掛（例如 WooCommerce 的 ?product=、表單頁的 ?product=）。
+            // 這樣的頁面永遠不會寫入，所以不當成寫入候選：不移除 Referer，也不停用 PixelYourSite 的 session。
+            if ( $request !== null && ! defined( 'YS_ECOMMERCE_VERSION' ) ) {
+                $names = array_map( static fn ( string $pair ): string => explode( '=', $pair, 2 )[0], array_filter( explode( '&', (string) ( $request['query'] ?? '' ) ) ) );
+                if ( array_intersect( $names, YSCacheEarlyRequest::YS_CART_QUERY_KEYS ) !== [] ) {
+                    $request = null;
+                }
+            }
             // 帶預載標頭卻沒有有效簽章的請求可以跳過讀取器，但不能覆寫共用快取。
             $forged = isset( $_SERVER[ YSCacheEarlyRequest::PRELOAD_HEADER ] ) && ! YSCachePreload::isPreloadRequest();
             $snapshot = ( $request === null || $forged || is_user_logged_in() ) ? null : YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $request['path'] );
@@ -936,7 +944,12 @@ final class YSCache {
         $path = $this->earlyRequest['path'];
         $decoded = rawurldecode( $path );
         // WordPress 的 slug 一律小寫；大小寫不同的網址是外部別名，不另存一份（清除時以小寫群組一併處理）。
-        if ( preg_match( '~[A-Z]~', $decoded ) ) {
+        // WordPress 正規化後才找到內容的寫法（標點、重音字母、/page/01/ 等）也是別名，見 YSCacheAliases。
+        if ( preg_match( '~[A-Z]~', $decoded ) || YSCacheAliases::isAlias( $path ) ) {
+            return false;
+        }
+        // YS CART 參數不是它會連結的形狀（例如商店頁以外的 ?product=）：渲染前就排除，不必移除 Referer 渲染一個不會寫入的頁面。
+        if ( ! YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ) ) ) {
             return false;
         }
         $excluded = (string) $settings['exclude_paths'];

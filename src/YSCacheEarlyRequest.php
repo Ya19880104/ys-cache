@@ -108,8 +108,9 @@ final class YSCacheEarlyRequest {
         if ( $variant === null ) {
             return 'header';
         }
-        // query：另外快取參數的正規化字串（有才帶）；strip：讀取器交回 WordPress 前要拿掉的追蹤參數段落（有才帶）。
-        return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true ] );
+        // query：另外快取參數的正規化字串（有才帶）；strip：讀取器交回 WordPress 前要拿掉的追蹤參數段落（有才帶）；
+        // tidy：查詢字串有空段落，交回 WordPress 前要一起拿掉（有才帶）。
+        return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true, 'tidy' => true ] );
     }
 
     /**
@@ -128,7 +129,9 @@ final class YSCacheEarlyRequest {
             return null;
         }
         $request = self::evaluate( $server, $cookies, $config );
-        if ( ! is_array( $request ) || ! empty( $request['strip'] ) || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
+        // 讀取器沒有整理查詢字串（帶追蹤參數或空段落）的請求，WordPress 看到的網址與快取鍵不同，不寫入。
+        if ( ! is_array( $request ) || ! empty( $request['strip'] ) || ! empty( $request['tidy'] )
+            || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return null;
         }
         // 工作階段已過期、只剩空購物車標記的訪客和一般訪客相同；帶著工作階段本身仍不寫入。
@@ -198,6 +201,9 @@ final class YSCacheEarlyRequest {
         if ( $query['strip'] !== [] ) {
             $request['strip'] = $query['strip'];
         }
+        if ( ! empty( $query['tidy'] ) ) {
+            $request['tidy'] = true;
+        }
         return $request;
     }
 
@@ -208,9 +214,14 @@ final class YSCacheEarlyRequest {
      * - 另外快取的參數（cache_query：YS CART 的 product 等，以及設定的參數）依參數值各存一份。
      *   同一參數同時列在兩邊時，以另外快取為準（內容參數不能被當成追蹤參數送錯頁）。
      * - 其他參數一律交給 WordPress，不讀也不寫：可能是加入購物車、搜尋、預覽或一次性權杖。
+     * - 空段落（/foo/?、?&&、廣告平台在 ? 後面接 &fbclid=）不影響內容：與追蹤參數一起拿掉，WordPress 渲染的是整理後的網址。
+     * - 另外快取的參數必須照原樣寫出名稱，值也不能把英數字與 - . _ ~ 編碼（%63olor=red、product=abc%2Dsoap 是別名寫法）：
+     *   WordPress 會把渲染時的網址印進頁面（例如 TranslatePress 的 hreflang），別名寫法會送給之後所有訪客，所以交給 WordPress。
+     *   瀏覽器與表單會產生的寫法照常快取：十六進位大小寫、以 + 表示空白、未編碼的保留字元。
      *
-     * @return array{query:string,strip:string[]}|null query 是正規化後的另外快取參數（依名稱排序、值重新編碼成小寫十六進位），
-     *                                                 strip 是要拿掉的追蹤參數原始段落；不能快取時回傳 null。
+     * @return array{query:string,strip:string[],tidy:bool}|null query 是正規化後的另外快取參數（依名稱排序、值重新編碼成小寫十六進位），
+     *                                                 strip 是要拿掉的追蹤參數原始段落，tidy 表示查詢字串有空段落（? 後面是空的也算）；
+     *                                                 不能快取時回傳 null。
      */
     public static function queryParts( string $query, array $config ): ?array {
         if ( strlen( $query ) > 4096 ) {
@@ -220,8 +231,10 @@ final class YSCacheEarlyRequest {
         $extra = (array) ( $config['ignore_params'] ?? [] );
         $cached = [];
         $strip = [];
+        $tidy = false;
         foreach ( explode( '&', $query ) as $pair ) {
             if ( $pair === '' ) {
+                $tidy = true;
                 continue;
             }
             [ $rawName, $rawValue ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
@@ -229,9 +242,9 @@ final class YSCacheEarlyRequest {
             $name = urldecode( $rawName );
             if ( in_array( $name, $keys, true ) ) {
                 $value = urldecode( $rawValue );
-                // 同一參數出現兩次（PHP 取最後一個）、值過長、不是 UTF-8 或含控制字元時不快取。
-                if ( isset( $cached[ $name ] ) || strlen( $value ) > 512 || preg_match( '//u', $value ) !== 1
-                    || preg_match( '~[\x00-\x1f\x7f]~', $value ) ) {
+                // 同一參數出現兩次（PHP 取最後一個）、名稱或值是編碼過的別名寫法、值過長、不是 UTF-8 或含控制字元時不快取。
+                if ( isset( $cached[ $name ] ) || $rawName !== $name || YSCacheEarlyStore::encodesUnreserved( $rawValue )
+                    || strlen( $value ) > 512 || preg_match( '//u', $value ) !== 1 || preg_match( '~[\x00-\x1f\x7f]~', $value ) ) {
                     return null;
                 }
                 $cached[ $name ] = $value;
@@ -255,25 +268,29 @@ final class YSCacheEarlyRequest {
             $parts[] = $name . '=' . YSCacheEarlyStore::canonicalPath( rawurlencode( $value ) );
         }
         $canonical = implode( '&', $parts );
-        return strlen( $canonical ) > YSCacheEarlyStore::MAX_QUERY_LENGTH ? null : [ 'query' => $canonical, 'strip' => $strip ];
+        return strlen( $canonical ) > YSCacheEarlyStore::MAX_QUERY_LENGTH ? null : [ 'query' => $canonical, 'strip' => $strip, 'tidy' => $tidy ];
     }
 
     /**
-     * 讀取器把請求交回 WordPress 渲染前，拿掉追蹤參數的原始段落：REQUEST_URI、QUERY_STRING（與 REDIRECT_QUERY_STRING）、
+     * 讀取器把請求交回 WordPress 渲染前，拿掉追蹤參數的原始段落與空段落：REQUEST_URI、QUERY_STRING（與 REDIRECT_QUERY_STRING）、
      * $_GET 與 $_REQUEST 一起改，WordPress、主題與外掛看到的就是乾淨網址，存進共用快取的頁面不會印出這位訪客的追蹤值。
-     * 伺服器回報的查詢字串與網址不同時不改它（寫入端看到不一致就不寫入）。
+     * 查詢字串整理後是空的時連 ? 一起拿掉。伺服器回報的查詢字串與網址不同時不改它（寫入端看到不一致就不寫入）。
      *
-     * @return string 拿掉的段落（以 & 相連）；沒有可拿掉的段落時回傳空字串，什麼都不改。
+     * @return string 拿掉的追蹤段落（以 & 相連）；只拿掉空段落或沒有要整理的內容時回傳空字串。
      */
     public static function stripQuery( array &$server, array &$get, array &$request, array $segments ): string {
         $uri = (string) ( $server['REQUEST_URI'] ?? '' );
         $mark = strpos( $uri, '?' );
         $segments = array_values( array_filter( $segments, static fn ( $segment ): bool => is_string( $segment ) && $segment !== '' ) );
-        if ( $mark === false || $segments === [] ) {
+        if ( $mark === false ) {
             return '';
         }
         $original = substr( $uri, $mark + 1 );
         $query = self::withoutSegments( $original, $segments );
+        // 沒有追蹤段落、也沒有空段落要拿掉：什麼都不改。
+        if ( $segments === [] && $query === $original && $original !== '' ) {
+            return '';
+        }
         $server['REQUEST_URI'] = substr( $uri, 0, $mark ) . ( $query === '' ? '' : '?' . $query );
         foreach ( [ 'QUERY_STRING', 'REDIRECT_QUERY_STRING' ] as $key ) {
             if ( isset( $server[ $key ] ) && $server[ $key ] === $original ) {
@@ -400,6 +417,9 @@ final class YSCacheEarlyRequest {
      * 所以 /sh~op/、/shop--/、/-shop/、/shop./ 都會顯示 /shop/。這些寫法 WordPress 自己不會產生，各存一份只會讓外人製造大量的鍵，
      * 所以和大寫、編碼的別名一樣交給 WordPress（不讀、不寫、不拿掉追蹤參數）。
      * 網站位址本身的路徑（home_path，例如 /~user/）不檢查；固定網址結構含 . 的網站（例如 .html 結尾，dotted_permalinks）允許 .。
+     *
+     * 這裡只檢查任何版本的 WordPress 都不會存進 slug 的寫法。標點、重音字母、零寬字元等編碼字元可能出現在舊版 WordPress 存下的 slug，
+     * 讀取器無法分辨，交給寫入端以 WordPress 解析的結果判斷（YSCacheAliases）。
      */
     public static function slugAlias( string $path, array $config ): bool {
         $home = (string) ( $config['home_path'] ?? '/' );
@@ -407,11 +427,6 @@ final class YSCacheEarlyRequest {
             $path = substr( $path, strlen( $home ) - 1 );
         }
         $dots = ! empty( $config['dotted_permalinks'] );
-        // WordPress 存檔時（sanitize_title() 的 save 情境）去掉零寬字元、軟連字號、彎引號與 BOM，把 nbsp 與破折號換成 -，× 換成 x；
-        // 分類與 YS CART 的網址以同樣的方式查詢，所以含這些編碼字元的寫法也是別名。正式的 slug 不會含有它們。
-        if ( preg_match( '~%c2%(?:a[019bde]|b[04bf])|%e2%80%(?:8[0-9a-f]|9[3489a-f]|a[2689a-f]|b[9a])|%e2%84%a2|%cb%8a|%cc%8[014c]|%cd%81|%ef%bb%bf|%ef%bf%bc|%c3%97~i', $path ) ) {
-            return true;
-        }
         $previous = '';
         foreach ( explode( '/', $path ) as $segment ) {
             if ( $segment !== '' && ( str_contains( $segment, '--' ) || $segment[0] === '-' || str_ends_with( $segment, '-' )

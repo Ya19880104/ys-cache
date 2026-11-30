@@ -131,6 +131,45 @@ try {
         [ $seen( $otherProduct, 'x-test-uri' ), $seen( $otherProduct, 'x-test-query' ), $seen( $otherProduct, 'x-test-get' ), $seen( $otherProduct, 'x-test-stripped' ) ], 'Keep the product parameter and strip only tracking' );
     expect_same( 'miss', $header( $fetch( '/shop/' ), 'x-ys-cache-early' ), 'The plain shop page is its own entry' );
 
+    // curl 會去掉結尾單獨的 ?：這種請求（例如沒有欄位的 GET 表單）直接以 socket 送出原始的請求行。
+    $raw = static function ( string $target, array $extra = [] ) use ( $host ): array {
+        $socket = fsockopen( '127.0.0.1', (int) substr( $host, strrpos( $host, ':' ) + 1 ), $errno, $error, 10 );
+        fwrite( $socket, "GET {$target} HTTP/1.1\r\nHost: {$host}\r\nUser-Agent: Mozilla/5.0 Chrome/148.0\r\nAccept: text/html\r\n"
+            . implode( '', array_map( static fn ( string $line ): string => $line . "\r\n", $extra ) ) . "Connection: close\r\n\r\n" );
+        $response = (string) stream_get_contents( $socket );
+        fclose( $socket );
+        $headers = [];
+        foreach ( explode( "\r\n", (string) strstr( $response, "\r\n\r\n", true ) ) as $line ) {
+            if ( str_contains( $line, ':' ) ) {
+                [ $name, $value ] = explode( ':', $line, 2 );
+                $headers[ strtolower( trim( $name ) ) ][] = trim( $value );
+            }
+        }
+        return [ 'headers' => $headers ];
+    };
+    $bare = $raw( '/landing/?' );
+    expect_same( [ 'miss', '/landing/', '', '-' ], [ $header( $bare, 'x-ys-cache-early' ), $seen( $bare, 'x-test-uri' ), $seen( $bare, 'x-test-query' ), $seen( $bare, 'x-test-stripped' ) ],
+        'Drop a bare question mark before WordPress renders' );
+    $bareSession = $raw( '/landing/?', [ 'Cookie: PHPSESSID=abc' ] );
+    expect_same( '/landing/?', $seen( $bareSession, 'x-test-uri' ), 'Keep a bare question mark when the render is never stored' );
+
+    // 空段落與追蹤參數一起拿掉：WordPress 看到、印進頁面的是整理後的網址。
+    foreach ( [
+        '/landing/?&&' => [ '/landing/', '', '[]', '-' ],
+        '/landing/?&fbclid=IwAR0abc&' => [ '/landing/', '', '[]', 'fbclid=IwAR0abc' ],
+        '/shop/?&product=lavender&&' => [ '/shop/?product=lavender', 'product=lavender', '{"product":"lavender"}', '-' ],
+    ] as $uri => $clean ) {
+        $tidied = $fetch( $uri );
+        expect_same( [ 'miss', ...$clean ], [ $header( $tidied, 'x-ys-cache-early' ), $seen( $tidied, 'x-test-uri' ), $seen( $tidied, 'x-test-query' ),
+            $seen( $tidied, 'x-test-get' ), $seen( $tidied, 'x-test-stripped' ) ], 'Tidy the query before WordPress renders: ' . $uri );
+    }
+    expect_same( 'HIT', $header( $fetch( '/shop/?&product=abc-soap&' ), 'x-ys-cache' ), 'Serve the product variant despite empty segments' );
+    $untidy = $fetch( '/landing/?&&', [ 'Cookie: PHPSESSID=abc' ] );
+    expect_same( [ 'miss', '/landing/?&&' ], [ $header( $untidy, 'x-ys-cache-early' ), $seen( $untidy, 'x-test-uri' ) ], 'Leave the query alone when the render is never stored' );
+    // 名稱或值是編碼過的別名寫法：交給 WordPress，不讀也不寫。
+    $encoded = $fetch( '/shop/?product=abc%2Dsoap' );
+    expect_same( [ 'query', '/shop/?product=abc%2Dsoap' ], [ $header( $encoded, 'x-ys-cache-early' ), $seen( $encoded, 'x-test-uri' ) ], 'Leave an encoded alias of a cached parameter to WordPress' );
+
     // 不送快取的請求原樣交給 WordPress（登入者、功能參數），追蹤參數照常保留。
     $bypassed = $fetch( '/landing/?utm_source=fb', [ 'Cookie: wordpress_logged_in_abc=1' ] );
     expect_same( [ 'cookie', '/landing/?utm_source=fb', '-' ], [ $header( $bypassed, 'x-ys-cache-early' ), $seen( $bypassed, 'x-test-uri' ), $seen( $bypassed, 'x-test-stripped' ) ], 'Leave bypassed requests untouched' );

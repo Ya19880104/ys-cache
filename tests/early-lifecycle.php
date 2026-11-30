@@ -60,8 +60,12 @@ namespace YangSheep\Ecommerce\Services\Setup {
             return str_starts_with( $slug, 'pretty' ) || $slug === 'fresh' ? home_url( '/shop/' . $slug . '/' ) : home_url( '/shop/?product=' . $slug );
         }
 
+        /** 與 YS CART 相同：英數 slug 沿用 product_url()；空的或含中文等字元的 slug 以 ?product=<商品 ID> 連結。 */
         public static function product_preview_url( string $slug, int $id ): string {
-            return self::product_url( $slug );
+            if ( preg_match( '/^[a-z0-9][a-z0-9_-]*$/', sanitize_title( $slug ) ) ) {
+                return self::product_url( $slug );
+            }
+            return $id > 0 ? home_url( '/shop/?product=' . $id ) : home_url( '/shop/' );
         }
 
         public static function category_url( string $slug ): string {
@@ -221,6 +225,13 @@ namespace {
         // 另外快取的參數與寫入端一律不存的路徑都只依設定決定，drop-in 內容不隨請求改變。
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ 'product', 'ys_ec_cat', 'ys_ec_page', 'color', 'size' ], $queryConfig['cache_query'], 'Cache YS CART parameters and the valid configured names' );
+        // YS CART 沒有列在未經篩選的外掛清單時，product 等名稱屬於其他外掛，原樣交給 WordPress；逐頁停用外掛的篩選不影響。
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php', 'ys-cache/ys-cache.php' ] ) ];
+        expect_same( [ 'color' ], Early::config( array_replace( $settings, [ 'cache_query_params' => 'color' ] ), true )['cache_query'], 'Without YS CART only the configured names are cached' );
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'ys-cart/ys-cart.php', 'ys-cache/ys-cache.php' ] ) ];
+        expect_same( [ 'product', 'ys_ec_cat', 'ys_ec_page' ], Early::config( $settings, true )['cache_query'], 'An active YS CART adds its parameters' );
+        unset( $GLOBALS['alloptions'] );
+        $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
         // 網站位址的路徑取自未經篩選的 home 選項：多語外掛依請求語言改寫 home_url() 時，drop-in 內容不能跟著改變。
         $GLOBALS['options']['home'] = 'https://store.example.test/~shop';
@@ -489,6 +500,27 @@ namespace {
             }
             run_hook( $hook, $args );
             expect_same( $all, $copies(), 'Keep every copy for ' . $label );
+        }
+        // 沒有 slug 的商品只有預覽網址 ?product=<商品 ID>。slug 含中文的商品，YS CART 以 ?product=<商品 ID> 連結，
+        // 但它的路由規則接受任何字元，/shop/<編碼的 slug>/ 也會顯示這個商品（例如沿用搬家前的商品網址）。下架時都要清除。
+        $extraKeys = [ 'slugless' => [ '/shop/', 'product=45' ], 'encoded' => [ '/shop/%e6%89%8b%e5%b7%a5%e7%9a%82/', '' ],
+            'encodedpreview' => [ '/shop/', 'product=13' ], 'about' => [ '/about/', '' ] ];
+        foreach ( [
+            'a slug-less product moved to the trash' => [ 45, [ 'slugless' => false, 'encoded' => true, 'encodedpreview' => false, 'about' => true ] ],
+            'a product with a Chinese slug moved to the trash' => [ 13, [ 'slugless' => false, 'encoded' => false, 'encodedpreview' => false, 'about' => true ] ],
+        ] as $label => [ $id, $expected ] ) {
+            $resetRows();
+            $GLOBALS['ys_products'][45] = [ 'slug' => '', 'status' => 'publish' ];
+            $GLOBALS['ys_products'][13] = [ 'slug' => '%e6%89%8b%e5%b7%a5%e7%9a%82', 'status' => 'publish' ];
+            foreach ( $extraKeys as [ $route, $query ] ) {
+                Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm', '', null, $query );
+            }
+            run_hook( 'ys_ec_product_deleted', [ $id, 'trash' ] );
+            $state = [];
+            foreach ( $extraKeys as $name => [ $route, $query ] ) {
+                $state[ $name ] = Store::read( $directory, $host, $route, 'm', $query ) !== null;
+            }
+            expect_same( $expected, $state, 'Clear the copies of ' . $label );
         }
         $resetRows();
 

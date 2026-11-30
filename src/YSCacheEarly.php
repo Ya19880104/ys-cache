@@ -139,7 +139,10 @@ final class YSCacheEarly {
         return is_callable( [ $model, 'purchasable_statuses' ] ) ? (array) $model::purchasable_statuses() : [ 'publish', 'hidden' ];
     }
 
-    /** YS CART 商品不再公開：清掉它的商品網址與預覽網址（含存檔前的舊 slug）。找不到商品時清除全站。 */
+    /**
+     * YS CART 商品不再公開：清掉它的商品網址、友善網址與預覽網址（含存檔前的舊 slug）。找不到商品時清除全站。
+     * 沒有 slug 的商品只有預覽網址（?product=<商品 ID>），一樣要清除。
+     */
     private static function invalidateYsCartProduct( int $id ): void {
         $before = self::$ysCartBefore['product'][ $id ] ?? null;
         if ( $before !== null && ! $before['public'] ) {
@@ -153,14 +156,18 @@ final class YSCacheEarly {
             return;
         }
         $urls = [];
-        foreach ( array_unique( array_filter( [ (string) ( $product->slug ?? '' ), (string) ( $before['slug'] ?? '' ) ] ) ) as $slug ) {
-            $urls[] = (string) $resolver::product_url( $slug );
+        $slugs = array_unique( [ (string) ( $product->slug ?? '' ), (string) ( $before['slug'] ?? $product->slug ?? '' ) ] );
+        foreach ( $slugs as $slug ) {
+            // 預覽網址不論有沒有 slug 都要清除；沒有 slug 時 product_url() 是商店頁本身，不清。
             if ( is_callable( [ $resolver, 'product_preview_url' ] ) ) {
                 $urls[] = (string) $resolver::product_preview_url( $slug, $id );
             }
-            $urls[] = self::ysCartFriendlyUrl( $slug, '' );
+            if ( $slug !== '' ) {
+                $urls[] = (string) $resolver::product_url( $slug );
+                $urls[] = self::ysCartFriendlyUrl( $slug, '' );
+            }
         }
-        self::invalidateYsCartUrls( array_filter( $urls ), false );
+        self::invalidateYsCartUrls( array_values( array_filter( $urls ) ), false );
     }
 
     /** YS CART 分類停用或刪除：清掉它的分類網址（含存檔前的舊 slug）與所有分頁。找不到分類時清除全站。 */
@@ -186,12 +193,14 @@ final class YSCacheEarly {
 
     /**
      * YS CART 的友善網址（/<前綴>/<slug>/、/<前綴>/category/<slug>/）。YS CART 關閉友善連結時連結改成 ?product=，
-     * 但舊連結或外部連結仍能以友善網址進入、也會被快取，所以下架時兩種形狀都要清除。slug 不是英數字時沒有友善網址。
+     * 但舊連結或外部連結仍能以友善網址進入、也會被快取，所以下架時兩種形狀都要清除。
+     * YS CART 的路由規則接受任何字元：slug 含中文等字元時，YS CART 雖然以 ?product= 連結，/<前綴>/<編碼的 slug>/ 仍會顯示商品
+     * （例如沿用 WooCommerce 搬家前的商品網址），也一起清除。sanitize_title() 產生的就是小寫十六進位的標準路徑。
      */
     private static function ysCartFriendlyUrl( string $slug, string $section ): string {
         $routing = 'YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
         $slug = function_exists( 'sanitize_title' ) ? sanitize_title( $slug ) : $slug;
-        if ( ! is_callable( [ $routing, 'route_base' ] ) || ! preg_match( '/\A[a-z0-9][a-z0-9_-]*\z/', $slug ) ) {
+        if ( ! is_callable( [ $routing, 'route_base' ] ) || $slug === '' || str_contains( $slug, '/' ) ) {
             return '';
         }
         return home_url( '/' . (string) $routing::route_base() . '/' . $section . $slug . '/' );
@@ -351,7 +360,7 @@ final class YSCacheEarly {
                 $ignore[] = strtolower( $name );
             }
         }
-        $cacheQuery = YSCacheEarlyRequest::YS_CART_QUERY_KEYS;
+        $cacheQuery = self::ysCartActive() ? YSCacheEarlyRequest::YS_CART_QUERY_KEYS : [];
         foreach ( self::lines( $settings['cache_query_params'] ?? '' ) as $name ) {
             if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) ) {
                 $cacheQuery[] = $name;
@@ -367,8 +376,8 @@ final class YSCacheEarly {
             'deny_cookies'     => array_values( array_unique( array_filter( $deny, 'is_string' ) ) ),
             'deny_agents'      => self::lines( $settings['exclude_agents'] ?? '' ),
             'ignore_params'    => array_values( array_unique( $ignore ) ),
-            // 另外快取的參數：YS CART 固定的三個加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings）。
-            // 只依設定決定，drop-in 內容不隨請求改變。
+            // 另外快取的參數：YS CART 啟用時固定的三個，加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings）。
+            // 只依設定與未經篩選的外掛清單決定，drop-in 內容不隨請求改變。
             'cache_query'      => array_values( array_unique( $cacheQuery ) ),
             // 寫入端一律不存的路徑（排除路徑與公開表單路徑）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
             'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ) ] ) ),
@@ -480,6 +489,28 @@ final class YSCacheEarly {
             }
         }
         return true;
+    }
+
+    /**
+     * YS CART 是否啟用：啟用時它的 product、ys_ec_cat、ys_ec_page 才另外快取。沒有 YS CART 時，這些名稱屬於其他外掛
+     * （例如 WooCommerce 一般固定網址的 ?product=、表單頁的 ?product=），讀取器原樣交給 WordPress，不拿掉追蹤參數。
+     * 讀取未經篩選的 active_plugins：逐頁停用外掛的工具會在讀取時篩選，drop-in 內容若跟著改變，每次換頁都會重新同步並清除全站。
+     * 無從判斷時（active_plugins 沒有自動載入）視為啟用，與先前的版本相同。
+     */
+    private static function ysCartActive(): bool {
+        if ( ! function_exists( 'wp_load_alloptions' ) ) {
+            return true;
+        }
+        $active = maybe_unserialize( wp_load_alloptions()['active_plugins'] ?? '' );
+        if ( ! is_array( $active ) ) {
+            return true;
+        }
+        foreach ( $active as $plugin ) {
+            if ( is_string( $plugin ) && preg_match( '~(?:\A|/)ys-cart\.php\z~', $plugin ) === 1 ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function validLanguages( array $codes ): array {

@@ -51,8 +51,13 @@ final class YSCacheEarlyStore {
         return strlen( $path ) <= 2048 && preg_match( '#\A/[A-Za-z0-9._~%/-]*\z#', $path )
             && self::validPathForInvalidation( $path )
             && ! preg_match( '~[A-Z]~', (string) preg_replace( '~%[0-9A-Fa-f]{2}~', '', $path ) )
-            && ! preg_match( '~%(?:3[0-9]|4[1-9a-f]|5[0-9af]|6[1-9a-f]|7[0-9ae]|2[de])~i', $path )
+            && ! self::encodesUnreserved( $path )
             && ! preg_match( '~(?:^|/)(?:wp-admin|wp-json|wp-includes|wp-content|feed|trackback)(?:/|$)|\.php(?:/|$)~i', rawurldecode( $path ) );
+    }
+
+    /** 把不必編碼的字元（英數字與 - . _ ~）編碼了：WordPress 與瀏覽器不會這樣寫，是同一個網址的別名寫法。 */
+    public static function encodesUnreserved( string $value ): bool {
+        return str_contains( $value, '%' ) && preg_match( '~%(?:3[0-9]|4[1-9a-f]|5[0-9af]|6[1-9a-f]|7[0-9ae]|2[de])~i', $value ) === 1;
     }
 
     /**

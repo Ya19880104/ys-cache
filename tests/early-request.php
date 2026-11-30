@@ -64,7 +64,9 @@ foreach ( [
     '?utm%5Fsource=x' => [ 'utm%5Fsource=x' ],
 ] as $query => $strip ) {
     $tracked = $hit( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/' . $query ] ) );
-    expect_same( [ 'path' => '/product/starset/', 'variant' => 'd', 'strip' => $strip ], $tracked, 'Map tracking parameters onto the clean page: ' . $query );
+    // 前後的空段落一起標記，讀取器交回 WordPress 前連同追蹤參數一起拿掉。
+    $tidy = str_contains( $query, '?&' ) || str_ends_with( $query, '&' ) ? [ 'tidy' => true ] : [];
+    expect_same( [ 'path' => '/product/starset/', 'variant' => 'd', 'strip' => $strip ] + $tidy, $tracked, 'Map tracking parameters onto the clean page: ' . $query );
 }
 foreach ( [ '?add-to-cart=12', '?orderby=price', '?s=soap', '?utm_source=fb&page=2', '?preview=true', '?p=12', '?wc-ajax=get_refreshed_fragments', '?ys_cache_pixel=script',
     '?product=abc', '?utm.source=x', '?utm source=x' ] as $query ) {
@@ -77,7 +79,7 @@ expect_same( [ 'campaign_ref=x' ], $hit( array_replace( $request, [ 'REQUEST_URI
 $queryConfig = $config + [ 'cache_query' => [ 'product', 'ys_ec_cat', 'ys_ec_page', 'color' ] ];
 $variantOf = static fn ( string $uri, ?array $settings = null ) => $hit( array_replace( $request, [ 'REQUEST_URI' => $uri ] ), [], $settings ?? $queryConfig );
 expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'product=abc-soap' ], $variantOf( '/shop/?product=abc-soap' ), 'Cache a YS CART product link per value' );
-foreach ( [ '/shop/?product=%E6%89%8B%E5%B7%A5%E7%9A%82', '/shop/?product=%e6%89%8b%e5%b7%a5%e7%9a%82', "/shop/?product=\u{624B}\u{5DE5}\u{7682}", '/shop/?%70roduct=%E6%89%8B%E5%B7%A5%E7%9A%82' ] as $uri ) {
+foreach ( [ '/shop/?product=%E6%89%8B%E5%B7%A5%E7%9A%82', '/shop/?product=%e6%89%8b%e5%b7%a5%e7%9a%82', "/shop/?product=\u{624B}\u{5DE5}\u{7682}" ] as $uri ) {
     expect_same( 'product=%e6%89%8b%e5%b7%a5%e7%9a%82', $variantOf( $uri )['query'] ?? null, 'Every spelling PHP decodes to the same value shares one key: ' . $uri );
 }
 expect_same( 'product=a%20b', $variantOf( '/shop/?product=a+b' )['query'] ?? null, 'A plus sign is a space, as in $_GET' );
@@ -85,6 +87,19 @@ expect_same( 'product=a%20b', $variantOf( '/shop/?product=a%20b' )['query'] ?? n
 expect_same( 'ys_ec_cat=soap&ys_ec_page=2', $variantOf( '/shop/?ys_ec_page=2&ys_ec_cat=soap' )['query'] ?? null, 'Sort parameters by name' );
 expect_same( 'ys_ec_cat=soap&ys_ec_page=2', $variantOf( '/shop/?&ys_ec_cat=soap&&ys_ec_page=2&' )['query'] ?? null, 'Ignore empty segments' );
 expect_same( 'product=', $variantOf( '/shop/?product' )['query'] ?? null, 'A bare name is an empty value' );
+// 名稱或值把英數字與 - . _ ~ 編碼的寫法是別名：WordPress 會把渲染時的網址印進頁面（例如 hreflang），所以交給 WordPress。
+foreach ( [ '/shop/?%70roduct=abc', '/shop/?product=abc%2Dsoap', '/shop/?product=%61bc', '/shop/?color=%72ed', '/shop/?product=abc%2esoap',
+    '/shop/?product=a%5Fb', '/shop/?product=a%7eb', '/shop/?product=a%30', '/shop/?ys_ec_cat=soap&ys_ec_page=%32' ] as $uri ) {
+    expect_same( 'query', $variantOf( $uri ), 'Leave an encoded alias of a cached parameter to WordPress: ' . $uri );
+}
+// 瀏覽器與表單產生的寫法照常快取：十六進位大小寫、以 + 表示空白、未編碼的保留字元。
+expect_same( 'color=a%2fb%3ac', $variantOf( '/shop/?color=a/b:c' )['query'] ?? null, 'Accept reserved characters left unencoded' );
+expect_same( 'color=a%2fb', $variantOf( '/shop/?color=a%2Fb' )['query'] ?? null, 'Accept encoded reserved characters' );
+// 空段落（? 後面是空的也算）不影響內容：標記起來，讀取器交回 WordPress 前一起拿掉。
+expect_same( true, $variantOf( '/shop/?&ys_ec_cat=soap&&ys_ec_page=2&' )['tidy'] ?? null, 'Mark empty segments for the reader to tidy' );
+expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'tidy' => true ], $variantOf( '/shop/?' ), 'A bare question mark is tidied away' );
+expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'strip' => [ 'fbclid=x' ], 'tidy' => true ], $variantOf( '/shop/?&fbclid=x' ), 'An ad click appended after an empty question mark' );
+expect_same( false, isset( $variantOf( '/shop/?product=abc' )['tidy'] ), 'A tidy query needs no tidying' );
 expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'product=abc', 'strip' => [ 'utm_source=fb', 'fbclid=x' ] ], $variantOf( '/shop/?utm_source=fb&product=abc&fbclid=x' ), 'Strip tracking parameters around a cached parameter' );
 expect_same( 'product=abc', $variantOf( '/shop/?product=abc', $queryConfig + [ 'ignore_params' => [ 'product' ] ] )['query'] ?? null, 'A cached parameter wins over the same ignored name' );
 foreach ( [
@@ -164,6 +179,23 @@ expect_same( [ '/landing/', 'q=/landing/&gclid=Cj0K', [ 'q' => '/landing/' ], [ 
 $untouched = [ 'REQUEST_URI' => '/plain/' ];
 $noGet = [];
 expect_same( '', Request::stripQuery( $untouched, $noGet, $noGet, [ 'utm_source=x' ] ), 'Nothing to strip without a query' );
+// 空段落與追蹤參數一起拿掉；只有空段落時也整理網址，但沒有拿掉追蹤參數（回傳空字串，不補回轉址）。
+foreach ( [
+    'a bare question mark' => [ '/landing/?', '', [], '/landing/', '' ],
+    'empty segments only' => [ '/landing/?&&', '&&', [], '/landing/', '' ],
+    'empty segments around a cached parameter' => [ '/shop/?&product=abc&&', '&product=abc&&', [], '/shop/?product=abc', 'product=abc' ],
+    'empty segments beside tracking' => [ '/shop/?product=abc&&fbclid=x&', 'product=abc&&fbclid=x&', [ 'fbclid=x' ], '/shop/?product=abc', 'product=abc' ],
+] as $label => [ $uri, $query, $segments, $cleanUri, $cleanQuery ] ) {
+    $server = [ 'REQUEST_URI' => $uri, 'QUERY_STRING' => $query ];
+    parse_str( $query, $get );
+    $requestVars = $get;
+    $stripped = Request::stripQuery( $server, $get, $requestVars, $segments );
+    parse_str( $cleanQuery, $cleanGet );
+    expect_same( [ implode( '&', $segments ), $cleanUri, $cleanQuery, $cleanGet ], [ $stripped, $server['REQUEST_URI'], $server['QUERY_STRING'], $get ], 'Tidy ' . $label );
+}
+$server = [ 'REQUEST_URI' => '/shop/?product=abc', 'QUERY_STRING' => 'product=abc' ];
+$get = [ 'product' => 'abc' ];
+expect_same( [ '', '/shop/?product=abc' ], [ Request::stripQuery( $server, $get, $get, [] ), $server['REQUEST_URI'] ], 'Leave a tidy query untouched' );
 
 // WordPress 轉址時補回拿掉的追蹤參數，只限本站網址。
 foreach ( [
@@ -335,6 +367,8 @@ expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'product=%e6%89%
 expect_same( null, Request::writerPath( $productRequest, [], $config ), 'Never write a parameter that is not cached' );
 expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'QUERY_STRING' => 'product=other' ] ), [], $queryConfig ), 'Never write when the server query differs from the URL' );
 expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=abc&utm_source=fb', 'QUERY_STRING' => 'product=abc&utm_source=fb' ] ), [], $queryConfig ), 'Never write with tracking parameters left beside a cached one' );
+expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=abc&&', 'QUERY_STRING' => 'product=abc&&' ] ), [], $queryConfig ), 'Never write while empty segments are still in the request (the reader tidies them first)' );
+expect_same( null, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/?', 'QUERY_STRING' => '' ] ), [], $config ), 'Never write a bare question mark the reader left in place' );
 expect_same( null, Request::writerPath( $request, [ 'mysess' => '1' ], $config + [ 'session_name' => 'mysess', 'writer_cookies' => [ 'mysess' ] ] ), 'Never write from the configured session cookie' );
 
 // 百分比編碼的大小寫不影響網址（RFC 3986）：WordPress 的連結是小寫，WordPress 的 HTTP 函式庫、Google 與通訊軟體常送大寫。
@@ -353,11 +387,15 @@ expect_same( '/a%3ab/', Request::evaluate( array_replace( $request, [ 'REQUEST_U
 foreach ( [ '/sh~op/', '/shop~/', '/shop--/', '/sample--page/', '/-shop/', '/shop-/', '/sample.page/', '/shop/abc-soap~/', '/~shop/?ys_ec_cat=soap' ] as $alias ) {
     expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $alias ] ), [], $config + [ 'cache_query' => [ 'ys_ec_cat' ] ] ), 'Leave the slug alias to WordPress: ' . $alias );
 }
-// WordPress 存檔時去掉或換掉的編碼字元（零寬字元、軟連字號、彎引號、BOM、破折號、nbsp、×），以及前置 0 的頁碼，也是別名。
-foreach ( [ '/category/uncategorized%E2%80%8B/', '/category/%e2%80%8buncategorized/', '/shop/abc%e2%80%93soap/', '/shop/abc-soap%c2%ad/',
-    '/shop/abc-soap%e2%80%99/', '/shop/abc-soap%ef%bb%bf/', '/shop/category/soap-cat%e2%80%8b%e2%80%8b/', '/bo%c3%97/', '/sample%c2%a0page/',
-    '/page/01/', '/category/news/page/001/', '/hello-world/comment-page-02/' ] as $alias ) {
+// 前置 0 的頁碼是別名，WordPress 從來不會這樣寫。
+foreach ( [ '/page/01/', '/category/news/page/001/', '/hello-world/comment-page-02/' ] as $alias ) {
     expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $alias ] ), [], $config ), 'Leave the normalized alias to WordPress: ' . $alias );
+}
+// 零寬字元、軟連字號、彎引號、BOM、破折號、nbsp、項目符號等編碼字元可能是舊版 WordPress 存下的 slug：讀取器照常處理，
+// 由寫入端以 WordPress 解析的結果判斷是不是別名（YSCacheAliases）。
+foreach ( [ '/category/uncategorized%E2%80%8B/', '/shop/abc%e2%80%93soap/', '/shop/abc-soap%c2%ad/', '/shop/abc-soap%e2%80%99/', '/shop/abc-soap%ef%bb%bf/',
+    '/bo%c3%97/', '/sample%c2%a0page/', '/%e6%89%8b%e5%b7%a5%e7%9a%82%e2%80%a2%e8%96%b0%e8%a1%a3%e8%8d%89/', '/gift%ef%bb%bf-box/', '/category/uncategorized%21/' ] as $legacy ) {
+    expect_same( true, is_array( Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $legacy ] ), [], $config ) ), 'Let the writer judge an encoded slug: ' . $legacy );
 }
 foreach ( [ '/2026/01/05/hello/', '/007/', '/page/2/', '/hello-world/comment-page-2/', '/%e6%89%8b%e5%b7%a5%e7%9a%82/', '/%e2%84%96/' ] as $plain ) {
     expect_same( true, is_array( Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $plain ] ), [], $config ) ), 'Serve the address WordPress generates: ' . $plain );
