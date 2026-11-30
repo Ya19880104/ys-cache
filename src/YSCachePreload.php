@@ -75,6 +75,9 @@ final class YSCachePreload {
         if ( ! self::$sessionSkipped && self::isPreloadRequest() ) {
             self::$sessionSkipped = true;
             add_filter( 'pys_skip_session', '__return_true', PHP_INT_MAX );
+            // 預載從伺服器自己的 IP 連續渲染 YS CART 的 ?ys_ec_cat= 分類頁，會撞上 YS CART 每個 IP 每分鐘 30 次的篩選限流，
+            // 只拿到「操作太頻繁」訊息。只對簽章驗證過的預載請求，以 YS CART 公開的篩選器略過限流。
+            add_filter( 'ys_ec_rate_limit_enabled', '__return_false', PHP_INT_MAX );
         }
     }
 
@@ -889,6 +892,11 @@ final class YSCachePreload {
                 return null;
             }
             $query = $parts['query'];
+            // 沒有 YS CART 時，寫入端不會存 YS CART 參數的網址（例如 WooCommerce 一般固定網址的 /?product=），不排入預載、改列在略過的網址裡。
+            if ( $query !== '' && ! defined( 'YS_ECOMMERCE_VERSION' ) &&
+                preg_match( '~(?:\A|&)(?:' . implode( '|', YSCacheEarlyRequest::YS_CART_QUERY_KEYS ) . ')=~', $query ) ) {
+                return null;
+            }
         }
         $item = YSCacheEarlyStore::canonicalPath( $base ) . ( $query === '' ? '' : '?' . $query );
         return self::validPath( $item ) ? $item : null;

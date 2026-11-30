@@ -727,12 +727,12 @@ final class YSCacheIntegrations {
 	 * 或外掛以 filter_input() 讀取原始請求）。這是這位訪客的值，不能共用。比對三種寫法：
 	 * - 整段參數（utm_source=fb）：不限長度，原樣、解碼後、URL 編碼、HTML 或 JSON 跳脫都算；
 	 * - 綁定參數名稱的值：表單欄位（同一個標籤裡 name="utm_source" 與 value="fb"）或 JSON（"utm_source":"fb"）；
-	 * - 單獨出現的值：只比對點擊 ID 等非活動參數，12 個字元以上（與 cookie 值相同的規則）。utm_* 等活動參數的值常是頁面自己的文字
-	 *   （以活動命名的到達頁網址、關鍵字），單獨出現不算。
-	 * 沒有值的參數（utm_source、fbclid=）不帶訪客資料，不比對。
+	 * - 單獨出現的值：只比對點擊 ID 這類識別碼（非活動參數、12 個字元以上、含數字，只有英數字與 - _ *，與 cookie 值相同的長度規則）。
+	 *   utm_* 等活動參數的值常是頁面自己的文字（以活動命名的到達頁網址、關鍵字），網域（www.google.com）也常出現在頁面上，單獨出現不算。
+	 * 沒有值的參數（utm_source、fbclid=）不帶訪客資料，不比對。重複的段落只比對一次（段落數已由 queryParts() 限制）。
 	 */
 	public static function printsStrippedQuery( string $html, string $stripped ): bool {
-		foreach ( $stripped === '' ? [] : explode( '&', $stripped ) as $segment ) {
+		foreach ( $stripped === '' ? [] : array_unique( explode( '&', $stripped ) ) as $segment ) {
 			[ $rawName, $rawValue ] = array_pad( explode( '=', $segment, 2 ), 2, '' );
 			$name = urldecode( $rawName );
 			$value = urldecode( $rawValue );
@@ -752,14 +752,16 @@ final class YSCacheIntegrations {
 					}
 				}
 			}
-			if ( self::printsNamedValue( $html, $name, $value ) ) {
+			// 綁定名稱的比對要跑正規表示式：頁面上連參數名稱都沒有時不必跑。
+			if ( $name !== '' && stripos( $html, $name ) !== false && self::printsNamedValue( $html, $name, $value ) ) {
 				return true;
 			}
 			$campaign = false;
 			foreach ( YSCacheEarlyRequest::IGNORED_PARAM_PREFIXES as $prefix ) {
 				$campaign = $campaign || str_starts_with( strtolower( $name ), $prefix );
 			}
-			if ( ! $campaign && ( self::printsValue( $html, $rawValue ) || self::printsValue( $html, $value ) ) ) {
+			if ( ! $campaign && preg_match( '~\A(?=[^0-9]*[0-9])[A-Za-z0-9_*-]{12,}\z~', $value ) === 1
+				&& ( self::printsValue( $html, $rawValue ) || self::printsValue( $html, $value ) ) ) {
 				return true;
 			}
 		}
@@ -793,7 +795,7 @@ final class YSCacheIntegrations {
 	 * - product：單獨出現，值與 YSPageResolver::product_url() 或 product_preview_url() 產生的 ?product= 相同（可購買的商品）；
 	 * - ys_ec_cat：單獨出現或搭配 ys_ec_page，值與 YSPageResolver::category_url() 產生的 ?ys_ec_cat= 相同（可直達的分類）；
 	 *   這兩個參數只接受 YS CART 商店頁，而且不是友善網址的商品或分類頁（YS CART 在那裡以網址裡的 slug 為準）；
-	 * - ys_ec_page：頁面上的分頁把這一頁標示為目前頁（包含第 1 頁）。
+	 * - ys_ec_page：頁面上 YS CART 的分頁把這一頁標示為目前頁（包含第 1 頁）。比對完整的分頁標記（含 class），訪客留言無法偽造。
 	 * YS CART 啟用時，帶參數的頁面若是 YS CART 的限流訊息（操作太頻繁）一律不寫入，只有設定參數的頁面也一樣。
 	 */
 	public static function queryVariantAllowed( string $query, string $html ): bool {
@@ -825,8 +827,8 @@ final class YSCacheIntegrations {
 		if ( isset( $cart['ys_ec_cat'] ) && ! self::ysCartCategory( $cart['ys_ec_cat'] ) ) {
 			return false;
 		}
-		return ! isset( $cart['ys_ec_page'] )
-			|| ( self::canonicalId( $cart['ys_ec_page'] ) && str_contains( $html, 'ys-ec-page-current">' . $cart['ys_ec_page'] . '<' ) );
+		return ! isset( $cart['ys_ec_page'] ) || ( self::canonicalId( $cart['ys_ec_page'] )
+			&& str_contains( $html, '<span class="ys-ec-page-link ys-ec-page-current">' . $cart['ys_ec_page'] . '</span>' ) );
 	}
 
 	/** 正整數的十進位寫法（沒有前置 0、正負號或空白）。 */
@@ -834,15 +836,21 @@ final class YSCacheIntegrations {
 		return preg_match( '~\A[1-9][0-9]{0,17}\z~', $value ) === 1;
 	}
 
-	/** 這次請求是 YS CART 商店頁：設定的商店頁，或內容含商店短代碼的頁面（YS CART 的商品與分類連結都指向這裡）。 */
+	/**
+	 * 這次請求是 YS CART 的商品與分類連結指向的商店頁：設定了商店頁時只有那一頁；沒有設定時是內容含商店短代碼的頁面。
+	 * 與 YSPageResolver::product_url() 與 category_url() 選擇頁面的順序相同。
+	 */
 	private static function ysCartShopPage(): bool {
 		$resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
 		$id = function_exists( 'get_queried_object_id' ) ? (int) get_queried_object_id() : 0;
 		if ( $id <= 0 || ! is_callable( [ $resolver, 'page_id' ] ) ) {
 			return false;
 		}
-		return $id === (int) $resolver::page_id( 'shop' )
-			|| ( is_callable( [ $resolver, 'shortcode_page_id' ] ) && $id === (int) $resolver::shortcode_page_id( 'shop' ) );
+		$shop = (int) $resolver::page_id( 'shop' );
+		if ( $shop > 0 ) {
+			return $id === $shop;
+		}
+		return is_callable( [ $resolver, 'shortcode_page_id' ] ) && $id === (int) $resolver::shortcode_page_id( 'shop' );
 	}
 
 	/**

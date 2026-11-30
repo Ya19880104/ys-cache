@@ -386,6 +386,8 @@ namespace {
         expect_same( [ '__return_true', PHP_INT_MAX ], [ $skip[0][2], $skip[0][3] ], 'Skip the tracking session with the last word' );
         Preload::skipTrackingSession();
         expect_same( 1, count( registered( 'filter', 'pys_skip_session' ) ), 'Add the session filter once' );
+        $limiter = registered( 'filter', 'ys_ec_rate_limit_enabled' );
+        expect_same( [ 1, '__return_false', PHP_INT_MAX ], [ count( $limiter ), $limiter[0][2] ?? null, $limiter[0][3] ?? null ], 'Exempt signed preloads from the YS CART filter rate limit' );
         unset( $_SERVER[ Request::PRELOAD_HEADER ] );
         expect_same( true, Preload::isPreloadRequest(), 'Cache the decision for the request' );
         expect_same( [ Preload::class, 'run' ], registered( 'action', 'ys_cache_preload' )[0][2] ?? null, 'Run on the cron event' );

@@ -1047,9 +1047,10 @@ final class YSCache {
         return self::isCompleteHtml( $html ) && YSCacheIntegrations::shareableHtml( $html ) &&
             ! YSCacheIntegrations::printsRequestIdentity( $html, $_COOKIE, YSCachePreload::isPreloadRequest() ? [] : $_SERVER,
                 isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) &&
+            // 另外快取的參數值不合格就不必再比對追蹤參數（較便宜的檢查先跑）。
+            YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ), $html ) &&
             // 讀取器拿掉的追蹤參數仍出現在頁面上（例如 wp-config.php 先存下了原始網址）：這是這位訪客的值，不寫入。
             ! YSCacheIntegrations::printsStrippedQuery( $html, defined( 'YS_CACHE_STRIPPED_QUERY' ) ? (string) YS_CACHE_STRIPPED_QUERY : '' ) &&
-            YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ), $html ) &&
             ! self::trackingSuppressed( $html ) && apply_filters( 'ys_cache_allow_html', true, $html );
     }
 

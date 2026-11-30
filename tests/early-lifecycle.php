@@ -20,6 +20,41 @@ namespace YangSheep\Cache {
     }
 }
 
+namespace YangSheep\Ecommerce\Models {
+    /** 測試替身：YS CART 商品與分類。 */
+    final class YSProduct {
+        public static function find( int $id ): ?object {
+            return [ 7 => (object) [ 'id' => 7, 'slug' => 'soap' ], 9 => (object) [ 'id' => 9, 'slug' => 'draft-soap' ], 10 => (object) [ 'id' => 10, 'slug' => 'pretty' ] ][ $id ] ?? null;
+        }
+
+        public static function purchasable_statuses(): array {
+            return [ 'publish', 'hidden' ];
+        }
+    }
+
+    final class YSCategory {
+        public static function find( int $id ): ?object {
+            return $id === 3 ? (object) [ 'id' => 3, 'slug' => 'soap-cat' ] : null;
+        }
+    }
+}
+
+namespace YangSheep\Ecommerce\Services\Setup {
+    final class YSPageResolver {
+        public static function product_url( string $slug ): string {
+            return $slug === 'pretty' ? home_url( '/shop/pretty/' ) : home_url( '/shop/?product=' . $slug );
+        }
+
+        public static function product_preview_url( string $slug, int $id ): string {
+            return self::product_url( $slug );
+        }
+
+        public static function category_url( string $slug ): string {
+            return home_url( '/shop/?ys_ec_cat=' . $slug );
+        }
+    }
+}
+
 namespace YangSheep\Cache\Database {
     /** 測試替身：全站清除只轉給早期儲存區，並記錄次數。 */
     final class YSCacheSettingsRepo {
@@ -292,34 +327,52 @@ namespace {
         Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ], [ 'b/b.php' ] );
         expect_same( false, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Clear the record when a plugin is removed' );
 
-        // YS CART 的商品與分類下架、刪除或停用時，不論「自動清除」設定都清掉早期快取（讀取器在 WordPress 檢查狀態前送出）。
+        // YS CART 的商品與分類下架、刪除或停用時，不論「自動清除」設定都清掉它們自己的網址；只清確實有副本的路徑，
+        // 從未公開的草稿、複製與從回收桶還原都不會牽動其他頁面。
         $GLOBALS['hooks'] = [];
         Early::observeChanges();
         $seed = static function () use ( $directory, $host, $headers, $current ): void {
-            Store::write( $directory, $host, '/shop/', Store::snapshot( $directory, '/shop/' ), $headers, $current, 300, 'd', '', null, 'product=soap' );
+            foreach ( [ [ '/shop/', 'product=soap' ], [ '/shop/', 'ys_ec_cat=soap-cat' ], [ '/shop/', '' ], [ '/shop/pretty/', '' ], [ '/about/', '' ] ] as [ $route, $query ] ) {
+                Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm', '', null, $query );
+            }
         };
+        $copies = static fn (): array => [
+            'product' => Store::read( $directory, $host, '/shop/', 'm', 'product=soap' ) !== null,
+            'category' => Store::read( $directory, $host, '/shop/', 'm', 'ys_ec_cat=soap-cat' ) !== null,
+            'shop' => Store::read( $directory, $host, '/shop/', 'm' ) !== null,
+            'pretty' => Store::read( $directory, $host, '/shop/pretty/', 'm' ) !== null,
+            'about' => Store::read( $directory, $host, '/about/', 'm' ) !== null,
+        ];
+        $all = [ 'product' => true, 'category' => true, 'shop' => true, 'pretty' => true, 'about' => true ];
+        $shopCleared = [ 'product' => false, 'category' => false, 'shop' => false, 'pretty' => true, 'about' => true ];
         foreach ( [
-            [ 'ys_ec_product_deleted', [ 7, 'trash' ] ],
-            [ 'ys_ec_product_auto_unpublished', [ 7 ] ],
-            [ 'ys_ec_category_deleted', [ 3 ] ],
-            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'draft' ], true ] ],
-            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'trash' ], true ] ],
-            [ 'ys_ec_category_saved', [ 3, [ 'is_active' => 0 ], true ] ],
-        ] as [ $hook, $args ] ) {
+            'a public product set to draft' => [ 'ys_ec_product_saved', [ 7, [ 'status' => 'draft', 'price' => 10 ], true ], $shopCleared ],
+            'a bulk action that sets a public product to draft' => [ 'ys_ec_product_saved', [ 7, [ 'status' => 'draft' ], true ], $shopCleared ],
+            'a public product moved to the trash' => [ 'ys_ec_product_deleted', [ 7, 'trash' ], $shopCleared ],
+            'a scheduled unpublish' => [ 'ys_ec_product_auto_unpublished', [ 7 ], $shopCleared ],
+            'a deactivated category' => [ 'ys_ec_category_saved', [ 3, [ 'is_active' => 0, 'name' => 'Soap' ], true ], $shopCleared ],
+            'a friendly-URL product set to draft' => [ 'ys_ec_product_saved', [ 10, [ 'status' => 'private' ], true ], array_replace( $all, [ 'pretty' => false ] ) ],
+            'a deleted category that no longer exists' => [ 'ys_ec_category_deleted', [ 44 ], array_fill_keys( array_keys( $all ), false ) ],
+        ] as $label => [ $hook, $args, $expected ] ) {
             $seed();
-            expect_same( true, Store::read( $directory, $host, '/shop/', 'd', 'product=soap' ) !== null, 'Seed a product copy before ' . $hook );
+            expect_same( $all, $copies(), 'Seed every copy before ' . $label );
             run_hook( $hook, $args );
-            expect_same( null, Store::read( $directory, $host, '/shop/', 'd', 'product=soap' ), 'Clear cached YS CART pages on ' . $hook . ' ' . json_encode( $args[1] ?? null ) );
+            expect_same( $expected, $copies(), 'Clear only the affected copies for ' . $label );
         }
         foreach ( [
-            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'publish', 'price' => 10 ], true ] ],
-            [ 'ys_ec_product_saved', [ 7, [ 'stock_qty' => 3 ], true ] ],
-            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'hidden' ], true ] ],
-            [ 'ys_ec_category_saved', [ 3, [ 'is_hidden' => 1 ], true ] ],
-        ] as [ $hook, $args ] ) {
+            'a new draft' => [ 'ys_ec_product_saved', [ 11, [ 'status' => 'draft' ], false ] ],
+            'a duplicated product' => [ 'ys_ec_product_saved', [ 7, [ 'status' => 'draft', 'title' => 'Copy' ], false ] ],
+            'a draft that was never public' => [ 'ys_ec_product_saved', [ 9, [ 'status' => 'draft' ], true ] ],
+            'a permanently deleted product' => [ 'ys_ec_product_deleted', [ 7, 'force' ] ],
+            'a published save' => [ 'ys_ec_product_saved', [ 7, [ 'status' => 'publish', 'price' => 10 ], true ] ],
+            'a stock change' => [ 'ys_ec_product_saved', [ 7, [ 'stock_qty' => 3 ], true ] ],
+            'a hidden product' => [ 'ys_ec_product_saved', [ 7, [ 'status' => 'hidden' ], true ] ],
+            'a hidden category' => [ 'ys_ec_category_saved', [ 3, [ 'is_hidden' => 1 ], true ] ],
+            'a new inactive category' => [ 'ys_ec_category_saved', [ 3, [ 'is_active' => 0 ], false ] ],
+        ] as $label => [ $hook, $args ] ) {
             $seed();
             run_hook( $hook, $args );
-            expect_same( true, Store::read( $directory, $host, '/shop/', 'd', 'product=soap' ) !== null, 'Keep cached pages when content stays reachable: ' . $hook . ' ' . json_encode( $args[1] ) );
+            expect_same( $all, $copies(), 'Keep every copy for ' . $label );
         }
 
         expect_same( true, Early::sync( array_replace( $settings, [ 'early' => false ] ) ), 'Turning the early setting off detaches' );

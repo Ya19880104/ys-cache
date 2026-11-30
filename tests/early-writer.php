@@ -362,8 +362,9 @@ namespace {
                 return trim( (string) preg_replace( '~[^a-z0-9%_-]+~', '-', $title ), '-' );
             }
             final class FixtureYsPageResolver {
-                public static function page_id( string $slug ): int { return $slug === 'shop' ? 5 : 0; }
-                public static function shortcode_page_id( string $slug ): int { return 0; }
+                public static function page_id( string $slug ): int { return $slug === 'shop' && ! isset( $_SERVER['HTTP_X_FIXTURE_NO_SHOP_PAGE'] ) ? 5 : 0; }
+                // 與 YS CART 相同：目前頁面的內容含商店短代碼時回傳它（/landing-grid/ 嵌入了商品列表）。
+                public static function shortcode_page_id( string $slug ): int { return $GLOBALS['path'] === '/landing-grid/' ? 9 : 0; }
                 // 與 YS CART 相同：英數 slug 在開啟友善網址時連到 /shop/<slug>/，其他以 ?product= 連結；預覽連結對非英數 slug 改用數字 ID。
                 public static function product_url( string $slug ): string {
                     $slug = sanitize_title( $slug );
@@ -526,7 +527,7 @@ namespace {
             echo fixture_page( '<p>原始內容</p>' . pixel_markup( pixel_options( [ 'ajaxForServerEvent' => '0' ] ) ) );
         } elseif ( $path === '/pixel-bot/' ) {
             echo fixture_page( '<p>PixelYourSite skipped its tracking code for this crawler.</p>' );
-        } elseif ( str_starts_with( $path, '/ad-landing' ) || $path === '/private-page/' ) {
+        } elseif ( str_starts_with( strtolower( $path ), '/ad-landing' ) || $path === '/private-page/' ) {
             // WordPress 看到的網址與參數（讀取器拿掉追蹤參數之後）。
             echo fixture_page( '<p>原始內容 ' . htmlspecialchars( (string) $_SERVER['REQUEST_URI'] . ' ' . json_encode( $_GET ) ) . '</p>' );
         } elseif ( $path === '/raw-uri/' ) {
@@ -534,6 +535,8 @@ namespace {
         } elseif ( str_starts_with( $path, '/shop/' ) || $path === '/landing-grid/' ) {
             $page = (string) wp_unslash( $_GET['ys_ec_page'] ?? '' );
             echo fixture_page( '<p>原始內容 ' . htmlspecialchars( $path . ' ' . (string) wp_unslash( $_GET['product'] ?? '' ) ) . '</p>'
+                // 訪客留言（kses 允許 abbr 的 title）想偽造分頁標記。
+                . ( $path === '/landing-grid/' ? '<div class="comment"><abbr title="ys-ec-page-current">777</abbr></div>' : '' )
                 . ( $path === '/shop/' && in_array( $page, [ '1', '2' ], true ) ? '<div class="ys-ec-pagination"><span class="ys-ec-page-link ys-ec-page-current">' . $page . '</span></div>' : '' )
                 . ( $page === '3' || wp_unslash( $_GET['color'] ?? '' ) === 'alert' ? '<div class="ys-ec-alert ys-ec-alert-error"><p>操作太頻繁，請稍後再試。</p></div>' : '' ) );
         } elseif ( $path === '/reflected-cookie/' ) {
@@ -887,7 +890,8 @@ namespace {
             '/shop/?ys_ec_cat=gone' => [ 'A deleted category', 'ys_ec_cat=gone' ],
             '/shop/?ys_ec_page=9' => [ 'A page number past the last page', 'ys_ec_page=9' ],
             '/shop/?ys_ec_page=3' => [ 'The YS CART rate-limit message', 'ys_ec_page=3' ],
-            '/landing-grid/?product=abc-soap' => [ 'A product parameter outside the shop page', 'product=abc-soap' ],
+            '/landing-grid/?product=abc-soap' => [ 'A product parameter on another listing page while a shop page is set', 'product=abc-soap' ],
+            '/landing-grid/?ys_ec_page=777' => [ 'A page number whose marker a visitor comment forged', 'ys_ec_page=777' ],
             '/no-cart/?product=abc-soap' => [ 'A product parameter without YS CART', 'product=abc-soap' ],
         ] as $uri => [ $label, $query ] ) {
             $bypassed( $fetch( $uri ), $label );
@@ -903,18 +907,32 @@ namespace {
         // 開啟友善網址時，英數 slug 的 ?product= 是 /shop/<slug>/ 的別名，不另存。
         $bypassed( $fetch( '/shop/?product=abc-soap', [ 'X-Fixture-Pretty: 1' ] ), 'A product query that YS CART links as a friendly URL' );
         expect_same( null, $stored( '/shop/', 'd', 'product=abc-soap' ), 'The friendly-URL alias is not stored' );
-        // 追蹤參數超過 max_input_vars：PHP 的 $_GET 會漏掉後面的 product。讀取器以拿掉追蹤參數後的查詢字串重建 $_GET，渲染與快取鍵一致。
-        $flood = '/shop/?' . str_repeat( '_kx&', 1000 ) . 'product=abc-soap';
-        $flooded = $fetch( $flood );
-        expect_same( 'MISS', $header( $flooded, 'x-ys-cache' ), 'A flood of tracking tokens still renders as a candidate' );
-        expect_same( true, str_contains( $flooded['body'], '/shop/ abc-soap' ), 'WordPress renders the product even past max_input_vars' );
-        $floodEntry = $stored( '/shop/', 'd', 'product=abc-soap' );
-        expect_same( true, is_array( $floodEntry ) && str_contains( $floodEntry['html'], '/shop/ abc-soap' ), 'The stored product copy shows the product' );
+        // 追蹤參數多到超過 max_input_vars（PHP 的 $_GET 會漏掉後面的 product）：遠超過拿掉的上限，整個交給 WordPress，不寫入。
+        $flooded = $fetch( '/shop/?' . str_repeat( '_kx&', 1000 ) . 'product=abc-soap' );
+        expect_same( [ 'query', 'BYPASS' ], [ $header( $flooded, 'x-ys-cache-early' ), $header( $flooded, 'x-ys-cache' ) ], 'A flood of tracking tokens goes to WordPress untouched' );
+        expect_same( null, $stored( '/shop/', 'd', 'product=abc-soap' ), 'Nothing is stored for the flooded request' );
+        // 上限內的追蹤參數：拿掉後以乾淨的查詢字串重建 $_GET，渲染的商品與快取鍵一致。
+        $tracked = $fetch( '/shop/?' . str_repeat( '_kx&', 30 ) . 'product=abc-soap&utm_source=ad' );
+        expect_same( [ 'MISS', true ], [ $header( $tracked, 'x-ys-cache' ), str_contains( $tracked['body'], '/shop/ abc-soap' ) ], 'Tracking tokens around a product link still render the product' );
+        $trackedEntry = $stored( '/shop/', 'd', 'product=abc-soap' );
+        expect_same( true, is_array( $trackedEntry ) && str_contains( $trackedEntry['html'], '/shop/ abc-soap' ), 'The stored product copy shows the product' );
         // 沒有拿掉參數的請求（帶 PHP session）不寫入；PHP 漏掉的參數也不會讓別的內容存到這個鍵底下。
         $bypassed( $fetch( '/shop/?' . str_repeat( '_kx&', 1000 ) . 'ys_ec_cat=soap', [ 'Cookie: PHPSESSID=flood' ] ), 'A flooded request that is not stripped' );
         expect_same( null, $stored( '/shop/', 'd', 'ys_ec_cat=soap' ), 'Nothing is stored for the flooded category request' );
         $bypassed( $fetch( '/shop/?ys_ec_cat=soap', [ 'X-Fixture-Drop-Get: ys_ec_cat' ] ), 'A render whose $_GET lost the cached parameter' );
         expect_same( null, $stored( '/shop/', 'd', 'ys_ec_cat=soap' ), 'A render without the cached parameter is never stored under it' );
+        // 沒有設定商店頁時，YS CART 的商品連結指向含商店短代碼的頁面，那裡的 ?product= 照常快取。
+        expect_same( 'MISS', $header( $fetch( '/landing-grid/?product=43', [ 'X-Fixture-No-Shop-Page: 1' ] ), 'x-ys-cache' ), 'A product link on the shortcode page renders as a candidate when no shop page is set' );
+        expect_same( true, is_array( $stored( '/landing-grid/', 'd', 'product=43' ) ), 'Store the product on the shortcode page when no shop page is set' );
+        // 路徑別名（把英數字編碼、大寫字母）交給 WordPress，不寫入，也不拿掉追蹤參數。
+        $encodedAlias = $fetch( '/%63lean/' );
+        expect_same( [ 'path', 'BYPASS' ], [ $header( $encodedAlias, 'x-ys-cache-early' ), $header( $encodedAlias, 'x-ys-cache' ) ], 'An encoded alias of a cached page goes to WordPress' );
+        expect_same( null, $stored( '/%63lean/' ), 'The encoded alias is never stored' );
+        $upperLanding = $fetch( '/Ad-Landing-Upper/?utm_source=newsletter' );
+        expect_same( [ 'path', true ], [ $header( $upperLanding, 'x-ys-cache-early' ), str_contains( $upperLanding['body'], 'utm_source' ) ], 'A capitalized landing keeps its tracking parameters' );
+        // 追蹤參數超過上限：整個交給 WordPress，不拿掉也不寫入（不會為了數百個參數掃描頁面）。
+        $manyTokens = $fetch( '/ad-landing-many/?' . implode( '&', array_fill( 0, 40, '_ga=1' ) ) );
+        expect_same( [ 'query', 'BYPASS', true ], [ $header( $manyTokens, 'x-ys-cache-early' ), $header( $manyTokens, 'x-ys-cache' ), str_contains( $manyTokens['body'], '_ga' ) ], 'Leave requests with too many tracking parameters to WordPress' );
         // WordPress 的魔術引號：參數值含 ' 時，寫入端仍以瀏覽器送來的值計算鍵。
         expect_same( 'MISS', $header( $fetch( "/clean-color/?color=o'neil" ), 'x-ys-cache' ), 'A value with a quote renders as a candidate' );
         expect_same( true, is_array( $stored( '/clean-color/', 'd', 'color=o%27neil' ) ), 'Store it under the key of the value the browser sent' );

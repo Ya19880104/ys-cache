@@ -55,23 +55,106 @@ final class YSCacheEarly {
                 self::invalidateUrl( get_permalink( $post ) );
             }
         }, 10, 2 );
-        // YS CART 的商品與分類不是 WordPress 文章：移到回收桶、刪除、排程下架、改成不可購買的狀態，或停用分類時，
-        // 同樣不論「自動清除」設定都清掉（?product= 的副本都在商店頁的路徑群組裡，友善網址各在自己的路徑，所以清除全站）。
-        foreach ( [ 'ys_ec_product_deleted', 'ys_ec_product_auto_unpublished', 'ys_ec_category_deleted' ] as $hook ) {
-            add_action( $hook, static function (): void { self::invalidate(); }, 10, 0 );
+        // YS CART 的商品與分類不是 WordPress 文章：移到回收桶、排程下架、改成不可購買的狀態，或停用、刪除分類時，
+        // 同樣不論「自動清除」設定都清掉它們的網址（讀取器在 WordPress 檢查狀態之前送出）。只清這個商品或分類自己的網址，
+        // 而且只清確實有副本的路徑：從未公開的草稿、複製或從回收桶還原都不會清掉其他頁面。
+        add_action( 'ys_ec_product_saved', static function ( $id, $changes = [], $update = true ): void {
+            // 新增與複製的商品之前不可能公開，不會有副本。
+            if ( $update && is_array( $changes ) && isset( $changes['status'] ) && ! in_array( $changes['status'], self::purchasableStatuses(), true ) ) {
+                self::invalidateYsCartProduct( (int) $id );
+            }
+        }, 10, 3 );
+        add_action( 'ys_ec_product_deleted', static function ( $id, $mode = 'trash' ): void {
+            // 永久刪除的商品原本就在回收桶（移到回收桶時已清除），資料也已不在。
+            if ( $mode !== 'force' ) {
+                self::invalidateYsCartProduct( (int) $id );
+            }
+        }, 10, 2 );
+        add_action( 'ys_ec_product_auto_unpublished', static function ( $id ): void {
+            self::invalidateYsCartProduct( (int) $id );
+        }, 10, 1 );
+        add_action( 'ys_ec_category_saved', static function ( $id, $changes = [], $update = true ): void {
+            if ( $update && is_array( $changes ) && array_key_exists( 'is_active', $changes ) && ! (int) $changes['is_active'] ) {
+                self::invalidateYsCartCategory( (int) $id );
+            }
+        }, 10, 3 );
+        add_action( 'ys_ec_category_deleted', static function ( $id ): void {
+            self::invalidateYsCartCategory( (int) $id );
+        }, 10, 1 );
+    }
+
+    /** YS CART 可購買的商品狀態（與 YSProduct::is_purchasable_status() 同源）。 */
+    private static function purchasableStatuses(): array {
+        $model = 'YangSheep\Ecommerce\Models\YSProduct';
+        return is_callable( [ $model, 'purchasable_statuses' ] ) ? (array) $model::purchasable_statuses() : [ 'publish', 'hidden' ];
+    }
+
+    /** YS CART 商品不再公開：清掉它的商品網址與預覽網址（友善網址，或商店頁上的 ?product=）。找不到商品時清除全站。 */
+    private static function invalidateYsCartProduct( int $id ): void {
+        $model = 'YangSheep\Ecommerce\Models\YSProduct';
+        $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+        $product = $id > 0 && is_callable( [ $model, 'find' ] ) ? $model::find( $id ) : null;
+        if ( ! is_object( $product ) || ! is_callable( [ $resolver, 'product_url' ] ) ) {
+            self::invalidate();
+            return;
         }
-        add_action( 'ys_ec_product_saved', static function ( $id, $changes = [] ): void {
-            $model = 'YangSheep\Ecommerce\Models\YSProduct';
-            $purchasable = is_callable( [ $model, 'purchasable_statuses' ] ) ? (array) $model::purchasable_statuses() : [ 'publish', 'hidden' ];
-            if ( is_array( $changes ) && isset( $changes['status'] ) && ! in_array( $changes['status'], $purchasable, true ) ) {
-                self::invalidate();
+        $slug = (string) ( $product->slug ?? '' );
+        $urls = [ (string) $resolver::product_url( $slug ) ];
+        if ( is_callable( [ $resolver, 'product_preview_url' ] ) ) {
+            $urls[] = (string) $resolver::product_preview_url( $slug, $id );
+        }
+        self::invalidateCachedUrls( $urls );
+    }
+
+    /** YS CART 分類停用或刪除：清掉它的分類網址（友善網址，或商店頁上的 ?ys_ec_cat=）。找不到分類時清除全站。 */
+    private static function invalidateYsCartCategory( int $id ): void {
+        $model = 'YangSheep\Ecommerce\Models\YSCategory';
+        $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+        $category = $id > 0 && is_callable( [ $model, 'find' ] ) ? $model::find( $id ) : null;
+        if ( ! is_object( $category ) || ! is_callable( [ $resolver, 'category_url' ] ) ) {
+            self::invalidate();
+            return;
+        }
+        self::invalidateCachedUrls( [ (string) $resolver::category_url( (string) ( $category->slug ?? '' ) ) ] );
+    }
+
+    /**
+     * 這些網址（加上 TranslatePress 的各語言網址）在提前快取裡有副本時，清除它們的路徑群組。
+     * 桌機、手機與語言建議的變體都檢查；沒有副本的路徑不清，從未公開的內容不會牽動共用路徑上的其他頁面。
+     */
+    private static function invalidateCachedUrls( array $urls ): void {
+        if ( class_exists( YSCacheIntegrations::class ) ) {
+            foreach ( YSCacheIntegrations::translatedUrls( $urls ) as $translations ) {
+                array_push( $urls, ...$translations );
             }
-        }, 10, 2 );
-        add_action( 'ys_ec_category_saved', static function ( $id, $changes = [] ): void {
-            if ( is_array( $changes ) && array_key_exists( 'is_active', $changes ) && ! (int) $changes['is_active'] ) {
-                self::invalidate();
+        }
+        $config = self::$config ?? ( is_callable( [ YSCache::class, 'settings' ] ) ? self::config( YSCache::settings() ) : [] );
+        $variants = [ 'd', 'm' ];
+        foreach ( (array) ( $config['languages'] ?? [] ) as $code ) {
+            if ( is_string( $code ) && $code !== '' ) {
+                array_push( $variants, 'd-' . strtolower( $code ), 'm-' . strtolower( $code ) );
             }
-        }, 10, 2 );
+        }
+        $directory = self::directory();
+        $host = self::host();
+        foreach ( array_unique( array_filter( $urls, 'is_string' ) ) as $url ) {
+            $parts = parse_url( $url );
+            if ( ! is_array( $parts ) || ! isset( $parts['path'] ) ) {
+                continue;
+            }
+            $path = YSCacheEarlyStore::canonicalPath( (string) $parts['path'] );
+            $query = isset( $parts['query'] )
+                ? ( YSCacheEarlyRequest::queryParts( (string) $parts['query'], [ 'cache_query' => YSCacheEarlyRequest::YS_CART_QUERY_KEYS ] )['query'] ?? null ) : '';
+            if ( $query === null ) {
+                continue;
+            }
+            foreach ( $variants as $variant ) {
+                if ( YSCacheEarlyStore::cached( $directory, $host, $path, $variant, null, $query ) ) {
+                    self::invalidate( $path );
+                    break;
+                }
+            }
+        }
     }
 
     /**

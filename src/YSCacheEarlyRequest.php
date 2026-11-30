@@ -32,6 +32,9 @@ final class YSCacheEarlyRequest {
      */
     public const YS_CART_QUERY_KEYS = [ 'product', 'ys_ec_cat', 'ys_ec_page' ];
 
+    /** 一個請求最多拿掉的追蹤參數段落數；超過時不快取這個請求。 */
+    public const MAX_STRIPPED = 32;
+
     /** 會改變頁面內容或代表私有狀態的 cookie 名稱前綴：帶有就不送快取。 */
     public const DENY_COOKIES = [
         'wordpress_logged_in_', 'wordpress_sec_', 'wp-postpass_', 'comment_author_', 'wordpressuser_', 'wordpresspass_',
@@ -238,6 +241,10 @@ final class YSCacheEarlyRequest {
             if ( $lower !== '' && ( in_array( $lower, self::IGNORED_PARAMS, true ) || in_array( $lower, $extra, true )
                 || self::matches( $lower, self::IGNORED_PARAM_PREFIXES ) ) ) {
                 $strip[] = $pair;
+                // 正常的廣告與電子報網址不到 20 個追蹤參數；數百個參數只會讓寫入端的檢查變慢，整個交給 WordPress。
+                if ( count( $strip ) > self::MAX_STRIPPED ) {
+                    return null;
+                }
                 continue;
             }
             return null;
@@ -309,7 +316,9 @@ final class YSCacheEarlyRequest {
      * cookie 以寫入端預設的分析 cookie 清單判斷（ys_cache_writer_cookie_prefixes 篩選器加入的名稱不在 drop-in 裡，帶這些 cookie 的追蹤造訪照舊不寫入）。
      */
     public static function strippable( array $server, array $cookies, array $config, string $path ): bool {
-        if ( self::pathListed( (array) ( $config['never_store_paths'] ?? [] ), $path ) ||
+        // 升級途中，舊版 drop-in 仍以沒有 never_store_paths 的設定呼叫新的讀取器：不知道哪些路徑不寫入，就不拿掉參數。
+        if ( ! array_key_exists( 'never_store_paths', $config ) ||
+            self::pathListed( (array) $config['never_store_paths'], $path ) ||
             ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return false;
         }

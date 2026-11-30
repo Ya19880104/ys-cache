@@ -101,6 +101,9 @@ foreach ( [
     expect_same( 'query', $variantOf( $uri ), 'Bypass: ' . $reason );
 }
 expect_same( 'query', $variantOf( '/shop/?x=' . str_repeat( 'a', 4100 ) ), 'Bypass oversized query strings' );
+// 數百個追蹤參數只會讓寫入端的檢查變慢：超過上限就整個交給 WordPress。
+expect_same( Request::MAX_STRIPPED, count( $variantOf( '/shop/?' . implode( '&', array_fill( 0, Request::MAX_STRIPPED, '_ga=1' ) ) )['strip'] ?? [] ), 'Strip up to the limit of tracking segments' );
+expect_same( 'query', $variantOf( '/shop/?' . implode( '&', array_fill( 0, Request::MAX_STRIPPED + 1, '_ga=1' ) ) ), 'Bypass requests with more tracking segments than the limit' );
 
 // 只拿掉追蹤參數的原始段落，其他段落保留原本的順序與位元組。
 expect_same( 'product=abc', Request::withoutSegments( 'utm_source=fb&product=abc&utm_medium=x', [ 'utm_source=fb', 'utm_medium=x' ] ), 'Remove tracking segments' );
@@ -141,6 +144,7 @@ foreach ( [
     expect_same( false, Request::strippable( $tracked, $cookies, $stripConfig, $path ), 'Leave the query alone with ' . $label );
 }
 expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/landing-page/' ), 'Exclusions match whole path segments' );
+expect_same( false, Request::strippable( $tracked, [], $config, '/sale/' ), 'An older drop-in without never-store paths leaves the query alone' );
 expect_same( false, Request::strippable( array_replace( $tracked, [ 'HTTP_X_FORWARDED_HOST' => 'evil.example' ] ), [], $stripConfig, '/sale/' ), 'Leave the query alone when proxy headers disagree' );
 expect_same( true, Request::pathListed( [ '/活動/' ], '/%e6%b4%bb%e5%8b%95/' ), 'Match decoded paths like the writer' );
 expect_same( false, Request::pathListed( [ '', '  ' ], '/sale/' ), 'Blank rules match nothing' );
@@ -340,8 +344,11 @@ $lowerEncoded = '/product-category/%e6%89%8b%e5%b7%a5%e7%9a%82/';
 expect_same( [ 'path' => $lowerEncoded, 'variant' => 'd' ], $hit( array_replace( $request, [ 'REQUEST_URI' => $upperEncoded ] ) ), 'Serve uppercase percent-encoding from the canonical path' );
 expect_same( [ 'path' => $lowerEncoded, 'variant' => 'd', 'strip' => [ 'fbclid=abc' ] ], $hit( array_replace( $request, [ 'REQUEST_URI' => $lowerEncoded . '?fbclid=abc' ] ) ), 'The WordPress link keeps its path' );
 expect_same( $lowerEncoded, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => $upperEncoded ] ), [], $config )['path'] ?? null, 'Write uppercase percent-encoding under the canonical path' );
-expect_same( '/a%2db/', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/a%2Db/' ] ), [], $config )['path'] ?? null, 'Never decode an octet into another address' );
-expect_same( '/Soap/', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/Soap/' ] ), [], $config )['path'] ?? null, 'Letter case outside percent-encoding is kept' );
+// 別名不快取：英文大寫字母、把英數字或 - . _ ~ 編碼的寫法（/%73hop/ 與 /shop/ 是同一頁）。外人無法用它們製造新的鍵，讀取器也不拿掉它們的追蹤參數。
+foreach ( [ '/Soap/', '/a%2Db/', '/%73hop/', '/s%68op/?product=abc', '/shop%2e/', '/a%7Eb/', '/%5Fx/', '/Ad-Landing/?utm_source=fb' ] as $alias ) {
+    expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $alias ] ), [], $config + [ 'cache_query' => [ 'product' ] ] ), 'Leave the alias to WordPress: ' . $alias );
+}
+expect_same( '/a%3ab/', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/a%3Ab/' ] ), [], $config )['path'] ?? null, 'Reserved characters stay encoded and only the hex is lowercased' );
 
 // gzip 協商。
 expect_same( true, Request::acceptsGzip( 'gzip, deflate, br, zstd' ), 'Chrome accepts gzip' );

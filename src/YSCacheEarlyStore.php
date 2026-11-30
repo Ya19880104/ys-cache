@@ -42,9 +42,16 @@ final class YSCacheEarlyStore {
         'x-robots-tag'                        => 'X-Robots-Tag',
     ];
 
+    /**
+     * 可以送出與寫入的路徑。只接受 WordPress 自己產生的寫法：英文字母一律小寫（WordPress 的 slug 是小寫，大小寫不同的網址是同一頁的別名），
+     * 也不接受把英數字或 - . _ ~ 編碼的寫法（/%73hop/ 與 /shop/ 是同一頁）。這些別名若各存一份，外人就能任意製造新的鍵、把其他頁面擠出儲存區；
+     * 它們照常交給 WordPress，讀取器也不會拿掉它們的追蹤參數。百分比編碼的十六進位大小寫不在此限（canonicalPath() 統一成小寫）。
+     */
     public static function validRequestPath( string $path ): bool {
         return strlen( $path ) <= 2048 && preg_match( '#\A/[A-Za-z0-9._~%/-]*\z#', $path )
             && self::validPathForInvalidation( $path )
+            && ! preg_match( '~[A-Z]~', (string) preg_replace( '~%[0-9A-Fa-f]{2}~', '', $path ) )
+            && ! preg_match( '~%(?:3[0-9]|4[1-9a-f]|5[0-9af]|6[1-9a-f]|7[0-9ae]|2[de])~i', $path )
             && ! preg_match( '~(?:^|/)(?:wp-admin|wp-json|wp-includes|wp-content|feed|trackback)(?:/|$)|\.php(?:/|$)~i', rawurldecode( $path ) );
     }
 

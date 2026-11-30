@@ -208,14 +208,14 @@ try {
     expect_same( '/blog-post', YSCacheEarlyStore::groupPath( '/blog-post/comment-page-2/' ), 'Comment pages share the post group' );
     expect_same( '/blog-post', YSCacheEarlyStore::groupPath( '/blog-post/3/' ), 'Post pagination shares the post group' );
     expect_same( "/\u{88FD}\u{7682}", YSCacheEarlyStore::groupPath( '/%E8%A3%BD%E7%9A%82/' ), 'Non-ASCII slugs are only decoded' );
-    $variants = [ '/product/lavender-soap/', '/product/LAVENDER-SOAP/', '/product/Lavender-Soap/' ];
-    foreach ( $variants as $route ) {
-        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $route, YSCacheEarlyStore::snapshot( $directory, $route ), $headers, $html, 600, 'd' ), 'Seed case variant ' . $route );
+    // 大小寫不同與把英數字編碼的寫法是同一頁的別名，不寫入、不讀取（外人無法用它們製造新的鍵）。
+    foreach ( [ '/product/LAVENDER-SOAP/', '/product/Lavender-Soap/', '/product/%6cavender-soap/', '/product/lavender%2Dsoap/' ] as $route ) {
+        expect_same( false, YSCacheEarlyStore::write( $directory, $host, $route, YSCacheEarlyStore::snapshot( $directory, $route ) ?? [], $headers, $html, 600, 'd' ), 'Refuse the alias ' . $route );
+        expect_same( null, YSCacheEarlyStore::read( $directory, $host, $route, 'd' ), 'Never read the alias ' . $route );
     }
-    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/product/lavender-soap/' ), 'Purge the canonical product URL' );
-    foreach ( $variants as $route ) {
-        expect_same( null, YSCacheEarlyStore::read( $directory, $host, $route, 'd' ), 'The canonical purge also clears ' . $route );
-    }
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/product/lavender-soap/', YSCacheEarlyStore::snapshot( $directory, '/product/lavender-soap/' ), $headers, $html, 600, 'd' ), 'Store the permalink' );
+    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/product/LAVENDER-SOAP/' ), 'A purge written with capitals still clears the permalink group' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, '/product/lavender-soap/', 'd' ), 'The capitalized purge cleared the permalink' );
 
     // 審查修正：請求開始之後才發生的清除，代表 WordPress 可能讀到清除前的設定，不能寫入。
     $race = '/race-page/';
