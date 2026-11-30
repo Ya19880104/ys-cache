@@ -58,10 +58,10 @@ return static function ( $config = null ): void {
     // 寫入共用快取的頁面不會印出這位訪客的追蹤值（命中時本來就不執行 PHP）。瀏覽器網址列仍保留參數，前端追蹤照常讀取。
     // 拿掉的段落記在 YS_CACHE_STRIPPED_QUERY：WordPress 轉址時補回，寫入前也確認頁面沒有從其他來源印出這些值。
     // 查詢字串的空段落（/foo/?、?&&）一起拿掉，存進去的頁面不會印出這些多餘的符號。
-    // 不會寫入的請求（排除路徑、公開表單路徑、帶寫入端不接受的 cookie）原樣交給 WordPress。
+    // 不會寫入的請求（排除路徑、公開表單路徑、帶寫入端不接受的 cookie、另外快取的參數是編碼過的別名寫法）原樣交給 WordPress。
     $handoff = static function ( string $reason ) use ( $quietSession, $request, $config ): void {
         $quietSession();
-        $stripped = ( ! empty( $request['strip'] ) || ! empty( $request['tidy'] ) )
+        $stripped = ( ! empty( $request['strip'] ) || ! empty( $request['tidy'] ) ) && empty( $request['alias'] )
             && YSCacheEarlyRequest::strippable( $_SERVER, $_COOKIE, $config, (string) $request['path'] )
             ? YSCacheEarlyRequest::stripQuery( $_SERVER, $_GET, $_REQUEST, (array) ( $request['strip'] ?? [] ) ) : '';
         if ( $stripped !== '' && ! defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {

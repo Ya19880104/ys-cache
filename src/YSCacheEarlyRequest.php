@@ -26,9 +26,10 @@ final class YSCacheEarlyRequest {
     public const IGNORED_PARAM_PREFIXES = [ 'utm_', 'hsa_', 'mtm_', 'pk_', 'sfmc_', 'trk_' ];
 
     /**
-     * YS CART 前台頁面讀取的參數（商品、分類、分頁）：一律另外快取，依參數值各存一份。
-     * 固定列入、不看這次請求有沒有載入 YS CART，drop-in 內容才不會隨請求改變；寫入前由 YSCacheIntegrations::queryVariantAllowed()
-     * 確認參數值是 YS CART 自己產生的寫法、指向存在的內容。沒有 YS CART 時這些網址照常交給 WordPress，不寫入。
+     * YS CART 前台頁面讀取的參數（商品、分類、分頁）：YS CART 列在外掛清單時另外快取，依參數值各存一份。
+     * 是否列入只看未經篩選的外掛清單（YSCacheEarly::ysCartActive()），不看這次請求有沒有載入 YS CART，drop-in 內容才不會隨請求改變。
+     * 寫入前由 YSCacheIntegrations::queryVariantAllowed() 確認參數值是 YS CART 自己產生的寫法、指向存在的內容。
+     * 沒有 YS CART 時這些名稱屬於其他外掛，照常交給 WordPress；管理員自行加入時與其他設定的參數相同。
      */
     public const YS_CART_QUERY_KEYS = [ 'product', 'ys_ec_cat', 'ys_ec_page' ];
 
@@ -109,8 +110,8 @@ final class YSCacheEarlyRequest {
             return 'header';
         }
         // query：另外快取參數的正規化字串（有才帶）；strip：讀取器交回 WordPress 前要拿掉的追蹤參數段落（有才帶）；
-        // tidy：查詢字串有空段落，交回 WordPress 前要一起拿掉（有才帶）。
-        return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true, 'tidy' => true ] );
+        // tidy：查詢字串有空段落，交回 WordPress 前要一起拿掉（有才帶）；alias：另外快取的參數是編碼過的別名寫法（有才帶）。
+        return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true, 'tidy' => true, 'alias' => true ] );
     }
 
     /**
@@ -129,8 +130,9 @@ final class YSCacheEarlyRequest {
             return null;
         }
         $request = self::evaluate( $server, $cookies, $config );
-        // 讀取器沒有整理查詢字串（帶追蹤參數或空段落）的請求，WordPress 看到的網址與快取鍵不同，不寫入。
-        if ( ! is_array( $request ) || ! empty( $request['strip'] ) || ! empty( $request['tidy'] )
+        // 讀取器沒有整理查詢字串（帶追蹤參數或空段落）的請求，WordPress 看到的網址與快取鍵不同，不寫入；
+        // 參數名稱或值是編碼過的別名寫法時，WordPress 會把這個寫法印進頁面，也不寫入。
+        if ( ! is_array( $request ) || ! empty( $request['strip'] ) || ! empty( $request['tidy'] ) || ! empty( $request['alias'] )
             || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return null;
         }
@@ -204,6 +206,9 @@ final class YSCacheEarlyRequest {
         if ( ! empty( $query['tidy'] ) ) {
             $request['tidy'] = true;
         }
+        if ( ! empty( $query['alias'] ) ) {
+            $request['alias'] = true;
+        }
         return $request;
     }
 
@@ -215,13 +220,14 @@ final class YSCacheEarlyRequest {
      *   同一參數同時列在兩邊時，以另外快取為準（內容參數不能被當成追蹤參數送錯頁）。
      * - 其他參數一律交給 WordPress，不讀也不寫：可能是加入購物車、搜尋、預覽或一次性權杖。
      * - 空段落（/foo/?、?&&、廣告平台在 ? 後面接 &fbclid=）不影響內容：與追蹤參數一起拿掉，WordPress 渲染的是整理後的網址。
-     * - 另外快取的參數必須照原樣寫出名稱，值也不能把英數字與 - . _ ~ 編碼（%63olor=red、product=abc%2Dsoap 是別名寫法）：
-     *   WordPress 會把渲染時的網址印進頁面（例如 TranslatePress 的 hreflang），別名寫法會送給之後所有訪客，所以交給 WordPress。
-     *   瀏覽器與表單會產生的寫法照常快取：十六進位大小寫、以 + 表示空白、未編碼的保留字元。
+     * - 另外快取的參數名稱是編碼過的寫法（%63olor=red），或值把英數字與 - . _ ~ 編碼（product=abc%2Dsoap）時標記 alias：
+     *   已有的副本照常送出（內容與正規寫法相同），但未命中時原樣交給 WordPress、不寫入，
+     *   因為 WordPress 會把渲染時的網址印進頁面（例如 TranslatePress 的 hreflang），別名寫法會送給之後所有訪客。
+     *   瀏覽器與表單會產生的寫法照常寫入：十六進位大小寫、以 + 表示空白、未編碼的保留字元。
      *
-     * @return array{query:string,strip:string[],tidy:bool}|null query 是正規化後的另外快取參數（依名稱排序、值重新編碼成小寫十六進位），
-     *                                                 strip 是要拿掉的追蹤參數原始段落，tidy 表示查詢字串有空段落（? 後面是空的也算）；
-     *                                                 不能快取時回傳 null。
+     * @return array{query:string,strip:string[],tidy:bool,alias:bool}|null query 是正規化後的另外快取參數（依名稱排序、值重新編碼成小寫十六進位），
+     *                                                 strip 是要拿掉的追蹤參數原始段落，tidy 表示查詢字串有空段落（? 後面是空的也算），
+     *                                                 alias 表示另外快取的參數是編碼過的別名寫法；不能快取時回傳 null。
      */
     public static function queryParts( string $query, array $config ): ?array {
         if ( strlen( $query ) > 4096 ) {
@@ -232,6 +238,7 @@ final class YSCacheEarlyRequest {
         $cached = [];
         $strip = [];
         $tidy = false;
+        $alias = false;
         foreach ( explode( '&', $query ) as $pair ) {
             if ( $pair === '' ) {
                 $tidy = true;
@@ -242,11 +249,11 @@ final class YSCacheEarlyRequest {
             $name = urldecode( $rawName );
             if ( in_array( $name, $keys, true ) ) {
                 $value = urldecode( $rawValue );
-                // 同一參數出現兩次（PHP 取最後一個）、名稱或值是編碼過的別名寫法、值過長、不是 UTF-8 或含控制字元時不快取。
-                if ( isset( $cached[ $name ] ) || $rawName !== $name || YSCacheEarlyStore::encodesUnreserved( $rawValue )
-                    || strlen( $value ) > 512 || preg_match( '//u', $value ) !== 1 || preg_match( '~[\x00-\x1f\x7f]~', $value ) ) {
+                // 同一參數出現兩次（PHP 取最後一個）、值過長、不是 UTF-8 或含控制字元時不快取。
+                if ( isset( $cached[ $name ] ) || strlen( $value ) > 512 || preg_match( '//u', $value ) !== 1 || preg_match( '~[\x00-\x1f\x7f]~', $value ) ) {
                     return null;
                 }
+                $alias = $alias || $rawName !== $name || YSCacheEarlyStore::encodesUnreserved( $rawValue );
                 $cached[ $name ] = $value;
                 continue;
             }
@@ -268,7 +275,7 @@ final class YSCacheEarlyRequest {
             $parts[] = $name . '=' . YSCacheEarlyStore::canonicalPath( rawurlencode( $value ) );
         }
         $canonical = implode( '&', $parts );
-        return strlen( $canonical ) > YSCacheEarlyStore::MAX_QUERY_LENGTH ? null : [ 'query' => $canonical, 'strip' => $strip, 'tidy' => $tidy ];
+        return strlen( $canonical ) > YSCacheEarlyStore::MAX_QUERY_LENGTH ? null : [ 'query' => $canonical, 'strip' => $strip, 'tidy' => $tidy, 'alias' => $alias ];
     }
 
     /**

@@ -230,6 +230,9 @@ namespace {
         expect_same( [ 'color' ], Early::config( array_replace( $settings, [ 'cache_query_params' => 'color' ] ), true )['cache_query'], 'Without YS CART only the configured names are cached' );
         $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'ys-cart/ys-cart.php', 'ys-cache/ys-cache.php' ] ) ];
         expect_same( [ 'product', 'ys_ec_cat', 'ys_ec_page' ], Early::config( $settings, true )['cache_query'], 'An active YS CART adds its parameters' );
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php' ] ) ];
+        expect_same( [ [ 'product' ], false ], [ Early::config( array_replace( $settings, [ 'cache_query_params' => 'product' ] ), true )['cache_query'], Early::ysCartActive() ],
+            'Without YS CART a product parameter listed by the administrator is cached like any other' );
         unset( $GLOBALS['alloptions'] );
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );

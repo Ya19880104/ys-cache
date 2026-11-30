@@ -1292,8 +1292,8 @@ msgid "Query parameters cached separately"
 msgstr "另外快取的查詢參數"
 
 #, php-format
-msgid "Enter one parameter name per line (lowercase letters, digits, hyphens and underscores). Each value is cached as its own page, like the cache query strings of WP Rocket. YS CART product, category and pagination parameters (%s) are always cached when the value points to existing content. Other query strings still reach WordPress."
-msgstr "每行輸入一個參數名稱（小寫英文字母、數字、連字號與底線）。每個參數值各存成一個頁面，與 WP Rocket 的 cache query strings 相同。YS CART 的商品、分類與分頁參數（%s）一律另外快取，參數值須指向存在的內容。其他查詢字串仍交由 WordPress 處理。"
+msgid "Enter one parameter name per line (lowercase letters, digits, hyphens and underscores). Each value is cached as its own page, like the cache query strings of WP Rocket. While YS CART is active, its product, category and pagination parameters (%s) are always cached when the value points to existing content. Other query strings still reach WordPress."
+msgstr "每行輸入一個參數名稱（小寫英文字母、數字、連字號與底線）。每個參數值各存成一個頁面，與 WP Rocket 的 cache query strings 相同。YS CART 啟用時，它的商品、分類與分頁參數（%s）一律另外快取，參數值須指向存在的內容。其他查詢字串仍交由 WordPress 處理。"
 
 msgid "With the early cache, X-YS-Cache-Engine: early means the page was sent before WordPress loaded. When a request goes to WordPress instead, X-YS-Cache-Early shows the reason, such as cookie, query, or miss."
 msgstr "使用提前快取時，X-YS-Cache-Engine: early 表示頁面在 WordPress 載入前送出。請求改由 WordPress 處理時，X-YS-Cache-Early 會顯示原因，例如 cookie、query 或 miss。"

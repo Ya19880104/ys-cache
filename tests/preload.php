@@ -32,6 +32,10 @@ namespace YangSheep\Cache {
             return [ 'host' => self::host(), 'cache_query' => YSCacheEarlyRequest::YS_CART_QUERY_KEYS ];
         }
 
+        public static function ysCartActive(): bool {
+            return $GLOBALS['ys_cart_listed'] ?? true;
+        }
+
         public static function ttl( array $settings, string $path ): int {
             return (int) ( $settings['ttl_seconds'] ?? 36000 );
         }

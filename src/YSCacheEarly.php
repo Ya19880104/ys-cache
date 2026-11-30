@@ -496,8 +496,9 @@ final class YSCacheEarly {
      * （例如 WooCommerce 一般固定網址的 ?product=、表單頁的 ?product=），讀取器原樣交給 WordPress，不拿掉追蹤參數。
      * 讀取未經篩選的 active_plugins：逐頁停用外掛的工具會在讀取時篩選，drop-in 內容若跟著改變，每次換頁都會重新同步並清除全站。
      * 無從判斷時（active_plugins 沒有自動載入）視為啟用，與先前的版本相同。
+     * 寫入端與預載也以它判斷：YS CART 沒有列在清單時，管理員自行加入的這三個名稱與其他設定的參數相同。
      */
-    private static function ysCartActive(): bool {
+    public static function ysCartActive(): bool {
         if ( ! function_exists( 'wp_load_alloptions' ) ) {
             return true;
         }

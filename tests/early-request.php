@@ -87,11 +87,14 @@ expect_same( 'product=a%20b', $variantOf( '/shop/?product=a%20b' )['query'] ?? n
 expect_same( 'ys_ec_cat=soap&ys_ec_page=2', $variantOf( '/shop/?ys_ec_page=2&ys_ec_cat=soap' )['query'] ?? null, 'Sort parameters by name' );
 expect_same( 'ys_ec_cat=soap&ys_ec_page=2', $variantOf( '/shop/?&ys_ec_cat=soap&&ys_ec_page=2&' )['query'] ?? null, 'Ignore empty segments' );
 expect_same( 'product=', $variantOf( '/shop/?product' )['query'] ?? null, 'A bare name is an empty value' );
-// 名稱或值把英數字與 - . _ ~ 編碼的寫法是別名：WordPress 會把渲染時的網址印進頁面（例如 hreflang），所以交給 WordPress。
-foreach ( [ '/shop/?%70roduct=abc', '/shop/?product=abc%2Dsoap', '/shop/?product=%61bc', '/shop/?color=%72ed', '/shop/?product=abc%2esoap',
-    '/shop/?product=a%5Fb', '/shop/?product=a%7eb', '/shop/?product=a%30', '/shop/?ys_ec_cat=soap&ys_ec_page=%32' ] as $uri ) {
-    expect_same( 'query', $variantOf( $uri ), 'Leave an encoded alias of a cached parameter to WordPress: ' . $uri );
+// 名稱或值把英數字與 - . _ ~ 編碼的寫法是別名：已有的副本照常送出，未命中時原樣交給 WordPress、不寫入
+// （WordPress 會把渲染時的網址印進頁面，例如 hreflang）。
+foreach ( [ '/shop/?%70roduct=abc' => 'product=abc', '/shop/?product=abc%2Dsoap' => 'product=abc-soap', '/shop/?product=%61bc' => 'product=abc',
+    '/shop/?color=%72ed' => 'color=red', '/shop/?product=abc%2esoap' => 'product=abc.soap', '/shop/?product=a%5Fb' => 'product=a_b',
+    '/shop/?product=a%7eb' => 'product=a~b', '/shop/?product=a%30' => 'product=a0', '/shop/?ys_ec_cat=soap&ys_ec_page=%32' => 'ys_ec_cat=soap&ys_ec_page=2' ] as $uri => $key ) {
+    expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => $key, 'alias' => true ], $variantOf( $uri ), 'Serve an encoded alias from the canonical key: ' . $uri );
 }
+expect_same( false, isset( $variantOf( '/shop/?product=abc&utm_source=x' )['alias'] ), 'A plain spelling is not an alias' );
 // 瀏覽器與表單產生的寫法照常快取：十六進位大小寫、以 + 表示空白、未編碼的保留字元。
 expect_same( 'color=a%2fb%3ac', $variantOf( '/shop/?color=a/b:c' )['query'] ?? null, 'Accept reserved characters left unencoded' );
 expect_same( 'color=a%2fb', $variantOf( '/shop/?color=a%2Fb' )['query'] ?? null, 'Accept encoded reserved characters' );
@@ -369,6 +372,7 @@ expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'QUERY
 expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=abc&utm_source=fb', 'QUERY_STRING' => 'product=abc&utm_source=fb' ] ), [], $queryConfig ), 'Never write with tracking parameters left beside a cached one' );
 expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=abc&&', 'QUERY_STRING' => 'product=abc&&' ] ), [], $queryConfig ), 'Never write while empty segments are still in the request (the reader tidies them first)' );
 expect_same( null, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/?', 'QUERY_STRING' => '' ] ), [], $config ), 'Never write a bare question mark the reader left in place' );
+expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=%E6%89%8B%2D', 'QUERY_STRING' => 'product=%E6%89%8B%2D' ] ), [], $queryConfig ), 'Never write an encoded alias of a cached parameter' );
 expect_same( null, Request::writerPath( $request, [ 'mysess' => '1' ], $config + [ 'session_name' => 'mysess', 'writer_cookies' => [ 'mysess' ] ] ), 'Never write from the configured session cookie' );
 
 // 百分比編碼的大小寫不影響網址（RFC 3986）：WordPress 的連結是小寫，WordPress 的 HTTP 函式庫、Google 與通訊軟體常送大寫。

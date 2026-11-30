@@ -815,8 +815,9 @@ final class YSCacheIntegrations {
 		if ( $cart === [] ) {
 			return true;
 		}
+		// YS CART 沒有載入：沒有列在外掛清單時，這些名稱是管理員自行加入的一般參數；列在清單卻沒載入時無法確認，不寫入。
 		if ( ! defined( 'YS_ECOMMERCE_VERSION' ) ) {
-			return false;
+			return ! YSCacheEarly::ysCartActive();
 		}
 		if ( ( isset( $cart['product'] ) || isset( $cart['ys_ec_cat'] ) ) &&
 			( ( isset( $cart['product'] ) && count( $values ) > 1 ) || ! self::ysCartShopPage() || self::ysCartPrettyRoute() ) ) {

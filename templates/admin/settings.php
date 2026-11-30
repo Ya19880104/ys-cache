@@ -413,7 +413,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <p class="description" id="ys-cache-cache-query-params-help"><?php
                 printf(
                     /* translators: %s: YS CART query parameter names. */
-                    esc_html__( 'Enter one parameter name per line (lowercase letters, digits, hyphens and underscores). Each value is cached as its own page, like the cache query strings of WP Rocket. YS CART product, category and pagination parameters (%s) are always cached when the value points to existing content. Other query strings still reach WordPress.', 'ys-cache' ),
+                    esc_html__( 'Enter one parameter name per line (lowercase letters, digits, hyphens and underscores). Each value is cached as its own page, like the cache query strings of WP Rocket. While YS CART is active, its product, category and pagination parameters (%s) are always cached when the value points to existing content. Other query strings still reach WordPress.', 'ys-cache' ),
                     implode( esc_html( wp_get_list_item_separator() ), array_map(
                         static fn ( string $name ): string => '<code>' . $name . '</code>',
                         \YangSheep\Cache\YSCacheEarlyRequest::YS_CART_QUERY_KEYS

@@ -30,6 +30,8 @@ final class YSCache {
     private string $earlyPolicy = '';
     /** TranslatePress 非預設語言：等 trp_translated_html 輸出翻譯結果後再寫入。 */
     private ?array $pendingEarly = null;
+    /** wp 階段已檢查過別名與 YS CART 參數形狀（reviewSharedRender()）。 */
+    private bool $sharedRenderReviewed = false;
 
     public static function instance(): self {
         return self::$instance ??= new self();
@@ -55,6 +57,7 @@ final class YSCache {
         }
         add_action( 'init', [ $this, 'holdExternalHtml' ], 0, 0 );
         add_action( 'parse_request', [ $this, 'captureGeneration' ], 0, 0 );
+        add_action( 'wp', [ $this, 'reviewSharedRender' ], 0, 0 );
         add_action( 'wp', [ $this, 'protectCartHeaders' ], PHP_INT_MAX );
         add_action( 'template_redirect', [ $this, 'protectPrivateResponse' ], PHP_INT_MAX );
         add_filter( 'template_include', [ $this, 'serveOrCapture' ], PHP_INT_MAX );
@@ -375,9 +378,10 @@ final class YSCache {
             if ( $request !== null && ! YSCacheEarlyRequest::queryMatches( (string) ( $request['query'] ?? '' ), (array) wp_unslash( $_GET ) ) ) {
                 $request = null;
             }
-            // YS CART 沒有載入時，product 等參數屬於其他外掛（例如 WooCommerce 的 ?product=、表單頁的 ?product=）。
-            // 這樣的頁面永遠不會寫入，所以不當成寫入候選：不移除 Referer，也不停用 PixelYourSite 的 session。
-            if ( $request !== null && ! defined( 'YS_ECOMMERCE_VERSION' ) ) {
+            // YS CART 列在外掛清單、這次請求卻沒有載入（逐頁停用外掛的工具、相容性檢查）：YS CART 參數的網址無法確認，永遠不會寫入，
+            // 所以不當成寫入候選（不移除 Referer，也不停用 PixelYourSite 的 session）。YS CART 沒有列在清單時，這些名稱只有管理員
+            // 自行加入才會在快取鍵裡，與其他設定的參數相同。
+            if ( $request !== null && ! defined( 'YS_ECOMMERCE_VERSION' ) && YSCacheEarly::ysCartActive() ) {
                 $names = array_map( static fn ( string $pair ): string => explode( '=', $pair, 2 )[0], array_filter( explode( '&', (string) ( $request['query'] ?? '' ) ) ) );
                 if ( array_intersect( $names, YSCacheEarlyRequest::YS_CART_QUERY_KEYS ) !== [] ) {
                     $request = null;
@@ -404,6 +408,26 @@ final class YSCache {
                 $this->requestPageGenerations = YSCacheSettingsRepo::pageGenerations( self::requestPath() );
             }
         }
+    }
+
+    /**
+     * 查詢物件已知、PixelYourSite 還沒開 session（它在 wp 優先序 10 開）時，先排除一定不會寫入的請求：
+     * WordPress 正規化後才找到內容的別名寫法（YSCacheAliases），以及不是 YS CART 會連結的參數形狀。
+     * 這次渲染不再當成共用渲染：撤掉 parse_request 時加上的 pys_skip_session，之後也不移除 Referer。
+     */
+    public function reviewSharedRender(): void {
+        $this->sharedRenderReviewed = true;
+        if ( $this->earlyRequest !== null && ! $this->sharedRenderAllowed() ) {
+            $this->earlyRequest = null;
+            $this->earlySnapshot = null;
+            remove_filter( 'pys_skip_session', '__return_true', PHP_INT_MAX );
+        }
+    }
+
+    /** 只有 WordPress 才知道的兩項請求檢查（不看頁面內容）：網址不是別名寫法，YS CART 參數是它會連結的形狀。 */
+    private function sharedRenderAllowed(): bool {
+        return $this->earlyRequest !== null && ! YSCacheAliases::isAlias( (string) $this->earlyRequest['path'] )
+            && YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ) );
     }
 
     public static function hasEdgeHtml( array $settings ): bool {
@@ -944,12 +968,8 @@ final class YSCache {
         $path = $this->earlyRequest['path'];
         $decoded = rawurldecode( $path );
         // WordPress 的 slug 一律小寫；大小寫不同的網址是外部別名，不另存一份（清除時以小寫群組一併處理）。
-        // WordPress 正規化後才找到內容的寫法（標點、重音字母、/page/01/ 等）也是別名，見 YSCacheAliases。
-        if ( preg_match( '~[A-Z]~', $decoded ) || YSCacheAliases::isAlias( $path ) ) {
-            return false;
-        }
-        // YS CART 參數不是它會連結的形狀（例如商店頁以外的 ?product=）：渲染前就排除，不必移除 Referer 渲染一個不會寫入的頁面。
-        if ( ! YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ) ) ) {
+        // 正規化後才找到內容的別名寫法與不合格的 YS CART 參數形狀，通常已在 wp 階段排除（reviewSharedRender()）；沒有經過 wp 時在這裡檢查。
+        if ( preg_match( '~[A-Z]~', $decoded ) || ( ! $this->sharedRenderReviewed && ! $this->sharedRenderAllowed() ) ) {
             return false;
         }
         $excluded = (string) $settings['exclude_paths'];

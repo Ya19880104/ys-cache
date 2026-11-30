@@ -895,8 +895,9 @@ final class YSCachePreload {
                 return null;
             }
             $query = $parts['query'];
-            // 沒有 YS CART 時，寫入端不會存 YS CART 參數的網址（例如 WooCommerce 一般固定網址的 /?product=），不排入預載、改列在略過的網址裡。
-            if ( $query !== '' && ! defined( 'YS_ECOMMERCE_VERSION' ) &&
+            // YS CART 列在外掛清單、這次卻沒有載入時，寫入端不會存 YS CART 參數的網址，不排入預載、改列在略過的網址裡。
+            // YS CART 沒有列在清單時，這些名稱只有管理員自行加入才會通過上面的檢查，與其他設定的參數相同。
+            if ( $query !== '' && ! defined( 'YS_ECOMMERCE_VERSION' ) && YSCacheEarly::ysCartActive() &&
                 preg_match( '~(?:\A|&)(?:' . implode( '|', YSCacheEarlyRequest::YS_CART_QUERY_KEYS ) . ')=~', $query ) ) {
                 return null;
             }

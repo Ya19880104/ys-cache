@@ -166,9 +166,11 @@ try {
     expect_same( 'HIT', $header( $fetch( '/shop/?&product=abc-soap&' ), 'x-ys-cache' ), 'Serve the product variant despite empty segments' );
     $untidy = $fetch( '/landing/?&&', [ 'Cookie: PHPSESSID=abc' ] );
     expect_same( [ 'miss', '/landing/?&&' ], [ $header( $untidy, 'x-ys-cache-early' ), $seen( $untidy, 'x-test-uri' ) ], 'Leave the query alone when the render is never stored' );
-    // 名稱或值是編碼過的別名寫法：交給 WordPress，不讀也不寫。
-    $encoded = $fetch( '/shop/?product=abc%2Dsoap' );
-    expect_same( [ 'query', '/shop/?product=abc%2Dsoap' ], [ $header( $encoded, 'x-ys-cache-early' ), $seen( $encoded, 'x-test-uri' ) ], 'Leave an encoded alias of a cached parameter to WordPress' );
+    // 名稱或值是編碼過的別名寫法：已有的副本照常送出；未命中時原樣交給 WordPress（不拿掉追蹤參數，寫入端也不寫入）。
+    expect_same( [ 'HIT', $productHtml ], [ $header( $fetch( '/shop/?product=abc%2Dsoap' ), 'x-ys-cache' ), $fetch( '/shop/?%70roduct=abc-soap' )['body'] ], 'Serve an encoded alias from the canonical copy' );
+    $encoded = $fetch( '/shop/?product=lav%65nder&utm_source=fb' );
+    expect_same( [ 'miss', '/shop/?product=lav%65nder&utm_source=fb', '-' ], [ $header( $encoded, 'x-ys-cache-early' ), $seen( $encoded, 'x-test-uri' ), $seen( $encoded, 'x-test-stripped' ) ],
+        'Hand a missing encoded alias to WordPress untouched' );
 
     // 不送快取的請求原樣交給 WordPress（登入者、功能參數），追蹤參數照常保留。
     $bypassed = $fetch( '/landing/?utm_source=fb', [ 'Cookie: wordpress_logged_in_abc=1' ] );

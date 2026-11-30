@@ -81,6 +81,12 @@ namespace {
         function is_admin() { return false; }
         function is_multisite() { return false; }
         function add_action( ...$args ) { return true; }
+        function remove_filter( string $hook, $callback, ...$args ) {
+            if ( $hook === 'pys_skip_session' && $callback === '__return_true' ) {
+                header( 'X-Fixture-Pys-Skip-Session-Removed: yes' );
+            }
+            return true;
+        }
         function add_filter( string $hook, $callback, ...$args ) {
             if ( $hook === 'pys_skip_session' ) {
                 header( 'X-Fixture-Pys-Skip-Session: ' . ( $callback === '__return_true' ? 'yes' : 'other' ) );
@@ -430,6 +436,8 @@ namespace {
             unset( $_GET[ (string) $_SERVER['HTTP_X_FIXTURE_DROP_GET'] ] );
         }
         $cache->captureGeneration();
+        // do_action( 'wp' )：查詢物件已知、PixelYourSite 開 session 之前。
+        $cache->reviewSharedRender();
         if ( $path === '/redirect-canonical/' ) {
             // wp_redirect() 套用 wp_redirect 篩選器後送出 Location（例如 WordPress 補上結尾斜線的標準轉址）。
             header( 'Location: ' . YangSheep\Cache\YSCache::restoreStrippedQuery( 'https://' . FIXTURE_HOST . '/redirect-target/' ), true, 301 );
@@ -901,7 +909,12 @@ namespace {
             $bypassed( $fetch( $uri ), $label );
             expect_same( null, $stored( (string) parse_url( $uri, PHP_URL_PATH ), 'd', $query ), $label . ' is not stored' );
         }
-        // YS CART 沒有載入時，?product= 屬於其他外掛（例如 WooCommerce、表單頁）：不是寫入候選，保留 Referer 與 PixelYourSite 的 session。
+        // YS CART 參數不是它會連結的形狀：wp 階段（PixelYourSite 開 session 之前）就撤掉 pys_skip_session。
+        $wrongShape = $fetch( '/landing-grid/?product=abc-soap' );
+        expect_same( [ 'BYPASS', 'yes', 'yes' ], [ $header( $wrongShape, 'x-ys-cache' ), $header( $wrongShape, 'x-fixture-pys-skip-session' ), $header( $wrongShape, 'x-fixture-pys-skip-session-removed' ) ],
+            'A render that is never stored gets its PixelYourSite session back before the session starts' );
+        expect_same( '', $header( $fetch( '/shop/?product=43' ), 'x-fixture-pys-skip-session-removed' ), 'A shared render keeps skipping the PixelYourSite session' );
+        // YS CART 列在外掛清單、這次卻沒有載入時，?product= 無法確認：不是寫入候選，保留 Referer 與 PixelYourSite 的 session。
         $foreignProduct = $fetch( '/wpforms-page/?product=hoodie', [ 'Referer: https://www.google.com/search?q=hoodie' ] );
         $bypassed( $foreignProduct, 'A product parameter of another plugin' );
         expect_same( [ '', true ], [ $header( $foreignProduct, 'x-fixture-pys-skip-session' ), str_contains( $foreignProduct['body'], 'value="https://www.google.com/search?q=hoodie"' ) ],
