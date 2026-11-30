@@ -1285,8 +1285,8 @@ msgid "Additional ignored query parameters"
 msgstr "額外忽略的查詢參數"
 
 #, php-format
-msgid "Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page and removed before WordPress renders it, so a cached page never shows one visitor’s value. The address bar keeps them for tracking scripts. Add only parameters that PHP never needs; referral, coupon, and currency links must reach WordPress."
-msgstr "每行輸入一個參數名稱。這些參數會和內建追蹤參數（例如 %s）一樣，在查找快取頁面時忽略，並在 WordPress 渲染前拿掉，快取頁面不會帶有某位訪客的值。網址列仍保留參數，供追蹤程式讀取。只加入 PHP 不需要的參數；推薦、優惠券和幣別連結必須交由 WordPress 處理。"
+msgid "Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page and removed before WordPress renders a page that can be cached, so a cached page never shows one visitor’s value. The address bar keeps them for tracking scripts. Add only parameters that PHP never needs; referral, coupon, and currency links must reach WordPress."
+msgstr "每行輸入一個參數名稱。這些參數會和內建追蹤參數（例如 %s）一樣，在查找快取頁面時忽略，並在 WordPress 渲染可以快取的頁面前拿掉，快取頁面不會帶有某位訪客的值。網址列仍保留參數，供追蹤程式讀取。只加入 PHP 不需要的參數；推薦、優惠券和幣別連結必須交由 WordPress 處理。"
 
 msgid "Query parameters cached separately"
 msgstr "另外快取的查詢參數"

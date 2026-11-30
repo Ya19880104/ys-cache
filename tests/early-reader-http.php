@@ -45,6 +45,7 @@ try {
         'YS_TEST_ABSPATH' => ABSPATH, 'YS_TEST_DIRECTORY' => $directory, 'YS_TEST_HOST' => $host,
         'YS_TEST_POLICY' => $policy, 'YS_TEST_DIGEST' => hash_file( 'sha256', $policy ),
         'YS_TEST_CACHE_QUERY' => 'product,ys_ec_cat,ys_ec_page',
+        'YS_TEST_NEVER_STORE' => '/members/*,/contact/',
     ] );
     $command = [ PHP_BINARY, '-S', $host, __DIR__ . '/fixtures/early-router.php' ];
     $server = proc_open( $command, [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $root . '/server.log', 'a' ], 2 => [ 'file', $root . '/server.log', 'a' ] ], $pipes, __DIR__, $env );
@@ -133,6 +134,15 @@ try {
     // 不送快取的請求原樣交給 WordPress（登入者、功能參數），追蹤參數照常保留。
     $bypassed = $fetch( '/landing/?utm_source=fb', [ 'Cookie: wordpress_logged_in_abc=1' ] );
     expect_same( [ 'cookie', '/landing/?utm_source=fb', '-' ], [ $header( $bypassed, 'x-ys-cache-early' ), $seen( $bypassed, 'x-test-uri' ), $seen( $bypassed, 'x-test-stripped' ) ], 'Leave bypassed requests untouched' );
+    // 不會寫入的請求也原樣交給 WordPress：排除路徑與公開表單路徑、帶寫入端不接受的 cookie。
+    $excluded = $fetch( '/members/vip/?utm_source=fb' );
+    expect_same( [ 'miss', '/members/vip/?utm_source=fb', '-' ], [ $header( $excluded, 'x-ys-cache-early' ), $seen( $excluded, 'x-test-uri' ), $seen( $excluded, 'x-test-stripped' ) ], 'Leave excluded paths untouched' );
+    $form = $fetch( '/contact/?utm_source=fb' );
+    expect_same( [ '/contact/?utm_source=fb', '{"utm_source":"fb"}' ], [ $seen( $form, 'x-test-uri' ), $seen( $form, 'x-test-get' ) ], 'Leave public form paths untouched' );
+    $session = $fetch( '/landing/?utm_source=fb', [ 'Cookie: PHPSESSID=abc' ] );
+    expect_same( [ 'miss', '/landing/?utm_source=fb', '-' ], [ $header( $session, 'x-ys-cache-early' ), $seen( $session, 'x-test-uri' ), $seen( $session, 'x-test-stripped' ) ], 'Leave visitors the writer refuses untouched' );
+    $analytics = $fetch( '/landing/?utm_source=fb', [ 'Cookie: _ga=GA1.1.1.1' ] );
+    expect_same( [ '/landing/', 'utm_source=fb' ], [ $seen( $analytics, 'x-test-uri' ), $seen( $analytics, 'x-test-stripped' ) ], 'Strip for visitors with analytics cookies only' );
     $functional = $fetch( '/landing/?add-to-cart=12&utm_source=fb' );
     expect_same( [ 'query', '/landing/?add-to-cart=12&utm_source=fb' ], [ $header( $functional, 'x-ys-cache-early' ), $seen( $functional, 'x-test-uri' ) ], 'Leave functional queries untouched' );
 

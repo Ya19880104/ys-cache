@@ -369,7 +369,12 @@ final class YSCache {
         $settings = self::settings();
         if ( YSCacheEarly::active( $settings ) ) {
             // 只有乾淨請求（無 session 或狀態 cookie；查詢字串只剩另外快取的參數）的渲染可以寫入早期快取。
-            $request = YSCacheEarlyRequest::writerPath( $_SERVER, $_COOKIE, YSCacheEarly::config( $settings ) );
+            // 這時 WordPress 已替 $_SERVER、$_GET 與 $_COOKIE 加上魔術引號：去掉後才是瀏覽器送來的值，參數值含 \ ' " 時鍵才正確。
+            $request = YSCacheEarlyRequest::writerPath( wp_unslash( $_SERVER ), wp_unslash( $_COOKIE ), YSCacheEarly::config( $settings ) );
+            // PHP 實際交給應用程式的參數必須與快取鍵相同（max_input_vars 等上限會讓 PHP 漏掉參數，頁面就不是這個鍵的內容）。
+            if ( $request !== null && ! YSCacheEarlyRequest::queryMatches( (string) ( $request['query'] ?? '' ), (array) wp_unslash( $_GET ) ) ) {
+                $request = null;
+            }
             // 帶預載標頭卻沒有有效簽章的請求可以跳過讀取器，但不能覆寫共用快取。
             $forged = isset( $_SERVER[ YSCacheEarlyRequest::PRELOAD_HEADER ] ) && ! YSCachePreload::isPreloadRequest();
             $snapshot = ( $request === null || $forged || is_user_logged_in() ) ? null : YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $request['path'] );

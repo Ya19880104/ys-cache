@@ -98,6 +98,18 @@ namespace {
         return trim( $root !== null && str_starts_with( $file, $root ) ? substr( $file, strlen( $root ) ) : $file, '/' );
     }
 
+    /** 記下註冊的動作，測試直接呼叫。 */
+    function add_action( string $hook, $callback, int $priority = 10, int $accepted = 1 ): bool {
+        $GLOBALS['hooks'][ $hook ][] = [ $callback, $accepted ];
+        return true;
+    }
+
+    function run_hook( string $hook, array $args ): void {
+        foreach ( $GLOBALS['hooks'][ $hook ] ?? [] as [ $callback, $accepted ] ) {
+            $callback( ...array_slice( $args, 0, $accepted ) );
+        }
+    }
+
     function expect_same( $expected, $actual, string $message ): void {
         if ( $expected !== $actual ) {
             throw new RuntimeException( $message );
@@ -147,6 +159,12 @@ namespace {
         expect_same( false, str_contains( $code, 'REQUEST_URI' ), 'The drop-in no longer limits early serving to a path list' );
         expect_same( true, str_contains( $code, "'private_session_'" ) && str_contains( $code, "'wordpress_logged_in_'" ) && str_contains( $code, "'woocommerce_items_in_cart'" ), 'The drop-in denies configured, login and cart cookies' );
         expect_same( true, str_contains( $code, "'campaign_ref'" ) && str_contains( $code, "'ExampleBot'" ), 'The drop-in carries extra ignored parameters and excluded agents' );
+        // 另外快取的參數與寫入端一律不存的路徑都只依設定決定，drop-in 內容不隨請求改變。
+        $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
+        expect_same( [ 'product', 'ys_ec_cat', 'ys_ec_page', 'color', 'size' ], $queryConfig['cache_query'], 'Cache YS CART parameters and the valid configured names' );
+        expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
+        expect_same( true, str_contains( $code, "'cache_query'" ) && str_contains( $code, "'ys_ec_page'" ) && str_contains( $code, "'never_store_paths'" ), 'The drop-in carries the cached parameters and never-store paths' );
+        Early::config( $settings, true );
         expect_same( false, str_contains( $code, "'woocommerce_items_in_cart'" ) && Early::sync( array_replace( $settings, [ 'serve_cart_visitors' => true ] ) ) && str_contains( (string) file_get_contents( $dropin ), "'woocommerce_items_in_cart'" ), 'Serving cart visitors removes the cart cookies from the deny list' );
         expect_same( true, Early::sync( $settings ), 'Restore the default cart policy' );
         // YS CART 的空購物車工作階段固定寫入讀取器設定；管理員在 Cookie 排除明列它或它的前綴時，改為一律交給 WordPress。
@@ -273,6 +291,36 @@ namespace {
         expect_same( true, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Keep the record when plugins are only added or reordered' );
         Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ], [ 'b/b.php' ] );
         expect_same( false, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Clear the record when a plugin is removed' );
+
+        // YS CART 的商品與分類下架、刪除或停用時，不論「自動清除」設定都清掉早期快取（讀取器在 WordPress 檢查狀態前送出）。
+        $GLOBALS['hooks'] = [];
+        Early::observeChanges();
+        $seed = static function () use ( $directory, $host, $headers, $current ): void {
+            Store::write( $directory, $host, '/shop/', Store::snapshot( $directory, '/shop/' ), $headers, $current, 300, 'd', '', null, 'product=soap' );
+        };
+        foreach ( [
+            [ 'ys_ec_product_deleted', [ 7, 'trash' ] ],
+            [ 'ys_ec_product_auto_unpublished', [ 7 ] ],
+            [ 'ys_ec_category_deleted', [ 3 ] ],
+            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'draft' ], true ] ],
+            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'trash' ], true ] ],
+            [ 'ys_ec_category_saved', [ 3, [ 'is_active' => 0 ], true ] ],
+        ] as [ $hook, $args ] ) {
+            $seed();
+            expect_same( true, Store::read( $directory, $host, '/shop/', 'd', 'product=soap' ) !== null, 'Seed a product copy before ' . $hook );
+            run_hook( $hook, $args );
+            expect_same( null, Store::read( $directory, $host, '/shop/', 'd', 'product=soap' ), 'Clear cached YS CART pages on ' . $hook . ' ' . json_encode( $args[1] ?? null ) );
+        }
+        foreach ( [
+            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'publish', 'price' => 10 ], true ] ],
+            [ 'ys_ec_product_saved', [ 7, [ 'stock_qty' => 3 ], true ] ],
+            [ 'ys_ec_product_saved', [ 7, [ 'status' => 'hidden' ], true ] ],
+            [ 'ys_ec_category_saved', [ 3, [ 'is_hidden' => 1 ], true ] ],
+        ] as [ $hook, $args ] ) {
+            $seed();
+            run_hook( $hook, $args );
+            expect_same( true, Store::read( $directory, $host, '/shop/', 'd', 'product=soap' ) !== null, 'Keep cached pages when content stays reachable: ' . $hook . ' ' . json_encode( $args[1] ) );
+        }
 
         expect_same( true, Early::sync( array_replace( $settings, [ 'early' => false ] ) ), 'Turning the early setting off detaches' );
         expect_same( false, Early::owned(), 'No owned reader remains when early serving is off' );

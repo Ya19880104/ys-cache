@@ -115,7 +115,42 @@ $get = [ 'utm_source' => 'fb', 'product' => 'abc', 'utm_medium' => 'x' ];
 $requestVars = $get + [ 'consent' => 'yes' ];
 expect_same( 'utm_source=fb&utm.medium=x', Request::stripQuery( $server, $get, $requestVars, [ 'utm_source=fb', 'utm.medium=x' ] ), 'Report the stripped segments' );
 expect_same( [ 'REQUEST_URI' => '/shop/?product=abc', 'QUERY_STRING' => 'product=abc', 'REDIRECT_QUERY_STRING' => 'product=abc', 'argv' => [ 'product=abc' ], 'argc' => 1 ], $server, 'Rewrite the request address' );
-expect_same( [ [ 'product' => 'abc' ], [ 'product' => 'abc', 'consent' => 'yes' ] ], [ $get, $requestVars ], 'Remove the parameters, including PHP-mangled names, from $_GET and $_REQUEST' );
+expect_same( [ [ 'product' => 'abc' ], [ 'consent' => 'yes', 'product' => 'abc' ] ], [ $get, $requestVars ], 'Remove the parameters, including PHP-mangled names, from $_GET and $_REQUEST' );
+// PHP 遇到 max_input_vars（或巢狀層數上限）時，$_GET 會漏掉後面的參數：以拿掉追蹤參數後的查詢字串重建，保留的參數一定在。
+$flood = implode( '&', array_fill( 0, 1000, '_kx' ) );
+$server = [ 'REQUEST_URI' => '/shop/?' . $flood . '&product=abc', 'QUERY_STRING' => $flood . '&product=abc' ];
+$get = [ '_kx' => '' ];
+$requestVars = [ '_kx' => '', 'consent' => 'yes' ];
+Request::stripQuery( $server, $get, $requestVars, array_fill( 0, 1000, '_kx' ) );
+expect_same( [ '/shop/?product=abc', [ 'product' => 'abc' ], [ 'consent' => 'yes', 'product' => 'abc' ] ], [ $server['REQUEST_URI'], $get, $requestVars ],
+    'Rebuild $_GET from the cleaned query when PHP dropped parameters past max_input_vars' );
+// 讀取器只在這次渲染可能寫入時才拿掉追蹤參數：排除路徑、公開表單路徑、帶寫入端不接受的 cookie 或代理標頭不一致時原樣交給 WordPress。
+$stripConfig = $config + [ 'never_store_paths' => [ '/landing/*', '/contact/', '/%E6%B4%BB%E5%8B%95/' ] ];
+$tracked = array_replace( $request, [ 'REQUEST_URI' => '/sale/?utm_source=fb' ] );
+expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/sale/' ), 'Strip for a cookieless visitor on a storable path' );
+expect_same( true, Request::strippable( $tracked, [ '_ga' => 'GA1.1.1.1', '_fbp' => 'fb.1', Request::EMPTY_CART_COOKIE => str_repeat( 'a', 32 ) ], $stripConfig, '/sale/' ), 'Strip with analytics cookies only' );
+foreach ( [
+    'a PHP session' => [ [ (string) ini_get( 'session.name' ) => 'abc' ], '/sale/' ],
+    'a consent cookie' => [ [ 'cookielawinfo-checkbox-analytics' => 'yes' ], '/sale/' ],
+    'a YS CART session' => [ [ 'ys_ec_session' => 'abc', Request::EMPTY_CART_COOKIE => str_repeat( 'a', 32 ) ], '/sale/' ],
+    'an excluded path' => [ [], '/landing/' ],
+    'an excluded child path' => [ [], '/landing/spring/' ],
+    'a public form path' => [ [], '/contact/' ],
+    'an excluded path written in Chinese' => [ [], '/%e6%b4%bb%e5%8b%95/' ],
+] as $label => [ $cookies, $path ] ) {
+    expect_same( false, Request::strippable( $tracked, $cookies, $stripConfig, $path ), 'Leave the query alone with ' . $label );
+}
+expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/landing-page/' ), 'Exclusions match whole path segments' );
+expect_same( false, Request::strippable( array_replace( $tracked, [ 'HTTP_X_FORWARDED_HOST' => 'evil.example' ] ), [], $stripConfig, '/sale/' ), 'Leave the query alone when proxy headers disagree' );
+expect_same( true, Request::pathListed( [ '/活動/' ], '/%e6%b4%bb%e5%8b%95/' ), 'Match decoded paths like the writer' );
+expect_same( false, Request::pathListed( [ '', '  ' ], '/sale/' ), 'Blank rules match nothing' );
+
+// 寫入端：PHP 實際給的參數必須與快取鍵相同。
+expect_same( true, Request::queryMatches( 'product=%e6%89%8b&ys_ec_page=2', [ 'product' => "\u{624B}", 'ys_ec_page' => '2', 'extra' => 'x' ] ), 'Accept $_GET that carries every cached parameter' );
+expect_same( true, Request::queryMatches( '', [] ), 'Nothing to compare without a query' );
+foreach ( [ 'missing' => [ 'ys_ec_page' => '2' ], 'different value' => [ 'product' => 'other', 'ys_ec_page' => '2' ], 'array value' => [ 'product' => [ "\u{624B}" ], 'ys_ec_page' => '2' ] ] as $label => $actual ) {
+    expect_same( false, Request::queryMatches( 'product=%e6%89%8b&ys_ec_page=2', $actual ), 'Refuse $_GET with a ' . $label . ' cached parameter' );
+}
 $server = [ 'REQUEST_URI' => '/landing/?gclid=Cj0K', 'QUERY_STRING' => 'q=/landing/&gclid=Cj0K' ];
 $get = [ 'q' => '/landing/', 'gclid' => 'Cj0K' ];
 $requestVars = [ 'gclid' => 'from-a-cookie' ];

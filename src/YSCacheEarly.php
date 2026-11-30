@@ -55,6 +55,23 @@ final class YSCacheEarly {
                 self::invalidateUrl( get_permalink( $post ) );
             }
         }, 10, 2 );
+        // YS CART 的商品與分類不是 WordPress 文章：移到回收桶、刪除、排程下架、改成不可購買的狀態，或停用分類時，
+        // 同樣不論「自動清除」設定都清掉（?product= 的副本都在商店頁的路徑群組裡，友善網址各在自己的路徑，所以清除全站）。
+        foreach ( [ 'ys_ec_product_deleted', 'ys_ec_product_auto_unpublished', 'ys_ec_category_deleted' ] as $hook ) {
+            add_action( $hook, static function (): void { self::invalidate(); }, 10, 0 );
+        }
+        add_action( 'ys_ec_product_saved', static function ( $id, $changes = [] ): void {
+            $model = 'YangSheep\Ecommerce\Models\YSProduct';
+            $purchasable = is_callable( [ $model, 'purchasable_statuses' ] ) ? (array) $model::purchasable_statuses() : [ 'publish', 'hidden' ];
+            if ( is_array( $changes ) && isset( $changes['status'] ) && ! in_array( $changes['status'], $purchasable, true ) ) {
+                self::invalidate();
+            }
+        }, 10, 2 );
+        add_action( 'ys_ec_category_saved', static function ( $id, $changes = [] ): void {
+            if ( is_array( $changes ) && array_key_exists( 'is_active', $changes ) && ! (int) $changes['is_active'] ) {
+                self::invalidate();
+            }
+        }, 10, 2 );
     }
 
     /**
@@ -126,7 +143,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,languages:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,never_store_paths:array,languages:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -182,6 +199,8 @@ final class YSCacheEarly {
             // 另外快取的參數：YS CART 固定的三個加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings）。
             // 只依設定決定，drop-in 內容不隨請求改變。
             'cache_query'      => array_values( array_unique( $cacheQuery ) ),
+            // 寫入端一律不存的路徑（排除路徑與公開表單路徑）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
+            'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ) ] ) ),
             'languages'        => $languages,
             'language_slugs'   => $slugs,
             'default_language' => $default,
@@ -337,6 +356,7 @@ final class YSCacheEarly {
             'deny_agents'      => $config['deny_agents'],
             'ignore_params'    => $config['ignore_params'],
             'cache_query'      => $config['cache_query'],
+            'never_store_paths' => $config['never_store_paths'],
             'languages'        => $config['languages'],
             'language_slugs'   => $config['language_slugs'],
             'default_language' => $config['default_language'],

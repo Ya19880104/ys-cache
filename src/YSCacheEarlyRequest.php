@@ -278,28 +278,83 @@ final class YSCacheEarlyRequest {
             $server['argv'] = $query === '' ? [] : explode( '+', $query );
             $server['argc'] = count( $server['argv'] );
         }
-        // 以 PHP 自己的解析取得參數名稱（與 $_GET 相同的解碼與 . → _ 轉換），只動這些名稱；
-        // $_REQUEST 只在值確實來自 $_GET 時才改（request_order 含 C 時同名 cookie 可能蓋過它）。
-        $removed = [];
         $kept = [];
-        parse_str( implode( '&', $segments ), $removed );
         parse_str( $query, $kept );
         $before = $get;
+        if ( ! isset( $server['QUERY_STRING'] ) || $server['QUERY_STRING'] === $query ) {
+            // PHP 由原本的查詢字串建立 $_GET：改以拿掉追蹤參數後的查詢字串重建，與乾淨網址的請求完全相同。
+            // 不能只刪掉被拿掉的名稱：參數超過 max_input_vars 或巢狀層數上限時，PHP 會漏掉保留下來的參數（例如 product）。
+            $get = $kept;
+            // $_REQUEST 保留不是來自 $_GET 的值（request_order 含 C 時，同名 cookie 會蓋過查詢參數）。
+            $others = array_filter( $request, static fn ( $value, $name ): bool => ! array_key_exists( $name, $before ) || $before[ $name ] !== $value, ARRAY_FILTER_USE_BOTH );
+            $request = $others + $kept;
+            return implode( '&', $segments );
+        }
+        // 伺服器回報的查詢字串與網址不同（寫入端不會寫入）：只拿掉追蹤參數的名稱，以 PHP 自己的解析取得（與 $_GET 相同的解碼與 . → _ 轉換）。
+        $removed = [];
+        parse_str( implode( '&', $segments ), $removed );
         foreach ( array_keys( $removed ) as $name ) {
             $fromGet = array_key_exists( $name, $request ) && array_key_exists( $name, $before ) && $request[ $name ] === $before[ $name ];
-            if ( array_key_exists( $name, $kept ) ) {
-                $get[ $name ] = $kept[ $name ];
-                if ( $fromGet ) {
-                    $request[ $name ] = $kept[ $name ];
-                }
-                continue;
-            }
             unset( $get[ $name ] );
             if ( $fromGet ) {
                 unset( $request[ $name ] );
             }
         }
         return implode( '&', $segments );
+    }
+
+    /**
+     * 讀取器只在這次渲染可能寫入共用快取時才拿掉追蹤參數：排除路徑與公開表單路徑、帶有寫入端不接受的 cookie（PHP session、
+     * 同意聲明、工作階段等）或代理標頭不一致的請求不會寫入，拿掉參數只會讓頁面裡讀取 $_GET 的表單與外掛少了追蹤值，所以原樣交給 WordPress。
+     * cookie 以寫入端預設的分析 cookie 清單判斷（ys_cache_writer_cookie_prefixes 篩選器加入的名稱不在 drop-in 裡，帶這些 cookie 的追蹤造訪照舊不寫入）。
+     */
+    public static function strippable( array $server, array $cookies, array $config, string $path ): bool {
+        if ( self::pathListed( (array) ( $config['never_store_paths'] ?? [] ), $path ) ||
+            ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
+            return false;
+        }
+        $session = (string) ini_get( 'session.name' );
+        $allowed = [ ...self::ANALYTICS_COOKIES, self::EMPTY_CART_COOKIE ];
+        foreach ( array_keys( $cookies ) as $name ) {
+            if ( (string) $name === $session || ! self::matches( (string) $name, $allowed ) ) {
+                return false;
+            }
+        }
+        return ! ( ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' );
+    }
+
+    /** 路徑符合規則清單（與 YSCache 的路徑規則相同：* 為萬用字元，/path/* 也包含 /path 本身，原始與解碼後的路徑都比對，不分大小寫）。 */
+    public static function pathListed( array $rules, string $path ): bool {
+        $decoded = rawurldecode( $path );
+        foreach ( $rules as $rule ) {
+            $rule = is_string( $rule ) ? trim( $rule ) : '';
+            if ( $rule === '' ) {
+                continue;
+            }
+            $pattern = '~\A' . str_replace( '\*', '.*', preg_quote( $rule, '~' ) ) . '/?\z~iD';
+            foreach ( [ $path, $decoded ] as $subject ) {
+                if ( ( str_ends_with( $rule, '/*' ) && strcasecmp( substr( $rule, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) || preg_match( $pattern, $subject ) ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 寫入前確認 PHP 實際給應用程式的參數（$_GET）與快取鍵相同：每個另外快取的參數都在 $_GET 裡，而且值相同。
+     * PHP 遇到 max_input_vars 或巢狀層數上限時會漏掉參數，這時頁面渲染的是另一個內容，不能存在這個鍵底下。
+     *
+     * @param array $get 去掉 WordPress 魔術引號後的 $_GET。
+     */
+    public static function queryMatches( string $query, array $get ): bool {
+        foreach ( $query === '' ? [] : explode( '&', $query ) as $pair ) {
+            [ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
+            if ( ! isset( $get[ $name ] ) || ! is_string( $get[ $name ] ) || $get[ $name ] !== rawurldecode( $value ) ) {
+                return false;
+            }
+        }
+        return true;
     }
 
     /**

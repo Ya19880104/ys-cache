@@ -398,7 +398,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <p class="description" id="ys-cache-ignore-params-help"><?php
                 printf(
                     /* translators: %s: examples of built-in ignored tracking parameters. */
-                    esc_html__( 'Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page and removed before WordPress renders it, so a cached page never shows one visitor’s value. The address bar keeps them for tracking scripts. Add only parameters that PHP never needs; referral, coupon, and currency links must reach WordPress.', 'ys-cache' ),
+                    esc_html__( 'Enter one parameter name per line. Like the built-in tracking parameters, such as %s, they are ignored when looking up a cached page and removed before WordPress renders a page that can be cached, so a cached page never shows one visitor’s value. The address bar keeps them for tracking scripts. Add only parameters that PHP never needs; referral, coupon, and currency links must reach WordPress.', 'ys-cache' ),
                     implode( esc_html( wp_get_list_item_separator() ), array_map(
                         static fn ( string $name ): string => '<code>' . $name . '</code>',
                         [ 'utm_source', 'fbclid', 'gclid', 'gbraid', 'msclkid', 'ttclid', 'srsltid' ]

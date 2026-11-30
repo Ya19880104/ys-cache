@@ -341,6 +341,8 @@ final class YSCachePreload {
                 self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch ): array {
                     $state = self::withFull( $state, $paths, time(), $epoch );
                     $state['query'] = [ 'count' => count( $query ), 'examples' => array_slice( $query, 0, 5 ) ];
+                    // 帶另外快取參數的項目（例如 YS CART 的 ?product=）：清除它們所在的路徑群組時一起重新排入。
+                    $state['query_items'] = self::queryItems( $paths );
                     return $state;
                 } );
                 YSCacheEarlyStore::prune( $directory, 2.0 );
@@ -905,6 +907,18 @@ final class YSCachePreload {
                 $front[ $path ] = true;
             }
         }
+        // 清除一個路徑會讓它所有參數值的副本一起失效（世代以路徑群組計算）：上次整批清單裡同群組的參數項目一併排入。
+        if ( $front && ! empty( $state['query_items'] ) ) {
+            $groups = [];
+            foreach ( array_keys( $front ) as $path ) {
+                $groups[ YSCacheEarlyStore::groupPath( self::split( (string) $path )[0] ) ] = true;
+            }
+            foreach ( $state['query_items'] as $item ) {
+                if ( isset( $groups[ YSCacheEarlyStore::groupPath( self::split( $item )[0] ) ] ) ) {
+                    $front[ $item ] = true;
+                }
+            }
+        }
         if ( $front ) {
             $seq = ++$state['seq'];
             foreach ( array_keys( $front ) as $path ) {
@@ -1022,6 +1036,7 @@ final class YSCachePreload {
             'notes'         => [],
             'coverage'      => self::coverageValue( $data['coverage'] ?? null ),
             'query'         => self::queryValue( $data['query'] ?? null ),
+            'query_items'   => self::queryItems( is_array( $data['query_items'] ?? null ) ? $data['query_items'] : [] ),
         ];
         foreach ( is_array( $data['pending'] ?? null ) ? $data['pending'] : [] as $path => $seq ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
@@ -1057,6 +1072,23 @@ final class YSCachePreload {
             }
         }
         return self::trimmedNotes( $state );
+    }
+
+    /** 預載清單中帶另外快取參數的項目（最多 2,000 個、合計 256 KB，佇列檔才不會過大）。 */
+    private static function queryItems( array $items ): array {
+        $kept = [];
+        $bytes = 0;
+        foreach ( $items as $item ) {
+            if ( ! is_string( $item ) || ! str_contains( $item, '?' ) || ! self::validPath( $item ) ) {
+                continue;
+            }
+            $bytes += strlen( $item );
+            if ( count( $kept ) >= self::MAX_PATHS || $bytes > 262144 ) {
+                break;
+            }
+            $kept[] = $item;
+        }
+        return $kept;
     }
 
     /** 帶查詢字串而略過的網址紀錄：數量與最多 5 個例子。 */

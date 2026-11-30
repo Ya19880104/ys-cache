@@ -723,33 +723,85 @@ final class YSCacheIntegrations {
 	}
 
 	/**
-	 * 讀取器拿掉的追蹤參數仍出現在頁面上：WordPress 看到的是乾淨網址，參數卻從別的來源被印出來（例如 wp-config.php 先存下原始網址）。
-	 * 這是這位訪客的值，不能共用。比對整段參數（utm_source=fb）與參數值，規則與 cookie 值相同（12 個字元以上，原樣、HTML 或 JSON 跳脫）：
-	 * fb 這類短值本身太常見不比對，但連同名稱的整段一定比對；gclid、fbclid 等長識別碼單獨出現也算。
+	 * 讀取器拿掉的追蹤參數仍出現在頁面上：WordPress 看到的是乾淨網址，參數卻從別的來源被印出來（例如 wp-config.php 先存下原始網址，
+	 * 或外掛以 filter_input() 讀取原始請求）。這是這位訪客的值，不能共用。比對三種寫法：
+	 * - 整段參數（utm_source=fb）：不限長度，原樣、解碼後、URL 編碼、HTML 或 JSON 跳脫都算；
+	 * - 綁定參數名稱的值：表單欄位（同一個標籤裡 name="utm_source" 與 value="fb"）或 JSON（"utm_source":"fb"）；
+	 * - 單獨出現的值：只比對點擊 ID 等非活動參數，12 個字元以上（與 cookie 值相同的規則）。utm_* 等活動參數的值常是頁面自己的文字
+	 *   （以活動命名的到達頁網址、關鍵字），單獨出現不算。
+	 * 沒有值的參數（utm_source、fbclid=）不帶訪客資料，不比對。
 	 */
 	public static function printsStrippedQuery( string $html, string $stripped ): bool {
 		foreach ( $stripped === '' ? [] : explode( '&', $stripped ) as $segment ) {
-			$value = explode( '=', $segment, 2 )[1] ?? '';
-			foreach ( array_unique( [ $segment, urldecode( $segment ), $value, urldecode( $value ) ] ) as $form ) {
-				if ( self::printsValue( $html, $form ) ) {
-					return true;
+			[ $rawName, $rawValue ] = array_pad( explode( '=', $segment, 2 ), 2, '' );
+			$name = urldecode( $rawName );
+			$value = urldecode( $rawValue );
+			if ( $value === '' ) {
+				continue;
+			}
+			foreach ( array_unique( [ $segment, urldecode( $segment ) ] ) as $form ) {
+				foreach ( array_unique( [ $form, htmlspecialchars( $form, ENT_QUOTES, 'UTF-8' ), substr( (string) json_encode( $form ), 1, -1 ) ] ) as $printed ) {
+					if ( $printed !== '' && str_contains( $html, $printed ) ) {
+						return true;
+					}
 				}
+				// 分享連結、登入轉址等會把網址整段編碼（utm_source%3Dfb），百分比編碼不分大小寫。
+				foreach ( array_unique( [ rawurlencode( $form ), urlencode( $form ) ] ) as $encoded ) {
+					if ( stripos( $html, $encoded ) !== false ) {
+						return true;
+					}
+				}
+			}
+			if ( self::printsNamedValue( $html, $name, $value ) ) {
+				return true;
+			}
+			$campaign = false;
+			foreach ( YSCacheEarlyRequest::IGNORED_PARAM_PREFIXES as $prefix ) {
+				$campaign = $campaign || str_starts_with( strtolower( $name ), $prefix );
+			}
+			if ( ! $campaign && ( self::printsValue( $html, $rawValue ) || self::printsValue( $html, $value ) ) ) {
+				return true;
 			}
 		}
 		return false;
 	}
 
+	/** 表單欄位（同一個標籤裡的 name 與 value，順序不拘）或 JSON（"name":"value"）印出這個參數的值。 */
+	private static function printsNamedValue( string $html, string $name, string $value ): bool {
+		if ( $name === '' ) {
+			return false;
+		}
+		$quotedName = preg_quote( $name, '~' );
+		$end = '(?=["\'\s/>])';
+		foreach ( array_unique( [ $value, htmlspecialchars( $value, ENT_QUOTES, 'UTF-8' ) ] ) as $form ) {
+			$quotedValue = preg_quote( $form, '~' );
+			$nameAttribute = '\bname\s*=\s*["\']?' . $quotedName . $end;
+			$valueAttribute = '\bvalue\s*=\s*["\']?' . $quotedValue . $end;
+			if ( preg_match( '~<[a-z][^>]*?' . $nameAttribute . '[^>]*?' . $valueAttribute . '~i', $html ) === 1 ||
+				preg_match( '~<[a-z][^>]*?' . $valueAttribute . '[^>]*?' . $nameAttribute . '~i', $html ) === 1 ) {
+				return true;
+			}
+		}
+		$json = '~"' . preg_quote( substr( (string) json_encode( $name ), 1, -1 ), '~' ) . '"\s*:\s*"' . preg_quote( substr( (string) json_encode( $value ), 1, -1 ), '~' ) . '"~';
+		return preg_match( $json, $html ) === 1;
+	}
+
 	/**
-	 * 另外快取的參數值可以寫入共用快取。設定加入的參數比照 WP Rocket，每個值各存一份；
-	 * YS CART 的參數只接受它自己產生的寫法，而且指向存在的內容：
-	 * - product：可購買商品，值是 slug（sanitize_title() 後解碼，與 YSPageResolver::product_url() 相同）或數字 ID，頁面是 YS CART 商店頁；
-	 * - ys_ec_cat：可直達的分類，值是 slug 或數字 ID，頁面是 YS CART 商店頁；
-	 * - ys_ec_page：1 以上的整數，2 以上時頁面的分頁必須標示這一頁。
-	 * 大小寫不同、前置 0 等別名不另存，避免有人用大量別名把其他頁面擠出快取。YS CART 的限流訊息（操作太頻繁）不寫入。
+	 * 另外快取的參數值可以寫入共用快取。設定加入的參數比照 WP Rocket，每個值各存一份。
+	 * YS CART 的參數只接受 YS CART 自己會產生的網址形狀，而且指向存在的內容，鍵的數量才會與商品、分類和實際頁數成正比，
+	 * 外人無法用大量別名或組合把其他頁面擠出快取：
+	 * - product：單獨出現，值與 YSPageResolver::product_url() 或 product_preview_url() 產生的 ?product= 相同（可購買的商品）；
+	 * - ys_ec_cat：單獨出現或搭配 ys_ec_page，值與 YSPageResolver::category_url() 產生的 ?ys_ec_cat= 相同（可直達的分類）；
+	 *   這兩個參數只接受 YS CART 商店頁，而且不是友善網址的商品或分類頁（YS CART 在那裡以網址裡的 slug 為準）；
+	 * - ys_ec_page：頁面上的分頁把這一頁標示為目前頁（包含第 1 頁）。
+	 * YS CART 啟用時，帶參數的頁面若是 YS CART 的限流訊息（操作太頻繁）一律不寫入，只有設定參數的頁面也一樣。
 	 */
 	public static function queryVariantAllowed( string $query, string $html ): bool {
 		if ( $query === '' ) {
 			return true;
+		}
+		if ( defined( 'YS_ECOMMERCE_VERSION' ) && str_contains( $html, 'ys-ec-alert ys-ec-alert-error"><p>' ) ) {
+			return false;
 		}
 		$values = [];
 		foreach ( explode( '&', $query ) as $pair ) {
@@ -760,10 +812,11 @@ final class YSCacheIntegrations {
 		if ( $cart === [] ) {
 			return true;
 		}
-		if ( ! defined( 'YS_ECOMMERCE_VERSION' ) || str_contains( $html, 'ys-ec-alert ys-ec-alert-error"><p>' ) ) {
+		if ( ! defined( 'YS_ECOMMERCE_VERSION' ) ) {
 			return false;
 		}
-		if ( ( isset( $cart['product'] ) || isset( $cart['ys_ec_cat'] ) ) && ! self::ysCartShopPage() ) {
+		if ( ( isset( $cart['product'] ) || isset( $cart['ys_ec_cat'] ) ) &&
+			( ( isset( $cart['product'] ) && count( $cart ) > 1 ) || ! self::ysCartShopPage() || self::ysCartPrettyRoute() ) ) {
 			return false;
 		}
 		if ( isset( $cart['product'] ) && ! self::ysCartProduct( $cart['product'] ) ) {
@@ -772,13 +825,8 @@ final class YSCacheIntegrations {
 		if ( isset( $cart['ys_ec_cat'] ) && ! self::ysCartCategory( $cart['ys_ec_cat'] ) ) {
 			return false;
 		}
-		if ( isset( $cart['ys_ec_page'] ) ) {
-			$page = $cart['ys_ec_page'];
-			if ( ! self::canonicalId( $page ) || ( $page !== '1' && ! str_contains( $html, 'ys-ec-page-current">' . $page . '<' ) ) ) {
-				return false;
-			}
-		}
-		return true;
+		return ! isset( $cart['ys_ec_page'] )
+			|| ( self::canonicalId( $cart['ys_ec_page'] ) && str_contains( $html, 'ys-ec-page-current">' . $cart['ys_ec_page'] . '<' ) );
 	}
 
 	/** 正整數的十進位寫法（沒有前置 0、正負號或空白）。 */
@@ -797,34 +845,58 @@ final class YSCacheIntegrations {
 			|| ( is_callable( [ $resolver, 'shortcode_page_id' ] ) && $id === (int) $resolver::shortcode_page_id( 'shop' ) );
 	}
 
-	/** 依 YS CART 商品頁的解析順序找到可購買的商品，而且值是它自己產生的寫法。 */
+	/**
+	 * YS CART 友善網址的商品或分類頁（/shop/<slug>/、/shop/category/<slug>/）：YS CART 以網址裡的 slug 為準，
+	 * 不看 ?product= 與 ?ys_ec_cat=。與 YS CART 相同，以它的查詢變數或它比對的路徑判斷。
+	 */
+	private static function ysCartPrettyRoute(): bool {
+		if ( function_exists( 'get_query_var' ) &&
+			( (string) get_query_var( 'ys_ec_product_slug', '' ) !== '' || (string) get_query_var( 'ys_ec_category_slug', '' ) !== '' ) ) {
+			return true;
+		}
+		$routing = 'YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
+		if ( ! is_callable( [ $routing, 'route_base' ] ) ) {
+			return false;
+		}
+		$path = trim( (string) parse_url( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), PHP_URL_PATH ), '/' );
+		return preg_match( '#^' . preg_quote( (string) $routing::route_base(), '#' ) . '/(?:category/)?[a-z0-9][a-z0-9_-]*$#i', $path ) === 1;
+	}
+
+	/** 依 YS CART 商品頁的解析順序找出這個值會顯示的可購買商品，而且值是 YS CART 替這個商品產生的寫法。 */
 	private static function ysCartProduct( string $value ): bool {
 		$model = 'YangSheep\Ecommerce\Models\YSProduct';
-		if ( ! is_callable( [ $model, 'find' ] ) || ! is_callable( [ $model, 'find_by_slug' ] ) || ! is_callable( [ $model, 'is_purchasable' ] ) ) {
+		$resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+		if ( $value === '' || ! is_callable( [ $model, 'find' ] ) || ! is_callable( [ $model, 'find_by_slug' ] ) || ! is_callable( [ $model, 'is_purchasable' ] )
+			|| ! is_callable( [ $resolver, 'product_url' ] ) ) {
 			return false;
 		}
 		if ( ctype_digit( $value ) ) {
-			$product = self::canonicalId( $value ) ? $model::find( (int) $value ) : null;
-			return is_object( $product ) && (string) ( $product->id ?? '' ) === $value && $model::is_purchasable( $product );
+			$product = $model::find( (int) $value );
+		} else {
+			$product = $model::find_by_slug( $value );
+			if ( ! is_object( $product ) ) {
+				$alternate = sanitize_title( $value );
+				$product = $alternate !== '' && $alternate !== $value ? $model::find_by_slug( $alternate ) : null;
+			}
 		}
-		$product = $value === '' ? null : $model::find_by_slug( $value );
-		if ( ! is_object( $product ) && $value !== '' ) {
-			$alternate = sanitize_title( $value );
-			$product = $alternate !== '' && $alternate !== $value ? $model::find_by_slug( $alternate ) : null;
+		if ( ! is_object( $product ) || ! $model::is_purchasable( $product ) ) {
+			return false;
 		}
-		return is_object( $product ) && $model::is_purchasable( $product )
-			&& rawurldecode( sanitize_title( (string) ( $product->slug ?? '' ) ) ) === $value;
+		$slug = (string) ( $product->slug ?? '' );
+		$urls = [ (string) $resolver::product_url( $slug ) ];
+		if ( is_callable( [ $resolver, 'product_preview_url' ] ) ) {
+			$urls[] = (string) $resolver::product_preview_url( $slug, (int) ( $product->id ?? 0 ) );
+		}
+		return in_array( $value, self::linkedValues( $urls, 'product' ), true );
 	}
 
-	/** 可直達（未刪除）的 YS CART 分類，值是它自己產生的寫法（slug 或數字 ID）。 */
+	/** 可直達（未刪除）的 YS CART 分類，值是 YSPageResolver::category_url() 替它產生的寫法。 */
 	private static function ysCartCategory( string $value ): bool {
 		global $wpdb;
 		$model = 'YangSheep\Ecommerce\Models\YSCategory';
-		if ( $value === '' || ! is_callable( [ $model, 'table' ] ) || ! is_callable( [ $model, 'reachable_sql' ] ) ) {
+		$resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+		if ( $value === '' || ! is_callable( [ $model, 'table' ] ) || ! is_callable( [ $model, 'reachable_sql' ] ) || ! is_callable( [ $resolver, 'category_url' ] ) ) {
 			return false;
-		}
-		if ( ctype_digit( $value ) ) {
-			return self::canonicalId( $value ) && is_callable( [ $model, 'find_reachable' ] ) && is_object( $model::find_reachable( (int) $value ) );
 		}
 		$table = (string) $model::table();
 		$reachable = (string) $model::reachable_sql();
@@ -837,11 +909,28 @@ final class YSCacheIntegrations {
 			sanitize_title( $value )
 		) );
 		foreach ( $slugs as $slug ) {
-			if ( is_string( $slug ) && ( $slug === $value || rawurldecode( sanitize_title( $slug ) ) === $value ) ) {
+			if ( is_string( $slug ) && in_array( $value, self::linkedValues( [ (string) $resolver::category_url( $slug ) ], 'ys_ec_cat' ), true ) ) {
 				return true;
 			}
 		}
 		return false;
+	}
+
+	/** 這些網址裡只帶一個參數、名稱是 $name 的查詢字串值（與 PHP 填入 $_GET 相同的解碼方式）。 */
+	private static function linkedValues( array $urls, string $name ): array {
+		$values = [];
+		foreach ( $urls as $url ) {
+			$query = (string) parse_url( (string) $url, PHP_URL_QUERY );
+			$pairs = array_values( array_filter( explode( '&', $query ), static fn ( string $pair ): bool => $pair !== '' ) );
+			if ( count( $pairs ) !== 1 ) {
+				continue;
+			}
+			[ $key, $raw ] = array_pad( explode( '=', $pairs[0], 2 ), 2, '' );
+			if ( urldecode( $key ) === $name ) {
+				$values[] = urldecode( $raw );
+			}
+		}
+		return $values;
 	}
 
 	/**

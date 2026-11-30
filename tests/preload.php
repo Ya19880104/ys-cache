@@ -857,6 +857,20 @@ namespace {
         $freshQuery = static fn ( string $device ): bool => Store::fresh( $directory, $host, '/store/', $variant( $device ), 1800, null, 'product=%e4%b8%8a%e5%b8%9d-2' );
         expect_same( [ true, true, false ], [ $freshQuery( 'd' ), $freshQuery( 'm' ), $fresh( '/store/', 'd' ) ], 'Store the product variant, not the plain shop page' );
         expect_same( [ 0, '' ], [ Preload::status()['pending'], Preload::status()['last_error'] ], 'Product items finish without a "not cached" report' );
+        // 清除一個路徑會讓它所有參數值的副本一起失效：整批預載記下的參數項目，同群組的一起重新排入。
+        $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/store/', $productItem, '/other/?product=x' ];
+        Preload::enqueueAll();
+        Preload::persist();
+        $GLOBALS['remote'] = [];
+        Preload::run();
+        expect_same( [ $productItem, '/other/?product=x' ], Preload::readState( $directory )['query_items'], 'Record the parameter items of the full preload list' );
+        Store::invalidatePath( $directory, '/store/' );
+        Preload::purgedPage( '/store/' );
+        Preload::persist();
+        expect_same( [ '/store/', $productItem ], array_keys( Preload::readState( $directory )['pending'] ), 'Queue the purged path with its parameter items, not other paths' );
+        expect_same( [ '/store/' ], array_keys( Preload::withQueued( Preload::normalize( [ 'query_items' => [ '/store/?Bad=1', 'not a path', '/x/' ] ], time() ), [ '/store/' ], false )['pending'] ),
+            'Ignore malformed or plain items in the stored list' );
+        $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/about/', '/product/soap/' ];
         $GLOBALS['remote'] = [];
         $GLOBALS['uncacheable'] = [ '/product/soap/' ];
         Store::invalidatePath( $directory, '/product/soap/' );

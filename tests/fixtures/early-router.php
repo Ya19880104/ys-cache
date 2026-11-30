@@ -8,6 +8,7 @@ $read( [
     'host'          => (string) getenv( 'YS_TEST_HOST' ),
     'policy_file'   => (string) getenv( 'YS_TEST_POLICY' ),
     'cache_query'   => array_values( array_filter( explode( ',', (string) getenv( 'YS_TEST_CACHE_QUERY' ) ) ) ),
+    'never_store_paths' => array_values( array_filter( explode( ',', (string) getenv( 'YS_TEST_NEVER_STORE' ) ) ) ),
 ] );
 // 讀取器交回 WordPress 時，WordPress 會看到的請求。
 header( 'X-Test-Uri: ' . rawurlencode( (string) ( $_SERVER['REQUEST_URI'] ?? '' ) ) );
