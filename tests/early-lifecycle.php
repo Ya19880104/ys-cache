@@ -209,6 +209,13 @@ namespace {
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ 'product', 'ys_ec_cat', 'ys_ec_page', 'color', 'size' ], $queryConfig['cache_query'], 'Cache YS CART parameters and the valid configured names' );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
+        // 網站位址的路徑取自未經篩選的 home 選項：多語外掛依請求語言改寫 home_url() 時，drop-in 內容不能跟著改變。
+        $GLOBALS['options']['home'] = 'https://store.example.test/~shop';
+        $GLOBALS['options']['permalink_structure'] = '/%year%/%postname%.html';
+        $homeConfig = Early::config( $settings, true );
+        expect_same( [ '/~shop/', true ], [ $homeConfig['home_path'], $homeConfig['dotted_permalinks'] ], 'Read the site path and permalink structure from the stored options' );
+        unset( $GLOBALS['options']['home'], $GLOBALS['options']['permalink_structure'] );
+        expect_same( [ '/', false ], [ Early::config( $settings, true )['home_path'], Early::config( $settings, true )['dotted_permalinks'] ], 'A root site without dotted permalinks' );
         expect_same( true, str_contains( $code, "'cache_query'" ) && str_contains( $code, "'ys_ec_page'" ) && str_contains( $code, "'never_store_paths'" ), 'The drop-in carries the cached parameters and never-store paths' );
         Early::config( $settings, true );
         expect_same( false, str_contains( $code, "'woocommerce_items_in_cart'" ) && Early::sync( array_replace( $settings, [ 'serve_cart_visitors' => true ] ) ) && str_contains( (string) file_get_contents( $dropin ), "'woocommerce_items_in_cart'" ), 'Serving cart visitors removes the cart cookies from the deny list' );

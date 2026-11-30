@@ -334,7 +334,9 @@ final class YSCacheEarly {
             // 寫入端一律不存的路徑（排除路徑與公開表單路徑）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
             'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ) ] ) ),
             // 網站位址的路徑與固定網址結構是否含 .：判斷 slug 別名（YSCacheEarlyRequest::slugAlias()）。都是穩定的網站設定。
-            'home_path'        => rtrim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' ) . '/',
+            // 讀未經篩選的 home 選項：TranslatePress 等多語外掛會依這次請求的語言改寫 home_url()（例如加上 /zh-tw/），
+            // drop-in 內容若跟著改變，每次切換語言都會重新同步並清除全站。
+            'home_path'        => rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/',
             'dotted_permalinks' => str_contains( (string) get_option( 'permalink_structure', '' ), '.' ),
             'languages'        => $languages,
             'language_slugs'   => $slugs,
