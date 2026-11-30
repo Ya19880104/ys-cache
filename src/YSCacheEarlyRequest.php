@@ -407,11 +407,20 @@ final class YSCacheEarlyRequest {
             $path = substr( $path, strlen( $home ) - 1 );
         }
         $dots = ! empty( $config['dotted_permalinks'] );
+        // WordPress 存檔時（sanitize_title() 的 save 情境）去掉零寬字元、軟連字號、彎引號與 BOM，把 nbsp 與破折號換成 -，× 換成 x；
+        // 分類與 YS CART 的網址以同樣的方式查詢，所以含這些編碼字元的寫法也是別名。正式的 slug 不會含有它們。
+        if ( preg_match( '~%c2%(?:a[019bde]|b[04bf])|%e2%80%(?:8[0-9a-f]|9[3489a-f]|a[2689a-f]|b[9a])|%e2%84%a2|%cb%8a|%cc%8[014c]|%cd%81|%ef%bb%bf|%ef%bf%bc|%c3%97~i', $path ) ) {
+            return true;
+        }
+        $previous = '';
         foreach ( explode( '/', $path ) as $segment ) {
             if ( $segment !== '' && ( str_contains( $segment, '--' ) || $segment[0] === '-' || str_ends_with( $segment, '-' )
-                || str_contains( $segment, '~' ) || ( ! $dots && str_contains( $segment, '.' ) ) ) ) {
+                || str_contains( $segment, '~' ) || ( ! $dots && str_contains( $segment, '.' ) )
+                // /page/01/ 與 comment-page-01 是 /page/1/ 與 comment-page-1 的別名。
+                || ( $previous === 'page' && preg_match( '~\A0[0-9]+\z~', $segment ) ) || preg_match( '~\Acomment-page-0[0-9]+\z~', $segment ) ) ) {
                 return true;
             }
+            $previous = $segment;
         }
         return false;
     }

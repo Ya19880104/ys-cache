@@ -145,7 +145,7 @@ Changes that affect only one page clear that page, such as variations, product i
 
 Clearing a URL also clears its `/page/N/` pagination, comment pages, post pages such as `/2/`, both device copies and any letter-case variants of the address. Addresses that differ from the real permalink only by letter case are never stored as separate copies. Percent-encoded addresses, such as Chinese permalinks, match regardless of the case of their hex digits, so `/%E6%89%8B/` from a search result or messaging app and `/%e6%89%8b/` from a site link share one copy. Local copies are cleared in the same request and preload renders them again. Server and CDN purges are still queued.
 
-Unpublishing a page, making it private, changing its password or deleting it always clears its cached copy, even when automatic purging is off, because cached pages are sent before WordPress could check the post status. The same applies to YS CART: moving a product to the trash, unpublishing it on schedule or changing it to a status that cannot be bought, and deleting or deactivating a category clear that product's or category's own addresses, in every language, including the old address when the slug changes in the same save. A friendly address is always cleared with its pages. A category's `?ys_ec_cat=` pages clear the shop page. A product's `?product=` address clears the shop page only when it has a cached copy, so saving a draft that was never public leaves other pages alone. When no shop page is set in YS CART, such links can sit on any page with the shop shortcode, so the whole early cache is cleared instead.
+Unpublishing a page, making it private, changing its password or deleting it always clears its cached copy, even when automatic purging is off, because cached pages are sent before WordPress could check the post status. The same applies to YS CART: moving a product to the trash, unpublishing it on schedule or changing it to a status that cannot be bought, and deleting or deactivating a category clear that product's or category's own addresses, in every language, including the old address when the slug changes in the same save. A friendly address is always cleared with its pages, even when YS CART currently links the query form, because old links still reach it. A category's `?ys_ec_cat=` pages clear the shop page. A product's `?product=` address clears the shop page only when it has a cached copy, so saving a draft that was never public leaves other pages alone. Items that were not public before the change, such as a product restored from the trash, a draft in a bulk action or an already inactive category, clear nothing. When no shop page is set in YS CART, such links can sit on any page with the shop shortcode, so the whole early cache is cleared instead.
 
 These changes clear the whole site:
 
@@ -173,7 +173,7 @@ Early hits also send `X-Accel-Expires: 0`, so an Nginx FastCGI cache does not st
 | `query` | A query parameter that is neither ignored nor cached separately, or the same parameter twice |
 | `header` | A header such as `Authorization` or `X-WP-Nonce`, an AJAX request, a request body, or an oversized User-Agent |
 | `agent` | A User-Agent rule under **Exclusions** |
-| `path` | An admin, REST, feed or file path, or an alias of a page that WordPress never links to: capital letters, encoded letters and digits such as `/%73hop/`, `~`, doubled or leading and trailing hyphens such as `/shop--/`, or a dot when the permalink structure has none. Aliases are never cached. |
+| `path` | An admin, REST, feed or file path, or an alias of a page that WordPress never links to: capital letters, encoded letters and digits such as `/%73hop/`, `~`, doubled or leading and trailing hyphens such as `/shop--/`, a dot when the permalink structure has none, encoded invisible characters, dashes, curly quotes or other punctuation that WordPress removes from slugs, or a page number with a leading zero such as `/page/01/`. Aliases are never cached. |
 | `method` | A method other than `GET` and `HEAD` |
 | `host` | A hostname other than the site's HTTPS hostname |
 | `miss` | No valid copy. WordPress renders the page and stores it if it qualifies. |
@@ -380,7 +380,7 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 
 清除一個網址時，也會一併清除它的 `/page/N/` 分頁、留言分頁、`/2/` 這類文章分頁、兩種裝置版本，以及網址的大小寫變體。只和正式網址大小寫不同的網址不會另存一份。百分比編碼的網址（例如中文固定網址）不分十六進位大小寫，搜尋結果或通訊軟體送來的 `/%E6%89%8B/` 與網站連結的 `/%e6%89%8b/` 共用同一份。本機快取在同一個請求中清除，並由預載重新產生。伺服器與 CDN 清除照常排入佇列。
 
-頁面下架、設為私人、更改密碼或刪除時，即使關閉自動清除，也一定會清除它的快取，因為快取頁面是在 WordPress 檢查文章狀態之前送出的。YS CART 也一樣：商品移到回收桶、排程下架或改成不可購買的狀態，以及刪除或停用分類，都會清除該商品或分類自己的網址（含各語言）；同一次存檔改了 slug 時，舊網址也一起清除。友善網址一律連同分頁清除；分類的 `?ys_ec_cat=` 頁面會清除商店頁；商品的 `?product=` 網址確實有快取時才清除商店頁，所以儲存從未公開的草稿不會影響其他頁面。YS CART 沒有設定商店頁時，這種連結可能在任何含商店短代碼的頁面上，改為清除整個提前快取。
+頁面下架、設為私人、更改密碼或刪除時，即使關閉自動清除，也一定會清除它的快取，因為快取頁面是在 WordPress 檢查文章狀態之前送出的。YS CART 也一樣：商品移到回收桶、排程下架或改成不可購買的狀態，以及刪除或停用分類，都會清除該商品或分類自己的網址（含各語言）；同一次存檔改了 slug 時，舊網址也一起清除。友善網址一律連同分頁清除（即使 YS CART 目前輸出查詢形式的連結，舊連結仍能進入）；分類的 `?ys_ec_cat=` 頁面會清除商店頁；商品的 `?product=` 網址確實有快取時才清除商店頁，所以儲存從未公開的草稿不會影響其他頁面。變更前就不公開的項目（例如從回收桶還原的商品、批次動作中的草稿、已停用的分類）不清除任何網址。YS CART 沒有設定商店頁時，這種連結可能在任何含商店短代碼的頁面上，改為清除整個提前快取。
 
 下列變更會清除全站：
 
@@ -408,7 +408,7 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 | `query` | 帶有未忽略、也沒有另外快取的查詢參數，或同一參數出現兩次 |
 | `header` | 帶有 `Authorization` 或 `X-WP-Nonce` 等標頭、AJAX 請求、請求本文，或過長的 User-Agent |
 | `agent` | 符合「排除」中的 User-Agent 規則 |
-| `path` | 後台、REST、Feed 或檔案路徑，或 WordPress 不會連結的頁面別名：英文大寫字母、把英數字編碼（例如 `/%73hop/`）、`~`、連續或前後的連字號（例如 `/shop--/`），以及固定網址結構沒有句點時的句點。別名一律不快取。 |
+| `path` | 後台、REST、Feed 或檔案路徑，或 WordPress 不會連結的頁面別名：英文大寫字母、把英數字編碼（例如 `/%73hop/`）、`~`、連續或前後的連字號（例如 `/shop--/`）、固定網址結構沒有句點時的句點、WordPress 會從 slug 去掉的編碼字元（零寬字元、破折號、彎引號等標點），以及前置 0 的頁碼（例如 `/page/01/`）。別名一律不快取。 |
 | `method` | `GET`、`HEAD` 以外的方法 |
 | `host` | 不是網站的 HTTPS 主機名稱 |
 | `miss` | 沒有有效的快取。WordPress 產生頁面，符合條件時寫入快取。 |

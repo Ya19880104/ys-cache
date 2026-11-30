@@ -353,6 +353,15 @@ expect_same( '/a%3ab/', Request::evaluate( array_replace( $request, [ 'REQUEST_U
 foreach ( [ '/sh~op/', '/shop~/', '/shop--/', '/sample--page/', '/-shop/', '/shop-/', '/sample.page/', '/shop/abc-soap~/', '/~shop/?ys_ec_cat=soap' ] as $alias ) {
     expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $alias ] ), [], $config + [ 'cache_query' => [ 'ys_ec_cat' ] ] ), 'Leave the slug alias to WordPress: ' . $alias );
 }
+// WordPress 存檔時去掉或換掉的編碼字元（零寬字元、軟連字號、彎引號、BOM、破折號、nbsp、×），以及前置 0 的頁碼，也是別名。
+foreach ( [ '/category/uncategorized%E2%80%8B/', '/category/%e2%80%8buncategorized/', '/shop/abc%e2%80%93soap/', '/shop/abc-soap%c2%ad/',
+    '/shop/abc-soap%e2%80%99/', '/shop/abc-soap%ef%bb%bf/', '/shop/category/soap-cat%e2%80%8b%e2%80%8b/', '/bo%c3%97/', '/sample%c2%a0page/',
+    '/page/01/', '/category/news/page/001/', '/hello-world/comment-page-02/' ] as $alias ) {
+    expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $alias ] ), [], $config ), 'Leave the normalized alias to WordPress: ' . $alias );
+}
+foreach ( [ '/2026/01/05/hello/', '/007/', '/page/2/', '/hello-world/comment-page-2/', '/%e6%89%8b%e5%b7%a5%e7%9a%82/', '/%e2%84%96/' ] as $plain ) {
+    expect_same( true, is_array( Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $plain ] ), [], $config ) ), 'Serve the address WordPress generates: ' . $plain );
+}
 foreach ( [ '/sale-2026/', '/a-b-c/', '/%e6%89%8b-%e5%b7%a5/' ] as $plain ) {
     expect_same( true, is_array( Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $plain ] ), [], $config ) ), 'Serve a WordPress-shaped slug: ' . $plain );
 }

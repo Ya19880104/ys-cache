@@ -41,6 +41,14 @@ namespace YangSheep\Ecommerce\Models {
     }
 }
 
+namespace YangSheep\Ecommerce\Bootstrap {
+    final class YSShopRoutingBootstrap {
+        public static function route_base(): string {
+            return 'shop';
+        }
+    }
+}
+
 namespace YangSheep\Ecommerce\Services\Setup {
     final class YSPageResolver {
         public static function page_id( string $slug ): int {
@@ -82,8 +90,13 @@ namespace {
         exit;
     }
 
+    /** 與 TranslatePress 相同：非預設語言的前台請求會在 home_url() 加上語言前綴（$GLOBALS['home_url_prefix']）。 */
     function home_url( string $path ): string {
-        return 'https://store.example.test' . $path;
+        return 'https://store.example.test' . ( $GLOBALS['home_url_prefix'] ?? '' ) . $path;
+    }
+
+    function sanitize_title( string $title ): string {
+        return strtolower( trim( (string) preg_replace( '~[^A-Za-z0-9%_-]+~', '-', $title ), '-' ) );
     }
 
     function is_multisite(): bool {
@@ -216,6 +229,14 @@ namespace {
         expect_same( [ '/~shop/', true ], [ $homeConfig['home_path'], $homeConfig['dotted_permalinks'] ], 'Read the site path and permalink structure from the stored options' );
         unset( $GLOBALS['options']['home'], $GLOBALS['options']['permalink_structure'] );
         expect_same( [ '/', false ], [ Early::config( $settings, true )['home_path'], Early::config( $settings, true )['dotted_permalinks'] ], 'A root site without dotted permalinks' );
+        // TranslatePress 在 /en/ 請求改寫 home_url()：drop-in 內容不變，maybeUpgrade() 不會重寫、也不會清除全站。
+        $dropinBefore = (string) file_get_contents( $dropin );
+        $epochBefore = Store::snapshot( $directory, $path );
+        $GLOBALS['home_url_prefix'] = '/en';
+        Early::maybeUpgrade( $settings );
+        unset( $GLOBALS['home_url_prefix'] );
+        expect_same( [ $dropinBefore, $epochBefore ], [ (string) file_get_contents( $dropin ), Store::snapshot( $directory, $path ) ], 'A language-prefixed home_url() never rewrites the drop-in or purges' );
+        Early::config( $settings, true );
         expect_same( true, str_contains( $code, "'cache_query'" ) && str_contains( $code, "'ys_ec_page'" ) && str_contains( $code, "'never_store_paths'" ), 'The drop-in carries the cached parameters and never-store paths' );
         Early::config( $settings, true );
         expect_same( false, str_contains( $code, "'woocommerce_items_in_cart'" ) && Early::sync( array_replace( $settings, [ 'serve_cart_visitors' => true ] ) ) && str_contains( (string) file_get_contents( $dropin ), "'woocommerce_items_in_cart'" ), 'Serving cart visitors removes the cart cookies from the deny list' );
@@ -362,6 +383,7 @@ namespace {
             $before->setValue( null, [ 'product' => [], 'category' => [] ] );
         };
         $copyKeys = [
+            'friendly' => [ '/shop/soap/', '' ], 'friendlycat' => [ '/shop/category/soap-cat/', 'ys_ec_page=2' ],
             'product' => [ '/shop/', 'product=soap' ], 'category' => [ '/shop/', 'ys_ec_cat=soap-cat' ], 'catpage' => [ '/shop/', 'ys_ec_cat=soap-cat&ys_ec_page=2' ],
             'shop' => [ '/shop/', '' ], 'pretty' => [ '/shop/pretty/', '' ], 'prettycolor' => [ '/shop/pretty/', 'color=red' ], 'fresh' => [ '/shop/fresh/', '' ], 'about' => [ '/about/', '' ],
         ];
@@ -381,24 +403,33 @@ namespace {
         };
         $all = array_fill_keys( array_keys( $copyKeys ), true );
         $none = array_fill_keys( array_keys( $copyKeys ), false );
-        $shopCleared = array_replace( $all, [ 'product' => false, 'category' => false, 'catpage' => false, 'shop' => false ] );
+        $shopCleared = array_replace( $all, [ 'product' => false, 'category' => false, 'catpage' => false, 'shop' => false, 'friendly' => false ] );
+        $categoryCleared = array_replace( $shopCleared, [ 'friendly' => true, 'friendlycat' => false ] );
         foreach ( [
             'a public product set to draft' => [ [], 'ys_ec_product_saved', [ 7, [ 'status' => 'draft', 'price' => 10 ], true ], [], $shopCleared ],
             'a bulk action that sets a public product to draft' => [ [], 'ys_ec_product_saved', [ 7, [ 'status' => 'draft' ], true ], [], $shopCleared ],
             'a public product moved to the trash' => [ [], 'ys_ec_product_deleted', [ 7, 'trash' ], [], $shopCleared ],
             'a scheduled unpublish' => [ [], 'ys_ec_product_auto_unpublished', [ 7 ], [], $shopCleared ],
-            'a deactivated category whose first page has no copy' => [ [ 'category' ], 'ys_ec_category_saved', [ 3, [ 'is_active' => 0, 'name' => 'Soap' ], true ], [], array_replace( $shopCleared, [ 'category' => false ] ) ],
+            'a deactivated category whose first page has no copy' => [ [ 'category' ], 'ys_ec_category_saved', [ 3, [ 'is_active' => 0, 'name' => 'Soap' ], true ], [], $categoryCleared ],
             'a friendly-URL product set to private' => [ [], 'ys_ec_product_saved', [ 10, [ 'status' => 'private' ], true ], [], array_replace( $all, [ 'pretty' => false, 'prettycolor' => false ] ) ],
             'a friendly-URL product whose bare page has no copy' => [ [ 'pretty' ], 'ys_ec_product_saved', [ 10, [ 'status' => 'draft' ], true ], [], array_replace( $all, [ 'pretty' => false, 'prettycolor' => false ] ) ],
             'a deleted category that no longer exists' => [ [], 'ys_ec_category_deleted', [ 44 ], [], $none ],
             'a product unpublished while no shop page is set' => [ [], 'ys_ec_product_saved', [ 7, [ 'status' => 'draft' ], true ], [ 'shop' => 0 ], $none ],
             'a product renamed and set to draft in one save' => [ [], 'ys_ec_product_saved', [ 7, [ 'slug' => 'soap-2025', 'status' => 'draft' ], true ], [ 'edit' => [ 'product', 7, [ 'slug' => 'soap-2025', 'status' => 'draft' ] ] ], $shopCleared ],
+            'a deleted category' => [ [], 'ys_ec_category_deleted', [ 3 ], [ 'get' => [ 'ys-ec-categories', 'delete', 3 ] ], $categoryCleared ],
             'a friendly-URL product renamed and set to draft' => [ [], 'ys_ec_product_saved', [ 10, [ 'slug' => 'pretty-2025', 'status' => 'draft' ], true ], [ 'edit' => [ 'product', 10, [ 'slug' => 'pretty-2025', 'status' => 'draft' ] ] ], array_replace( $all, [ 'pretty' => false, 'prettycolor' => false ] ) ],
         ] as $label => [ $skip, $hook, $args, $setup, $expected ] ) {
             $resetRows();
             $seed( $skip );
             if ( isset( $setup['shop'] ) ) {
                 $GLOBALS['ys_shop_page'] = $setup['shop'];
+            }
+            if ( isset( $setup['get'] ) ) {
+                // 列表上的刪除連結：admin_init 先記下刪除前的資料。
+                [ $page, $action, $id ] = $setup['get'];
+                $_GET = [ 'page' => $page, 'action' => $action, 'id' => (string) $id ];
+                run_hook( 'admin_init', [] );
+                $_GET = [];
             }
             if ( isset( $setup['edit'] ) ) {
                 // 編輯器送出表單：admin_init 先記下存檔前的資料，YS CART 存檔後才觸發掛鉤。
@@ -423,11 +454,31 @@ namespace {
             'a hidden category' => [ 'ys_ec_category_saved', [ 3, [ 'is_hidden' => 1 ], true ], [] ],
             'a new inactive category' => [ 'ys_ec_category_saved', [ 3, [ 'is_active' => 0 ], false ], [] ],
             'an inactive category saved again in the editor' => [ 'ys_ec_category_saved', [ 3, [ 'is_active' => 0 ], true ], [ 'edit' => [ 'category', 3, [ 'slug' => 'soap-cat', 'is_active' => '0' ] ], 'before' => [ 'slug' => 'soap-cat', 'is_active' => '0' ] ] ],
+            'a product restored from the trash without a shop page' => [ 'ys_ec_product_saved', [ 7, [ 'status' => 'draft' ], true ], [ 'shop' => 0, 'row' => [ 7, [ 'slug' => 'soap', 'status' => 'trash' ] ], 'get' => [ 'ys-ec-products', 'restore', 7 ] ] ],
+            'a bulk draft of a product that was already a draft' => [ 'ys_ec_product_saved', [ 9, [ 'status' => 'draft' ], true ], [ 'shop' => 0, 'bulk' => [ 9 ] ] ],
+            'a deleted category that was already inactive' => [ 'ys_ec_category_deleted', [ 3 ], [ 'before' => [ 'slug' => 'soap-cat', 'is_active' => '0' ], 'get' => [ 'ys-ec-categories', 'delete', 3 ] ] ],
         ] as $label => [ $hook, $args, $setup ] ) {
             $resetRows();
             $seed();
             if ( isset( $setup['before'] ) ) {
                 $GLOBALS['ys_categories'][3] = $setup['before'];
+            }
+            if ( isset( $setup['shop'] ) ) {
+                $GLOBALS['ys_shop_page'] = $setup['shop'];
+            }
+            if ( isset( $setup['row'] ) ) {
+                $GLOBALS['ys_products'][ $setup['row'][0] ] = $setup['row'][1];
+            }
+            if ( isset( $setup['get'] ) ) {
+                [ $page, $action, $id ] = $setup['get'];
+                $_GET = [ 'page' => $page, 'action' => $action, 'id' => (string) $id ];
+                run_hook( 'admin_init', [] );
+                $_GET = [];
+            }
+            if ( isset( $setup['bulk'] ) ) {
+                $_SERVER['REQUEST_METHOD'] = 'POST';
+                $_POST = [ '_ys_ec_product_bulk_nonce' => 'nonce', 'product_ids' => array_map( 'strval', $setup['bulk'] ) ];
+                run_hook( 'admin_init', [] );
             }
             if ( isset( $setup['edit'] ) ) {
                 [ $type, $id, $after ] = $setup['edit'];

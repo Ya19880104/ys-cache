@@ -87,24 +87,48 @@ final class YSCacheEarly {
     }
 
     /**
-     * YS CART 的商品與分類編輯器在後台頁面輸出時才存檔（晚於 admin_init）：先記下存檔前的 slug 與狀態。
-     * 同一次存檔改了 slug 時，舊網址也要清除；存檔前就不公開的內容不必清除。只讀取資料，不影響 YS CART 的存檔。
+     * YS CART 的後台在頁面輸出時才存檔（晚於 admin_init）：先記下存檔前的 slug 與是否公開。
+     * 涵蓋編輯器表單、商品列表的批次動作，以及列表上的刪除與還原連結。同一次存檔改了 slug 時，舊網址也要清除；
+     * 存檔前就不公開的內容（草稿、回收桶、已停用的分類）不必清除。只讀取資料，不影響 YS CART 的存檔。
      */
     public static function rememberYsCartRows(): void {
-        if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' || ! function_exists( 'current_user_can' ) || ! current_user_can( 'manage_options' ) ) {
+        if ( ! function_exists( 'current_user_can' ) || ! current_user_can( 'manage_options' ) ) {
             return;
         }
-        foreach ( [
-            'product' => [ '_ys_ec_product_nonce', 'product_id', 'YangSheep\Ecommerce\Models\YSProduct' ],
-            'category' => [ '_ys_ec_category_nonce', 'category_id', 'YangSheep\Ecommerce\Models\YSCategory' ],
-        ] as $type => [ $nonce, $field, $model ] ) {
-            $id = isset( $_POST[ $nonce ], $_POST[ $field ] ) && is_scalar( $_POST[ $field ] ) ? (int) $_POST[ $field ] : 0;
-            $row = $id > 0 && is_callable( [ $model, 'find' ] ) ? $model::find( $id ) : null;
-            if ( is_object( $row ) ) {
-                self::$ysCartBefore[ $type ][ $id ] = [
-                    'slug' => (string) ( $row->slug ?? '' ),
-                    'public' => $type === 'product' ? in_array( (string) ( $row->status ?? '' ), self::purchasableStatuses(), true ) : (bool) ( $row->is_active ?? true ),
-                ];
+        $post = ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST';
+        $ids = [ 'product' => [], 'category' => [] ];
+        if ( $post && isset( $_POST['_ys_ec_product_nonce'] ) && is_scalar( $_POST['product_id'] ?? null ) ) {
+            $ids['product'][] = (int) $_POST['product_id'];
+        }
+        if ( $post && isset( $_POST['_ys_ec_category_nonce'] ) && is_scalar( $_POST['category_id'] ?? null ) ) {
+            $ids['category'][] = (int) $_POST['category_id'];
+        }
+        if ( $post && isset( $_POST['_ys_ec_product_bulk_nonce'] ) && is_array( $_POST['product_ids'] ?? null ) ) {
+            foreach ( array_slice( $_POST['product_ids'], 0, 200 ) as $id ) {
+                if ( is_scalar( $id ) ) {
+                    $ids['product'][] = (int) $id;
+                }
+            }
+        }
+        $page = is_string( $_GET['page'] ?? null ) ? $_GET['page'] : '';
+        $id = is_scalar( $_GET['id'] ?? null ) ? (int) $_GET['id'] : 0;
+        if ( $id > 0 && in_array( $_GET['action'] ?? '', [ 'delete', 'restore' ], true ) ) {
+            if ( $page === 'ys-ec-products' ) {
+                $ids['product'][] = $id;
+            } elseif ( $page === 'ys-ec-categories' ) {
+                $ids['category'][] = $id;
+            }
+        }
+        $models = [ 'product' => 'YangSheep\Ecommerce\Models\YSProduct', 'category' => 'YangSheep\Ecommerce\Models\YSCategory' ];
+        foreach ( $ids as $type => $list ) {
+            foreach ( array_unique( array_filter( $list, static fn ( int $id ): bool => $id > 0 ) ) as $id ) {
+                $row = is_callable( [ $models[ $type ], 'find' ] ) ? $models[ $type ]::find( $id ) : null;
+                if ( is_object( $row ) ) {
+                    self::$ysCartBefore[ $type ][ $id ] = [
+                        'slug' => (string) ( $row->slug ?? '' ),
+                        'public' => $type === 'product' ? in_array( (string) ( $row->status ?? '' ), self::purchasableStatuses(), true ) : (bool) ( $row->is_active ?? true ),
+                    ];
+                }
             }
         }
     }
@@ -134,8 +158,9 @@ final class YSCacheEarly {
             if ( is_callable( [ $resolver, 'product_preview_url' ] ) ) {
                 $urls[] = (string) $resolver::product_preview_url( $slug, $id );
             }
+            $urls[] = self::ysCartFriendlyUrl( $slug, '' );
         }
-        self::invalidateYsCartUrls( $urls, false );
+        self::invalidateYsCartUrls( array_filter( $urls ), false );
     }
 
     /** YS CART 分類停用或刪除：清掉它的分類網址（含存檔前的舊 slug）與所有分頁。找不到分類時清除全站。 */
@@ -154,8 +179,22 @@ final class YSCacheEarly {
         $urls = [];
         foreach ( array_unique( array_filter( [ (string) ( $category->slug ?? '' ), (string) ( $before['slug'] ?? '' ) ] ) ) as $slug ) {
             $urls[] = (string) $resolver::category_url( $slug );
+            $urls[] = self::ysCartFriendlyUrl( $slug, 'category/' );
         }
-        self::invalidateYsCartUrls( $urls, true );
+        self::invalidateYsCartUrls( array_filter( $urls ), true );
+    }
+
+    /**
+     * YS CART 的友善網址（/<前綴>/<slug>/、/<前綴>/category/<slug>/）。YS CART 關閉友善連結時連結改成 ?product=，
+     * 但舊連結或外部連結仍能以友善網址進入、也會被快取，所以下架時兩種形狀都要清除。slug 不是英數字時沒有友善網址。
+     */
+    private static function ysCartFriendlyUrl( string $slug, string $section ): string {
+        $routing = 'YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
+        $slug = function_exists( 'sanitize_title' ) ? sanitize_title( $slug ) : $slug;
+        if ( ! is_callable( [ $routing, 'route_base' ] ) || ! preg_match( '/\A[a-z0-9][a-z0-9_-]*\z/', $slug ) ) {
+            return '';
+        }
+        return home_url( '/' . (string) $routing::route_base() . '/' . $section . $slug . '/' );
     }
 
     /**
