@@ -142,11 +142,13 @@ final class YSCacheAliases {
      *   所以 /shop/abc-soap%21/ 也會顯示 abc-soap；
      * - 分類頁只以完整的值找分類（與 YSProductListShortcode 相同），找不到時顯示整個商店。
      * 網址裡的值解碼後，必須是找到的商品或分類存的 slug。YS CART 的類別不存在時無法判斷，照常寫入。
+     * YS CART 3 的「溫層＋分類」友善路徑（/<前綴>/<溫層>/category/<分類>/，預設關閉）先不寫入：
+     * 溫層是否存在由附加元件判斷，寫入端無從確認，分類下架時也清不到這些副本。
      */
     private static function ysCartAlias( array $vars ): bool {
         $product = self::text( $vars['ys_ec_product_slug'] ?? '' );
         $category = self::text( $vars['ys_ec_category_slug'] ?? '' );
-        if ( $product === null || $category === null ) {
+        if ( $product === null || $category === null || self::text( $vars['ys_ec_temperature_path'] ?? '' ) !== '' ) {
             return true;
         }
         if ( $product !== '' ) {

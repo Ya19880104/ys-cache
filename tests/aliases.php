@@ -219,6 +219,7 @@ namespace {
     $check( $shop, [ 'page_id' => 5, 'ys_ec_category_slug' => 'soap-cat' ], false, 'a YS CART category' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => 'soap-cat!' ], true, 'a YS CART category slug with punctuation' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => '手' ], true, 'a YS CART category that its list page cannot find' );
+    $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => 'soap-cat', 'ys_ec_temperature_path' => 'frozen' ], true, 'a YS CART 3 temperature and category path, whose temperature only an add-on can verify' );
 
     $GLOBALS['wp'] = null;
     expect_same( false, Aliases::isAlias( '/' ), 'Without a parsed request there is nothing to compare' );
