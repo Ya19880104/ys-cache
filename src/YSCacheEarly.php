@@ -18,6 +18,8 @@ final class YSCacheEarly {
     private static ?string $directory = null;
     private static ?array $config = null;
     private static ?bool $storeReady = null;
+    /** YS CART 編輯器存檔前的 slug 與是否公開（rememberYsCartRows()）。 */
+    private static array $ysCartBefore = [ 'product' => [], 'category' => [] ];
 
     public static function observeChanges(): void {
         foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
@@ -56,8 +58,9 @@ final class YSCacheEarly {
             }
         }, 10, 2 );
         // YS CART 的商品與分類不是 WordPress 文章：移到回收桶、排程下架、改成不可購買的狀態，或停用、刪除分類時，
-        // 同樣不論「自動清除」設定都清掉它們的網址（讀取器在 WordPress 檢查狀態之前送出）。只清這個商品或分類自己的網址，
-        // 而且只清確實有副本的路徑：從未公開的草稿、複製或從回收桶還原都不會清掉其他頁面。
+        // 同樣不論「自動清除」設定都清掉它們的網址（讀取器在 WordPress 檢查狀態之前送出）。只清這個商品或分類自己的網址；
+        // YS CART 編輯器存檔前就不公開的內容（草稿再存一次）不清。存檔的掛鉤只拿得到新的 slug，舊的在 admin_init 先記下。
+        add_action( 'admin_init', [ self::class, 'rememberYsCartRows' ], 0, 0 );
         add_action( 'ys_ec_product_saved', static function ( $id, $changes = [], $update = true ): void {
             // 新增與複製的商品之前不可能公開，不會有副本。
             if ( $update && is_array( $changes ) && isset( $changes['status'] ) && ! in_array( $changes['status'], self::purchasableStatuses(), true ) ) {
@@ -83,14 +86,41 @@ final class YSCacheEarly {
         }, 10, 1 );
     }
 
+    /**
+     * YS CART 的商品與分類編輯器在後台頁面輸出時才存檔（晚於 admin_init）：先記下存檔前的 slug 與狀態。
+     * 同一次存檔改了 slug 時，舊網址也要清除；存檔前就不公開的內容不必清除。只讀取資料，不影響 YS CART 的存檔。
+     */
+    public static function rememberYsCartRows(): void {
+        if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' || ! function_exists( 'current_user_can' ) || ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
+        foreach ( [
+            'product' => [ '_ys_ec_product_nonce', 'product_id', 'YangSheep\Ecommerce\Models\YSProduct' ],
+            'category' => [ '_ys_ec_category_nonce', 'category_id', 'YangSheep\Ecommerce\Models\YSCategory' ],
+        ] as $type => [ $nonce, $field, $model ] ) {
+            $id = isset( $_POST[ $nonce ], $_POST[ $field ] ) && is_scalar( $_POST[ $field ] ) ? (int) $_POST[ $field ] : 0;
+            $row = $id > 0 && is_callable( [ $model, 'find' ] ) ? $model::find( $id ) : null;
+            if ( is_object( $row ) ) {
+                self::$ysCartBefore[ $type ][ $id ] = [
+                    'slug' => (string) ( $row->slug ?? '' ),
+                    'public' => $type === 'product' ? in_array( (string) ( $row->status ?? '' ), self::purchasableStatuses(), true ) : (bool) ( $row->is_active ?? true ),
+                ];
+            }
+        }
+    }
+
     /** YS CART 可購買的商品狀態（與 YSProduct::is_purchasable_status() 同源）。 */
     private static function purchasableStatuses(): array {
         $model = 'YangSheep\Ecommerce\Models\YSProduct';
         return is_callable( [ $model, 'purchasable_statuses' ] ) ? (array) $model::purchasable_statuses() : [ 'publish', 'hidden' ];
     }
 
-    /** YS CART 商品不再公開：清掉它的商品網址與預覽網址（友善網址，或商店頁上的 ?product=）。找不到商品時清除全站。 */
+    /** YS CART 商品不再公開：清掉它的商品網址與預覽網址（含存檔前的舊 slug）。找不到商品時清除全站。 */
     private static function invalidateYsCartProduct( int $id ): void {
+        $before = self::$ysCartBefore['product'][ $id ] ?? null;
+        if ( $before !== null && ! $before['public'] ) {
+            return;
+        }
         $model = 'YangSheep\Ecommerce\Models\YSProduct';
         $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
         $product = $id > 0 && is_callable( [ $model, 'find' ] ) ? $model::find( $id ) : null;
@@ -98,16 +128,22 @@ final class YSCacheEarly {
             self::invalidate();
             return;
         }
-        $slug = (string) ( $product->slug ?? '' );
-        $urls = [ (string) $resolver::product_url( $slug ) ];
-        if ( is_callable( [ $resolver, 'product_preview_url' ] ) ) {
-            $urls[] = (string) $resolver::product_preview_url( $slug, $id );
+        $urls = [];
+        foreach ( array_unique( array_filter( [ (string) ( $product->slug ?? '' ), (string) ( $before['slug'] ?? '' ) ] ) ) as $slug ) {
+            $urls[] = (string) $resolver::product_url( $slug );
+            if ( is_callable( [ $resolver, 'product_preview_url' ] ) ) {
+                $urls[] = (string) $resolver::product_preview_url( $slug, $id );
+            }
         }
-        self::invalidateCachedUrls( $urls );
+        self::invalidateYsCartUrls( $urls, false );
     }
 
-    /** YS CART 分類停用或刪除：清掉它的分類網址（友善網址，或商店頁上的 ?ys_ec_cat=）。找不到分類時清除全站。 */
+    /** YS CART 分類停用或刪除：清掉它的分類網址（含存檔前的舊 slug）與所有分頁。找不到分類時清除全站。 */
     private static function invalidateYsCartCategory( int $id ): void {
+        $before = self::$ysCartBefore['category'][ $id ] ?? null;
+        if ( $before !== null && ! $before['public'] ) {
+            return;
+        }
         $model = 'YangSheep\Ecommerce\Models\YSCategory';
         $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
         $category = $id > 0 && is_callable( [ $model, 'find' ] ) ? $model::find( $id ) : null;
@@ -115,14 +151,27 @@ final class YSCacheEarly {
             self::invalidate();
             return;
         }
-        self::invalidateCachedUrls( [ (string) $resolver::category_url( (string) ( $category->slug ?? '' ) ) ] );
+        $urls = [];
+        foreach ( array_unique( array_filter( [ (string) ( $category->slug ?? '' ), (string) ( $before['slug'] ?? '' ) ] ) ) as $slug ) {
+            $urls[] = (string) $resolver::category_url( $slug );
+        }
+        self::invalidateYsCartUrls( $urls, true );
     }
 
     /**
-     * 這些網址（加上 TranslatePress 的各語言網址）在提前快取裡有副本時，清除它們的路徑群組。
-     * 桌機、手機與語言建議的變體都檢查；沒有副本的路徑不清，從未公開的內容不會牽動共用路徑上的其他頁面。
+     * 清除 YS CART 商品或分類的網址（加上 TranslatePress 的各語言網址）：
+     * - 友善網址（沒有查詢字串）是這個商品或分類自己的路徑群組：一律清除，連同它的分頁與參數副本，也讓正在渲染的舊內容寫不進去；
+     * - 商店頁上的 ?ys_ec_cat=：清除商店頁的路徑群組（分類的分頁副本都在這裡；停用分類很少發生）；
+     * - 商店頁上的 ?product=：確實有副本才清除商店頁的路徑群組（寫入端寫入前會重新確認商品可購買，正在渲染的舊內容寫不進去）。
+     * YS CART 沒有設定商店頁時，任何嵌入商品列表的頁面都可能有 ?product= 或 ?ys_ec_cat= 副本，改為清除全站。
      */
-    private static function invalidateCachedUrls( array $urls ): void {
+    private static function invalidateYsCartUrls( array $urls, bool $category ): void {
+        $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+        $hasQuery = array_filter( $urls, static fn ( string $url ): bool => (string) parse_url( $url, PHP_URL_QUERY ) !== '' ) !== [];
+        if ( $hasQuery && ( ! is_callable( [ $resolver, 'page_id' ] ) || (int) $resolver::page_id( 'shop' ) <= 0 ) ) {
+            self::invalidate();
+            return;
+        }
         if ( class_exists( YSCacheIntegrations::class ) ) {
             foreach ( YSCacheIntegrations::translatedUrls( $urls ) as $translations ) {
                 array_push( $urls, ...$translations );
@@ -143,12 +192,12 @@ final class YSCacheEarly {
                 continue;
             }
             $path = YSCacheEarlyStore::canonicalPath( (string) $parts['path'] );
-            $query = isset( $parts['query'] )
-                ? ( YSCacheEarlyRequest::queryParts( (string) $parts['query'], [ 'cache_query' => YSCacheEarlyRequest::YS_CART_QUERY_KEYS ] )['query'] ?? null ) : '';
-            if ( $query === null ) {
+            if ( ! isset( $parts['query'] ) || $category ) {
+                self::invalidate( $path );
                 continue;
             }
-            foreach ( $variants as $variant ) {
+            $query = YSCacheEarlyRequest::queryParts( (string) $parts['query'], [ 'cache_query' => YSCacheEarlyRequest::YS_CART_QUERY_KEYS ] )['query'] ?? null;
+            foreach ( $query === null ? [] : $variants as $variant ) {
                 if ( YSCacheEarlyStore::cached( $directory, $host, $path, $variant, null, $query ) ) {
                     self::invalidate( $path );
                     break;
@@ -284,6 +333,9 @@ final class YSCacheEarly {
             'cache_query'      => array_values( array_unique( $cacheQuery ) ),
             // 寫入端一律不存的路徑（排除路徑與公開表單路徑）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
             'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ) ] ) ),
+            // 網站位址的路徑與固定網址結構是否含 .：判斷 slug 別名（YSCacheEarlyRequest::slugAlias()）。都是穩定的網站設定。
+            'home_path'        => rtrim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' ) . '/',
+            'dotted_permalinks' => str_contains( (string) get_option( 'permalink_structure', '' ), '.' ),
             'languages'        => $languages,
             'language_slugs'   => $slugs,
             'default_language' => $default,
@@ -440,6 +492,8 @@ final class YSCacheEarly {
             'ignore_params'    => $config['ignore_params'],
             'cache_query'      => $config['cache_query'],
             'never_store_paths' => $config['never_store_paths'],
+            'home_path'        => $config['home_path'],
+            'dotted_permalinks' => $config['dotted_permalinks'],
             'languages'        => $config['languages'],
             'language_slugs'   => $config['language_slugs'],
             'default_language' => $config['default_language'],

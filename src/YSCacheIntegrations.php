@@ -727,7 +727,7 @@ final class YSCacheIntegrations {
 	 * 或外掛以 filter_input() 讀取原始請求）。這是這位訪客的值，不能共用。比對三種寫法：
 	 * - 整段參數（utm_source=fb）：不限長度，原樣、解碼後、URL 編碼、HTML 或 JSON 跳脫都算；
 	 * - 綁定參數名稱的值：表單欄位（同一個標籤裡 name="utm_source" 與 value="fb"）或 JSON（"utm_source":"fb"）；
-	 * - 單獨出現的值：只比對點擊 ID 這類識別碼（非活動參數、12 個字元以上、含數字，只有英數字與 - _ *，與 cookie 值相同的長度規則）。
+	 * - 單獨出現的值：非活動參數（點擊 ID、Klaviyo、GA linker 等）12 個字元以上的值（與 cookie 值相同的長度規則），網域與含空白的文字除外。
 	 *   utm_* 等活動參數的值常是頁面自己的文字（以活動命名的到達頁網址、關鍵字），網域（www.google.com）也常出現在頁面上，單獨出現不算。
 	 * 沒有值的參數（utm_source、fbclid=）不帶訪客資料，不比對。重複的段落只比對一次（段落數已由 queryParts() 限制）。
 	 */
@@ -760,8 +760,8 @@ final class YSCacheIntegrations {
 			foreach ( YSCacheEarlyRequest::IGNORED_PARAM_PREFIXES as $prefix ) {
 				$campaign = $campaign || str_starts_with( strtolower( $name ), $prefix );
 			}
-			if ( ! $campaign && preg_match( '~\A(?=[^0-9]*[0-9])[A-Za-z0-9_*-]{12,}\z~', $value ) === 1
-				&& ( self::printsValue( $html, $rawValue ) || self::printsValue( $html, $value ) ) ) {
+			$text = preg_match( '~\s~', $value ) === 1 || preg_match( '~\A(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\z~i', $value ) === 1;
+			if ( ! $campaign && ! $text && ( self::printsValue( $html, $rawValue ) || self::printsValue( $html, $value ) ) ) {
 				return true;
 			}
 		}
@@ -792,7 +792,7 @@ final class YSCacheIntegrations {
 	 * 另外快取的參數值可以寫入共用快取。設定加入的參數比照 WP Rocket，每個值各存一份。
 	 * YS CART 的參數只接受 YS CART 自己會產生的網址形狀，而且指向存在的內容，鍵的數量才會與商品、分類和實際頁數成正比，
 	 * 外人無法用大量別名或組合把其他頁面擠出快取：
-	 * - product：單獨出現，值與 YSPageResolver::product_url() 或 product_preview_url() 產生的 ?product= 相同（可購買的商品）；
+	 * - product：單獨出現（不帶任何其他參數），值與 YSPageResolver::product_url() 或 product_preview_url() 產生的 ?product= 相同（可購買的商品）；
 	 * - ys_ec_cat：單獨出現或搭配 ys_ec_page，值與 YSPageResolver::category_url() 產生的 ?ys_ec_cat= 相同（可直達的分類）；
 	 *   這兩個參數只接受 YS CART 商店頁，而且不是友善網址的商品或分類頁（YS CART 在那裡以網址裡的 slug 為準）；
 	 * - ys_ec_page：頁面上 YS CART 的分頁把這一頁標示為目前頁（包含第 1 頁）。比對完整的分頁標記（含 class），訪客留言無法偽造。
@@ -818,7 +818,7 @@ final class YSCacheIntegrations {
 			return false;
 		}
 		if ( ( isset( $cart['product'] ) || isset( $cart['ys_ec_cat'] ) ) &&
-			( ( isset( $cart['product'] ) && count( $cart ) > 1 ) || ! self::ysCartShopPage() || self::ysCartPrettyRoute() ) ) {
+			( ( isset( $cart['product'] ) && count( $values ) > 1 ) || ! self::ysCartShopPage() || self::ysCartPrettyRoute() ) ) {
 			return false;
 		}
 		if ( isset( $cart['product'] ) && ! self::ysCartProduct( $cart['product'] ) ) {

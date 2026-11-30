@@ -886,6 +886,9 @@ final class YSCachePreload {
     /** 路徑（可帶查詢字串）轉成標準預載項目：百分比編碼小寫、追蹤參數拿掉、另外快取的參數正規化；其他參數回傳 null。 */
     private static function canonicalItem( string $item, array $config ): ?string {
         [ $base, $query ] = self::split( $item );
+        if ( YSCacheEarlyRequest::slugAlias( $base, $config ) ) {
+            return null;
+        }
         if ( str_contains( $item, '?' ) ) {
             $parts = YSCacheEarlyRequest::queryParts( $query, $config );
             if ( $parts === null ) {

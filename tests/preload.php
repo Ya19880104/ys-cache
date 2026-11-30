@@ -454,6 +454,7 @@ namespace {
             'https://store.example.test/store/?product=12&ref=x', 'https://store.example.test/?p=12', 'https://store.example.test/store/?product=x#reviews',
             'https://store.example.test/members/?product=x', 'https://store.example.test/store/?product=a&product=b',
         ], $host, '/members/*', 20 ), 'Keep cached parameters, strip tracking and skip other query strings' );
+        expect_same( [ '/shop/' ], Preload::sitePaths( [ '/sh~op/', '/shop--/', '/shop./', '/-shop/', '/shop/', 'https://store.example.test/Shop/' ], $host, '', 20 ), 'Skip aliases of WordPress slugs' );
         expect_same( true, Preload::excluded( '/Members/*', '/members' ), 'Match exclusions case-insensitively like YSCache' );
         expect_same( false, Preload::excluded( '/members/*', '/membership/' ), 'Do not over-match a wildcard base' );
 

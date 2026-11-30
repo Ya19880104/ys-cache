@@ -160,7 +160,7 @@ final class YSCacheEarlyRequest {
         $uri = (string) ( $server['REQUEST_URI'] ?? '' );
         $mark = strpos( $uri, '?' );
         $path = $mark === false ? $uri : substr( $uri, 0, $mark );
-        if ( ! YSCacheEarlyStore::validRequestPath( $path ) ) {
+        if ( ! YSCacheEarlyStore::validRequestPath( $path ) || self::slugAlias( $path, $config ) ) {
             return 'path';
         }
         $query = $mark === false ? [ 'query' => '', 'strip' => [] ] : self::queryParts( substr( $uri, $mark + 1 ), $config );
@@ -393,6 +393,27 @@ final class YSCacheEarlyRequest {
         }
         $joiner = $mark === false ? '?' : ( str_ends_with( $base, '?' ) || str_ends_with( $base, '&' ) ? '' : '&' );
         return $base . $joiner . implode( '&', $missing ) . $fragment;
+    }
+
+    /**
+     * WordPress 查詢頁面與文章時會把 slug 正規化（sanitize_title_for_query）：~ 拿掉、. 換成 -、連續的 - 合併、前後的 - 去掉，
+     * 所以 /sh~op/、/shop--/、/-shop/、/shop./ 都會顯示 /shop/。這些寫法 WordPress 自己不會產生，各存一份只會讓外人製造大量的鍵，
+     * 所以和大寫、編碼的別名一樣交給 WordPress（不讀、不寫、不拿掉追蹤參數）。
+     * 網站位址本身的路徑（home_path，例如 /~user/）不檢查；固定網址結構含 . 的網站（例如 .html 結尾，dotted_permalinks）允許 .。
+     */
+    public static function slugAlias( string $path, array $config ): bool {
+        $home = (string) ( $config['home_path'] ?? '/' );
+        if ( strlen( $home ) > 1 && str_starts_with( $path, $home ) ) {
+            $path = substr( $path, strlen( $home ) - 1 );
+        }
+        $dots = ! empty( $config['dotted_permalinks'] );
+        foreach ( explode( '/', $path ) as $segment ) {
+            if ( $segment !== '' && ( str_contains( $segment, '--' ) || $segment[0] === '-' || str_ends_with( $segment, '-' )
+                || str_contains( $segment, '~' ) || ( ! $dots && str_contains( $segment, '.' ) ) ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 從查詢字串拿掉這些原始段落，其他段落保留原順序與原位元組。 */

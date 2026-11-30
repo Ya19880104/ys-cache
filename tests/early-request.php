@@ -349,6 +349,16 @@ foreach ( [ '/Soap/', '/a%2Db/', '/%73hop/', '/s%68op/?product=abc', '/shop%2e/'
     expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $alias ] ), [], $config + [ 'cache_query' => [ 'product' ] ] ), 'Leave the alias to WordPress: ' . $alias );
 }
 expect_same( '/a%3ab/', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/a%3Ab/' ] ), [], $config )['path'] ?? null, 'Reserved characters stay encoded and only the hex is lowercased' );
+// WordPress 把 slug 正規化（~ 拿掉、. 換成 -、連續與前後的 - 去掉），這些寫法都是同一頁的別名，交給 WordPress。
+foreach ( [ '/sh~op/', '/shop~/', '/shop--/', '/sample--page/', '/-shop/', '/shop-/', '/sample.page/', '/shop/abc-soap~/', '/~shop/?ys_ec_cat=soap' ] as $alias ) {
+    expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $alias ] ), [], $config + [ 'cache_query' => [ 'ys_ec_cat' ] ] ), 'Leave the slug alias to WordPress: ' . $alias );
+}
+foreach ( [ '/sale-2026/', '/a-b-c/', '/%e6%89%8b-%e5%b7%a5/' ] as $plain ) {
+    expect_same( true, is_array( Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => $plain ] ), [], $config ) ), 'Serve a WordPress-shaped slug: ' . $plain );
+}
+expect_same( '/~user/shop/', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/~user/shop/' ] ), [], $config + [ 'home_path' => '/~user/' ] )['path'] ?? null, 'The site address itself may contain ~' );
+expect_same( 'path', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/~user/sh~op/' ] ), [], $config + [ 'home_path' => '/~user/' ] ), 'Aliases below the site address are still refused' );
+expect_same( '/2026/11/hello.html', Request::evaluate( array_replace( $request, [ 'REQUEST_URI' => '/2026/11/hello.html' ] ), [], $config + [ 'dotted_permalinks' => true ] )['path'] ?? null, 'Allow dots when the permalink structure uses them' );
 
 // gzip 協商。
 expect_same( true, Request::acceptsGzip( 'gzip, deflate, br, zstd' ), 'Chrome accepts gzip' );

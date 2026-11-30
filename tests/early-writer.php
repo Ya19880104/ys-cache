@@ -589,6 +589,8 @@ namespace {
         'a form field with value first' => [ "<input value='cpc' type='hidden' name='utm_medium'>", 'utm_medium=cpc' ],
         'a JSON value bound to the parameter' => [ '<script>var lead = {"utm_source":"fb"};</script>', 'utm_source=fb' ],
         'a click id printed alone' => [ '<script>var click = "IwAR0abcdefghijklmnop";</script>', 'fbclid=IwAR0abcdefghijklmnop' ],
+        'a Klaviyo profile token printed alone' => [ '<script>var kx = "abcDEF123=.SVaMJW";</script>', '_kx=abcDEF123%3D.SVaMJW' ],
+        'a base64 e-mail token printed alone' => [ '<p>bWFpbEBleGFtcGxlLnRlc3Q=</p>', '_ke=bWFpbEBleGFtcGxlLnRlc3Q%3D' ],
     ] as $label => [ $body, $segments ] ) {
         expect_same( true, $stripped( $body, $segments ), 'Refuse ' . $label );
     }
@@ -597,6 +599,7 @@ namespace {
         'a keyword that is also page text' => [ '<h1>Handmade lavender soap</h1>', 'utm_term=Handmade+lavender+soap' ],
         'a short value alone' => [ '<p>Follow us on fb</p>', 'utm_source=fb' ],
         'a short click id alone' => [ '<p>abc</p>', 'gclid=abc' ],
+        'a referring domain that the page also loads' => [ '<script src="https://www.google.com/recaptcha/api.js"></script>', 'sb_referer_host=www.google.com' ],
         'a parameter without a value' => [ '<script>var keys = ["utm_source", "fbclid"];</script>', 'utm_source&fbclid=' ],
         'a field for another parameter' => [ '<input type="hidden" name="utm_medium" value="fb">', 'utm_source=fb' ],
     ] as $label => [ $body, $segments ] ) {
@@ -892,6 +895,7 @@ namespace {
             '/shop/?ys_ec_page=3' => [ 'The YS CART rate-limit message', 'ys_ec_page=3' ],
             '/landing-grid/?product=abc-soap' => [ 'A product parameter on another listing page while a shop page is set', 'product=abc-soap' ],
             '/landing-grid/?ys_ec_page=777' => [ 'A page number whose marker a visitor comment forged', 'ys_ec_page=777' ],
+            '/shop/?color=red&product=43' => [ 'A product link with another cached parameter', 'color=red&product=43' ],
             '/no-cart/?product=abc-soap' => [ 'A product parameter without YS CART', 'product=abc-soap' ],
         ] as $uri => [ $label, $query ] ) {
             $bypassed( $fetch( $uri ), $label );
@@ -925,6 +929,10 @@ namespace {
         expect_same( 'MISS', $header( $fetch( '/landing-grid/?product=43', [ 'X-Fixture-No-Shop-Page: 1' ] ), 'x-ys-cache' ), 'A product link on the shortcode page renders as a candidate when no shop page is set' );
         expect_same( true, is_array( $stored( '/landing-grid/', 'd', 'product=43' ) ), 'Store the product on the shortcode page when no shop page is set' );
         // 路徑別名（把英數字編碼、大寫字母）交給 WordPress，不寫入，也不拿掉追蹤參數。
+        foreach ( [ '/sh~op/?product=43', '/shop--/?product=43', '/clean./' ] as $slugAlias ) {
+            $aliasResponse = $fetch( $slugAlias );
+            expect_same( [ 'path', 'BYPASS' ], [ $header( $aliasResponse, 'x-ys-cache-early' ), $header( $aliasResponse, 'x-ys-cache' ) ], 'A slug alias goes to WordPress: ' . $slugAlias );
+        }
         $encodedAlias = $fetch( '/%63lean/' );
         expect_same( [ 'path', 'BYPASS' ], [ $header( $encodedAlias, 'x-ys-cache-early' ), $header( $encodedAlias, 'x-ys-cache' ) ], 'An encoded alias of a cached page goes to WordPress' );
         expect_same( null, $stored( '/%63lean/' ), 'The encoded alias is never stored' );
