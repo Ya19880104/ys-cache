@@ -80,6 +80,16 @@ namespace {
         return (object) [ 'name' => $taxonomy, 'query_var' => [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat' ][ $taxonomy ] ?? false ];
     }
 
+    /** 已註冊的分類（含 Polylang 那種以分類記錄語言、查詢變數是 lang 的外掛）。 */
+    function get_taxonomies( array $args = [], string $output = 'names' ): array {
+        return array_map( 'get_taxonomy', [ 'category', 'post_tag', 'product_cat', 'doc_cat', 'private_tax' ] )
+            + [ 'language' => (object) [ 'name' => 'language', 'query_var' => 'lang' ], 'post_format' => (object) [ 'name' => 'post_format', 'query_var' => 'post_format' ] ];
+    }
+
+    function get_post_types( array $args = [], string $output = 'names' ): array {
+        return array_map( 'get_post_type_object', [ 'post', 'page', 'attachment', 'product', 'guide', 'doc' ] );
+    }
+
     function get_object_taxonomies( string $type, string $output = 'names' ): array {
         $names = [ 'post' => [ 'category', 'post_tag' ], 'product' => [ 'product_cat' ], 'doc' => [ 'doc_cat', 'private_tax' ] ][ $type ] ?? [];
         return array_map( 'get_taxonomy', $names );
@@ -190,9 +200,9 @@ namespace {
     $product = new WP_Post( 40, '%e8%96%b0%e8%a1%a3%e8%8d%89', 'product' );
     $doc = new WP_Post( 50, 'install', 'doc' );
 
-    $check = static function ( $queried, array $vars, bool $expected, string $label, string $path = '/', string $rule = '', string $request = '' ): void {
+    $check = static function ( $queried, array $vars, bool $expected, string $label, string $path = '/', string $rule = '', string $request = '', string $query = '' ): void {
         $GLOBALS['queried'] = $queried;
-        $GLOBALS['wp'] = (object) [ 'query_vars' => $vars, 'matched_rule' => $rule, 'request' => $request ];
+        $GLOBALS['wp'] = (object) [ 'query_vars' => $vars, 'matched_rule' => $rule, 'request' => $request, 'matched_query' => $query ];
         expect_same( $expected, Aliases::isAlias( $path ), ( $expected ? 'Refuse the alias: ' : 'Store the address: ' ) . $label );
     };
 
@@ -253,14 +263,19 @@ namespace {
 
     // 留言分頁：只有開啟「分頁顯示留言」時才有；超過最後一頁不寫入。這篇有 3 則最上層留言、2 則回覆，每頁 2 則。
     // 關閉分頁留言時 WordPress 會把 comment-page-N 轉回文章網址；移除標準轉址的外掛（例如 Permalink Manager）下它是別名。
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '9' ], true, 'any comment page while paged comments are off' );
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '1' ], true, 'comment page 1 while paged comments are off' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '9' ], true, 'any comment page while paged comments are off', '/hello-world/comment-page-9/' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '1' ], true, 'comment page 1 while paged comments are off', '/hello-world/comment-page-1/' );
     $GLOBALS['options']['page_comments'] = '1';
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], false, 'comment page 3 of 5 comments' );
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '4' ], true, 'a comment page past the last one' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], false, 'comment page 3 of 5 comments', '/hello-world/comment-page-3/' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], false, 'comment page 3 without the trailing slash', '/hello-world/comment-page-3' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '4' ], true, 'a comment page past the last one', '/hello-world/comment-page-4/' );
+    // TranslatePress SEO Pack 翻譯了留言分頁那一段：清除群組只會去掉 /comment-page-N，翻譯後的副本清不到，不寫入。
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], true, 'a comment page whose segment SEO Pack translated', '/de/hallo-welt/kommentar-seite-3/' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], false, 'a comment page with only a language prefix', '/de/hello-world/comment-page-3/' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], true, 'a comment page whose segment names another page', '/hello-world/comment-page-30/' );
     $GLOBALS['options']['thread_comments'] = '1';
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '2' ], false, 'comment page 2 of 3 threads' );
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], true, 'a comment page past the last thread' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '2' ], false, 'comment page 2 of 3 threads', '/hello-world/comment-page-2/' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], true, 'a comment page past the last thread', '/hello-world/comment-page-3/' );
     unset( $GLOBALS['options']['page_comments'], $GLOBALS['options']['thread_comments'] );
 
     // 分類彙整。
@@ -298,8 +313,8 @@ namespace {
     $check( null, [ 'paged' => '2' ], false, 'page 2 under a pagination rule of another plugin', '/', 'events/pagina/([0-9]+)/?$', 'events/pagina/2' );
     $check( null, [ 'paged' => [ '2' ] ], true, 'a page number that is not a single value' );
     $GLOBALS['options']['page_comments'] = '1';
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '1' ], false, 'comment page 1, which WordPress may link' );
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '01' ], true, 'a comment page with a leading zero' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '1' ], false, 'comment page 1, which WordPress may link', '/hello-world/comment-page-1/' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '01' ], true, 'a comment page with a leading zero', '/hello-world/comment-page-01/' );
     // 留言分頁只屬於單篇內容：分類、日期彙整與首頁帶 comment-page-N 都顯示同一頁。
     $check( $category, [ 'category_name' => 'uncategorized', 'cpage' => '3' ], true, 'a comment page on a category archive' );
     $GLOBALS['is_date'] = true;
@@ -361,6 +376,61 @@ namespace {
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => '%e6%89%8b' ], false, 'a YS CART category with a Chinese slug, as an ordinary server passes it' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => '手' ], true, 'a decoded Chinese category that the YS CART list page cannot find' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => 'soap-cat', 'ys_ec_temperature_path' => 'frozen' ], true, 'a YS CART 3 temperature and category path, whose temperature only an add-on can verify' );
+
+    // slug 或 ID 是 0：WordPress 當成沒有指定，改顯示首頁或文章列表（查詢物件是 null），不寫入；階層式分類只看最後一段。
+    foreach ( [
+        [ 'category_name' => '0' ], [ 'category_name' => 'aaa/0' ], [ 'category_name' => 'bbb/ccc/0/' ], [ 'product_cat' => 'zz-%e4%bb%bb%e6%84%8f/0' ],
+        [ 'product_cat' => '0', 'paged' => '2' ], [ 'tag' => '0' ], [ 'post_format' => '0' ], [ 'product' => '0', 'name' => '0', 'post_type' => 'product' ],
+        [ 'doc' => '0' ], [ 'p' => '0' ], [ 'p' => '000000' ], [ 'page_id' => '0' ], [ 'p' => 0 ], [ 'year' => '2026', 'p' => '000' ],
+    ] as $vars ) {
+        $check( null, $vars, true, 'a zero slug or ID ' . json_encode( $vars ) );
+    }
+    $check( $hello, [ 'p' => '0', 'name' => 'hello-world' ], true, 'post ID 0 in front of the real slug (/%post_id%/%postname%/)' );
+    $GLOBALS['terms'][10] = new WP_Term( 10, '0-sugar', 'product_cat' );
+    $check( $GLOBALS['terms'][10], [ 'product_cat' => '0-sugar' ], false, 'a category slug that starts with 0' );
+    $check( $category, [ 'category_name' => 'uncategorized', 'lang' => 'en' ], false, 'a language that Polylang keeps as a taxonomy' );
+
+    // 日期是 0 或超出範圍：WordPress 以 absint() 讀取，改顯示上一層彙整或首頁（/0000/ 是首頁，is_date() 也不成立）。
+    foreach ( [
+        [ 'year' => '0000' ], [ 'year' => '0000', 'monthnum' => '0' ], [ 'year' => '0000', 'monthnum' => '00', 'day' => '00' ], [ 'year' => '2026', 'monthnum' => '00' ],
+        [ 'year' => '2026', 'monthnum' => '09', 'day' => '00' ], [ 'year' => '2026', 'monthnum' => '00', 'day' => '00' ], [ 'year' => '2026', 'monthnum' => '13' ],
+        [ 'year' => '2026', 'monthnum' => '09', 'day' => '32' ], [ 'year' => '0000', 'paged' => '2' ], [ 'year' => [ '2026' ] ],
+    ] as $vars ) {
+        $check( null, $vars, true, 'a zero or out-of-range date ' . json_encode( $vars ) );
+    }
+    $GLOBALS['is_date'] = true;
+    $check( null, [ 'year' => '2026', 'monthnum' => '12', 'day' => '31' ], false, 'the last day of a year' );
+    $check( null, [ 'year' => '2026', 'monthnum' => '01' ], false, 'January' );
+    unset( $GLOBALS['is_date'] );
+
+    // 靜態首頁以自己的 slug 開啟：正式網址是 /（/page/N/、/comment-page-N/ 以 page_id 查詢），更新首頁時只清 / 群組，不寫入。
+    $front = new WP_Post( 80, 'home', 'page' );
+    $GLOBALS['options']['show_on_front'] = 'page';
+    $GLOBALS['options']['page_on_front'] = '80';
+    $check( $front, [], false, 'the static front page at its address' );
+    $check( $front, [ 'paged' => '2' ], false, 'page 2 of the static front page', '/page/2/', 'page/?([0-9]{1,})/?$', 'page/2' );
+    $check( $front, [ 'pagename' => 'home' ], true, 'the static front page by its slug, where a plugin removed the canonical redirect', '/home/' );
+    $check( $front, [ 'pagename' => 'home', 'paged' => '5' ], true, 'a page of the static front page by its slug', '/home/page/5/', '(.?.+?)/page/?([0-9]{1,})/?$', 'home/page/5' );
+    $GLOBALS['options']['page_comments'] = '1';
+    $check( $front, [ 'page_id' => '80', 'cpage' => '1' ], false, 'comment page 1 of the static front page', '/comment-page-1/' );
+    $check( $front, [ 'pagename' => 'home', 'cpage' => '1' ], true, 'a comment page of the static front page by its slug', '/home/comment-page-1/' );
+    unset( $GLOBALS['options']['page_comments'] );
+    $check( $child, [ 'pagename' => 'parent/child' ], false, 'another page while a static front page is set' );
+    $GLOBALS['options']['page_on_front'] = '5';
+    $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => 'abc-soap' ], false, 'a YS CART product when the shop page is the front page' );
+    $check( $shop, [ 'pagename' => 'shop' ], true, 'the shop page by its slug when it is the front page' );
+    unset( $GLOBALS['options']['show_on_front'], $GLOBALS['options']['page_on_front'] );
+
+    // 端點沒有註冊查詢變數（add_rewrite_endpoint 第三個參數是 false）：值不進查詢變數，規則的查詢字串是「&=值」。
+    $GLOBALS['wp_rewrite']->endpoints[] = [ 1, 'share', false ];
+    $shareRule = '([^/]+)/share(/(.*))?/?$';
+    $check( $hello, [ 'name' => 'hello-world' ], false, 'an endpoint without a query variable or a value', '/hello-world/share/', $shareRule, 'hello-world/share', 'name=hello-world&=' );
+    $check( $hello, [ 'name' => 'hello-world' ], true, 'any text after an endpoint without a query variable', '/hello-world/share/x/', $shareRule, 'hello-world/share/x', 'name=hello-world&=x' );
+    $check( $hello, [ 'name' => 'hello-world' ], false, 'a rule of no endpoint', '/hello-world/', '([^/]+)(?:/([0-9]+))?/?$', 'hello-world', 'name=hello-world&page=' );
+    $GLOBALS['filters']['ys_cache_endpoint_value_allowed'] = static fn ( $allowed, $name, $value ) => $name === 'share' && $value === 'x';
+    $check( $hello, [ 'name' => 'hello-world' ], false, 'an endpoint value a plugin allows without a query variable', '/hello-world/share/x/', $shareRule, 'hello-world/share/x', 'name=hello-world&=x' );
+    unset( $GLOBALS['filters'] );
+    array_pop( $GLOBALS['wp_rewrite']->endpoints );
 
     $GLOBALS['wp'] = null;
     expect_same( false, Aliases::isAlias( '/' ), 'Without a parsed request there is nothing to compare' );

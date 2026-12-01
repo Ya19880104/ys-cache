@@ -1,6 +1,6 @@
 <?php
 // TranslatePress SEO Pack 也會翻譯分頁前綴（/de/seite/2/）：這種分頁副本的清除群組是 /de/seite，不在 /de/ 底下，
-// 所以清除網址時要另外清掉各網址翻譯後第 2 頁的群組（YSCache::translatedPaginationPaths()）。
+// 所以清除網址時要另外清掉各網址翻譯後第 2 頁的群組（YSCacheIntegrations::translatedPaginationPaths()）。
 
 namespace {
     if ( PHP_SAPI !== 'cli' ) {
@@ -50,17 +50,22 @@ namespace {
 
     $GLOBALS['wp_rewrite'] = (object) [ 'pagination_base' => 'page' ];
     require dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
-    require dirname( __DIR__ ) . '/src/YSCache.php';
 
-    $method = new ReflectionMethod( YangSheep\Cache\YSCache::class, 'translatedPaginationPaths' );
-    if ( PHP_VERSION_ID < 80100 ) {
-        $method->setAccessible( true );
-    }
-    $paths = $method->invoke( null, [ 'https://store.example.test/', 'https://store.example.test/category/news/', 'https://store.example.test/shop/?product=1' ] );
+    $paths = YangSheep\Cache\YSCacheIntegrations::translatedPaginationPaths( [ 'https://store.example.test/', 'https://store.example.test/category/news/', 'https://store.example.test/shop/?product=1' ] );
     expect_same( [ '/de/seite/2/', '/de/category/news/seite/2/' ], $paths,
         'Clear the groups of translated pagination; an untranslated pagination base and query addresses add nothing' );
     $GLOBALS['wp_rewrite'] = null;
-    expect_same( [], $method->invoke( null, [ 'https://store.example.test/' ] ), 'Without rewrite rules there is no pagination to translate' );
+    expect_same( [], YangSheep\Cache\YSCacheIntegrations::translatedPaginationPaths( [ 'https://store.example.test/' ] ), 'Without rewrite rules there is no pagination to translate' );
+
+    // 訪客網址：SEO Pack 在 plugins_loaded 把 REQUEST_URI 換回原文 slug。早期讀取器記下的網址優先，
+    // 沒有讀取器時用 YS CACHE 載入時記下的網址（快取鍵與「清除此頁」都以訪客的網址為準）。
+    require dirname( __DIR__ ) . '/src/YSCache.php';
+    $_SERVER['REQUEST_URI'] = '/de/hello-world/';
+    expect_same( '/de/hello-world/', YangSheep\Cache\YSCache::visitorUri(), 'Without a recorded address use REQUEST_URI' );
+    define( 'YS_CACHE_LOADED_REQUEST_URI', '/de/hallo-welt/?utm_source=news' );
+    expect_same( '/de/hallo-welt/?utm_source=news', YangSheep\Cache\YSCache::visitorUri(), 'Without the early reader use the address recorded when YS CACHE loaded' );
+    define( 'YS_CACHE_REQUEST_URI', '/de/hallo-welt/' );
+    expect_same( '/de/hallo-welt/', YangSheep\Cache\YSCache::visitorUri(), 'The address the early reader recorded wins' );
 
     echo "Translated purge checks passed.\n";
 }

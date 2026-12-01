@@ -153,14 +153,22 @@ namespace {
         return $GLOBALS['options'][ $name ] ?? $default;
     }
 
+    /** 與 WordPress 相同：自動載入的選項也出現在 wp_load_alloptions()。 */
     function update_option( string $name, $value, $autoload = null ): bool {
         $GLOBALS['options'][ $name ] = $value;
+        if ( $autoload === true ) {
+            $GLOBALS['alloptions'][ $name ] = $value;
+        }
         return true;
     }
 
     function delete_option( string $name ): bool {
-        unset( $GLOBALS['options'][ $name ] );
+        unset( $GLOBALS['options'][ $name ], $GLOBALS['alloptions'][ $name ] );
         return true;
+    }
+
+    function trailingslashit( $value ): string {
+        return rtrim( (string) $value, '/\\' ) . '/';
     }
 
     /** 未經篩選的自動載入選項（逐頁停用外掛的工具只篩選 get_option() 的結果）。 */
@@ -340,6 +348,46 @@ namespace {
         expect_same( true, Early::owned(), 'A purge with a missing store keeps the drop-in' );
         expect_same( true, is_array( Store::snapshot( $directory, $path ) ), 'The purge recreated the store' );
 
+        // 審查修正：清不掉而卸下 drop-in 之後（例如 WP-CLI 以別的使用者執行，存取不到網頁建立的儲存區），
+        // 下一個網頁請求自動重新接上，換一個世代並清除全站，不必等管理員重新儲存設定。
+        $setDirectory = static function ( ?string $value ): void {
+            $property = new ReflectionProperty( Early::class, 'directory' );
+            if ( PHP_VERSION_ID < 80100 ) {
+                $property->setAccessible( true );
+            }
+            $property->setValue( null, $value );
+        };
+        expect_same( true, Store::write( $directory, $host, $path, Store::snapshot( $directory, $path ), $headers, $previous, 300, $variant ), 'Seed an entry before the failed purge' );
+        $setDirectory( $dropin . DIRECTORY_SEPARATOR . 'early' );
+        $resetStore();
+        expect_same( true, Early::invalidate( $path ), 'A purge that cannot reach the store detaches the reader' );
+        $setDirectory( null );
+        $resetStore();
+        expect_same( [ false, 0, 0 ], [ Early::owned(), $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null, $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ],
+            'Remember to reattach the reader in an autoloaded option' );
+        $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false, false ], [ Early::owned(), isset( $GLOBALS['options'][ Early::REATTACH_OPTION ] ), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ],
+            'The next web request reattaches the reader and forgets the record' );
+        expect_same( $code, file_get_contents( $dropin ), 'The reattached drop-in is the current one' );
+        expect_same( $purges + 1, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'Reattaching purges the whole site so preloading refills it' );
+        expect_same( null, Store::read( $directory, $host, $path, $variant ), 'Nothing from before the failed purge is served after reattaching' );
+        // 接不上時每 5 分鐘最多重試一次；設定不再要求早期快取時直接忘掉紀錄。
+        expect_same( true, Early::remove(), 'Detach for the retry checks' );
+        update_option( Early::REATTACH_OPTION, time(), true );
+        Early::maybeUpgrade( $settings );
+        expect_same( false, Early::owned(), 'Wait before retrying a recent attempt' );
+        update_option( Early::REATTACH_OPTION, time() - 301, true );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Retry once the wait is over' );
+        expect_same( true, Early::remove(), 'Detach again' );
+        update_option( Early::REATTACH_OPTION, 0, true );
+        Early::maybeUpgrade( array_replace( $settings, [ 'early' => false ] ) );
+        expect_same( [ false, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Forget the record when the early cache is no longer wanted' );
+        Early::maybeUpgrade( $settings );
+        expect_same( false, Early::owned(), 'Without the record a missing drop-in is left alone' );
+        expect_same( true, Early::sync( $settings ), 'Reattach for the following checks' );
+
         // 審查修正：drop-in 與目前設定不一致時，maybeUpgrade() 自動重新同步（例如 TranslatePress 網址、排除規則或外掛版本改變）。
         expect_same( true, file_put_contents( $dropin, $code . "// stale\n" ) > 0, 'Simulate a stale drop-in' );
         $beforeResync = Store::snapshot( $directory, $path );
@@ -382,9 +430,9 @@ namespace {
         $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
         // 外掛類別從外掛目錄載入：只記下現在就列在 active_plugins 的資料夾。由 mu-plugin 強制載入、沒有列在清單裡的外掛不記下，沿用時也不檢查。
         expect_same( true, mkdir( WP_PLUGIN_DIR . '/translatepress-multilingual', 0700, true ) && mkdir( WP_PLUGIN_DIR . '/ys-tp-forced', 0700, true ), 'Create the plugin file fixtures' );
-        // TranslatePress 的網址轉換：en_US 在主機後面加上 /en，預設語言不變。
+        // TranslatePress 的網址轉換：en_US 在主機後面加上 /en，預設語言不變；$GLOBALS['trp_translate_page'] 模擬 SEO Pack 把分頁前綴翻成 seite。
         file_put_contents( WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php', "<?php\n"
-            . "final class FixtureTrpConverter { public function get_url_for_language( \$language, \$url, \$tag ) { return \$language === 'en_US' ? preg_replace( '~^(https://[^/]+)~', '\$1/en', \$url ) : \$url; } }\n"
+            . "final class FixtureTrpConverter { public function get_url_for_language( \$language, \$url, \$tag ) { if ( \$language !== 'en_US' ) { return \$url; } \$url = preg_replace( '~^(https://[^/]+)~', '\$1/en', \$url ); return empty( \$GLOBALS['trp_translate_page'] ) ? \$url : str_replace( '/page/', '/seite/', \$url ); } }\n"
             . "final class FixtureTrpPlugin { public static function get_trp_instance(): self { return new self(); } public function get_component( \$name ) { return \$name === 'url_converter' ? new FixtureTrpConverter() : null; } }\n" );
         file_put_contents( WP_PLUGIN_DIR . '/ys-tp-forced/fixture-modules.php', "<?php\nfinal class FixtureTpModulesPlugin { public static function is_enabled( string \$module ): bool { return \$module === 'auto_detect' && ! empty( \$GLOBALS['tp_auto_detect'] ); } }\n" );
         require WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php';
@@ -571,6 +619,20 @@ namespace {
             }
             expect_same( [ 'post' => false, 'english' => false, 'other' => true ], $state, 'Clear every language of ' . $label );
         }
+        // SEO Pack 也翻譯分頁前綴時（/en/hidden-post/seite/2/），分頁副本的群組不在 /en/hidden-post 底下：隱藏文章時一併清掉。
+        $GLOBALS['wp_rewrite'] = (object) [ 'pagination_base' => 'page' ];
+        $GLOBALS['trp_translate_page'] = true;
+        $pagedKeys = [ 'paged' => '/en/hidden-post/seite/2/', 'later' => '/en/hidden-post/seite/7/', 'other' => '/en/about/seite/2/' ];
+        foreach ( $pagedKeys as $route ) {
+            Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm' );
+        }
+        run_hook( 'post_updated', [ 51, new WP_Post( [ 'ID' => 51, 'post_name' => 'hidden-post', 'post_status' => 'private', 'post_password' => '' ] ), $published ] );
+        $state = [];
+        foreach ( $pagedKeys as $name => $route ) {
+            $state[ $name ] = Store::read( $directory, $host, $route, 'm' ) !== null;
+        }
+        expect_same( [ 'paged' => false, 'later' => false, 'other' => true ], $state, 'Clear the translated pagination of a hidden post' );
+        unset( $GLOBALS['wp_rewrite'], $GLOBALS['trp_translate_page'] );
 
         // WP-CLI 等程序的 DOCUMENT_ROOT 是空字串：在儲存根目錄的上層執行時，儲存區仍要可用（否則清除會連 drop-in 一起卸下）。
         $documentRoot = $_SERVER['DOCUMENT_ROOT'];
@@ -580,6 +642,15 @@ namespace {
         expect_same( true, \YangSheep\Cache\YSCacheStorage::directory() !== '', 'An empty DOCUMENT_ROOT falls back to the WordPress directory' );
         chdir( $workingDirectory );
         $_SERVER['DOCUMENT_ROOT'] = $documentRoot;
+
+        // WP-CLI 與系統排程以命令列執行時不重新接上（它可能正是存取不到儲存區的那一方），留給網頁請求；儲存設定時照常接上並忘掉紀錄。
+        expect_same( true, Early::remove(), 'Detach before the command-line check' );
+        update_option( Early::REATTACH_OPTION, 0, true );
+        define( 'WP_CLI', true );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ false, 0 ], [ Early::owned(), $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ], 'WP-CLI leaves reattaching to web requests' );
+        expect_same( true, Early::sync( $settings ), 'Saving the settings reattaches the reader' );
+        expect_same( false, isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ), 'A successful attach forgets the record' );
 
         expect_same( true, Early::sync( array_replace( $settings, [ 'early' => false ] ) ), 'Turning the early setting off detaches' );
         expect_same( false, Early::owned(), 'No owned reader remains when early serving is off' );

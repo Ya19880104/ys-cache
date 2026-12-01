@@ -309,10 +309,9 @@ final class YSCache {
             }
         }
         // TranslatePress SEO Pack 也會翻譯分頁前綴（/de/seite/2/）：這種分頁副本的清除群組是 /de/seite，不在 /de/ 底下，
-        // 所以本機另外清除各網址翻譯後的第 2 頁所屬的群組（只清本機，不送 CDN）。
-        foreach ( self::translatedPaginationPaths( $urls ) as $path ) {
-            $paths[ $path ] = true;
-        }
+        // 所以本機另外清除各網址翻譯後的第 2 頁所屬的群組（只清本機，不送 CDN）。這些路徑大多不存在（只有一頁的彙整、
+        // 單篇內容），不排進預載。
+        $extras = array_diff( YSCacheIntegrations::translatedPaginationPaths( $urls ), array_keys( $paths ) );
         if ( $targets === [] ) {
             return;
         }
@@ -320,6 +319,9 @@ final class YSCache {
             // 早期儲存區清除失敗時 YSCacheEarly 會卸下 drop-in，背景工作的 purgeStockPages() 便會再清一次本機頁面。
             foreach ( array_keys( $paths ) as $path ) {
                 YSCacheSettingsRepo::invalidatePage( $path );
+            }
+            foreach ( $extras as $path ) {
+                YSCacheSettingsRepo::invalidatePage( $path, false );
             }
         }
         YSCacheEnhancePurge::onStockChange( $settings, array_keys( $targets ) );
@@ -363,31 +365,6 @@ final class YSCache {
             }
         }
         return array_merge( $results, YSCacheProviders::purge( $providers, 'urls', array_keys( $targets ) ) );
-    }
-
-    /** 各網址第 2 頁的 TranslatePress 翻譯網址路徑；翻譯後的路徑和原本只差語言前綴時不列入（它與原網址同一個群組）。 */
-    private static function translatedPaginationPaths( array $urls ): array {
-        global $wp_rewrite;
-        $base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) ? $wp_rewrite->pagination_base : '';
-        if ( $base === '' ) {
-            return [];
-        }
-        $pages = [];
-        foreach ( $urls as $url ) {
-            if ( is_string( $url ) && wp_parse_url( $url, PHP_URL_QUERY ) === null ) {
-                $pages[] = trailingslashit( $url ) . $base . '/2/';
-            }
-        }
-        $paths = [];
-        foreach ( YSCacheIntegrations::translatedUrls( $pages ) as $variants ) {
-            foreach ( $variants as $variant ) {
-                $path = (string) wp_parse_url( $variant, PHP_URL_PATH );
-                if ( $path !== '' && ! str_contains( $path, '/' . $base . '/2' ) ) {
-                    $paths[] = $path;
-                }
-            }
-        }
-        return array_values( array_unique( $paths ) );
     }
 
     private static function translatedPurgeUrls( array $urls ): array {
@@ -1328,11 +1305,18 @@ final class YSCache {
     }
 
     /**
-     * 訪客請求的網址：早期快取讀取器交給 WordPress 時記下的網址（YS_CACHE_REQUEST_URI），沒有時是 REQUEST_URI。
+     * 訪客請求的網址：早期快取讀取器交給 WordPress 時記下的網址（YS_CACHE_REQUEST_URI）；沒有讀取器時（關閉早期快取、
+     * WP_CACHE 關閉、不是 HTTPS、CDN 模式等）是 YS CACHE 載入時記下的網址（YS_CACHE_LOADED_REQUEST_URI），最後才是 REQUEST_URI。
      * 外掛可能在 plugins_loaded 改寫 REQUEST_URI（例如 TranslatePress SEO Pack 把翻譯後的 slug 換回原文），世代與表單路徑都以訪客的網址為準。
      */
     public static function visitorUri(): string {
-        return defined( 'YS_CACHE_REQUEST_URI' ) && is_string( YS_CACHE_REQUEST_URI ) ? YS_CACHE_REQUEST_URI : (string) ( $_SERVER['REQUEST_URI'] ?? '' );
+        if ( defined( 'YS_CACHE_REQUEST_URI' ) && is_string( YS_CACHE_REQUEST_URI ) ) {
+            return YS_CACHE_REQUEST_URI;
+        }
+        if ( defined( 'YS_CACHE_LOADED_REQUEST_URI' ) && is_string( YS_CACHE_LOADED_REQUEST_URI ) ) {
+            return YS_CACHE_LOADED_REQUEST_URI;
+        }
+        return (string) ( $_SERVER['REQUEST_URI'] ?? '' );
     }
 
     public function renderCachedPage(): void {

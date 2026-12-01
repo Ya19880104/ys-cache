@@ -84,6 +84,37 @@ final class YSCacheIntegrations {
 		return $translated;
 	}
 
+	/**
+	 * 各網址第 2 頁的 TranslatePress 翻譯網址路徑。SEO Pack 也會翻譯分頁前綴（/de/seite/2/），這種分頁副本的清除群組是
+	 * /de/seite，不在 /de/ 底下，清除網址時要另外清這個群組。翻譯後的路徑仍是原本的分頁前綴時不列入（它與原網址同一個群組）；
+	 * 帶查詢字串的網址也不列入。
+	 *
+	 * @return string[]
+	 */
+	public static function translatedPaginationPaths( array $urls ): array {
+		global $wp_rewrite;
+		$base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) ? $wp_rewrite->pagination_base : '';
+		if ( $base === '' ) {
+			return [];
+		}
+		$pages = [];
+		foreach ( $urls as $url ) {
+			if ( is_string( $url ) && wp_parse_url( $url, PHP_URL_QUERY ) === null ) {
+				$pages[] = trailingslashit( $url ) . $base . '/2/';
+			}
+		}
+		$paths = [];
+		foreach ( self::translatedUrls( $pages ) as $variants ) {
+			foreach ( $variants as $variant ) {
+				$path = (string) wp_parse_url( $variant, PHP_URL_PATH );
+				if ( $path !== '' && ! str_contains( $path, '/' . $base . '/2' ) ) {
+					$paths[] = $path;
+				}
+			}
+		}
+		return array_values( array_unique( $paths ) );
+	}
+
 	public static function cookiePrefixes(): array {
 		return [
 			'wordpress_logged_in_', 'wordpress_sec_', 'wp-postpass_', 'comment_author_',

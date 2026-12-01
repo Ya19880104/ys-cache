@@ -15,6 +15,10 @@ final class YSCacheEarly {
     private const NONCE_MARGIN = 300;
     /** 最近一次算出的語言建議清單（見 suggestionLanguages()）。 */
     public const LANGUAGES_OPTION = 'ys_cache_suggestion_languages';
+    /** invalidate() 清不掉而卸下 drop-in 時記下的選項，值是網頁請求上次嘗試重新接上的時間（見 maybeReattach()）。 */
+    public const REATTACH_OPTION = 'ys_cache_early_reattach';
+    /** 重新接上失敗後，下一次嘗試前至少等待的秒數。 */
+    private const REATTACH_RETRY = 300;
     private static ?string $directory = null;
     private static ?array $config = null;
     private static ?bool $storeReady = null;
@@ -264,17 +268,25 @@ final class YSCacheEarly {
         }
     }
 
-    /** 清除這個網址與 TranslatePress 各語言的網址（含 SEO Pack 翻譯過的 slug）。 */
+    /**
+     * 清除這個網址與 TranslatePress 各語言的網址（含 SEO Pack 翻譯過的 slug），以及 SEO Pack 翻譯分頁前綴後的分頁群組
+     * （/de/beispiel-seite/seite/2/ 的群組是 /de/beispiel-seite/seite，不在 /de/beispiel-seite 底下）。
+     */
     private static function invalidateTranslatedUrl( $url ): void {
         if ( ! is_string( $url ) || $url === '' ) {
             return;
         }
         $urls = [ $url ];
+        $paths = [];
         if ( class_exists( YSCacheIntegrations::class ) ) {
             array_push( $urls, ...( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) );
+            $paths = YSCacheIntegrations::translatedPaginationPaths( [ $url ] );
         }
         foreach ( array_unique( $urls ) as $target ) {
             self::invalidateUrl( $target );
+        }
+        foreach ( $paths as $path ) {
+            self::invalidate( $path );
         }
     }
 
@@ -630,7 +642,7 @@ final class YSCacheEarly {
         }
         YSCacheEarlyStore::purgeLegacy( $directory );
         if ( self::owned() && file_get_contents( $file ) === $code ) {
-            return true;
+            return self::attached();
         }
         $tmp = @tempnam( WP_CONTENT_DIR, '.ys-early-' );
         if ( ! $tmp ) {
@@ -650,7 +662,7 @@ final class YSCacheEarly {
             if ( function_exists( 'opcache_invalidate' ) ) {
                 @opcache_invalidate( $file, true );
             }
-            return true;
+            return self::attached();
         } finally {
             if ( is_file( $tmp ) ) {
                 @unlink( $tmp );
@@ -664,6 +676,7 @@ final class YSCacheEarly {
      */
     public static function maybeUpgrade( array $settings ): void {
         if ( ! self::owned() ) {
+            self::maybeReattach( $settings );
             return;
         }
         self::ensureStore();
@@ -676,6 +689,43 @@ final class YSCacheEarly {
         if ( self::sync( $settings ) && $code !== null && self::owned() ) {
             \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
         }
+    }
+
+    /**
+     * invalidate() 清不掉而卸下 drop-in 之後（例如 WP-CLI 或系統排程以 root、另一個帳號執行，存取不到網頁建立的儲存區），
+     * 由之後的網頁請求重新接上：sync() 重新接上前會先換一個世代，舊副本不會復活；接上後清除全站，讓預載補回。
+     * 命令列不重新接上（它正是存取不到儲存區的那一方）；接不上時每 5 分鐘最多重試一次。
+     * 只看自動載入的選項清單，平常的請求不會多一次查詢。
+     */
+    private static function maybeReattach( array $settings ): void {
+        $options = self::commandLine() || ! function_exists( 'wp_load_alloptions' ) ? [] : wp_load_alloptions();
+        if ( ! is_array( $options ) || ! array_key_exists( self::REATTACH_OPTION, $options ) ) {
+            return;
+        }
+        if ( ! self::wanted( $settings ) ) {
+            delete_option( self::REATTACH_OPTION );
+            return;
+        }
+        if ( (int) $options[ self::REATTACH_OPTION ] > time() - self::REATTACH_RETRY ) {
+            return;
+        }
+        update_option( self::REATTACH_OPTION, time(), true );
+        if ( self::sync( $settings ) && self::owned() ) {
+            \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
+        }
+    }
+
+    /** drop-in 已接上：不再需要 maybeReattach() 的紀錄（只在紀錄存在時寫入資料庫）。 */
+    private static function attached(): bool {
+        if ( function_exists( 'wp_load_alloptions' ) && array_key_exists( self::REATTACH_OPTION, (array) wp_load_alloptions() ) ) {
+            delete_option( self::REATTACH_OPTION );
+        }
+        return true;
+    }
+
+    /** WP-CLI，或系統排程以命令列執行 wp-cron.php：可能是別的使用者，暫存目錄也可能和網頁不同。 */
+    private static function commandLine(): bool {
+        return ( defined( 'WP_CLI' ) && WP_CLI ) || ( PHP_SAPI === 'cli' && defined( 'DOING_CRON' ) && DOING_CRON );
     }
 
     /** 早期儲存區不見時重建（只建立目錄、鎖與新的世代，不會讓任何舊資料復活）；每個請求只檢查一次。 */
@@ -729,7 +779,15 @@ final class YSCacheEarly {
         if ( $directory !== '' && ( $path === null ? YSCacheEarlyStore::invalidateAll( $directory ) : YSCacheEarlyStore::invalidatePath( $directory, $path ) ) ) {
             return true;
         }
-        return self::remove();
+        // 清不掉（例如 WP-CLI 以別的使用者執行、存取不到儲存區）：卸下 drop-in，讀取器就不會再送出舊內容；
+        // 記下來讓之後的網頁請求重新接上（maybeReattach()）。
+        if ( ! self::remove() ) {
+            return false;
+        }
+        if ( function_exists( 'update_option' ) ) {
+            update_option( self::REATTACH_OPTION, 0, true );
+        }
+        return true;
     }
 
     private static function lines( $value ): array {

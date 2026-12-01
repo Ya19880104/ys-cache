@@ -132,7 +132,10 @@ final class YSCacheSettingsRepo {
         return [ $generations['generation'], $generations[ $key ] ];
     }
 
-    public static function invalidatePage( string $path ): bool {
+    /**
+     * 清除一個路徑群組。$preload 為 false 時不通知預載（ys_cache_purged_page），用於多半不存在、只是保險起見清除的路徑。
+     */
+    public static function invalidatePage( string $path, bool $preload = true ): bool {
         global $wpdb;
         if ( class_exists( '\YangSheep\Cache\YSCacheEarly' ) && ! \YangSheep\Cache\YSCacheEarly::invalidate( $path ) ) {
             return false;
@@ -150,7 +153,7 @@ final class YSCacheSettingsRepo {
             self::PAGE_PREFIX . '%',
             sprintf( '%010d:', time() - self::MAX_HTML_AGE )
         ) );
-        if ( function_exists( 'do_action' ) ) {
+        if ( $preload && function_exists( 'do_action' ) ) {
             /** 單一路徑群組的快取已清除（預載會重新產生這個路徑）。 */
             do_action( 'ys_cache_purged_page', $path );
         }

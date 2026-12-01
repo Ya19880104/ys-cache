@@ -14,6 +14,8 @@ defined( 'ABSPATH' ) || exit;
  *   寫什麼都會顯示同一篇；附件規則也不檢查上層那一段（/任何字/附件/）。
  * - 階層式分類只以最後一段查詢（/category/任何字/子分類/）。
  * - 頁碼以 absint() 讀取：/page/01/、/page/0/、/page/1/ 與 /page2/ 都會顯示內容；留言分頁超過最後一頁也會顯示。
+ * - slug、文章 ID 或日期是 0 時當成沒有指定（/category/任何字/0/、/archives/000/、/0000/、/2026/00/），改顯示首頁或上一層彙整。
+ * - 靜態首頁以自己的 slug 開啟時（/home/page/2/）顯示首頁，但正式網址是 /。
  * 每一種寫法各自是一個快取鍵，也各自是一個清除群組。如果寫入，外人就能無限產生共用副本、擠掉其他頁面，
  * 下架或清除正式網址時也清不到這些副本。
  *
@@ -41,20 +43,87 @@ final class YSCacheAliases {
         }
         $vars = $wp->query_vars;
         $request = (string) ( $wp->request ?? '' );
-        return self::pageAlias( $vars, (string) ( $wp->matched_rule ?? '' ), $request )
-            || self::endpointAlias( $vars ) || self::objectAlias( $vars, $path, $request ) || self::ysCartAlias( $vars );
+        $rule = (string) ( $wp->matched_rule ?? '' );
+        return self::zeroAlias( $vars ) || self::dateAlias( $vars ) || self::pageAlias( $vars, $rule, $request )
+            || self::endpointAlias( $vars, $rule, (string) ( $wp->matched_query ?? '' ) )
+            || self::objectAlias( $vars, $path, $request ) || self::ysCartAlias( $vars );
+    }
+
+    /**
+     * slug 或 ID 是 0 的網址：WordPress 以 empty() 判斷 slug，"0" 等於沒有指定，於是丟掉這個條件，改顯示首頁或文章列表
+     * （/category/0/、/product-category/任意/0/、/type/0/）；p、page_id 以 absint() 讀取，/archives/000/ 也是首頁。
+     * WordPress 不會產生這種網址，slug 為 0 的內容它自己也開不了，所以不會擋到正式網址。階層式分類只看最後一段。
+     */
+    private static function zeroAlias( array $vars ): bool {
+        foreach ( [ 'p', 'page_id' ] as $name ) {
+            $value = self::text( $vars[ $name ] ?? '' );
+            if ( $value !== null && preg_match( '~\A0+\z~', $value ) === 1 ) {
+                return true;
+            }
+        }
+        $names = [ 'name', 'pagename', 'attachment', 'category_name', 'tag', 'author_name', 'post_format', 'term' ];
+        $objects = array_merge(
+            function_exists( 'get_taxonomies' ) ? array_values( (array) get_taxonomies( [], 'objects' ) ) : [],
+            function_exists( 'get_post_types' ) ? array_values( (array) get_post_types( [], 'objects' ) ) : []
+        );
+        foreach ( $objects as $object ) {
+            if ( is_object( $object ) && is_string( $object->query_var ?? null ) && $object->query_var !== '' ) {
+                $names[] = $object->query_var;
+            }
+        }
+        foreach ( array_unique( $names ) as $name ) {
+            $value = self::text( $vars[ $name ] ?? '' );
+            if ( $value !== null && $value !== '' ) {
+                $parts = explode( '/', rawurldecode( trim( $value, '/' ) ) );
+                if ( end( $parts ) === '0' ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 日期：年、月、日有值時必須是正整數，月份 1–12、日期 1–31。WordPress 以 absint() 讀取，0、00、0000 都當成沒有指定，
+     * 改顯示上一層彙整或首頁（/0000/ 是首頁、/2026/00/ 是年份彙整），get_year_link() 等連結從來不會這樣寫。
+     * 沒補 0 的寫法另外在日期彙整與單篇文章的檢查裡處理。
+     */
+    private static function dateAlias( array $vars ): bool {
+        foreach ( [ 'year' => 9999, 'monthnum' => 12, 'day' => 31 ] as $name => $max ) {
+            $value = self::text( $vars[ $name ] ?? '' );
+            if ( $value === null || ( $value !== '' && ( preg_match( '~\A[0-9]{1,4}\z~', $value ) !== 1 || (int) $value < 1 || (int) $value > $max ) ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
      * 外掛以 add_rewrite_endpoint() 註冊的端點：WordPress 的規則把端點後面的任何文字（含斜線）都當成端點的值，
      * 外掛不看這個值時，/amp/任何字/ 都顯示同一頁，而且不在這篇內容的清除群組。端點本身（值是空的）照常快取。
+     * 端點沒有註冊查詢變數（第三個參數是 false）時，值不會進入查詢變數，規則的查詢字串是「&=值」，改從 matched_query 判斷。
      */
-    private static function endpointAlias( array $vars ): bool {
+    private static function endpointAlias( array $vars, string $rule, string $query ): bool {
         global $wp_rewrite;
         $endpoints = is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [];
         foreach ( $endpoints as $endpoint ) {
-            $name = is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '';
-            if ( $name === '' || ! array_key_exists( $name, $vars ) ) {
+            if ( ! is_array( $endpoint ) ) {
+                continue;
+            }
+            $name = is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '';
+            if ( $name === '' ) {
+                // 沒有查詢變數的端點：規則以「端點名稱(/(.*))?/?$」結尾，值在 matched_query 裡名稱為空的那一段。
+                $label = is_string( $endpoint[1] ?? null ) ? $endpoint[1] : '';
+                if ( $label === '' || ! str_ends_with( $rule, $label . '(/(.*))?/?$' )
+                    || preg_match( '~(?:\A|&)=([^&]+)~', $query, $match ) !== 1 ) {
+                    continue;
+                }
+                if ( ! apply_filters( 'ys_cache_endpoint_value_allowed', false, $label, $match[1] ) ) {
+                    return true;
+                }
+                continue;
+            }
+            if ( ! array_key_exists( $name, $vars ) ) {
                 continue;
             }
             $value = self::text( $vars[ $name ] );
@@ -134,9 +203,17 @@ final class YSCacheAliases {
         }
         foreach ( [ 'p', 'page_id' ] as $name ) {
             $id = self::text( $vars[ $name ] ?? '' );
-            if ( $id === null || ( $id !== '' && $id !== '0' && $id !== (string) $post->ID ) ) {
+            if ( $id === null || ( $id !== '' && $id !== (string) $post->ID ) ) {
                 return true;
             }
+        }
+        // 靜態首頁的正式網址是 /（/page/N/、/comment-page-N/ 以 page_id 查詢）。以自己的 slug 開啟時（/home/page/2/、
+        // /home/comment-page-1/，移除標準轉址的外掛下連 /home/ 也算）會寫在 /home 群組，更新首頁時只清 / 群組。
+        // YS CART 的商店頁設為首頁時，它的友善網址也帶 pagename，交給下面的 YS CART 檢查。
+        if ( self::text( $vars['pagename'] ?? '' ) !== '' && self::text( $vars['ys_ec_product_slug'] ?? '' ) === ''
+            && self::text( $vars['ys_ec_category_slug'] ?? '' ) === '' && function_exists( 'get_option' )
+            && get_option( 'show_on_front' ) === 'page' && (int) get_option( 'page_on_front' ) === (int) $post->ID ) {
+            return true;
         }
         $slug = rawurldecode( (string) $post->post_name );
         $uri = function_exists( 'get_page_uri' ) ? rawurldecode( (string) get_page_uri( $post ) ) : $slug;
@@ -152,7 +229,7 @@ final class YSCacheAliases {
                 return true;
             }
         }
-        return self::postTermsAlias( $vars, $post ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post )
+        return self::postTermsAlias( $vars, $post ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post, $path )
             || self::dottedPermalinkAlias( $post, $path );
     }
 
@@ -252,11 +329,17 @@ final class YSCacheAliases {
     /**
      * 留言分頁：關閉「分頁顯示留言」時 WordPress 會把 comment-page-N 轉回文章網址（移除標準轉址的外掛下就是別名）；
      * 開啟時，超過最後一頁的 comment-page-N 也會顯示同一篇。兩種都不寫入。
+     * 訪客網址的最後一段也必須是 comment-page-N，因為清除群組只會去掉這種寫法（YSCacheEarlyStore::groupPath()）：
+     * TranslatePress SEO Pack 可以翻譯這一段（/de/hallo-welt/kommentar-seite-1/），外掛也可能改掉留言分頁前綴，
+     * 這種副本的清除群組不在文章底下，文章更新、新留言或隱藏文章都清不到。
      */
-    private static function commentPageAlias( array $vars, \WP_Post $post ): bool {
+    private static function commentPageAlias( array $vars, \WP_Post $post, string $path ): bool {
         $page = (int) trim( (string) self::text( $vars['cpage'] ?? '' ), '/' );
         if ( $page < 1 || ! function_exists( 'get_option' ) ) {
             return false;
+        }
+        if ( preg_match( '~/comment-page-' . $page . '/?\z~', $path ) !== 1 ) {
+            return true;
         }
         if ( ! get_option( 'page_comments' ) ) {
             return true;

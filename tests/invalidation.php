@@ -255,7 +255,12 @@ function apply_filters( string $hook, $value, ...$args ) {
 }
 
 function current_user_can( string $capability ): bool {
-    return $capability === 'manage_woocommerce' && $GLOBALS['can_manage'];
+    return ( $capability === 'manage_woocommerce' && $GLOBALS['can_manage'] ) || ( $capability === 'manage_options' && ! empty( $GLOBALS['can_translate'] ) );
+}
+
+/** 測試替身：nonce 的值是「nonce-動作名稱」。 */
+function wp_verify_nonce( $nonce, $action ) {
+    return is_string( $nonce ) && $nonce === 'nonce-' . $action ? 1 : false;
 }
 
 function assert_count( int $expected, string $context ): void {
@@ -270,6 +275,7 @@ function request( bool $scoped = true ): void {
     $GLOBALS['scoped_purges'] = $GLOBALS['scoped_content'] = $GLOBALS['catalog_term_queries'] = $GLOBALS['queries'] = [];
     $GLOBALS['filter_overrides'] = [];
     $GLOBALS['can_manage'] = false;
+    $GLOBALS['can_translate'] = false;
     $_POST = [];
     $_SERVER['REQUEST_METHOD'] = 'GET';
     ( new YSCacheInvalidation( static function (): void {
@@ -398,10 +404,51 @@ expect_global( 'created_term', 7, 7, 'product_cat' );
 expect_global( 'delete_term', 12, 12, 'product_tag' );
 expect_global( 'added_option', 'widget_block', [] );
 expect_global( 'updated_option', 'show_on_front', 'posts', 'page' );
-// TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。
-foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other_slug', 'trp_before_based_slug_save' ] as $slugHook ) {
+// TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。掛鉤名稱是 trp_update_{類型}_slug，
+// Other Slugs 的類型是 other-slug（分頁前綴、附件與自訂文章類型前綴都屬於它）。
+foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other-slug_slug', 'trp_before_based_slug_save' ] as $slugHook ) {
     expect_global( $slugHook, 'de_DE' );
 }
+// 清空 slug 翻譯時 SEO Pack 刪掉資料後就略過 trp_update_*_slug，刪除鈕也沒有掛鉤：從它的 AJAX 請求判斷，
+// 只在權限與 TranslatePress 自己的 nonce 都通過時清除。
+$slugRequest = static function ( string $action, string $nonce, bool $translator = true, string $method = 'POST' ): void {
+    request();
+    $_SERVER['REQUEST_METHOD'] = $method;
+    $_POST = [ 'action' => $action, 'security' => $nonce ];
+    $GLOBALS['can_translate'] = $translator;
+    fire( 'wp_ajax_' . $action );
+    fire( 'shutdown' );
+};
+foreach ( [ 'postslug', 'term', 'taxonomy', 'post-type-base', 'other-slug' ] as $type ) {
+    $slugRequest( 'trp_save_translations_' . $type, 'nonce-string_translation_save_strings_' . $type );
+    assert_count( 1, 'Saving or clearing a ' . $type . ' slug translation in String Translation' );
+    $slugRequest( 'trp_string_translation_delete_' . $type, 'nonce-string_translation_delete_strings' );
+    assert_count( 1, 'Deleting a ' . $type . ' slug translation' );
+}
+$slugRequest( 'trp_save_translations_postslug', 'nonce-postslug_save_translations' );
+assert_count( 1, 'Saving a post slug translation from the post editor' );
+foreach ( [
+    [ 'trp_save_translations_other-slug', 'nonce-string_translation_save_strings_term', true, 'POST' ],
+    [ 'trp_save_translations_other-slug', 'nonce-string_translation_delete_strings', true, 'POST' ],
+    [ 'trp_string_translation_delete_term', 'nonce-string_translation_save_strings_term', true, 'POST' ],
+    [ 'trp_save_translations_term', 'nonce-postslug_save_translations', true, 'POST' ],
+    [ 'trp_save_translations_other-slug', 'forged', true, 'POST' ],
+    [ 'trp_save_translations_other-slug', '', true, 'POST' ],
+    [ 'trp_save_translations_other-slug', 'nonce-string_translation_save_strings_other-slug', false, 'POST' ],
+    [ 'trp_save_translations_other-slug', 'nonce-string_translation_save_strings_other-slug', true, 'GET' ],
+] as [ $action, $nonce, $translator, $method ] ) {
+    $slugRequest( $action, $nonce, $translator, $method );
+    assert_count( 0, 'Ignore a slug translation request without the matching nonce, capability or method ' . json_encode( [ $action, $nonce, $translator, $method ] ) );
+}
+// TranslatePress 的翻譯權限可以用篩選器改成別的能力；使用者沒有那個能力時不清除。
+request();
+$GLOBALS['filter_overrides']['trp_translating_capability'] = static fn (): string => 'edit_translations';
+$_SERVER['REQUEST_METHOD'] = 'POST';
+$_POST = [ 'action' => 'trp_save_translations_term', 'security' => 'nonce-string_translation_save_strings_term' ];
+$GLOBALS['can_translate'] = true;
+fire( 'wp_ajax_trp_save_translations_term' );
+fire( 'shutdown' );
+assert_count( 0, 'Honor a filtered translating capability' );
 expect_global( 'deleted_option', 'theme_mods_blocksy' );
 expect_global( 'wp_update_nav_menu_item', 1, 2, [] );
 expect_global( 'wp_delete_nav_menu', 1 );

@@ -136,6 +136,10 @@ namespace {
     $GLOBALS['admin'] = false;
     $_GET = [];
     $_SERVER['REQUEST_URI'] = '/site/de/hello-world/';
+    // 沒有早期讀取器時（關閉早期快取、CDN 模式等）以 YS CACHE 載入時記下的網址為準。
+    define( 'YS_CACHE_LOADED_REQUEST_URI', '/site/de/geladene-seite/' );
+    YSCacheAdminBar::enqueue();
+    expect( $GLOBALS['localization']['page'] === 'https://example.test/site/de/geladene-seite/', 'Without the early reader the page purge targets the address recorded when YS CACHE loaded.' );
     define( 'YS_CACHE_REQUEST_URI', '/site/de/hallo-welt/' );
     YSCacheAdminBar::enqueue();
     expect( $GLOBALS['localization']['page'] === 'https://example.test/site/de/hallo-welt/', 'The page purge targets the address the visitor requested.' );

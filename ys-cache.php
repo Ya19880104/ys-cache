@@ -19,6 +19,11 @@ defined( 'ABSPATH' ) || exit;
 define( 'YS_CACHE_VERSION', '0.2.0-beta.5' );
 define( 'YS_CACHE_FILE', __FILE__ );
 define( 'YS_CACHE_DIR', plugin_dir_path( __FILE__ ) );
+// 外掛載入時的請求網址：之後有外掛會在 plugins_loaded 改寫 REQUEST_URI（例如 TranslatePress SEO Pack 把翻譯後的 slug
+// 換回原文），WordPress 也還沒加上魔術引號。早期讀取器沒有記下訪客網址時（YS_CACHE_REQUEST_URI），快取鍵與「清除此頁」以它為準。
+if ( ! defined( 'YS_CACHE_LOADED_REQUEST_URI' ) && isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) && $_SERVER['REQUEST_URI'] !== '' ) {
+    define( 'YS_CACHE_LOADED_REQUEST_URI', $_SERVER['REQUEST_URI'] );
+}
 
 spl_autoload_register( static function ( string $class ): void {
     $prefix = 'YangSheep\\Cache\\';

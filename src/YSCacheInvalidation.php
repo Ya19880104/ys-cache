@@ -60,6 +60,8 @@ final class YSCacheInvalidation {
     private const MAX_REFERENCES = 100;
     /** Woo Discount Rules 後台 AJAX（wdr_ajax）中會改變規則的方法。 */
     private const DISCOUNT_RULE_METHODS = '/save|status|delete|duplicate|import|bulk/i';
+    /** TranslatePress SEO Pack 在 String Translation 的 slug 類型（AJAX 動作名稱的後綴）。 */
+    private const SLUG_TRANSLATION_TYPES = [ 'postslug', 'term', 'taxonomy', 'post-type-base', 'other-slug' ];
 
     private \Closure $invalidate;
     private ?\Closure $invalidatePages;
@@ -138,9 +140,9 @@ final class YSCacheInvalidation {
             'wp_delete_nav_menu', 'activated_plugin', 'deactivated_plugin', 'upgrader_process_complete',
             'ys_tp_settings_saved', 'trp_save_editor_translations_regular_strings',
             'trp_save_editor_translations_gettext_strings', 'ys_cache_content_changed', 'wpcf7_after_save',
-            // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。
+            // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉（Other Slugs 的類型名稱是 other-slug）。
             'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug',
-            'trp_update_other_slug', 'trp_before_based_slug_save',
+            'trp_update_other-slug_slug', 'trp_before_based_slug_save',
             'ys_ec_product_deleted', 'ys_ec_product_auto_published',
             'ys_ec_product_auto_unpublished', 'ys_ec_category_saved', 'ys_ec_category_deleted',
             'advanced_woo_discount_rules_after_save_rule', 'advanced_woo_discount_rules_after_delete_rule',
@@ -152,6 +154,12 @@ final class YSCacheInvalidation {
         }
         // Woo Discount Rules 可以只切換規則狀態而不觸發儲存 hook，從後台 AJAX 請求判斷。
         add_action( 'admin_init', [ $this, 'discountRulesRequest' ], 10, 0 );
+        // SEO Pack 清空 slug 翻譯時刪掉資料後就略過 trp_update_*_slug，String Translation 的刪除鈕也沒有任何掛鉤：
+        // 從它的 AJAX 請求判斷（在它的處理器之前執行，處理器最後會 wp_die()，shutdown 的清除照常送出）。
+        foreach ( self::SLUG_TRANSLATION_TYPES as $type ) {
+            add_action( 'wp_ajax_trp_save_translations_' . $type, [ $this, 'slugTranslationRequest' ], 1, 0 );
+            add_action( 'wp_ajax_trp_string_translation_delete_' . $type, [ $this, 'slugTranslationRequest' ], 1, 0 );
+        }
 
         // 等這次請求寫完分類、meta 與設定後才送出。
         add_action( 'shutdown', [ $this, 'flush' ], PHP_INT_MAX );
@@ -720,6 +728,39 @@ final class YSCacheInvalidation {
         if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' && $action === 'wdr_ajax' && is_string( $method )
             && preg_match( self::DISCOUNT_RULE_METHODS, $method ) && current_user_can( 'manage_woocommerce' ) ) {
             $this->mark();
+        }
+    }
+
+    /**
+     * TranslatePress SEO Pack 儲存或刪除 slug 翻譯的 AJAX 請求：只在權限與 TranslatePress 自己的 nonce 都通過時清除全站，
+     * 外站偽造的請求不會觸發清除。動作與 nonce 名稱和 TranslatePress 的處理器相同（String Translation 的
+     * string_translation_save_strings_<類型>、string_translation_delete_strings，以及文章編輯器的 postslug_save_translations）。
+     */
+    public function slugTranslationRequest(): void {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- 下面以 wp_verify_nonce() 驗證。
+        $action = isset( $_POST['action'] ) && is_string( $_POST['action'] ) ? $_POST['action'] : '';
+        $nonce = isset( $_POST['security'] ) && is_string( $_POST['security'] ) ? $_POST['security'] : '';
+        // phpcs:enable
+        if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' || $nonce === ''
+            || ! current_user_can( apply_filters( 'trp_translating_capability', 'manage_options' ) ) ) {
+            return;
+        }
+        $nonces = [];
+        foreach ( self::SLUG_TRANSLATION_TYPES as $type ) {
+            if ( $action === 'trp_save_translations_' . $type ) {
+                $nonces[] = 'string_translation_save_strings_' . $type;
+                if ( $type === 'postslug' ) {
+                    $nonces[] = 'postslug_save_translations';
+                }
+            } elseif ( $action === 'trp_string_translation_delete_' . $type ) {
+                $nonces[] = 'string_translation_delete_strings';
+            }
+        }
+        foreach ( $nonces as $name ) {
+            if ( wp_verify_nonce( $nonce, $name ) ) {
+                $this->mark();
+                return;
+            }
         }
     }
 }

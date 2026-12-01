@@ -79,9 +79,15 @@ final class YSCacheAdminBar {
             array_intersect( [ 'p', 'page_id', 'attachment_id', 'cat', 'tag', 'author', 'post_type', 'lang' ], array_keys( $_GET ) ) ) {
             return '';
         }
-        // 訪客請求的網址（外掛可能改寫了 REQUEST_URI，例如 TranslatePress SEO Pack），快取以它為鍵寫入。
-        $request = defined( 'YS_CACHE_REQUEST_URI' ) && is_string( YS_CACHE_REQUEST_URI ) ? YS_CACHE_REQUEST_URI
-            : ( isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '' );
+        // 訪客請求的網址（外掛可能改寫了 REQUEST_URI，例如 TranslatePress SEO Pack），快取以它為鍵寫入（同 YSCache::visitorUri()）：
+        // 早期讀取器記下的網址優先，沒有讀取器時是 YS CACHE 載入時記下的網址。
+        if ( defined( 'YS_CACHE_REQUEST_URI' ) && is_string( YS_CACHE_REQUEST_URI ) ) {
+            $request = YS_CACHE_REQUEST_URI;
+        } elseif ( defined( 'YS_CACHE_LOADED_REQUEST_URI' ) && is_string( YS_CACHE_LOADED_REQUEST_URI ) ) {
+            $request = YS_CACHE_LOADED_REQUEST_URI;
+        } else {
+            $request = isset( $_SERVER['REQUEST_URI'] ) && is_string( $_SERVER['REQUEST_URI'] ) ? wp_unslash( $_SERVER['REQUEST_URI'] ) : '';
+        }
         if ( $request === '' || strlen( $request ) > 4096 || ! str_starts_with( $request, '/' ) ||
             str_starts_with( $request, '//' ) || preg_match( '/[\x00-\x20\x7f\\\\]/', $request ) ) {
             return '';
