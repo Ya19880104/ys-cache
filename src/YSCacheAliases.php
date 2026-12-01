@@ -8,16 +8,19 @@ defined( 'ABSPATH' ) || exit;
  * 寫入端的網址別名判斷：只寫入 WordPress 解析出的內容「自己的網址」。
  *
  * WordPress 以網址裡的 slug 與頁碼找內容時會先正規化，所以同一個內容有很多種寫法都能開啟：
- * - slug：文章、頁面與作者會去掉標點並轉成小寫，非英文字母也一樣（/hello-world%21/、/%D0%9F%D0%A0.../）。
- *   分類與 YS CART 的網址另外會把重音字母換成英文字母，並去掉零寬字元與破折號（sanitize_title() 的 save 情境，例如 /category/caf%C3%A9/）。
- * - 階層式分類只以最後一段查詢（/category/任何字/子分類/）；附件規則不檢查上層那一段（/任何字/附件/）。
- * - 頁碼以 absint() 讀取：/page/01/、/page/0/、/page/1/ 與 /page2/ 都會顯示內容。
+ * - slug：分類與 YS CART 的網址會把重音字母換成英文字母，並去掉零寬字元與破折號（sanitize_title() 的 save 情境，
+ *   例如 /category/uncategorized%e2%80%8b/）。
+ * - 單篇內容只以自己的 slug 查詢：網址裡的分類段（%category%、自訂文章類型的 %分類%）、日期段沒補 0、數字型網址的前置 0，
+ *   寫什麼都會顯示同一篇；附件規則也不檢查上層那一段（/任何字/附件/）。
+ * - 階層式分類只以最後一段查詢（/category/任何字/子分類/）。
+ * - 頁碼以 absint() 讀取：/page/01/、/page/0/、/page/1/ 與 /page2/ 都會顯示內容；留言分頁超過最後一頁也會顯示。
  * 每一種寫法各自是一個快取鍵，也各自是一個清除群組。如果寫入，外人就能無限產生共用副本、擠掉其他頁面，
  * 下架或清除正式網址時也清不到這些副本。
  *
  * 讀取器在 WordPress 載入前分不出這些別名與舊版 WordPress 存下的 slug，因為兩者含有同樣的編碼字元，所以改由寫入端判斷。
- * WordPress 從網址解析出的查詢變數（$wp->query_vars）解碼後，必須與找到的內容存的 slug 完全相同。
- * 這些查詢變數還沒經過 WP_Query 清理；外掛在 request 篩選器改過的值，以改過的為準。
+ * WordPress 從網址解析出的查詢變數（$wp->query_vars）解碼後，必須與找到的內容存的 slug（也解碼）完全相同。
+ * 查詢變數保持網址上的寫法：一般伺服器（Apache、nginx、LiteSpeed）上是百分比編碼的原樣，有 PATH_INFO 時是解碼後的文字，
+ * 所以兩邊一律解碼再比較。這些查詢變數還沒經過 WP_Query 清理；外掛在 request 篩選器改過的值，以改過的為準。
  * 舊文章存的 slug 就是它的固定網址，照常寫入。
  * 這裡只檢查 WordPress 核心與 YS CART 以 slug 查詢的變數，其他外掛的路由與端點（例如 /amp/）照常快取。
  */
@@ -26,7 +29,7 @@ final class YSCacheAliases {
     /**
      * 這次渲染的網址是別名寫法時回傳 true（不寫入早期快取）。
      *
-     * @param string $path 讀取器的標準路徑（請求網址的路徑部分，十六進位小寫）。
+     * @param string $path 讀取器的標準路徑（訪客請求網址的路徑部分，十六進位小寫）。
      */
     public static function isAlias( string $path ): bool {
         global $wp;
@@ -71,36 +74,115 @@ final class YSCacheAliases {
         }
         if ( $object instanceof \WP_User ) {
             $value = self::text( $vars['author_name'] ?? '' );
-            return $value === null || ( $value !== '' && $value !== rawurldecode( (string) $object->user_nicename ) );
+            return $value === null || ( $value !== '' && rawurldecode( $value ) !== rawurldecode( (string) $object->user_nicename ) );
         }
         return false;
     }
 
     /**
-     * 文章、頁面、附件與自訂文章類型：name、pagename、attachment 與文章類型自己的查詢變數，都必須是它的 slug。
-     * 階層式的頁面與文章類型要比對含上層的完整路徑，與 get_page_uri() 相同。
-     * 附件規則（<上層>/<附件>/）不檢查上層那一段，所以以附件規則找到的附件，網址必須是它自己的固定網址。
+     * 文章、頁面、附件與自訂文章類型。
+     * - 附件只接受它自己的固定網址：附件規則不檢查上層那一段，階層式文章類型底下的附件又會把上層併進 name。
+     * - p、page_id（數字型固定網址 /archives/123 等）必須就是內容的 ID，/archives/0123 是別名。
+     * - name、pagename 與文章類型自己的查詢變數必須是它的 slug；階層式的頁面與文章類型比對含上層的完整路徑（get_page_uri()）。
+     * - 網址裡的分類段、日期段與留言分頁另外檢查（WP_Query 查單篇內容時不看分類與頁數）。
      */
     private static function postAlias( array $vars, \WP_Post $post, string $path ): bool {
+        if ( $post->post_type === 'attachment' ) {
+            $link = function_exists( 'get_permalink' ) ? (string) wp_parse_url( (string) get_permalink( $post ), PHP_URL_PATH ) : '';
+            return $link === '' || YSCacheEarlyStore::canonicalPath( $link ) !== $path;
+        }
+        foreach ( [ 'p', 'page_id' ] as $name ) {
+            $id = self::text( $vars[ $name ] ?? '' );
+            if ( $id === null || ( $id !== '' && $id !== '0' && $id !== (string) $post->ID ) ) {
+                return true;
+            }
+        }
         $slug = rawurldecode( (string) $post->post_name );
         $uri = function_exists( 'get_page_uri' ) ? rawurldecode( (string) get_page_uri( $post ) ) : $slug;
         $hierarchical = function_exists( 'is_post_type_hierarchical' ) && is_post_type_hierarchical( (string) $post->post_type );
-        $expected = [ 'name' => $hierarchical ? $uri : $slug, 'pagename' => $uri, 'attachment' => $slug ];
+        $expected = [ 'name' => $hierarchical ? $uri : $slug, 'pagename' => $uri ];
         $type = function_exists( 'get_post_type_object' ) ? get_post_type_object( (string) $post->post_type ) : null;
         if ( is_object( $type ) && is_string( $type->query_var ?? null ) && $type->query_var !== '' ) {
             $expected[ $type->query_var ] = $expected['name'];
         }
         foreach ( $expected as $name => $value ) {
             $requested = self::text( $vars[ $name ] ?? '' );
-            if ( $requested === null || ( $requested !== '' && trim( $requested, '/' ) !== $value ) ) {
+            if ( $requested === null || ( $requested !== '' && rawurldecode( trim( $requested, '/' ) ) !== $value ) ) {
                 return true;
             }
         }
-        if ( self::text( $vars['attachment'] ?? '' ) === '' || ! function_exists( 'get_permalink' ) ) {
+        return self::postTermsAlias( $vars, $post ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post );
+    }
+
+    /**
+     * 單篇內容網址裡的分類段（%category%、自訂文章類型的 %分類%）：WP_Query 查單篇內容時不看分類，網址的分類段寫什麼都會顯示，
+     * 所以必須是這篇內容的分類（可帶上層路徑）。
+     */
+    private static function postTermsAlias( array $vars, \WP_Post $post ): bool {
+        if ( ! function_exists( 'get_object_taxonomies' ) || ! function_exists( 'get_the_terms' ) ) {
             return false;
         }
-        $link = (string) wp_parse_url( (string) get_permalink( $post ), PHP_URL_PATH );
-        return $link !== '' && YSCacheEarlyStore::canonicalPath( $link ) !== $path;
+        $taxonomies = get_object_taxonomies( (string) $post->post_type, 'objects' );
+        foreach ( is_array( $taxonomies ) ? $taxonomies : [] as $taxonomy ) {
+            $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
+            $values = [];
+            if ( $name !== '' && array_key_exists( $name, $vars ) ) {
+                $values[] = $vars[ $name ];
+            }
+            if ( is_object( $taxonomy ) && ( $vars['taxonomy'] ?? '' ) === ( $taxonomy->name ?? null ) ) {
+                $values[] = $vars['term'] ?? '';
+            }
+            foreach ( $values as $raw ) {
+                $value = self::text( $raw );
+                if ( $value === null ) {
+                    return true;
+                }
+                if ( $value === '' ) {
+                    continue;
+                }
+                $assigned = false;
+                $terms = get_the_terms( $post, (string) $taxonomy->name );
+                foreach ( is_array( $terms ) ? $terms : [] as $term ) {
+                    $assigned = $assigned || ( $term instanceof \WP_Term && ! self::termPathAlias( $value, $term ) );
+                }
+                if ( ! $assigned ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 日期型固定網址（post 文章類型，與 get_permalink() 相同取自發佈日期）：年月日時分秒必須與發佈日期一致，
+     * 沒補 0 的寫法（/2026/9/30/hello-world/）也會顯示同一篇，但清除時只清 get_permalink() 的網址。
+     */
+    private static function postDateAlias( array $vars, \WP_Post $post ): bool {
+        if ( $post->post_type !== 'post' ) {
+            return false;
+        }
+        $date = explode( ' ', str_replace( [ '-', ':' ], ' ', (string) $post->post_date ) );
+        foreach ( [ 'year', 'monthnum', 'day', 'hour', 'minute', 'second' ] as $index => $name ) {
+            $value = self::text( $vars[ $name ] ?? '' );
+            if ( $value === null || ( $value !== '' && $value !== ( $date[ $index ] ?? '' ) ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 留言分頁（開啟「分頁顯示留言」時）：超過最後一頁的 comment-page-N 也會顯示同一篇，不寫入。 */
+    private static function commentPageAlias( array $vars, \WP_Post $post ): bool {
+        $page = (int) trim( (string) self::text( $vars['cpage'] ?? '' ), '/' );
+        if ( $page < 2 || ! function_exists( 'get_option' ) || ! get_option( 'page_comments' ) || ! function_exists( 'get_comments' ) ) {
+            return false;
+        }
+        // 與 get_comment_pages_count() 相同：串接留言只算最上層的留言，每頁筆數取自設定。
+        $args = [ 'post_id' => (int) $post->ID, 'status' => 'approve', 'count' => true ];
+        if ( get_option( 'thread_comments' ) ) {
+            $args['parent'] = 0;
+        }
+        return $page > max( 1, (int) ceil( (int) get_comments( $args ) / max( 1, (int) get_option( 'comments_per_page' ) ) ) );
     }
 
     /**
@@ -118,10 +200,12 @@ final class YSCacheAliases {
         if ( $value === null ) {
             return true;
         }
-        if ( $value === '' ) {
-            return false;
-        }
-        $parts = explode( '/', trim( $value, '/' ) );
+        return $value !== '' && self::termPathAlias( $value, $term );
+    }
+
+    /** 網址裡的分類路徑（解碼後）不是這個分類：最後一段不是它的 slug，或寫出的上層不是它真正的上層。 */
+    private static function termPathAlias( string $value, \WP_Term $term ): bool {
+        $parts = explode( '/', rawurldecode( trim( $value, '/' ) ) );
         if ( array_pop( $parts ) !== rawurldecode( (string) $term->slug ) ) {
             return true;
         }
@@ -139,9 +223,10 @@ final class YSCacheAliases {
     /**
      * YS CART 的友善網址（/<前綴>/<slug>/、/<前綴>/category/<slug>/），它的路由規則接受任何字元：
      * - 商品頁先以網址裡的值找商品，找不到再以 sanitize_title() 後的值找（與 YSProductDetailShortcode 相同），
-     *   所以 /shop/abc-soap%21/ 也會顯示 abc-soap；
+     *   所以 /shop/abc%e2%80%91soap/ 也會顯示 abc-soap；
      * - 分類頁只以完整的值找分類（與 YSProductListShortcode 相同），找不到時顯示整個商店。
-     * 網址裡的值解碼後，必須是找到的商品或分類存的 slug。YS CART 的類別不存在時無法判斷，照常寫入。
+     * 網址裡的值解碼後，必須是找到的商品或分類存的 slug（查詢 YS CART 時與 YS CART 一樣用原值）。
+     * YS CART 的類別不存在時無法判斷，照常寫入。
      * YS CART 3 的「溫層＋分類」友善路徑（/<前綴>/<溫層>/category/<分類>/，預設關閉）先不寫入：
      * 溫層是否存在由附加元件判斷，寫入端無從確認，分類下架時也清不到這些副本。
      */
@@ -153,11 +238,11 @@ final class YSCacheAliases {
         }
         if ( $product !== '' ) {
             $slug = self::ysCartProductSlug( $product );
-            return $slug !== null && $slug !== $product;
+            return $slug !== null && $slug !== rawurldecode( $product );
         }
         if ( $category !== '' ) {
             $slug = self::ysCartCategorySlug( $category );
-            return $slug !== null && $slug !== $category;
+            return $slug !== null && $slug !== rawurldecode( $category );
         }
         return false;
     }

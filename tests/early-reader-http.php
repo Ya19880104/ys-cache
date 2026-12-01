@@ -120,6 +120,9 @@ try {
     expect_same( [ '/landing/', '', '[]' ], [ $seen( $landing, 'x-test-uri' ), $seen( $landing, 'x-test-query' ), $seen( $landing, 'x-test-get' ) ], 'WordPress renders the clean URL' );
     expect_same( false, str_contains( (string) $seen( $landing, 'x-test-request' ), 'utm_' ), 'Tracking parameters leave $_REQUEST too' );
     expect_same( 'utm_source=fb&utm_campaign=spring+sale&fbclid=IwAR0abc', $seen( $landing, 'x-test-stripped' ), 'Record the stripped segments for redirects and the print check' );
+    // 交給 WordPress 的訪客網址（拿掉追蹤參數之後）：外掛之後改寫 REQUEST_URI 時，寫入端仍以它為鍵。
+    expect_same( '/landing/', $seen( $landing, 'x-test-visitor-uri' ), 'Remember the visitor address handed to WordPress' );
+    expect_same( '/Ad-Landing/?utm_source=fb', $seen( $fetch( '/Ad-Landing/?utm_source=fb' ), 'x-test-visitor-uri' ), 'Remember the address of a request the reader leaves alone' );
 
     // YS CART 的商品網址依參數值各存一份；追蹤參數照樣不影響命中，其他值各自未命中。
     $product = $fetch( '/shop/?product=abc-soap' );

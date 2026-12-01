@@ -32,8 +32,16 @@ return static function ( $config = null ): void {
             session_cache_limiter( '' );
         }
     };
+    // 記下交給 WordPress 的訪客網址（YS_CACHE_REQUEST_URI）：外掛可能在 plugins_loaded 改寫 REQUEST_URI（例如 TranslatePress SEO Pack
+    // 把翻譯後的 slug 換回原文），寫入端、預載簽章與清除群組都以訪客的網址為準，才會與讀取器對應同一份快取。
+    $remember = static function (): void {
+        if ( ! defined( 'YS_CACHE_REQUEST_URI' ) ) {
+            define( 'YS_CACHE_REQUEST_URI', (string) ( $_SERVER['REQUEST_URI'] ?? '' ) );
+        }
+    };
     if ( array_key_exists( YSCacheEarlyRequest::PRELOAD_HEADER, $_SERVER ) ) {
         $quietSession();
+        $remember();
         return;
     }
     if ( ( defined( 'WP_ADMIN' ) && WP_ADMIN ) || ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ||
@@ -51,6 +59,7 @@ return static function ( $config = null ): void {
 
     $request = YSCacheEarlyRequest::evaluate( $_SERVER, $_COOKIE, $config );
     if ( ! is_array( $request ) ) {
+        $remember();
         header( 'X-YS-Cache-Early: ' . $request );
         return;
     }
@@ -59,11 +68,12 @@ return static function ( $config = null ): void {
     // 拿掉的段落記在 YS_CACHE_STRIPPED_QUERY：WordPress 轉址時補回，寫入前也確認頁面沒有從其他來源印出這些值。
     // 查詢字串的空段落（/foo/?、?&&）一起拿掉，存進去的頁面不會印出這些多餘的符號。
     // 不會寫入的請求（排除路徑、公開表單路徑、帶寫入端不接受的 cookie、另外快取的參數是編碼過的別名寫法）原樣交給 WordPress。
-    $handoff = static function ( string $reason ) use ( $quietSession, $request, $config ): void {
+    $handoff = static function ( string $reason ) use ( $quietSession, $remember, $request, $config ): void {
         $quietSession();
         $stripped = ( ! empty( $request['strip'] ) || ! empty( $request['tidy'] ) ) && empty( $request['alias'] )
             && YSCacheEarlyRequest::strippable( $_SERVER, $_COOKIE, $config, (string) $request['path'] )
             ? YSCacheEarlyRequest::stripQuery( $_SERVER, $_GET, $_REQUEST, (array) ( $request['strip'] ?? [] ) ) : '';
+        $remember();
         if ( $stripped !== '' && ! defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
             define( 'YS_CACHE_STRIPPED_QUERY', $stripped );
         }

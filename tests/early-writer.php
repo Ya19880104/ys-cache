@@ -74,6 +74,10 @@ namespace {
         if ( ! str_starts_with( $path, '/__' ) && is_file( WP_CONTENT_DIR . '/advanced-cache.php' ) ) {
             include WP_CONTENT_DIR . '/advanced-cache.php';
         }
+        // TranslatePress SEO Pack：plugins_loaded 時把翻譯後的 slug 換回原文，WordPress 以原文 slug 解析。
+        if ( str_starts_with( $path, '/de/hallo-welt/' ) ) {
+            $_SERVER['REQUEST_URI'] = '/de/hello-world/' . substr( (string) $_SERVER['REQUEST_URI'], strlen( '/de/hallo-welt/' ) );
+        }
 
         function fixture_log( string $line ): void {
             file_put_contents( getenv( 'YS_EARLY_WRITER_ROOT' ) . '/events.log', $line . "\n", FILE_APPEND | LOCK_EX );
@@ -920,6 +924,10 @@ namespace {
         expect_same( [ '', true ], [ $header( $foreignProduct, 'x-fixture-pys-skip-session' ), str_contains( $foreignProduct['body'], 'value="https://www.google.com/search?q=hoodie"' ) ],
             'A render that is never stored keeps its Referer and PixelYourSite session' );
         $bypassed( $fetch( '/clean-color/?Bad%20Name=x' ), 'A parameter name the settings rejected' );
+        // 外掛在讀取器之後改寫 REQUEST_URI（TranslatePress SEO Pack 換回原文 slug）：寫入端以訪客的網址為鍵，讀取器才命中，也清得到。
+        expect_same( 'MISS', $header( $fetch( '/de/hallo-welt/?utm_source=fb' ), 'x-ys-cache' ), 'A page whose address a plugin rewrites renders as a candidate' );
+        expect_same( [ true, null ], [ is_array( $stored( '/de/hallo-welt/' ) ), $stored( '/de/hello-world/' ) ], 'Store the copy under the address the visitor requested' );
+        expect_same( 'HIT', $header( $fetch( '/de/hallo-welt/' ), 'x-ys-cache' ), 'The visitor address hits the copy' );
         expect_same( 'query', $header( $fetch( '/clean-color/?Bad%20Name=x' ), 'x-ys-cache-early' ), 'Rejected names never reach the reader configuration' );
         // 清除路徑時，所有參數值一起失效（帶參數的網址清除的也是整個路徑）。
         expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/shop/?product=abc-soap' ] ) )['body'], 'Purge a product URL' );

@@ -226,7 +226,8 @@ final class YSCachePreload {
         if ( ! function_exists( 'wp_salt' ) ) {
             return false;
         }
-        return self::$preloadRequest = self::verify( $_SERVER, wp_salt( 'auth' ), time() );
+        // 以訪客網址驗證（外掛可能已改寫 REQUEST_URI，簽章對應的是預載請求的網址）。
+        return self::$preloadRequest = self::verify( YSCacheEarlyRequest::visitorServer( $_SERVER ), wp_salt( 'auth' ), time() );
     }
 
     /**

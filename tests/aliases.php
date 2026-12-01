@@ -1,5 +1,6 @@
 <?php
 // 寫入端的網址別名判斷（YSCacheAliases）：WordPress 從網址解析出的查詢變數，解碼後必須是找到的內容存的 slug。
+// 一般伺服器（Apache、nginx、LiteSpeed、Enhance）上查詢變數保持網址上的百分比編碼原樣；PHP 內建伺服器等有 PATH_INFO 時是解碼後的文字。兩種都要測。
 
 namespace YangSheep\Ecommerce\Models {
     /** 測試替身：YS CART 商品（MySQL 預設定序不分大小寫、比較時忽略結尾空白）。 */
@@ -43,7 +44,8 @@ namespace {
     }
 
     class WP_Post {
-        public function __construct( public int $ID, public string $post_name, public string $post_type = 'post', public int $post_parent = 0 ) {}
+        public function __construct( public int $ID, public string $post_name, public string $post_type = 'post', public int $post_parent = 0,
+            public string $post_date = '2026-09-30 08:05:07' ) {}
     }
 
     class WP_Term {
@@ -71,11 +73,22 @@ namespace {
     }
 
     function get_post_type_object( string $type ) {
-        return (object) [ 'query_var' => in_array( $type, [ 'product', 'guide' ], true ) ? $type : false ];
+        return (object) [ 'query_var' => in_array( $type, [ 'product', 'guide', 'doc' ], true ) ? $type : false ];
     }
 
     function get_taxonomy( string $taxonomy ) {
-        return (object) [ 'query_var' => [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat' ][ $taxonomy ] ?? false ];
+        return (object) [ 'name' => $taxonomy, 'query_var' => [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat' ][ $taxonomy ] ?? false ];
+    }
+
+    function get_object_taxonomies( string $type, string $output = 'names' ): array {
+        $names = [ 'post' => [ 'category', 'post_tag' ], 'product' => [ 'product_cat' ], 'doc' => [ 'doc_cat', 'private_tax' ] ][ $type ] ?? [];
+        return array_map( 'get_taxonomy', $names );
+    }
+
+    function get_the_terms( $post, string $taxonomy ) {
+        $terms = array_values( array_filter( array_map( static fn ( int $id ) => $GLOBALS['terms'][ $id ], $GLOBALS['post_terms'][ $post->ID ] ?? [] ),
+            static fn ( $term ) => $term->taxonomy === $taxonomy ) );
+        return $terms === [] ? false : $terms;
     }
 
     function get_ancestors( int $id, string $taxonomy, string $type ): array {
@@ -91,14 +104,24 @@ namespace {
     }
 
     function get_permalink( $post ): string {
-        return 'https://store.example.test/' . get_page_uri( $post ) . '/';
+        return 'https://store.example.test/' . ( $post->post_type === 'attachment' && $post->post_parent === 31 ? 'guides/' : '' ) . get_page_uri( $post ) . '/';
     }
 
     function wp_parse_url( string $url, int $component = -1 ) {
         return parse_url( $url, $component );
     }
 
-    /** 簡化的 sanitize_title()：小寫、UTF-8 位元組編碼成小寫十六進位、去掉其他標點、空白換成連字號。 */
+    function get_option( string $name ) {
+        return $GLOBALS['options'][ $name ] ?? false;
+    }
+
+    /** 留言數：每篇文章的留言列表（parent 0 是最上層），只回傳筆數。 */
+    function get_comments( array $args ): int {
+        $comments = $GLOBALS['comments'][ $args['post_id'] ] ?? [];
+        return count( isset( $args['parent'] ) ? array_filter( $comments, static fn ( int $parent ) => $parent === $args['parent'] ) : $comments );
+    }
+
+    /** 簡化的 sanitize_title()：小寫、UTF-8 位元組編碼成小寫十六進位、去掉其他標點、空白換成連字號（保留已編碼的位元組）。 */
     function sanitize_title( string $title ): string {
         $title = (string) preg_replace_callback( '~[\x80-\xff]~', static fn ( array $byte ): string => '%' . bin2hex( $byte[0] ), strtolower( $title ) );
         $title = (string) preg_replace( '~[^%a-z0-9 _-]~', '', $title );
@@ -127,6 +150,8 @@ namespace {
         10 => new WP_Post( 10, 'hello-world' ),
         20 => new WP_Post( 20, 'parent', 'page' ),
         21 => new WP_Post( 21, 'child', 'page', 20 ),
+        22 => new WP_Post( 22, '%e9%97%9c%e6%96%bc', 'page' ),
+        23 => new WP_Post( 23, '%e5%ad%90%e9%a0%81', 'page', 22 ),
         30 => new WP_Post( 30, 'a', 'guide' ),
         31 => new WP_Post( 31, 'b', 'guide', 30 ),
     ];
@@ -136,12 +161,21 @@ namespace {
         3 => new WP_Term( 3, 'child', 'category', 2 ),
         4 => new WP_Term( 4, 'news', 'post_tag' ),
         5 => new WP_Term( 5, 'x', 'private_tax' ),
+        6 => new WP_Term( 6, '%e7%89%b9%e6%83%a0', 'product_cat' ),
+        7 => new WP_Term( 7, '%e4%bb%bb2%e4%bb%b6', 'product_cat', 6 ),
+        8 => new WP_Term( 8, 'setup', 'doc_cat' ),
     ];
+    $GLOBALS['post_terms'] = [ 10 => [ 1, 3 ], 40 => [ 7 ], 50 => [ 8, 5 ] ];
+    $GLOBALS['options'] = [ 'comments_per_page' => 2 ];
+    $GLOBALS['comments'] = [ 10 => [ 0, 0, 0, 7, 7 ] ];
     $hello = $GLOBALS['posts'][10];
     $child = $GLOBALS['posts'][21];
     $category = $GLOBALS['terms'][1];
     $childCategory = $GLOBALS['terms'][3];
     $shop = new WP_Post( 5, 'shop', 'page' );
+    $chinesePost = new WP_Post( 11, '%e6%89%8b%e5%b7%a5%e7%9a%82' );
+    $product = new WP_Post( 40, '%e8%96%b0%e8%a1%a3%e8%8d%89', 'product' );
+    $doc = new WP_Post( 50, 'install', 'doc' );
 
     $check = static function ( $queried, array $vars, bool $expected, string $label, string $path = '/', string $rule = '', string $request = '' ): void {
         $GLOBALS['queried'] = $queried;
@@ -152,37 +186,80 @@ namespace {
     // 文章、頁面與自訂文章類型。
     $check( $hello, [ 'name' => 'hello-world', 'page' => '' ], false, 'a post at its permalink' );
     $check( $hello, [ 'name' => 'hello-world', 'amp' => '' ], false, 'an endpoint another plugin adds' );
-    $check( $hello, [ 'name' => 'hello-world!' ], true, 'punctuation that the query drops' );
+    $check( $hello, [ 'name' => 'hello-world!' ], true, 'punctuation that the query drops (decoded by PATH_INFO)' );
+    $check( $hello, [ 'name' => 'hello-world%21' ], true, 'encoded punctuation as an ordinary server passes it' );
     $check( $hello, [ 'name' => 'hello world' ], true, 'a plus sign or space in the slug' );
-    $check( $hello, [ 'name' => "hello-world'" ], true, 'a quote that WordPress escapes' );
-    $check( new WP_Post( 11, '%d0%bf%d1%80%d0%b8%d0%b2%d0%b5%d1%82' ), [ 'name' => 'ПРИВЕТ' ], true, 'uppercase non-ASCII letters' );
-    $check( new WP_Post( 11, '%d0%bf%d1%80%d0%b8%d0%b2%d0%b5%d1%82' ), [ 'name' => 'привет' ], false, 'a Cyrillic slug' );
+    $check( $hello, [ 'name' => "hello-world\\'" ], true, 'a quote that WordPress escapes' );
+    // 非英文 slug：一般伺服器上查詢變數是網址的百分比編碼原樣（大小寫依訪客），PATH_INFO 下是解碼後的文字，都是正式網址。
+    foreach ( [ '%e6%89%8b%e5%b7%a5%e7%9a%82', '%E6%89%8B%E5%B7%A5%E7%9A%82', '手工皂' ] as $value ) {
+        $check( $chinesePost, [ 'name' => $value ], false, 'a Chinese slug written as ' . $value );
+    }
+    $check( new WP_Post( 12, '%d0%bf%d1%80%d0%b8%d0%b2%d0%b5%d1%82' ), [ 'name' => 'ПРИВЕТ' ], true, 'uppercase non-ASCII letters' );
+    $check( new WP_Post( 12, '%d0%bf%d1%80%d0%b8%d0%b2%d0%b5%d1%82' ), [ 'name' => '%D0%9F%D0%A0%D0%98%D0%92%D0%95%D0%A2' ], true, 'encoded uppercase non-ASCII letters' );
     // 舊版 WordPress 存下、含零寬字元或項目符號的 slug：固定網址就是它，照常寫入。
-    $check( new WP_Post( 12, '%e6%89%8b%e5%b7%a5%e2%80%8b%e7%9a%82' ), [ 'name' => "手工\u{200B}皂" ], false, 'a legacy slug with a zero-width space' );
-    $check( new WP_Post( 13, '%e6%89%8b%e5%b7%a5%e7%9a%82%e2%80%a2%e8%96%b0%e8%a1%a3%e8%8d%89' ), [ 'name' => "手工皂\u{2022}薰衣草" ], false, 'a legacy slug with a bullet' );
-    $check( new WP_Post( 14, 'gift%ef%bb%bf-box', 'page' ), [ 'pagename' => "gift\u{FEFF}-box" ], false, 'a legacy page slug with a BOM' );
+    $check( new WP_Post( 13, '%e6%89%8b%e5%b7%a5%e2%80%8b%e7%9a%82' ), [ 'name' => '%e6%89%8b%e5%b7%a5%e2%80%8b%e7%9a%82' ], false, 'a legacy slug with a zero-width space' );
+    $check( new WP_Post( 13, '%e6%89%8b%e5%b7%a5%e2%80%8b%e7%9a%82' ), [ 'name' => "手工\u{200B}皂" ], false, 'a legacy slug with a zero-width space under PATH_INFO' );
+    $check( new WP_Post( 14, 'gift%ef%bb%bf-box', 'page' ), [ 'pagename' => 'gift%EF%BB%BF-box' ], false, 'a legacy page slug with a BOM' );
     $check( $child, [ 'pagename' => 'parent/child' ], false, 'a child page' );
     $check( $child, [ 'pagename' => 'Parent/child' ], true, 'a child page with another letter case' );
+    $check( $GLOBALS['posts'][23], [ 'pagename' => '%e9%97%9c%e6%96%bc/%e5%ad%90%e9%a0%81' ], false, 'a Chinese child page under a Chinese parent' );
     $check( $shop, [ 'pagename' => 'shop' ], false, 'the posts or shop page' );
     $check( $shop, [], false, 'the static front page' );
-    $check( new WP_Post( 40, 'soap', 'product' ), [ 'product' => 'soap', 'name' => 'soap', 'post_type' => 'product' ], false, 'a custom post type' );
-    $check( new WP_Post( 40, 'soap', 'product' ), [ 'product' => 'soap!', 'name' => 'soap!', 'post_type' => 'product' ], true, 'a custom post type alias' );
+    $check( $product, [ 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'post_type' => 'product' ], false, 'a WooCommerce product with a Chinese slug' );
+    $check( $product, [ 'product' => 'x%e8%96%b0', 'name' => 'x%e8%96%b0', 'post_type' => 'product' ], true, 'another product slug' );
     $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b', 'name' => 'a/b', 'post_type' => 'guide' ], false, 'a hierarchical custom post type' );
     $check( $GLOBALS['posts'][31], [ 'guide' => 'x/b', 'name' => 'x/b', 'post_type' => 'guide' ], true, 'a hierarchical custom post type under another parent' );
-    $image = new WP_Post( 50, 'my-image', 'attachment', 10 );
+    // 數字型固定網址（/archives/%post_id%）：WP_Query 以 absint() 讀取，前置 0 也會顯示同一篇。
+    $check( $hello, [ 'p' => '10' ], false, 'a numeric permalink' );
+    $check( $hello, [ 'p' => '010' ], true, 'a numeric permalink with a leading zero' );
+    $check( $shop, [ 'page_id' => 5, 'ys_ec_product_slug' => 'abc-soap' ], false, 'a page ID that a plugin sets for the page it renders' );
+    // 附件：只接受它自己的固定網址（附件規則不檢查上層那一段；階層式文章類型底下的附件會把上層併進 name）。
+    $image = new WP_Post( 60, 'my-image', 'attachment', 10 );
     $check( $image, [ 'attachment' => 'my-image' ], false, 'an attachment at its permalink', '/hello-world/my-image/' );
     $check( $image, [ 'attachment' => 'my-image' ], true, 'an attachment under any other parent', '/anything/my-image/' );
     $check( $image, [ 'pagename' => 'hello-world/my-image' ], false, 'an attachment found by its page path', '/hello-world/my-image/' );
+    $check( new WP_Post( 61, 'guide-image', 'attachment', 31 ), [ 'guide' => 'a/b/guide-image', 'name' => 'a/b/guide-image', 'post_type' => 'guide' ], false,
+        'an attachment under a hierarchical custom post type', '/guides/a/b/guide-image/' );
+    // 單篇內容網址裡的分類段：必須是這篇內容的分類（WP_Query 查單篇內容時不看分類）。
+    $check( $hello, [ 'category_name' => 'uncategorized', 'name' => 'hello-world' ], false, 'a %category% permalink with one of the post categories' );
+    $check( $hello, [ 'category_name' => 'parent/child', 'name' => 'hello-world' ], false, 'a %category% permalink with the full category path' );
+    $check( $hello, [ 'category_name' => 'news', 'name' => 'hello-world' ], true, 'a %category% permalink with a category the post does not have' );
+    $check( $hello, [ 'category_name' => 'other/child', 'name' => 'hello-world' ], true, 'a %category% permalink with the wrong parent' );
+    $check( $doc, [ 'doc_cat' => 'setup', 'doc' => 'install', 'name' => 'install' ], false, 'a custom post type permalink with its own term' );
+    $check( $doc, [ 'doc_cat' => 'any-text-here', 'doc' => 'install', 'name' => 'install' ], true, 'a custom post type permalink with any text as its term' );
+    $check( $doc, [ 'taxonomy' => 'private_tax', 'term' => 'x', 'doc' => 'install', 'name' => 'install' ], false, 'a term given as taxonomy and term' );
+    $check( $doc, [ 'taxonomy' => 'private_tax', 'term' => 'y', 'doc' => 'install', 'name' => 'install' ], true, 'another term given as taxonomy and term' );
+    $check( $product, [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6', 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89' ], false,
+        'a product permalink with its Chinese category path' );
+    // 日期型固定網址：年月日必須與發佈日期一致（補 0），沒補 0 的寫法清不到。
+    $check( $hello, [ 'year' => '2026', 'monthnum' => '09', 'day' => '30', 'name' => 'hello-world' ], false, 'a date permalink' );
+    $check( $hello, [ 'year' => '2026', 'monthnum' => '9', 'day' => '30', 'name' => 'hello-world' ], true, 'a date permalink without the zero' );
+    $check( $hello, [ 'year' => '2026', 'monthnum' => '09', 'day' => '30', 'hour' => '08', 'minute' => '05', 'second' => '07', 'name' => 'hello-world' ], false, 'a date permalink with the time' );
+    $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event' ], false,
+        'a date in a custom post type permalink, which plugins write their own way' );
+
+    // 留言分頁：只有開啟「分頁顯示留言」時才有；超過最後一頁不寫入。這篇有 3 則最上層留言、2 則回覆，每頁 2 則。
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '9' ], false, 'any comment page while paged comments are off (WordPress redirects)' );
+    $GLOBALS['options']['page_comments'] = '1';
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], false, 'comment page 3 of 5 comments' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '4' ], true, 'a comment page past the last one' );
+    $GLOBALS['options']['thread_comments'] = '1';
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '2' ], false, 'comment page 2 of 3 threads' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], true, 'a comment page past the last thread' );
+    unset( $GLOBALS['options']['page_comments'], $GLOBALS['options']['thread_comments'] );
 
     // 分類彙整。
     $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a category archive' );
-    foreach ( [ 'uncategorized!', 'uncategoriz' . "\u{00E9}" . 'd', "uncategorized\u{2011}", "uncategorized\u{200B}", 'un<x>categorized', 'Uncategorized' ] as $alias ) {
+    foreach ( [ 'uncategorized%e2%80%8b', 'uncategorized%E2%80%91', 'uncategoriz' . "\u{00E9}" . 'd', "uncategorized\u{2011}", "uncategorized\u{200B}", 'un<x>categorized', 'Uncategorized' ] as $alias ) {
         $check( $category, [ 'category_name' => $alias ], true, 'a category slug WordPress normalizes: ' . rawurlencode( $alias ) );
     }
     $check( $childCategory, [ 'category_name' => 'parent/child' ], false, 'a child category under its parent' );
     $check( $childCategory, [ 'category_name' => 'parent/child/' ], false, 'a child category with a trailing slash in the variable' );
     $check( $childCategory, [ 'category_name' => 'child' ], false, 'a child category without its parent, which some plugins link' );
     $check( $childCategory, [ 'category_name' => 'anything/child' ], true, 'a child category under any other parent' );
+    $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6' ], false, 'a Chinese child product category under its Chinese parent' );
+    $check( $GLOBALS['terms'][7], [ 'product_cat' => '%E7%89%B9%E6%83%A0/%E4%BB%BB2%E4%BB%B6' ], false, 'the same path with uppercase hex' );
+    $check( $GLOBALS['terms'][7], [ 'product_cat' => 'x/%e4%bb%bb2%e4%bb%b6' ], true, 'a Chinese child product category under another parent' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news' ], false, 'a tag archive' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news,sports' ], true, 'several tags in one address' );
     $check( $GLOBALS['terms'][5], [ 'taxonomy' => 'private_tax', 'term' => 'x' ], false, 'a taxonomy without a query variable' );
@@ -191,7 +268,8 @@ namespace {
 
     // 作者彙整。
     $check( new WP_User( 'demo_c5cf66b4' ), [ 'author_name' => 'demo_c5cf66b4' ], false, 'an author archive' );
-    $check( new WP_User( 'demo_c5cf66b4' ), [ 'author_name' => 'demo_c5cf66b4!' ], true, 'an author archive with punctuation' );
+    $check( new WP_User( 'demo_c5cf66b4' ), [ 'author_name' => 'demo_c5cf66b4%21' ], true, 'an author archive with punctuation' );
+    $check( new WP_User( '%e5%b0%8f%e6%98%8e' ), [ 'author_name' => '%E5%B0%8F%E6%98%8E' ], false, 'a Chinese author name' );
 
     // 頁碼。
     $categoryRule = 'category/(.+?)/page/?([0-9]{1,})/?$';
@@ -209,16 +287,19 @@ namespace {
     $check( $hello, [ 'name' => 'hello-world', 'page' => '02' ], true, 'a post page with a leading zero' );
     $check( $hello, [ 'name' => 'hello-world', 'page' => '/2' ], false, 'a post page from an older rewrite rule' );
 
-    // YS CART 的友善網址。
+    // YS CART 的友善網址：YS CART 以原值查詢（一般伺服器上是百分比編碼），找到的商品或分類存的 slug 必須就是網址的寫法。
     $check( $shop, [ 'page_id' => 5, 'ys_ec_product_slug' => 'abc-soap' ], false, 'a YS CART product' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => 'abc-soap!' ], true, 'a YS CART product slug with punctuation' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => 'abc-soap ' ], true, 'a YS CART product slug with a trailing space' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => 'abc-so' . "\u{00E1}" . 'p' ], true, 'a YS CART product slug with an accent' );
-    $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => '手工皂' ], false, 'a YS CART product with a Chinese slug' );
+    foreach ( [ '%e6%89%8b%e5%b7%a5%e7%9a%82', '%E6%89%8B%E5%B7%A5%E7%9A%82', '手工皂' ] as $value ) {
+        $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => $value ], false, 'a YS CART product with a Chinese slug written as ' . $value );
+    }
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => 'missing' ], true, 'a YS CART product that does not exist' );
     $check( $shop, [ 'page_id' => 5, 'ys_ec_category_slug' => 'soap-cat' ], false, 'a YS CART category' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => 'soap-cat!' ], true, 'a YS CART category slug with punctuation' );
-    $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => '手' ], true, 'a YS CART category that its list page cannot find' );
+    $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => '%e6%89%8b' ], false, 'a YS CART category with a Chinese slug, as an ordinary server passes it' );
+    $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => '手' ], true, 'a decoded Chinese category that the YS CART list page cannot find' );
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_category_slug' => 'soap-cat', 'ys_ec_temperature_path' => 'frozen' ], true, 'a YS CART 3 temperature and category path, whose temperature only an add-on can verify' );
 
     $GLOBALS['wp'] = null;

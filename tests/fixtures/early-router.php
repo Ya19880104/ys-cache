@@ -16,5 +16,6 @@ header( 'X-Test-Query: ' . rawurlencode( (string) ( $_SERVER['QUERY_STRING'] ?? 
 header( 'X-Test-Get: ' . rawurlencode( (string) json_encode( $_GET ) ) );
 header( 'X-Test-Request: ' . rawurlencode( (string) json_encode( $_REQUEST ) ) );
 header( 'X-Test-Stripped: ' . rawurlencode( defined( 'YS_CACHE_STRIPPED_QUERY' ) ? YS_CACHE_STRIPPED_QUERY : '-' ) );
+header( 'X-Test-Visitor-Uri: ' . rawurlencode( defined( 'YS_CACHE_REQUEST_URI' ) ? YS_CACHE_REQUEST_URI : '-' ) );
 header( 'Content-Type: text/plain' );
 echo 'WORDPRESS';

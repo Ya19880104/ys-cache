@@ -373,7 +373,7 @@ final class YSCache {
         if ( YSCacheEarly::active( $settings ) ) {
             // 只有乾淨請求（無 session 或狀態 cookie；查詢字串只剩另外快取的參數）的渲染可以寫入早期快取。
             // 這時 WordPress 已替 $_SERVER、$_GET 與 $_COOKIE 加上魔術引號：去掉後才是瀏覽器送來的值，參數值含 \ ' " 時鍵才正確。
-            $request = YSCacheEarlyRequest::writerPath( wp_unslash( $_SERVER ), wp_unslash( $_COOKIE ), YSCacheEarly::config( $settings ) );
+            $request = YSCacheEarlyRequest::writerPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), wp_unslash( $_COOKIE ), YSCacheEarly::config( $settings ) );
             // PHP 實際交給應用程式的參數必須與快取鍵相同（max_input_vars 等上限會讓 PHP 漏掉參數，頁面就不是這個鍵的內容）。
             if ( $request !== null && ! YSCacheEarlyRequest::queryMatches( (string) ( $request['query'] ?? '' ), (array) wp_unslash( $_GET ) ) ) {
                 $request = null;
@@ -1001,7 +1001,7 @@ final class YSCache {
         if ( $forms === '' ) {
             return false;
         }
-        $path = (string) strtok( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), '?' );
+        $path = (string) strtok( self::visitorUri(), '?' );
         return self::match( $forms, $path, 'path' ) || self::match( $forms, rawurldecode( $path ), 'path' );
     }
 
@@ -1286,8 +1286,16 @@ final class YSCache {
 
     /** 這次請求的路徑（不含查詢字串）：頁面世代以路徑分組。 */
     private static function requestPath(): string {
-        $path = explode( '?', (string) ( $_SERVER['REQUEST_URI'] ?? '/' ), 2 )[0];
+        $path = explode( '?', self::visitorUri(), 2 )[0];
         return $path === '' ? '/' : $path;
+    }
+
+    /**
+     * 訪客請求的網址：早期快取讀取器交給 WordPress 時記下的網址（YS_CACHE_REQUEST_URI），沒有時是 REQUEST_URI。
+     * 外掛可能在 plugins_loaded 改寫 REQUEST_URI（例如 TranslatePress SEO Pack 把翻譯後的 slug 換回原文），世代與表單路徑都以訪客的網址為準。
+     */
+    private static function visitorUri(): string {
+        return defined( 'YS_CACHE_REQUEST_URI' ) && is_string( YS_CACHE_REQUEST_URI ) ? YS_CACHE_REQUEST_URI : (string) ( $_SERVER['REQUEST_URI'] ?? '' );
     }
 
     public function renderCachedPage(): void {

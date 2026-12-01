@@ -447,6 +447,18 @@ final class YSCacheEarlyRequest {
         return false;
     }
 
+    /**
+     * 寫入端看到的請求：以讀取器交給 WordPress 時記下的訪客網址（YS_CACHE_REQUEST_URI，追蹤參數與空段落已拿掉）取代 REQUEST_URI。
+     * 外掛可能在 plugins_loaded 改寫 REQUEST_URI（例如 TranslatePress SEO Pack 把翻譯後的 slug 換回原文），寫入端以訪客的網址為鍵，
+     * 讀取、預載簽章與清除才會對應同一份快取。沒有記下網址時（舊版 drop-in、讀取器沒有執行）沿用 REQUEST_URI。
+     */
+    public static function visitorServer( array $server ): array {
+        if ( defined( 'YS_CACHE_REQUEST_URI' ) && is_string( YS_CACHE_REQUEST_URI ) ) {
+            $server['REQUEST_URI'] = YS_CACHE_REQUEST_URI;
+        }
+        return $server;
+    }
+
     /** 從查詢字串拿掉這些原始段落，其他段落保留原順序與原位元組。 */
     public static function withoutSegments( string $query, array $segments ): string {
         $remove = array_count_values( array_filter( $segments, 'is_string' ) );
