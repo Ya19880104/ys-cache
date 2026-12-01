@@ -102,10 +102,16 @@ final class YSCacheAliases {
      * 外掛以 add_rewrite_endpoint() 註冊的端點：WordPress 的規則把端點後面的任何文字（含斜線）都當成端點的值，
      * 外掛不看這個值時，/amp/任何字/ 都顯示同一頁，而且不在這篇內容的清除群組。端點本身（值是空的）照常快取。
      * 端點沒有註冊查詢變數（第三個參數是 false）時，值不會進入查詢變數，規則的查詢字串是「&=值」，改從 matched_query 判斷。
+     * 有查詢變數時也以 matched_query（WordPress 從網址解析出、request 篩選器之前的值）為準：AMP 這類外掛會把空的端點值
+     * 改成 1，/文章/amp/ 本身仍是端點的正式網址。matched_query 沒有這個變數時（例如值來自查詢字串）才看查詢變數。
      */
     private static function endpointAlias( array $vars, string $rule, string $query ): bool {
         global $wp_rewrite;
         $endpoints = is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [];
+        $matched = [];
+        if ( $query !== '' ) {
+            parse_str( $query, $matched );
+        }
         foreach ( $endpoints as $endpoint ) {
             if ( ! is_array( $endpoint ) ) {
                 continue;
@@ -123,10 +129,13 @@ final class YSCacheAliases {
                 }
                 continue;
             }
-            if ( ! array_key_exists( $name, $vars ) ) {
+            if ( array_key_exists( $name, $matched ) ) {
+                $value = self::text( $matched[ $name ] );
+            } elseif ( array_key_exists( $name, $vars ) ) {
+                $value = self::text( $vars[ $name ] );
+            } else {
                 continue;
             }
-            $value = self::text( $vars[ $name ] );
             if ( $value === null || ( $value !== '' && ! apply_filters( 'ys_cache_endpoint_value_allowed', false, $name, $value ) ) ) {
                 return true;
             }

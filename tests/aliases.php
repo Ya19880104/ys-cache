@@ -421,6 +421,14 @@ namespace {
     $check( $shop, [ 'pagename' => 'shop' ], true, 'the shop page by its slug when it is the front page' );
     unset( $GLOBALS['options']['show_on_front'], $GLOBALS['options']['page_on_front'] );
 
+    // AMP 這類外掛在 request 篩選器把空的端點值改成 1：以 WordPress 從網址解析出的值（matched_query）判斷，/hello-world/amp/ 照常寫入。
+    $GLOBALS['wp_rewrite']->endpoints[] = [ 1, 'amp', 'amp' ];
+    $ampRule = '([^/]+)/amp(/(.*))?/?$';
+    $check( $hello, [ 'name' => 'hello-world', 'amp' => 1 ], false, 'an endpoint whose empty value a plugin turns into 1', '/hello-world/amp/', $ampRule, 'hello-world/amp', 'name=hello-world&amp=' );
+    $check( $hello, [ 'name' => 'hello-world', 'amp' => 1 ], true, 'text after an endpoint that a plugin turns into 1', '/hello-world/amp/x/', $ampRule, 'hello-world/amp/x', 'name=hello-world&amp=x' );
+    $check( $hello, [ 'name' => 'hello-world', 'amp' => 'amp' ], true, 'the endpoint name repeated after the endpoint', '/hello-world/amp/amp/', $ampRule, 'hello-world/amp/amp', 'name=hello-world&amp=amp' );
+    array_pop( $GLOBALS['wp_rewrite']->endpoints );
+
     // 端點沒有註冊查詢變數（add_rewrite_endpoint 第三個參數是 false）：值不進查詢變數，規則的查詢字串是「&=值」。
     $GLOBALS['wp_rewrite']->endpoints[] = [ 1, 'share', false ];
     $shareRule = '([^/]+)/share(/(.*))?/?$';
