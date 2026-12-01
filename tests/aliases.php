@@ -103,8 +103,9 @@ namespace {
         return $GLOBALS['terms'][ $id ] ?? null;
     }
 
+    /** TranslatePress 的語言前綴（$GLOBALS['language_prefix']，例如 /de）與 home_url() 篩選器相同，加在固定網址前面。 */
     function get_permalink( $post ): string {
-        return 'https://store.example.test/' . ( $post->post_type === 'attachment' && $post->post_parent === 31 ? 'guides/' : '' ) . get_page_uri( $post ) . '/';
+        return 'https://store.example.test' . ( $GLOBALS['language_prefix'] ?? '' ) . '/' . ( $post->post_type === 'attachment' && $post->post_parent === 31 ? 'guides/' : '' ) . get_page_uri( $post ) . '/';
     }
 
     function wp_parse_url( string $url, int $component = -1 ) {
@@ -113,6 +114,18 @@ namespace {
 
     function get_option( string $name ) {
         return $GLOBALS['options'][ $name ] ?? false;
+    }
+
+    function is_date(): bool {
+        return ! empty( $GLOBALS['is_date'] );
+    }
+
+    function apply_filters( string $hook, $value, ...$args ) {
+        return isset( $GLOBALS['filters'][ $hook ] ) ? ( $GLOBALS['filters'][ $hook ] )( $value, ...$args ) : $value;
+    }
+
+    function wp_unslash( $value ) {
+        return is_string( $value ) ? stripslashes( $value ) : $value;
     }
 
     /** 留言數：每篇文章的留言列表（parent 0 是最上層），只回傳筆數。 */
@@ -143,7 +156,7 @@ namespace {
             return null;
         }
     };
-    $GLOBALS['wp_rewrite'] = (object) [ 'pagination_base' => 'page' ];
+    $GLOBALS['wp_rewrite'] = (object) [ 'pagination_base' => 'page', 'endpoints' => [ [ 1, 'print', 'print' ] ] ];
     $GLOBALS['ys_products'] = [ 1 => [ 'slug' => 'abc-soap', 'status' => 'publish' ], 2 => [ 'slug' => '%e6%89%8b%e5%b7%a5%e7%9a%82', 'status' => 'publish' ] ];
     $GLOBALS['ys_categories'] = [ [ 'slug' => 'soap-cat', 'is_active' => 1 ], [ 'slug' => '%e6%89%8b', 'is_active' => 1 ] ];
     $GLOBALS['posts'] = [
@@ -239,7 +252,9 @@ namespace {
         'a date in a custom post type permalink, which plugins write their own way' );
 
     // 留言分頁：只有開啟「分頁顯示留言」時才有；超過最後一頁不寫入。這篇有 3 則最上層留言、2 則回覆，每頁 2 則。
-    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '9' ], false, 'any comment page while paged comments are off (WordPress redirects)' );
+    // 關閉分頁留言時 WordPress 會把 comment-page-N 轉回文章網址；移除標準轉址的外掛（例如 Permalink Manager）下它是別名。
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '9' ], true, 'any comment page while paged comments are off' );
+    $check( $hello, [ 'name' => 'hello-world', 'cpage' => '1' ], true, 'comment page 1 while paged comments are off' );
     $GLOBALS['options']['page_comments'] = '1';
     $check( $hello, [ 'name' => 'hello-world', 'cpage' => '3' ], false, 'comment page 3 of 5 comments' );
     $check( $hello, [ 'name' => 'hello-world', 'cpage' => '4' ], true, 'a comment page past the last one' );
@@ -282,10 +297,55 @@ namespace {
     $check( null, [ 'paged' => '2' ], true, 'page 2 of the blog without the slash', '/', 'page/?([0-9]{1,})/?$', 'page2' );
     $check( null, [ 'paged' => '2' ], false, 'page 2 under a pagination rule of another plugin', '/', 'events/pagina/([0-9]+)/?$', 'events/pagina/2' );
     $check( null, [ 'paged' => [ '2' ] ], true, 'a page number that is not a single value' );
+    $GLOBALS['options']['page_comments'] = '1';
     $check( $hello, [ 'name' => 'hello-world', 'cpage' => '1' ], false, 'comment page 1, which WordPress may link' );
     $check( $hello, [ 'name' => 'hello-world', 'cpage' => '01' ], true, 'a comment page with a leading zero' );
+    // 留言分頁只屬於單篇內容：分類、日期彙整與首頁帶 comment-page-N 都顯示同一頁。
+    $check( $category, [ 'category_name' => 'uncategorized', 'cpage' => '3' ], true, 'a comment page on a category archive' );
+    $GLOBALS['is_date'] = true;
+    $check( null, [ 'year' => '2026', 'monthnum' => '09', 'cpage' => '987654' ], true, 'a comment page on a date archive' );
+    unset( $GLOBALS['options']['page_comments'], $GLOBALS['is_date'] );
     $check( $hello, [ 'name' => 'hello-world', 'page' => '02' ], true, 'a post page with a leading zero' );
     $check( $hello, [ 'name' => 'hello-world', 'page' => '/2' ], false, 'a post page from an older rewrite rule' );
+
+    // 單篇文章不以 /page/N/ 分頁（WordPress 會轉回文章網址）；頁面的 /page/N/ 由自訂迴圈使用，照常寫入。
+    $check( $hello, [ 'name' => 'hello-world', 'paged' => '5' ], true, 'page 5 of a single post', '/', '(.?.+?)/page/?([0-9]{1,})/?$', 'hello-world/page/5' );
+    $check( $child, [ 'pagename' => 'parent/child', 'paged' => '5' ], false, 'page 5 of a page with its own loop', '/', '(.?.+?)/page/?([0-9]{1,})/?$', 'parent/child/page/5' );
+    $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b', 'name' => 'a/b', 'post_type' => 'guide', 'paged' => '2' ], false, 'page 2 of a custom post type, which forums use' );
+
+    // 外掛的端點：端點本身照常寫入，端點後面帶值（/print/任何字/）不寫入，除非外掛以篩選器放行。
+    $check( $hello, [ 'name' => 'hello-world', 'print' => '' ], false, 'an endpoint without a value' );
+    $check( $hello, [ 'name' => 'hello-world', 'print' => 'a/b/c' ], true, 'any text after an endpoint' );
+    $GLOBALS['filters']['ys_cache_endpoint_value_allowed'] = static fn ( $allowed, $name, $value ) => $name === 'print' && $value === 'large';
+    $check( $hello, [ 'name' => 'hello-world', 'print' => 'large' ], false, 'an endpoint value a plugin allows' );
+    unset( $GLOBALS['filters'] );
+
+    // 固定網址結構含 .（/%postname%.html）：WordPress 的規則沒有跳脫 .，網址必須以文章的固定網址開頭。
+    $GLOBALS['options']['permalink_structure'] = '/%postname%.html';
+    $dotted = new WP_Post( 70, 'hello-dot' );
+    $GLOBALS['posts'][70] = $dotted;
+    $check( $dotted, [ 'name' => 'hello-dot' ], true, 'a dotted permalink written with another character', '/hello-dotxhtml' );
+    unset( $GLOBALS['options']['permalink_structure'] );
+
+    // 日期彙整：get_month_link()、get_day_link() 一律補 0。
+    $GLOBALS['is_date'] = true;
+    $check( null, [ 'year' => '2026', 'monthnum' => '09', 'day' => '30' ], false, 'a day archive' );
+    $check( null, [ 'year' => '2026', 'monthnum' => '9', 'day' => '30' ], true, 'a day archive without the zero' );
+    $check( null, [ 'year' => '2026', 'monthnum' => '09', 'day' => '5' ], true, 'a day without the zero' );
+    unset( $GLOBALS['is_date'] );
+
+    // 文章格式：連結只用 /type/aside/，/type/post-format-aside/ 是別名（WordPress 在 request 篩選器把兩者都換成 post-format-aside）。
+    $GLOBALS['terms'][9] = new WP_Term( 9, 'post-format-aside', 'post_format' );
+    $check( $GLOBALS['terms'][9], [ 'post_format' => 'post-format-aside' ], false, 'a post format archive', '/', '', 'type/aside' );
+    $check( $GLOBALS['terms'][9], [ 'post_format' => 'post-format-aside' ], true, 'a post format archive with the internal slug', '/', '', 'type/post-format-aside' );
+
+    // TranslatePress SEO Pack 翻譯了 slug：wp 階段的固定網址還是原文寫法，與 WordPress 實際解析的網址（改寫後的 REQUEST_URI）相同就照常寫入。
+    $GLOBALS['language_prefix'] = '/de';
+    $_SERVER['REQUEST_URI'] = '/de/hello-world/my-image/';
+    $check( $image, [ 'attachment' => 'my-image' ], false, 'a translated attachment address that WordPress parsed as the original', '/de/hallo-welt/mein-bild/' );
+    $_SERVER['REQUEST_URI'] = '/de/xyz/my-image/';
+    $check( $image, [ 'attachment' => 'my-image' ], true, 'a translated attachment under another parent', '/de/xyz/mein-bild/' );
+    unset( $_SERVER['REQUEST_URI'], $GLOBALS['language_prefix'] );
 
     // YS CART 的友善網址：YS CART 以原值查詢（一般伺服器上是百分比編碼），找到的商品或分類存的 slug 必須就是網址的寫法。
     $check( $shop, [ 'page_id' => 5, 'ys_ec_product_slug' => 'abc-soap' ], false, 'a YS CART product' );

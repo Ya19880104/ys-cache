@@ -85,15 +85,16 @@ namespace {
         function is_admin() { return false; }
         function is_multisite() { return false; }
         function add_action( ...$args ) { return true; }
+        // 寫入端用自己的回呼（YSCache::skipPixelSession）；預載與其他外掛加上的 __return_true 不能被它撤掉。
         function remove_filter( string $hook, $callback, ...$args ) {
-            if ( $hook === 'pys_skip_session' && $callback === '__return_true' ) {
-                header( 'X-Fixture-Pys-Skip-Session-Removed: yes' );
+            if ( $hook === 'pys_skip_session' ) {
+                header( $callback === [ 'YangSheep\Cache\YSCache', 'skipPixelSession' ] ? 'X-Fixture-Pys-Skip-Session-Removed: yes' : 'X-Fixture-Pys-Foreign-Filter-Removed: yes' );
             }
             return true;
         }
         function add_filter( string $hook, $callback, ...$args ) {
             if ( $hook === 'pys_skip_session' ) {
-                header( 'X-Fixture-Pys-Skip-Session: ' . ( $callback === '__return_true' ? 'yes' : 'other' ) );
+                header( 'X-Fixture-Pys-Skip-Session: ' . ( $callback === [ 'YangSheep\Cache\YSCache', 'skipPixelSession' ] ? 'yes' : 'other' ) );
             }
             if ( $hook === 'wp_redirect' && $callback === [ 'YangSheep\Cache\YSCache', 'restoreStrippedQuery' ] ) {
                 header( 'X-Fixture-Redirect-Filter: yes' );
@@ -915,8 +916,9 @@ namespace {
         }
         // YS CART 參數不是它會連結的形狀：wp 階段（PixelYourSite 開 session 之前）就撤掉 pys_skip_session。
         $wrongShape = $fetch( '/landing-grid/?product=abc-soap' );
-        expect_same( [ 'BYPASS', 'yes', 'yes' ], [ $header( $wrongShape, 'x-ys-cache' ), $header( $wrongShape, 'x-fixture-pys-skip-session' ), $header( $wrongShape, 'x-fixture-pys-skip-session-removed' ) ],
-            'A render that is never stored gets its PixelYourSite session back before the session starts' );
+        expect_same( [ 'BYPASS', 'yes', 'yes', '' ], [ $header( $wrongShape, 'x-ys-cache' ), $header( $wrongShape, 'x-fixture-pys-skip-session' ),
+            $header( $wrongShape, 'x-fixture-pys-skip-session-removed' ), $header( $wrongShape, 'x-fixture-pys-foreign-filter-removed' ) ],
+            'A render that is never stored gets its PixelYourSite session back before the session starts, without touching filters of others' );
         expect_same( '', $header( $fetch( '/shop/?product=43' ), 'x-fixture-pys-skip-session-removed' ), 'A shared render keeps skipping the PixelYourSite session' );
         // YS CART 列在外掛清單、這次卻沒有載入時，?product= 無法確認：不是寫入候選，保留 Referer 與 PixelYourSite 的 session。
         $foreignProduct = $fetch( '/wpforms-page/?product=hoodie', [ 'Referer: https://www.google.com/search?q=hoodie' ] );

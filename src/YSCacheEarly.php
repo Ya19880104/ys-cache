@@ -48,13 +48,13 @@ final class YSCacheEarly {
         add_action( 'post_updated', static function ( $id, $after, $before ): void {
             if ( $before instanceof \WP_Post && $after instanceof \WP_Post && $before->post_status === 'publish' &&
                 ( $after->post_status !== 'publish' || $after->post_password !== $before->post_password ) ) {
-                self::invalidateUrl( get_permalink( $before ) );
+                self::invalidateTranslatedUrl( get_permalink( $before ) );
             }
         }, 10, 3 );
         add_action( 'before_delete_post', static function ( $id, $post = null ): void {
             $post = $post instanceof \WP_Post ? $post : get_post( (int) $id );
             if ( $post instanceof \WP_Post && $post->post_status === 'publish' ) {
-                self::invalidateUrl( get_permalink( $post ) );
+                self::invalidateTranslatedUrl( get_permalink( $post ) );
             }
         }, 10, 2 );
         // YS CART 的商品與分類不是 WordPress 文章：移到回收桶、排程下架、改成不可購買的狀態，或停用、刪除分類時，
@@ -261,6 +261,20 @@ final class YSCacheEarly {
     public static function activePluginsChanged( $old, $new ): void {
         if ( array_diff( array_filter( (array) $old, 'is_string' ), array_filter( (array) $new, 'is_string' ) ) !== [] ) {
             delete_option( self::LANGUAGES_OPTION );
+        }
+    }
+
+    /** 清除這個網址與 TranslatePress 各語言的網址（含 SEO Pack 翻譯過的 slug）。 */
+    private static function invalidateTranslatedUrl( $url ): void {
+        if ( ! is_string( $url ) || $url === '' ) {
+            return;
+        }
+        $urls = [ $url ];
+        if ( class_exists( YSCacheIntegrations::class ) ) {
+            array_push( $urls, ...( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) );
+        }
+        foreach ( array_unique( $urls ) as $target ) {
+            self::invalidateUrl( $target );
         }
     }
 

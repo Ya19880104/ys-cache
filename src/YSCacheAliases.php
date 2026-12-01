@@ -22,7 +22,10 @@ defined( 'ABSPATH' ) || exit;
  * 查詢變數保持網址上的寫法：一般伺服器（Apache、nginx、LiteSpeed）上是百分比編碼的原樣，有 PATH_INFO 時是解碼後的文字，
  * 所以兩邊一律解碼再比較。這些查詢變數還沒經過 WP_Query 清理；外掛在 request 篩選器改過的值，以改過的為準。
  * 舊文章存的 slug 就是它的固定網址，照常寫入。
- * 這裡只檢查 WordPress 核心與 YS CART 以 slug 查詢的變數，其他外掛的路由與端點（例如 /amp/）照常快取。
+ * 這裡只檢查 WordPress 核心與 YS CART 以 slug 查詢的變數，其他外掛的路由與端點（例如 /amp/）照常快取；
+ * 端點後面帶了值（/amp/任何字/）時不寫入，外掛可用 ys_cache_endpoint_value_allowed 篩選器放行。
+ * 有些外掛（例如 Permalink Manager）會移除 WordPress 的標準轉址，所以 WordPress 本來會轉走的寫法（單篇文章的 /page/N/、
+ * 關閉分頁留言時的 comment-page-N）也在這裡判斷，不依賴轉址。
  */
 final class YSCacheAliases {
 
@@ -37,8 +40,29 @@ final class YSCacheAliases {
             return false;
         }
         $vars = $wp->query_vars;
-        return self::pageAlias( $vars, (string) ( $wp->matched_rule ?? '' ), (string) ( $wp->request ?? '' ) )
-            || self::objectAlias( $vars, $path ) || self::ysCartAlias( $vars );
+        $request = (string) ( $wp->request ?? '' );
+        return self::pageAlias( $vars, (string) ( $wp->matched_rule ?? '' ), $request )
+            || self::endpointAlias( $vars ) || self::objectAlias( $vars, $path, $request ) || self::ysCartAlias( $vars );
+    }
+
+    /**
+     * 外掛以 add_rewrite_endpoint() 註冊的端點：WordPress 的規則把端點後面的任何文字（含斜線）都當成端點的值，
+     * 外掛不看這個值時，/amp/任何字/ 都顯示同一頁，而且不在這篇內容的清除群組。端點本身（值是空的）照常快取。
+     */
+    private static function endpointAlias( array $vars ): bool {
+        global $wp_rewrite;
+        $endpoints = is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [];
+        foreach ( $endpoints as $endpoint ) {
+            $name = is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '';
+            if ( $name === '' || ! array_key_exists( $name, $vars ) ) {
+                continue;
+            }
+            $value = self::text( $vars[ $name ] );
+            if ( $value === null || ( $value !== '' && ! apply_filters( 'ys_cache_endpoint_value_allowed', false, $name, $value ) ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -64,13 +88,26 @@ final class YSCacheAliases {
     }
 
     /** WordPress 以 slug 找到的文章、分類或作者：網址裡的 slug 不是它存的 slug（兩邊都解碼後比較）。 */
-    private static function objectAlias( array $vars, string $path ): bool {
+    private static function objectAlias( array $vars, string $path, string $request ): bool {
         $object = function_exists( 'get_queried_object' ) ? get_queried_object() : null;
+        // 留言分頁只屬於單篇內容；分類、日期彙整與首頁帶 comment-page-N 都顯示同一頁。
+        if ( trim( (string) self::text( $vars['cpage'] ?? '' ), '/' ) !== '' && ! $object instanceof \WP_Post ) {
+            return true;
+        }
         if ( $object instanceof \WP_Post ) {
             return self::postAlias( $vars, $object, $path );
         }
         if ( $object instanceof \WP_Term ) {
-            return self::termAlias( $vars, $object );
+            return self::termAlias( $vars, $object, $request );
+        }
+        // 日期彙整沒有查詢物件：get_month_link()、get_day_link() 一律補 0，/2026/9/ 是 /2026/09/ 的別名。
+        if ( $object === null && function_exists( 'is_date' ) && is_date() ) {
+            foreach ( [ 'year' => 4, 'monthnum' => 2, 'day' => 2, 'hour' => 2, 'minute' => 2, 'second' => 2 ] as $name => $width ) {
+                $value = self::text( $vars[ $name ] ?? '' );
+                if ( $value === null || ( $value !== '' && preg_match( '~\A[0-9]{' . $width . '}\z~', $value ) !== 1 ) ) {
+                    return true;
+                }
+            }
         }
         if ( $object instanceof \WP_User ) {
             $value = self::text( $vars['author_name'] ?? '' );
@@ -88,8 +125,12 @@ final class YSCacheAliases {
      */
     private static function postAlias( array $vars, \WP_Post $post, string $path ): bool {
         if ( $post->post_type === 'attachment' ) {
-            $link = function_exists( 'get_permalink' ) ? (string) wp_parse_url( (string) get_permalink( $post ), PHP_URL_PATH ) : '';
-            return $link === '' || YSCacheEarlyStore::canonicalPath( $link ) !== $path;
+            $link = self::permalinkPath( $post );
+            return $link === '' || ! in_array( $link, [ $path, self::parsedPath() ], true );
+        }
+        // 單篇文章只以 <!--nextpage-->（page 變數）分頁；WordPress 會把 /page/N/ 轉回文章網址，移除標準轉址的外掛下它是別名。
+        if ( $post->post_type === 'post' && trim( (string) self::text( $vars['paged'] ?? '' ), '/' ) !== '' ) {
+            return true;
         }
         foreach ( [ 'p', 'page_id' ] as $name ) {
             $id = self::text( $vars[ $name ] ?? '' );
@@ -111,7 +152,44 @@ final class YSCacheAliases {
                 return true;
             }
         }
-        return self::postTermsAlias( $vars, $post ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post );
+        return self::postTermsAlias( $vars, $post ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post )
+            || self::dottedPermalinkAlias( $post, $path );
+    }
+
+    /**
+     * 固定網址結構含 . 時（例如 /%postname%.html），WordPress 產生的規則沒有跳脫 .，/hello-worldxhtml 也會顯示同一篇。
+     * post 文章類型的網址必須以它的固定網址開頭（後面可接頁碼、留言分頁或端點）。
+     */
+    private static function dottedPermalinkAlias( \WP_Post $post, string $path ): bool {
+        if ( $post->post_type !== 'post' || ! function_exists( 'get_option' ) || ! str_contains( (string) get_option( 'permalink_structure' ), '.' ) ) {
+            return false;
+        }
+        $link = self::permalinkPath( $post );
+        if ( $link === '' ) {
+            return false;
+        }
+        foreach ( [ $path, self::parsedPath() ] as $candidate ) {
+            if ( str_starts_with( $candidate, $link ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 內容固定網址的標準路徑（十六進位小寫）；取不到時回傳空字串。 */
+    private static function permalinkPath( \WP_Post $post ): string {
+        $link = function_exists( 'get_permalink' ) ? (string) wp_parse_url( (string) get_permalink( $post ), PHP_URL_PATH ) : '';
+        return $link === '' ? '' : YSCacheEarlyStore::canonicalPath( $link );
+    }
+
+    /**
+     * WordPress 實際解析的網址路徑（目前的 REQUEST_URI）。外掛可能在解析前改寫它（例如 TranslatePress SEO Pack 把翻譯後的 slug
+     * 換回原文），這時固定網址在 wp 階段還是原文寫法，和訪客的網址不同。
+     */
+    private static function parsedPath(): string {
+        $uri = (string) ( $_SERVER['REQUEST_URI'] ?? '' );
+        $uri = function_exists( 'wp_unslash' ) ? (string) wp_unslash( $uri ) : $uri;
+        return YSCacheEarlyStore::canonicalPath( (string) parse_url( $uri, PHP_URL_PATH ) );
     }
 
     /**
@@ -171,10 +249,19 @@ final class YSCacheAliases {
         return false;
     }
 
-    /** 留言分頁（開啟「分頁顯示留言」時）：超過最後一頁的 comment-page-N 也會顯示同一篇，不寫入。 */
+    /**
+     * 留言分頁：關閉「分頁顯示留言」時 WordPress 會把 comment-page-N 轉回文章網址（移除標準轉址的外掛下就是別名）；
+     * 開啟時，超過最後一頁的 comment-page-N 也會顯示同一篇。兩種都不寫入。
+     */
     private static function commentPageAlias( array $vars, \WP_Post $post ): bool {
         $page = (int) trim( (string) self::text( $vars['cpage'] ?? '' ), '/' );
-        if ( $page < 2 || ! function_exists( 'get_option' ) || ! get_option( 'page_comments' ) || ! function_exists( 'get_comments' ) ) {
+        if ( $page < 1 || ! function_exists( 'get_option' ) ) {
+            return false;
+        }
+        if ( ! get_option( 'page_comments' ) ) {
+            return true;
+        }
+        if ( $page < 2 || ! function_exists( 'get_comments' ) ) {
             return false;
         }
         // 與 get_comment_pages_count() 相同：串接留言只算最上層的留言，每頁筆數取自設定。
@@ -190,7 +277,12 @@ final class YSCacheAliases {
      * 階層式分類只以最後一段查詢；網址帶有上層那幾段時，它們也必須是這個分類真正的上層（與 get_term_link() 相同）。
      * 只有最後一段的寫法（/category/子分類/）照常寫入，因為有些外掛以它為正式網址。
      */
-    private static function termAlias( array $vars, \WP_Term $term ): bool {
+    private static function termAlias( array $vars, \WP_Term $term, string $request ): bool {
+        // 文章格式：WordPress 在 request 篩選器把 aside 換成 post-format-aside，/type/post-format-aside/ 也會顯示同一頁，
+        // 但連結只用 /type/aside/。
+        if ( $term->taxonomy === 'post_format' && str_contains( '/' . trim( $request, '/' ) . '/', '/post-format-' ) ) {
+            return true;
+        }
         $taxonomy = function_exists( 'get_taxonomy' ) ? get_taxonomy( (string) $term->taxonomy ) : null;
         $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
         $value = $name !== '' ? self::text( $vars[ $name ] ?? '' ) : '';

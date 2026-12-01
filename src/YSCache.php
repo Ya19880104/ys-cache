@@ -308,6 +308,11 @@ final class YSCache {
                 $paths[ $target['path'] ] = true;
             }
         }
+        // TranslatePress SEO Pack 也會翻譯分頁前綴（/de/seite/2/）：這種分頁副本的清除群組是 /de/seite，不在 /de/ 底下，
+        // 所以本機另外清除各網址翻譯後的第 2 頁所屬的群組（只清本機，不送 CDN）。
+        foreach ( self::translatedPaginationPaths( $urls ) as $path ) {
+            $paths[ $path ] = true;
+        }
         if ( $targets === [] ) {
             return;
         }
@@ -360,6 +365,31 @@ final class YSCache {
         return array_merge( $results, YSCacheProviders::purge( $providers, 'urls', array_keys( $targets ) ) );
     }
 
+    /** 各網址第 2 頁的 TranslatePress 翻譯網址路徑；翻譯後的路徑和原本只差語言前綴時不列入（它與原網址同一個群組）。 */
+    private static function translatedPaginationPaths( array $urls ): array {
+        global $wp_rewrite;
+        $base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) ? $wp_rewrite->pagination_base : '';
+        if ( $base === '' ) {
+            return [];
+        }
+        $pages = [];
+        foreach ( $urls as $url ) {
+            if ( is_string( $url ) && wp_parse_url( $url, PHP_URL_QUERY ) === null ) {
+                $pages[] = trailingslashit( $url ) . $base . '/2/';
+            }
+        }
+        $paths = [];
+        foreach ( YSCacheIntegrations::translatedUrls( $pages ) as $variants ) {
+            foreach ( $variants as $variant ) {
+                $path = (string) wp_parse_url( $variant, PHP_URL_PATH );
+                if ( $path !== '' && ! str_contains( $path, '/' . $base . '/2' ) ) {
+                    $paths[] = $path;
+                }
+            }
+        }
+        return array_values( array_unique( $paths ) );
+    }
+
     private static function translatedPurgeUrls( array $urls ): array {
         $translated = $urls;
         foreach ( YSCacheIntegrations::translatedUrls( $urls ) as $variants ) {
@@ -396,7 +426,8 @@ final class YSCache {
                 // 渲染開始時的安全政策：標頭由這份政策產生，讀取器據此判斷項目是否仍適用。
                 $this->earlyPolicy = YSCacheEarly::policyDigest();
                 // 這次渲染會給所有訪客共用：不讓 PixelYourSite 建立 PHP session（命中時本來就不會執行 PHP，行為一致）。
-                add_filter( 'pys_skip_session', '__return_true', PHP_INT_MAX );
+                // 用自己的回呼：wp 階段撤掉時不會連帶移除預載或其他外掛加上的 __return_true。
+                add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
             }
         }
         // 早期快取的另外快取參數（例如 ?product=）與路徑共用群組世代，同樣要記下渲染開始時的世代。
@@ -420,8 +451,13 @@ final class YSCache {
         if ( $this->earlyRequest !== null && ! $this->sharedRenderAllowed() ) {
             $this->earlyRequest = null;
             $this->earlySnapshot = null;
-            remove_filter( 'pys_skip_session', '__return_true', PHP_INT_MAX );
+            remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
         }
+    }
+
+    /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */
+    public static function skipPixelSession(): bool {
+        return true;
     }
 
     /** 只有 WordPress 才知道的兩項請求檢查（不看頁面內容）：網址不是別名寫法，YS CART 參數是它會連結的形狀。 */
@@ -715,7 +751,8 @@ final class YSCache {
     }
 
     private static function cachePath( array $settings, bool &$localContactForm ): ?string {
-        $uri = (string) ( $_SERVER['REQUEST_URI'] ?? '' );
+        // 排除路徑、公開表單路徑與本機快取鍵都以訪客請求的網址解讀（與早期讀取器、earlyEligible() 一致）。
+        $uri = self::visitorUri();
         $method = $_SERVER['REQUEST_METHOD'] ?? '';
         if ( ! in_array( $method, [ 'GET', 'HEAD' ], true ) || empty( $uri ) || strlen( $uri ) > 2048 ||
             strpos( $uri, '/' ) !== 0 || strpos( $uri, '//' ) !== false || strpbrk( $uri, "?#\\\r\n" ) !== false ||
@@ -1294,7 +1331,7 @@ final class YSCache {
      * 訪客請求的網址：早期快取讀取器交給 WordPress 時記下的網址（YS_CACHE_REQUEST_URI），沒有時是 REQUEST_URI。
      * 外掛可能在 plugins_loaded 改寫 REQUEST_URI（例如 TranslatePress SEO Pack 把翻譯後的 slug 換回原文），世代與表單路徑都以訪客的網址為準。
      */
-    private static function visitorUri(): string {
+    public static function visitorUri(): string {
         return defined( 'YS_CACHE_REQUEST_URI' ) && is_string( YS_CACHE_REQUEST_URI ) ? YS_CACHE_REQUEST_URI : (string) ( $_SERVER['REQUEST_URI'] ?? '' );
     }
 

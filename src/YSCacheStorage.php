@@ -11,7 +11,10 @@ final class YSCacheStorage {
     public static function directory(): string {
         $base = defined( 'YS_CACHE_STORAGE_ROOT' ) ? YS_CACHE_STORAGE_ROOT : sys_get_temp_dir();
         $root = realpath( $base );
-        $documents = realpath( $_SERVER['DOCUMENT_ROOT'] ?? '' ) ?: realpath( ABSPATH );
+        // WP-CLI 等程序的 DOCUMENT_ROOT 是空字串，realpath('') 會回傳目前的工作目錄：在 / 或儲存根目錄執行時，
+        // 儲存區會被誤判成在網站目錄裡（回傳空字串，清除時連 drop-in 一起卸下）。沒有 DOCUMENT_ROOT 時改用 WordPress 目錄。
+        $document = (string) ( $_SERVER['DOCUMENT_ROOT'] ?? '' );
+        $documents = ( $document !== '' ? realpath( $document ) : false ) ?: realpath( ABSPATH );
         if ( ! $root || ! is_writable( $root ) || ! $documents ) {
             return '';
         }

@@ -138,6 +138,9 @@ final class YSCacheInvalidation {
             'wp_delete_nav_menu', 'activated_plugin', 'deactivated_plugin', 'upgrader_process_complete',
             'ys_tp_settings_saved', 'trp_save_editor_translations_regular_strings',
             'trp_save_editor_translations_gettext_strings', 'ys_cache_content_changed', 'wpcf7_after_save',
+            // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。
+            'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug',
+            'trp_update_other_slug', 'trp_before_based_slug_save',
             'ys_ec_product_deleted', 'ys_ec_product_auto_published',
             'ys_ec_product_auto_unpublished', 'ys_ec_category_saved', 'ys_ec_category_deleted',
             'advanced_woo_discount_rules_after_save_rule', 'advanced_woo_discount_rules_after_delete_rule',

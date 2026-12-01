@@ -99,6 +99,28 @@ namespace {
         return 'https://store.example.test' . ( $GLOBALS['home_url_prefix'] ?? '' ) . $path;
     }
 
+    /** 測試替身：文章物件（只帶這些測試用到的欄位）與它的固定網址。 */
+    final class WP_Post {
+        public int $ID = 0;
+        public string $post_name = '';
+        public string $post_status = 'publish';
+        public string $post_password = '';
+
+        public function __construct( array $fields ) {
+            foreach ( $fields as $name => $value ) {
+                $this->$name = $value;
+            }
+        }
+    }
+
+    function get_permalink( $post ): string {
+        return home_url( '/' . $post->post_name . '/' );
+    }
+
+    function get_post( int $id ) {
+        return null;
+    }
+
     function sanitize_title( string $title ): string {
         return strtolower( trim( (string) preg_replace( '~[^A-Za-z0-9%_-]+~', '-', $title ), '-' ) );
     }
@@ -196,6 +218,7 @@ namespace {
         require YS_CACHE_DIR . 'src/YSCacheEarlyRequest.php';
         require YS_CACHE_DIR . 'src/YSCacheEarly.php';
         require YS_CACHE_DIR . 'src/YSCacheEmptyCart.php';
+        require YS_CACHE_DIR . 'src/YSCacheIntegrations.php';
         define( 'DAY_IN_SECONDS', 86400 );
 
         $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
@@ -359,7 +382,10 @@ namespace {
         $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
         // 外掛類別從外掛目錄載入：只記下現在就列在 active_plugins 的資料夾。由 mu-plugin 強制載入、沒有列在清單裡的外掛不記下，沿用時也不檢查。
         expect_same( true, mkdir( WP_PLUGIN_DIR . '/translatepress-multilingual', 0700, true ) && mkdir( WP_PLUGIN_DIR . '/ys-tp-forced', 0700, true ), 'Create the plugin file fixtures' );
-        file_put_contents( WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php', "<?php\nfinal class FixtureTrpPlugin {}\n" );
+        // TranslatePress 的網址轉換：en_US 在主機後面加上 /en，預設語言不變。
+        file_put_contents( WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php', "<?php\n"
+            . "final class FixtureTrpConverter { public function get_url_for_language( \$language, \$url, \$tag ) { return \$language === 'en_US' ? preg_replace( '~^(https://[^/]+)~', '\$1/en', \$url ) : \$url; } }\n"
+            . "final class FixtureTrpPlugin { public static function get_trp_instance(): self { return new self(); } public function get_component( \$name ) { return \$name === 'url_converter' ? new FixtureTrpConverter() : null; } }\n" );
         file_put_contents( WP_PLUGIN_DIR . '/ys-tp-forced/fixture-modules.php', "<?php\nfinal class FixtureTpModulesPlugin { public static function is_enabled( string \$module ): bool { return \$module === 'auto_detect' && ! empty( \$GLOBALS['tp_auto_detect'] ); } }\n" );
         require WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php';
         require WP_PLUGIN_DIR . '/ys-tp-forced/fixture-modules.php';
@@ -526,6 +552,34 @@ namespace {
             expect_same( $expected, $state, 'Clear the copies of ' . $label );
         }
         $resetRows();
+
+        // 文章下架、設為私人、改密碼或刪除時，不論「自動清除」設定都清掉它的網址，連同 TranslatePress 各語言的網址。
+        $postKeys = [ 'post' => '/hidden-post/', 'english' => '/en/hidden-post/', 'other' => '/en/about/' ];
+        $published = new WP_Post( [ 'ID' => 51, 'post_name' => 'hidden-post', 'post_status' => 'publish', 'post_password' => '' ] );
+        foreach ( [
+            'a post set to private' => [ 'post_updated', [ 51, new WP_Post( [ 'ID' => 51, 'post_name' => 'hidden-post', 'post_status' => 'private', 'post_password' => '' ] ), $published ] ],
+            'a post given a password' => [ 'post_updated', [ 51, new WP_Post( [ 'ID' => 51, 'post_name' => 'hidden-post', 'post_status' => 'publish', 'post_password' => 'secret' ] ), $published ] ],
+            'a deleted post' => [ 'before_delete_post', [ 51, $published ] ],
+        ] as $label => [ $hook, $args ] ) {
+            foreach ( $postKeys as $route ) {
+                Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm' );
+            }
+            run_hook( $hook, $args );
+            $state = [];
+            foreach ( $postKeys as $name => $route ) {
+                $state[ $name ] = Store::read( $directory, $host, $route, 'm' ) !== null;
+            }
+            expect_same( [ 'post' => false, 'english' => false, 'other' => true ], $state, 'Clear every language of ' . $label );
+        }
+
+        // WP-CLI 等程序的 DOCUMENT_ROOT 是空字串：在儲存根目錄的上層執行時，儲存區仍要可用（否則清除會連 drop-in 一起卸下）。
+        $documentRoot = $_SERVER['DOCUMENT_ROOT'];
+        $workingDirectory = getcwd();
+        $_SERVER['DOCUMENT_ROOT'] = '';
+        chdir( dirname( YS_CACHE_STORAGE_ROOT ) );
+        expect_same( true, \YangSheep\Cache\YSCacheStorage::directory() !== '', 'An empty DOCUMENT_ROOT falls back to the WordPress directory' );
+        chdir( $workingDirectory );
+        $_SERVER['DOCUMENT_ROOT'] = $documentRoot;
 
         expect_same( true, Early::sync( array_replace( $settings, [ 'early' => false ] ) ), 'Turning the early setting off detaches' );
         expect_same( false, Early::owned(), 'No owned reader remains when early serving is off' );

@@ -131,5 +131,13 @@ namespace {
     expect( submit( 'page', 'toolbar-test-nonce', 'POST', 'https://example.test/site/example-page/' ) === 200, 'An authorized page purge is accepted.' );
     expect( submit( 'site', 'toolbar-test-nonce' ) === 200, 'An authorized site purge is accepted.' );
     expect( YSCache::$calls === [ [ 'page', 'https://example.test/site/example-page/' ], [ 'site', 'all' ] ], 'Page and site scopes call distinct core methods.' );
+
+    // 外掛改寫了 REQUEST_URI（TranslatePress SEO Pack 把翻譯後的 slug 換回原文）：快取以訪客請求的網址寫入，「清除此頁」也以它為目標。
+    $GLOBALS['admin'] = false;
+    $_GET = [];
+    $_SERVER['REQUEST_URI'] = '/site/de/hello-world/';
+    define( 'YS_CACHE_REQUEST_URI', '/site/de/hallo-welt/' );
+    YSCacheAdminBar::enqueue();
+    expect( $GLOBALS['localization']['page'] === 'https://example.test/site/de/hallo-welt/', 'The page purge targets the address the visitor requested.' );
     echo "Admin bar checks passed.\n";
 }

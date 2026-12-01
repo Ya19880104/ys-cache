@@ -398,6 +398,10 @@ expect_global( 'created_term', 7, 7, 'product_cat' );
 expect_global( 'delete_term', 12, 12, 'product_tag' );
 expect_global( 'added_option', 'widget_block', [] );
 expect_global( 'updated_option', 'show_on_front', 'posts', 'page' );
+// TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。
+foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other_slug', 'trp_before_based_slug_save' ] as $slugHook ) {
+    expect_global( $slugHook, 'de_DE' );
+}
 expect_global( 'deleted_option', 'theme_mods_blocksy' );
 expect_global( 'wp_update_nav_menu_item', 1, 2, [] );
 expect_global( 'wp_delete_nav_menu', 1 );
