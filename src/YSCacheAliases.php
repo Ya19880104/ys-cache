@@ -44,15 +44,55 @@ final class YSCacheAliases {
         $vars = $wp->query_vars;
         $request = (string) ( $wp->request ?? '' );
         $rule = (string) ( $wp->matched_rule ?? '' );
+        $query = (string) ( $wp->matched_query ?? '' );
         return self::zeroAlias( $vars ) || self::dateAlias( $vars ) || self::pageAlias( $vars, $rule, $request )
-            || self::endpointAlias( $vars, $rule, (string) ( $wp->matched_query ?? '' ) )
+            || self::endpointAlias( $vars, $rule, $query ) || self::droppedVarAlias( $query )
             || self::objectAlias( $vars, $path, $request ) || self::ysCartAlias( $vars );
     }
 
     /**
-     * slug 或 ID 是 0 的網址：WordPress 以 empty() 判斷 slug，"0" 等於沒有指定，於是丟掉這個條件，改顯示首頁或文章列表
-     * （/category/0/、/product-category/任意/0/、/type/0/）；p、page_id 以 absint() 讀取，/archives/000/ 也是首頁。
-     * WordPress 不會產生這種網址，slug 為 0 的內容它自己也開不了，所以不會擋到正式網址。階層式分類只看最後一段。
+     * 規則從網址取出、卻因為不是公開查詢變數而被 WordPress 丟掉的值（WP::parse_request() 只保留 public_query_vars）：這段網址不影響
+     * 顯示的內容。例如核心的 .*wp-register.php$（register=true，規則裡的點沒有跳脫），以及非公開卻仍有改寫規則的文章類型
+     * （Elementor 4 的 e_global_class、Greenshift 的 gspbstylebook），任意寫法都顯示首頁。
+     */
+    private static function droppedVarAlias( string $query ): bool {
+        global $wp;
+        if ( $query === '' || ! is_object( $wp ) || ! is_array( $wp->public_query_vars ?? null ) ) {
+            return false;
+        }
+        foreach ( array_keys( self::matchedQuery( $query ) ) as $name ) {
+            if ( $name !== '' && ! in_array( $name, $wp->public_query_vars, true ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 解析 matched_query（WordPress 依規則從網址產生、request 篩選器之前的查詢字串）。自己切開而不用 parse_str()：
+     * parse_str() 會把名稱裡的 . 與空白換成 _，名稱含這些字元的公開查詢變數會被誤判。值與 WordPress 讀取時一樣以 urldecode() 解碼
+     * （保留 WordPress 加上的斜線，與 $wp->query_vars 一致）。
+     *
+     * @return array<string,string>
+     */
+    private static function matchedQuery( string $query ): array {
+        $vars = [];
+        foreach ( explode( '&', $query ) as $pair ) {
+            if ( $pair === '' ) {
+                continue;
+            }
+            [ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
+            $vars[ urldecode( $name ) ] = urldecode( $value );
+        }
+        return $vars;
+    }
+
+    /**
+     * WordPress 當成沒有指定而丟掉的 0：分類的查詢變數（階層式只取最後一段，WP_Tax_Query 再以 array_filter() 丟掉 "0"）與
+     * 文章類型的查詢變數（WP::parse_request() 以 empty() 判斷，整個值是 "0" 時丟掉）改顯示首頁或文章列表
+     * （/category/0/、/product-category/任意/0/、/type/0/、/product/0/）；p、page_id 以 absint() 讀取，/archives/000/ 也是首頁。
+     * 這些 0 的內容 WordPress 自己也開不了，所以不會擋到正式網址。name、pagename、attachment、author_name 不在此列：
+     * WP_Query 以 '' !== 判斷，slug 為 0 的文章與附件（標題是 0、檔名 0.jpg）打得開，找不到時 WordPress 回 404。
      */
     private static function zeroAlias( array $vars ): bool {
         foreach ( [ 'p', 'page_id' ] as $name ) {
@@ -61,23 +101,26 @@ final class YSCacheAliases {
                 return true;
             }
         }
-        $names = [ 'name', 'pagename', 'attachment', 'category_name', 'tag', 'author_name', 'post_format', 'term' ];
-        $objects = array_merge(
-            function_exists( 'get_taxonomies' ) ? array_values( (array) get_taxonomies( [], 'objects' ) ) : [],
-            function_exists( 'get_post_types' ) ? array_values( (array) get_post_types( [], 'objects' ) ) : []
-        );
-        foreach ( $objects as $object ) {
-            if ( is_object( $object ) && is_string( $object->query_var ?? null ) && $object->query_var !== '' ) {
-                $names[] = $object->query_var;
+        $terms = [ 'category_name', 'tag', 'term', 'post_format' ];
+        foreach ( function_exists( 'get_taxonomies' ) ? (array) get_taxonomies( [], 'objects' ) : [] as $taxonomy ) {
+            if ( is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) && $taxonomy->query_var !== '' ) {
+                $terms[] = $taxonomy->query_var;
             }
         }
-        foreach ( array_unique( $names ) as $name ) {
+        foreach ( array_unique( $terms ) as $name ) {
             $value = self::text( $vars[ $name ] ?? '' );
             if ( $value !== null && $value !== '' ) {
                 $parts = explode( '/', rawurldecode( trim( $value, '/' ) ) );
                 if ( end( $parts ) === '0' ) {
                     return true;
                 }
+            }
+        }
+        foreach ( function_exists( 'get_post_types' ) ? (array) get_post_types( [], 'objects' ) : [] as $type ) {
+            $name = is_object( $type ) && is_string( $type->query_var ?? null ) ? $type->query_var : '';
+            $value = $name !== '' && ! in_array( $name, $terms, true ) ? self::text( $vars[ $name ] ?? '' ) : '';
+            if ( $value !== null && $value !== '' && rawurldecode( trim( $value, '/' ) ) === '0' ) {
+                return true;
             }
         }
         return false;
@@ -108,10 +151,7 @@ final class YSCacheAliases {
     private static function endpointAlias( array $vars, string $rule, string $query ): bool {
         global $wp_rewrite;
         $endpoints = is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [];
-        $matched = [];
-        if ( $query !== '' ) {
-            parse_str( $query, $matched );
-        }
+        $matched = self::matchedQuery( $query );
         foreach ( $endpoints as $endpoint ) {
             if ( ! is_array( $endpoint ) ) {
                 continue;
@@ -150,16 +190,15 @@ final class YSCacheAliases {
     private static function pageAlias( array $vars, string $rule, string $request ): bool {
         global $wp_rewrite;
         foreach ( [ 'paged', 'page', 'cpage' ] as $name ) {
-            $value = self::text( $vars[ $name ] ?? '' );
+            $value = self::pageValue( $vars, $name );
             if ( $value === null ) {
                 return true;
             }
-            $value = trim( $value, '/' );
             if ( $value !== '' && ( preg_match( '~\A[1-9][0-9]*\z~', $value ) !== 1 || ( $name === 'paged' && $value === '1' ) ) ) {
                 return true;
             }
         }
-        $paged = trim( (string) self::text( $vars['paged'] ?? '' ), '/' );
+        $paged = (string) self::pageValue( $vars, 'paged' );
         $base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) ? $wp_rewrite->pagination_base : '';
         return $paged !== '' && $base !== '' && str_contains( $rule, $base . '/?' )
             && preg_match( '#(?:\A|/)' . preg_quote( $base, '#' ) . '/' . $paged . '\z#', trim( $request, '/' ) ) !== 1;
@@ -169,7 +208,10 @@ final class YSCacheAliases {
     private static function objectAlias( array $vars, string $path, string $request ): bool {
         $object = function_exists( 'get_queried_object' ) ? get_queried_object() : null;
         // 留言分頁只屬於單篇內容；分類、日期彙整與首頁帶 comment-page-N 都顯示同一頁。
-        if ( trim( (string) self::text( $vars['cpage'] ?? '' ), '/' ) !== '' && ! $object instanceof \WP_Post ) {
+        if ( (string) self::pageValue( $vars, 'cpage' ) !== '' && ! $object instanceof \WP_Post ) {
+            return true;
+        }
+        if ( self::homeAlias( $vars, $object, $request ) ) {
             return true;
         }
         if ( $object instanceof \WP_Post ) {
@@ -195,6 +237,146 @@ final class YSCacheAliases {
     }
 
     /**
+     * 首頁的其他寫法：WordPress 顯示的是部落格首頁（查詢物件是 null 而且 is_home()），或以 page_on_front 顯示靜態首頁，查詢變數裡
+     * 卻只有頁碼（page、paged、cpage），其他變數都沒有值——代表網址的其他部分都被忽略了，例如外掛的規則把整個查詢丟掉。這時網址必須是
+     * 首頁本身或它的分頁（<分頁前綴>/N）。已註冊的端點即使值是空的也算有列出的變數（端點本身照常快取）；Polylang 的各語言首頁帶 lang，
+     * 也不受影響。部落格首頁的查詢變數剛好是字串 "0" 時一律不寫入：那個變數被它的外掛以 empty() 當成沒有指定，才會退回首頁
+     * （WooCommerce 的 /wc-api/v10/、/wc-auth/v1/0/）。只看網址解析出的字串，WordPress 自己設的整數 0 不算。
+     */
+    private static function homeAlias( array $vars, $object, string $request ): bool {
+        global $wp_rewrite;
+        $blog = $object === null && function_exists( 'is_home' ) && is_home();
+        $front = $object instanceof \WP_Post && function_exists( 'get_option' ) && get_option( 'show_on_front' ) === 'page'
+            && (int) get_option( 'page_on_front' ) === (int) $object->ID;
+        if ( ! $blog && ! $front ) {
+            return false;
+        }
+        global $wp;
+        $rule = is_object( $wp ) ? (string) ( $wp->matched_rule ?? '' ) : '';
+        $matched = is_object( $wp ) ? self::matchedQuery( (string) ( $wp->matched_query ?? '' ) ) : [];
+        $endpoints = [];
+        foreach ( is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [] as $endpoint ) {
+            if ( ! is_array( $endpoint ) ) {
+                continue;
+            }
+            if ( is_string( $endpoint[2] ?? null ) && $endpoint[2] !== '' ) {
+                $endpoints[] = $endpoint[2];
+            } elseif ( is_string( $endpoint[1] ?? null ) && $endpoint[1] !== '' && str_ends_with( $rule, $endpoint[1] . '(/(.*))?/?$' ) ) {
+                return false;
+            }
+        }
+        $meaningful = false;
+        foreach ( $vars as $name => $value ) {
+            if ( in_array( $name, [ 'page', 'paged', 'cpage' ], true ) ) {
+                continue;
+            }
+            // 只看網址路徑帶進來的 0（規則取出的值也是 0）：查詢字串或外掛篩選器設的值不算。
+            if ( $blog && $value === '0' && ( $matched[ $name ] ?? null ) === '0' ) {
+                return true;
+            }
+            $meaningful = $meaningful || in_array( $name, $endpoints, true ) || ! in_array( $value, [ '', null, false, 0 ], true );
+        }
+        if ( $meaningful ) {
+            return false;
+        }
+        $base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) && $wp_rewrite->pagination_base !== ''
+            ? $wp_rewrite->pagination_base : 'page';
+        $request = trim( $request, '/' );
+        return $request !== '' && preg_match( '~\A' . preg_quote( $base, '~' ) . '/[1-9][0-9]*\z~', $request ) !== 1;
+    }
+
+    /**
+     * 單篇內容不是 WordPress 依規則從網址查到的，而是外掛在之後給的或換掉的。這時網址裡的 slug 檢查不到別名，訪客網址（或 WordPress
+     * 實際解析的網址，去掉結尾的端點）必須在內容固定網址的清除群組裡。三種情況：
+     * - 沒有任何改寫規則比對到（matched_rule 是空的）：查詢變數來自 request 篩選器或其他外掛的路由。首頁本身就是如此，網址是 /。
+     * - 查詢結果裡的物件變數（name、pagename、p、page_id、attachment、文章類型的查詢變數），沒有一個與規則從網址取出的值
+     *   （matched_query）相同：request 篩選器改寫了查詢。例如 Rank Math「移除商品前綴」只看最後一段，/任意/商品/schema-preview任意/
+     *   也會顯示商品（兩段式的寫法會先被附件規則比對到）；WordPress 解析數字 slug 的文章時也會改寫，正式網址照常寫入。
+     * - 查詢變數帶有某個有彙整網址的分類，這個分類卻沒有註冊給查詢到的文章類型：外掛換掉了內容（Elementor 到達頁在 category_name
+     *   找不到分類時改顯示同名的到達頁）。到達頁自己的網址在 %category% 結構下也是這樣解析的，所以以群組判斷，而不是一律不寫入。
+     *   Polylang 以分類記錄語言（lang，rewrite 是 false），不屬於這種情況。
+     * YS CART 的友善網址交給 YS CART 的檢查。
+     */
+    private static function rewrittenAlias( array $vars, \WP_Post $post, string $path ): bool {
+        global $wp;
+        if ( ! is_object( $wp ) || self::text( $vars['ys_ec_product_slug'] ?? '' ) !== '' || self::text( $vars['ys_ec_category_slug'] ?? '' ) !== '' ) {
+            return false;
+        }
+        $query = (string) ( $wp->matched_query ?? '' );
+        if ( (string) ( $wp->matched_rule ?? '' ) !== '' && ! self::objectVarsRewritten( $vars, $query ) && ! self::foreignTerm( $vars, $post ) ) {
+            return false;
+        }
+        $link = self::permalinkPath( $post );
+        if ( $link === '' ) {
+            return false;
+        }
+        $group = YSCacheEarlyStore::groupPath( $link );
+        $parsed = self::parsedPath();
+        return YSCacheEarlyStore::groupPath( self::withoutEndpoint( $path, $vars ) ) !== $group
+            && ( $parsed === '' || YSCacheEarlyStore::groupPath( self::withoutEndpoint( $parsed, $vars ) ) !== $group );
+    }
+
+    /** 查詢結果有物件變數，卻沒有一個與規則從網址取出的值相同（兩邊都解碼後比較）。 */
+    private static function objectVarsRewritten( array $vars, string $query ): bool {
+        if ( $query === '' ) {
+            return false;
+        }
+        $names = [ 'name', 'pagename', 'p', 'page_id', 'attachment' ];
+        foreach ( function_exists( 'get_post_types' ) ? (array) get_post_types( [], 'objects' ) : [] as $type ) {
+            if ( is_object( $type ) && is_string( $type->query_var ?? null ) && $type->query_var !== '' ) {
+                $names[] = $type->query_var;
+            }
+        }
+        $matched = self::matchedQuery( $query );
+        $present = false;
+        foreach ( array_unique( $names ) as $name ) {
+            $value = self::text( $vars[ $name ] ?? '' );
+            if ( $value === null || $value === '' ) {
+                continue;
+            }
+            $present = true;
+            if ( array_key_exists( $name, $matched ) && rawurldecode( trim( $matched[ $name ], '/' ) ) === rawurldecode( trim( $value, '/' ) ) ) {
+                return false;
+            }
+        }
+        return $present;
+    }
+
+    /** 查詢變數帶有某個有彙整網址（rewrite）的分類，這個分類卻沒有註冊給這篇內容的文章類型。 */
+    private static function foreignTerm( array $vars, \WP_Post $post ): bool {
+        if ( ! function_exists( 'get_taxonomies' ) || ! function_exists( 'get_object_taxonomies' ) ) {
+            return false;
+        }
+        $own = array_map( static fn ( $taxonomy ): string => is_object( $taxonomy ) ? (string) ( $taxonomy->name ?? '' ) : (string) $taxonomy,
+            (array) get_object_taxonomies( (string) $post->post_type ) );
+        foreach ( (array) get_taxonomies( [], 'objects' ) as $taxonomy ) {
+            $name = is_object( $taxonomy ) && is_string( $taxonomy->name ?? null ) ? $taxonomy->name : '';
+            if ( $name === '' || empty( $taxonomy->rewrite ) || in_array( $name, $own, true ) ) {
+                continue;
+            }
+            $var = is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
+            if ( ( $var !== '' && (string) self::text( $vars[ $var ] ?? '' ) !== '' )
+                || ( ( $vars['taxonomy'] ?? '' ) === $name && (string) self::text( $vars['term'] ?? '' ) !== '' ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 去掉路徑結尾的端點（查詢變數裡有這個端點、值是空的），端點本身照常快取（/自訂網址/amp/）。 */
+    private static function withoutEndpoint( string $path, array $vars ): string {
+        global $wp_rewrite;
+        foreach ( is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [] as $endpoint ) {
+            $label = is_array( $endpoint ) && is_string( $endpoint[1] ?? null ) ? $endpoint[1] : '';
+            $var = is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '';
+            if ( $label !== '' && $var !== '' && array_key_exists( $var, $vars ) ) {
+                $path = (string) preg_replace( '~/' . preg_quote( strtolower( rawurlencode( $label ) ), '~' ) . '/?\z~', '/', $path );
+            }
+        }
+        return $path;
+    }
+
+    /**
      * 文章、頁面、附件與自訂文章類型。
      * - 附件只接受它自己的固定網址：附件規則不檢查上層那一段，階層式文章類型底下的附件又會把上層併進 name。
      * - p、page_id（數字型固定網址 /archives/123 等）必須就是內容的 ID，/archives/0123 是別名。
@@ -207,7 +389,7 @@ final class YSCacheAliases {
             return $link === '' || ! in_array( $link, [ $path, self::parsedPath() ], true );
         }
         // 單篇文章只以 <!--nextpage-->（page 變數）分頁；WordPress 會把 /page/N/ 轉回文章網址，移除標準轉址的外掛下它是別名。
-        if ( $post->post_type === 'post' && trim( (string) self::text( $vars['paged'] ?? '' ), '/' ) !== '' ) {
+        if ( $post->post_type === 'post' && (string) self::pageValue( $vars, 'paged' ) !== '' ) {
             return true;
         }
         foreach ( [ 'p', 'page_id' ] as $name ) {
@@ -216,12 +398,12 @@ final class YSCacheAliases {
                 return true;
             }
         }
-        // 靜態首頁的正式網址是 /（/page/N/、/comment-page-N/ 以 page_id 查詢）。以自己的 slug 開啟時（/home/page/2/、
-        // /home/comment-page-1/，移除標準轉址的外掛下連 /home/ 也算）會寫在 /home 群組，更新首頁時只清 / 群組。
+        // 靜態首頁以自己的 slug 開啟（帶 pagename）：訪客網址必須在首頁正式網址（get_permalink()）的清除群組裡。
         // YS CART 的商店頁設為首頁時，它的友善網址也帶 pagename，交給下面的 YS CART 檢查。
         if ( self::text( $vars['pagename'] ?? '' ) !== '' && self::text( $vars['ys_ec_product_slug'] ?? '' ) === ''
             && self::text( $vars['ys_ec_category_slug'] ?? '' ) === '' && function_exists( 'get_option' )
-            && get_option( 'show_on_front' ) === 'page' && (int) get_option( 'page_on_front' ) === (int) $post->ID ) {
+            && get_option( 'show_on_front' ) === 'page' && (int) get_option( 'page_on_front' ) === (int) $post->ID
+            && self::frontPageAlias( $post, $path ) ) {
             return true;
         }
         $slug = rawurldecode( (string) $post->post_name );
@@ -239,27 +421,50 @@ final class YSCacheAliases {
             }
         }
         return self::postTermsAlias( $vars, $post ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post, $path )
-            || self::dottedPermalinkAlias( $post, $path );
+            || self::dottedPermalinkAlias( $post, $path ) || self::rewrittenAlias( $vars, $post, $path );
     }
 
     /**
-     * 固定網址結構含 . 時（例如 /%postname%.html），WordPress 產生的規則沒有跳脫 .，/hello-worldxhtml 也會顯示同一篇。
-     * post 文章類型的網址必須以它的固定網址開頭（後面可接頁碼、留言分頁或端點）。
+     * 固定網址或請求網址（網站位址之後的部分）含 . 時，產生它的規則可能沒有跳脫 .：固定網址結構含 . 時（/%postname%.html）
+     * WordPress 自己的規則，以及替頁面或文章加上 .html 的外掛，/hello-worldxhtml 也會顯示同一篇。網址必須以內容的固定網址開頭
+     * （後面可接頁碼、留言分頁或端點）；外掛產生的 .html 正式網址（Permalink Manager、.html on PAGES）就是固定網址，照常寫入。
      */
     private static function dottedPermalinkAlias( \WP_Post $post, string $path ): bool {
-        if ( $post->post_type !== 'post' || ! function_exists( 'get_option' ) || ! str_contains( (string) get_option( 'permalink_structure' ), '.' ) ) {
-            return false;
-        }
         $link = self::permalinkPath( $post );
         if ( $link === '' ) {
             return false;
         }
-        foreach ( [ $path, self::parsedPath() ] as $candidate ) {
+        $home = function_exists( 'get_option' ) ? rtrim( (string) wp_parse_url( (string) get_option( 'home' ), PHP_URL_PATH ), '/' ) : '';
+        $candidates = [ $path, self::parsedPath() ];
+        $dotted = false;
+        foreach ( [ $link, ...$candidates ] as $candidate ) {
+            $rest = $home !== '' && str_starts_with( $candidate, $home . '/' ) ? substr( $candidate, strlen( $home ) ) : $candidate;
+            $dotted = $dotted || str_contains( $rest, '.' );
+        }
+        if ( ! $dotted ) {
+            return false;
+        }
+        foreach ( $candidates as $candidate ) {
             if ( str_starts_with( $candidate, $link ) ) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * 以 slug 開啟靜態首頁時，訪客網址（或 WordPress 實際解析的網址）必須在首頁正式網址的清除群組裡。純 WordPress 的首頁正式網址是 /，
+     * /home/、/home/page/2/、/home/comment-page-1/ 的群組是 /home，更新首頁時清不到；Polylang 預設設定下各語言首頁的正式網址是
+     * /en/home-en/（get_permalink() 與清除都用它），照常寫入。取不到固定網址時不寫入。
+     */
+    private static function frontPageAlias( \WP_Post $post, string $path ): bool {
+        $link = self::permalinkPath( $post );
+        if ( $link === '' ) {
+            return true;
+        }
+        $group = YSCacheEarlyStore::groupPath( $link );
+        $parsed = self::parsedPath();
+        return YSCacheEarlyStore::groupPath( $path ) !== $group && ( $parsed === '' || YSCacheEarlyStore::groupPath( $parsed ) !== $group );
     }
 
     /** 內容固定網址的標準路徑（十六進位小寫）；取不到時回傳空字串。 */
@@ -343,7 +548,7 @@ final class YSCacheAliases {
      * 這種副本的清除群組不在文章底下，文章更新、新留言或隱藏文章都清不到。
      */
     private static function commentPageAlias( array $vars, \WP_Post $post, string $path ): bool {
-        $page = (int) trim( (string) self::text( $vars['cpage'] ?? '' ), '/' );
+        $page = (int) self::pageValue( $vars, 'cpage' );
         if ( $page < 1 || ! function_exists( 'get_option' ) ) {
             return false;
         }
@@ -461,6 +666,19 @@ final class YSCacheAliases {
             $value
         ) );
         return is_string( $slug ) ? rawurldecode( $slug ) : '';
+    }
+
+    /**
+     * 頁碼變數（paged、page、cpage）去掉前後斜線的文字值。WordPress 自己設的整數 0 代表沒有頁碼：數字 slug 的文章與日期規則撞形時，
+     * wp_resolve_numeric_slug_conflicts() 解析回這篇文章並把 page 設成整數 0（/2025/、/2026/12/50/）。網址解析出的值一定是字串。
+     */
+    private static function pageValue( array $vars, string $name ): ?string {
+        $raw = $vars[ $name ] ?? '';
+        if ( $raw === 0 ) {
+            return '';
+        }
+        $value = self::text( $raw );
+        return $value === null ? null : trim( $value, '/' );
     }
 
     /** 查詢變數的文字值：沒有設定時是空字串；陣列等不是單一值時回傳 null（WordPress 不會從網址路徑產生這種值）。 */

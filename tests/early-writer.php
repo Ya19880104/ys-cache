@@ -956,8 +956,9 @@ namespace {
         // 沒有設定商店頁時，YS CART 的商品連結指向含商店短代碼的頁面，那裡的 ?product= 照常快取。
         expect_same( 'MISS', $header( $fetch( '/landing-grid/?product=43', [ 'X-Fixture-No-Shop-Page: 1' ] ), 'x-ys-cache' ), 'A product link on the shortcode page renders as a candidate when no shop page is set' );
         expect_same( true, is_array( $stored( '/landing-grid/', 'd', 'product=43' ) ), 'Store the product on the shortcode page when no shop page is set' );
-        // 路徑別名（把英數字編碼、大寫字母）交給 WordPress，不寫入，也不拿掉追蹤參數。
-        foreach ( [ '/sh~op/?product=43', '/shop--/?product=43', '/clean./' ] as $slugAlias ) {
+        // 路徑別名（把英數字編碼、大寫字母）交給 WordPress，不寫入，也不拿掉追蹤參數。/clean./ 這類句點寫法改由寫入端以 WordPress 解析的
+        // slug 擋下（見 tests/aliases.php），外掛產生的 .html 正式網址才能快取。
+        foreach ( [ '/sh~op/?product=43', '/shop--/?product=43' ] as $slugAlias ) {
             $aliasResponse = $fetch( $slugAlias );
             expect_same( [ 'path', 'BYPASS' ], [ $header( $aliasResponse, 'x-ys-cache-early' ), $header( $aliasResponse, 'x-ys-cache' ) ], 'A slug alias goes to WordPress: ' . $slugAlias );
         }

@@ -505,6 +505,12 @@ final class YSCache {
         $local = self::usesLocalHtml( $settings );
         $cleared = ( ! $local && ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) && ! self::usesNginx( $settings ) ) ||
             YSCacheSettingsRepo::invalidatePage( $target['path'] );
+        // TranslatePress SEO Pack 翻譯了分頁前綴時（/de/seite/2/），分頁副本的群組不在這個網址底下：本機一併清除，不排入預載。
+        if ( $cleared && $local ) {
+            foreach ( YSCacheIntegrations::translatedPaginationPaths( [ $target['url'] ] ) as $path ) {
+                YSCacheSettingsRepo::invalidatePage( $path, false );
+            }
+        }
         $results = [ self::pagePurgeResult( 'YS CACHE', $cleared ? ( $local ? 'ok' : 'skipped' ) : 'error', $cleared
             ? ( $local ? __( 'This page’s HTML cache was cleared.', 'ys-cache' ) : __( 'The local HTML cache is disabled.', 'ys-cache' ) )
             : __( 'The page cache generation could not be updated.', 'ys-cache' ) ) ];

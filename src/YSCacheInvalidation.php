@@ -60,8 +60,11 @@ final class YSCacheInvalidation {
     private const MAX_REFERENCES = 100;
     /** Woo Discount Rules 後台 AJAX（wdr_ajax）中會改變規則的方法。 */
     private const DISCOUNT_RULE_METHODS = '/save|status|delete|duplicate|import|bulk/i';
-    /** TranslatePress SEO Pack 在 String Translation 的 slug 類型（AJAX 動作名稱的後綴）。 */
-    private const SLUG_TRANSLATION_TYPES = [ 'postslug', 'term', 'taxonomy', 'post-type-base', 'other-slug' ];
+    /**
+     * TranslatePress SEO Pack 在 String Translation 的 slug 類型（AJAX 動作名稱的後綴）。後三個是進階設定「Load legacy SEO Pack」
+     * 改載的舊版類型：舊版的分類 slug（term-slug）儲存時只改 term meta，不觸發任何 trp_update_*_slug。
+     */
+    private const SLUG_TRANSLATION_TYPES = [ 'postslug', 'term', 'taxonomy', 'post-type-base', 'other-slug', 'term-slug', 'taxonomy-slug', 'post-type-base-slug' ];
 
     private \Closure $invalidate;
     private ?\Closure $invalidatePages;
@@ -734,7 +737,8 @@ final class YSCacheInvalidation {
     /**
      * TranslatePress SEO Pack 儲存或刪除 slug 翻譯的 AJAX 請求：只在權限與 TranslatePress 自己的 nonce 都通過時清除全站，
      * 外站偽造的請求不會觸發清除。動作與 nonce 名稱和 TranslatePress 的處理器相同（String Translation 的
-     * string_translation_save_strings_<類型>、string_translation_delete_strings，以及文章編輯器的 postslug_save_translations）。
+     * string_translation_save_strings_<類型>、string_translation_delete_strings）。文章 slug（postslug）只有 SEO Pack 編輯器的
+     * 處理器會儲存，它只接受 postslug_save_translations；String Translation 的 postslug 儲存是空函式，不會改任何東西。
      */
     public function slugTranslationRequest(): void {
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- 下面以 wp_verify_nonce() 驗證。
@@ -748,10 +752,7 @@ final class YSCacheInvalidation {
         $nonces = [];
         foreach ( self::SLUG_TRANSLATION_TYPES as $type ) {
             if ( $action === 'trp_save_translations_' . $type ) {
-                $nonces[] = 'string_translation_save_strings_' . $type;
-                if ( $type === 'postslug' ) {
-                    $nonces[] = 'postslug_save_translations';
-                }
+                $nonces[] = $type === 'postslug' ? 'postslug_save_translations' : 'string_translation_save_strings_' . $type;
             } elseif ( $action === 'trp_string_translation_delete_' . $type ) {
                 $nonces[] = 'string_translation_delete_strings';
             }

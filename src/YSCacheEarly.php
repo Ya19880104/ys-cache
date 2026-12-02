@@ -15,9 +15,9 @@ final class YSCacheEarly {
     private const NONCE_MARGIN = 300;
     /** 最近一次算出的語言建議清單（見 suggestionLanguages()）。 */
     public const LANGUAGES_OPTION = 'ys_cache_suggestion_languages';
-    /** invalidate() 清不掉而卸下 drop-in 時記下的選項，值是網頁請求上次嘗試重新接上的時間（見 maybeReattach()）。 */
+    /** invalidate() 清不掉而卸下 drop-in 時記下的選項，值是最近一次卸下或網頁請求嘗試重新接上的時間（見 maybeReattach()）。 */
     public const REATTACH_OPTION = 'ys_cache_early_reattach';
-    /** 重新接上失敗後，下一次嘗試前至少等待的秒數。 */
+    /** 卸下或接回失敗之後，下一次嘗試接回前至少等待的秒數。 */
     private const REATTACH_RETRY = 300;
     private static ?string $directory = null;
     private static ?array $config = null;
@@ -405,13 +405,13 @@ final class YSCacheEarly {
             // 另外快取的參數：YS CART 啟用時固定的三個，加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings）。
             // 只依設定與未經篩選的外掛清單決定，drop-in 內容不隨請求改變。
             'cache_query'      => array_values( array_unique( $cacheQuery ) ),
-            // 寫入端一律不存的路徑（排除路徑與公開表單路徑）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
-            'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ) ] ) ),
-            // 網站位址的路徑與固定網址結構是否含 .：判斷 slug 別名（YSCacheEarlyRequest::slugAlias()）。都是穩定的網站設定。
+            // 寫入端一律不存的路徑（排除路徑、公開表單路徑與商店私人頁）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
+            'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ),
+                ...self::privatePagePaths() ] ) ),
+            // 網站位址的路徑：判斷 slug 別名時不檢查這一段（YSCacheEarlyRequest::slugAlias()）。
             // 讀未經篩選的 home 選項：TranslatePress 等多語外掛會依這次請求的語言改寫 home_url()（例如加上 /zh-tw/），
             // drop-in 內容若跟著改變，每次切換語言都會重新同步並清除全站。
             'home_path'        => rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/',
-            'dotted_permalinks' => str_contains( (string) get_option( 'permalink_structure', '' ), '.' ),
             'languages'        => $languages,
             'language_slugs'   => $slugs,
             'default_language' => $default,
@@ -525,6 +525,11 @@ final class YSCacheEarly {
      * 寫入端與預載也以它判斷：YS CART 沒有列在清單時，管理員自行加入的這三個名稱與其他設定的參數相同。
      */
     public static function ysCartActive(): bool {
+        return self::pluginListed( '~(?:\A|/)ys-cart\.php\z~' );
+    }
+
+    /** 外掛列在未經篩選的 active_plugins（逐頁停用外掛的工具只篩選 get_option() 的結果）；無法判斷時視為列在清單裡。 */
+    private static function pluginListed( string $pattern ): bool {
         if ( ! function_exists( 'wp_load_alloptions' ) ) {
             return true;
         }
@@ -533,11 +538,54 @@ final class YSCacheEarly {
             return true;
         }
         foreach ( $active as $plugin ) {
-            if ( is_string( $plugin ) && preg_match( '~(?:\A|/)ys-cart\.php\z~', $plugin ) === 1 ) {
+            if ( is_string( $plugin ) && preg_match( $pattern, $plugin ) === 1 ) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * 寫入端在 WordPress 內一律不存的商店私人頁：WooCommerce 的購物車、結帳、我的帳戶（含底下的端點），以及 YS CART 的
+     * 購物車、結帳、會員等頁面。列進 never_store_paths，讀取器交給 WordPress 時就保留這些頁面的追蹤參數。
+     * 只取自已存的頁面設定與未經篩選的外掛清單，drop-in 內容不隨請求改變；TranslatePress 的語言前綴（url-slugs）一併列入，
+     * SEO Pack 翻譯過的 slug 無法預先得知。
+     *
+     * @return string[]
+     */
+    private static function privatePagePaths(): array {
+        $options = [];
+        if ( self::pluginListed( '~(?:\A|/)woocommerce\.php\z~' ) ) {
+            array_push( $options, 'woocommerce_cart_page_id', 'woocommerce_checkout_page_id', 'woocommerce_myaccount_page_id' );
+        }
+        if ( self::ysCartActive() ) {
+            foreach ( YSCacheIntegrations::YS_CART_PAGES as $page ) {
+                $options[] = 'ys_ec_page_' . $page . '_id';
+            }
+        }
+        if ( $options === [] || ! function_exists( 'get_page_uri' ) ) {
+            return [];
+        }
+        $home = rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' );
+        $prefixes = [ '' ];
+        $translate = get_option( 'trp_settings', [] );
+        foreach ( is_array( $translate ) && is_array( $translate['url-slugs'] ?? null ) ? $translate['url-slugs'] : [] as $slug ) {
+            if ( is_string( $slug ) && preg_match( '~\A[a-zA-Z0-9_-]{1,32}\z~', $slug ) === 1 ) {
+                $prefixes[] = '/' . strtolower( $slug );
+            }
+        }
+        $paths = [];
+        foreach ( $options as $option ) {
+            $id = (int) get_option( $option, 0 );
+            $uri = $id > 0 ? trim( (string) get_page_uri( $id ), '/' ) : '';
+            if ( $uri === '' ) {
+                continue;
+            }
+            foreach ( array_unique( $prefixes ) as $prefix ) {
+                $paths[] = $home . $prefix . '/' . $uri . '/*';
+            }
+        }
+        return array_values( array_unique( $paths ) );
     }
 
     private static function validLanguages( array $codes ): array {
@@ -592,7 +640,6 @@ final class YSCacheEarly {
             'cache_query'      => $config['cache_query'],
             'never_store_paths' => $config['never_store_paths'],
             'home_path'        => $config['home_path'],
-            'dotted_permalinks' => $config['dotted_permalinks'],
             'languages'        => $config['languages'],
             'language_slugs'   => $config['language_slugs'],
             'default_language' => $config['default_language'],
@@ -694,7 +741,7 @@ final class YSCacheEarly {
     /**
      * invalidate() 清不掉而卸下 drop-in 之後（例如 WP-CLI 或系統排程以 root、另一個帳號執行，存取不到網頁建立的儲存區），
      * 由之後的網頁請求重新接上：sync() 重新接上前會先換一個世代，舊副本不會復活；接上後清除全站，讓預載補回。
-     * 命令列不重新接上（它正是存取不到儲存區的那一方）；接不上時每 5 分鐘最多重試一次。
+     * 命令列不重新接上（它正是存取不到儲存區的那一方）。最近一次卸下或接回失敗後 5 分鐘內不嘗試，命令列工作一再清除時不會一再接回。
      * 只看自動載入的選項清單，平常的請求不會多一次查詢。
      */
     private static function maybeReattach( array $settings ): void {
@@ -723,9 +770,9 @@ final class YSCacheEarly {
         return true;
     }
 
-    /** WP-CLI，或系統排程以命令列執行 wp-cron.php：可能是別的使用者，暫存目錄也可能和網頁不同。 */
+    /** WP-CLI，或系統排程以命令列執行 wp-cron.php（見 YSCacheStorage::commandLine()）。 */
     private static function commandLine(): bool {
-        return ( defined( 'WP_CLI' ) && WP_CLI ) || ( PHP_SAPI === 'cli' && defined( 'DOING_CRON' ) && DOING_CRON );
+        return YSCacheStorage::commandLine();
     }
 
     /** 早期儲存區不見時重建（只建立目錄、鎖與新的世代，不會讓任何舊資料復活）；每個請求只檢查一次。 */
@@ -780,14 +827,29 @@ final class YSCacheEarly {
             return true;
         }
         // 清不掉（例如 WP-CLI 以別的使用者執行、存取不到儲存區）：卸下 drop-in，讀取器就不會再送出舊內容；
-        // 記下來讓之後的網頁請求重新接上（maybeReattach()）。
+        // 記下時間，讓之後的網頁請求在 REATTACH_RETRY 秒後重新接上（maybeReattach()）。長時間的命令列工作會一再清除，
+        // 等到它停下來才接回，不會每清一次就接回並清除全站；這段期間由 WordPress 內的本機快取送出頁面。
         if ( ! self::remove() ) {
             return false;
         }
-        if ( function_exists( 'update_option' ) ) {
-            update_option( self::REATTACH_OPTION, 0, true );
-        }
+        self::recordDetached();
         return true;
+    }
+
+    /**
+     * 寫入接回紀錄。同一個程序先前寫過紀錄、之後網頁請求接回並刪掉了這一列時，這個程序的選項快取已經過期，
+     * update_option() 會以為選項還在而只做 UPDATE（影響 0 列）：先清掉選項快取，讓它從資料庫重新讀取再寫入。
+     */
+    private static function recordDetached(): void {
+        if ( ! function_exists( 'update_option' ) ) {
+            return;
+        }
+        if ( function_exists( 'wp_cache_delete' ) ) {
+            wp_cache_delete( 'alloptions', 'options' );
+            wp_cache_delete( 'notoptions', 'options' );
+            wp_cache_delete( self::REATTACH_OPTION, 'options' );
+        }
+        update_option( self::REATTACH_OPTION, time(), true );
     }
 
     private static function lines( $value ): array {

@@ -420,24 +420,23 @@ final class YSCacheEarlyRequest {
     }
 
     /**
-     * WordPress 查詢頁面與文章時會把 slug 正規化（sanitize_title_for_query）：~ 拿掉、. 換成 -、連續的 - 合併、前後的 - 去掉，
-     * 所以 /sh~op/、/shop--/、/-shop/、/shop./ 都會顯示 /shop/。這些寫法 WordPress 自己不會產生，各存一份只會讓外人製造大量的鍵，
-     * 所以和大寫、編碼的別名一樣交給 WordPress（不讀、不寫、不拿掉追蹤參數）。
-     * 網站位址本身的路徑（home_path，例如 /~user/）不檢查；固定網址結構含 . 的網站（例如 .html 結尾，dotted_permalinks）允許 .。
+     * WordPress 查詢頁面與文章時會把 slug 正規化（sanitize_title_for_query）：~ 拿掉、連續的 - 合併、前後的 - 去掉，
+     * 所以 /sh~op/、/shop--/、/-shop/ 都會顯示 /shop/。這些寫法 WordPress 自己不會產生，各存一份只會讓外人製造大量的鍵，
+     * 所以和大寫、編碼的別名一樣交給 WordPress（不讀、不寫、不拿掉追蹤參數）。網站位址本身的路徑（home_path，例如 /~user/）不檢查。
      *
-     * 這裡只檢查任何版本的 WordPress 都不會存進 slug 的寫法。標點、重音字母、零寬字元等編碼字元可能出現在舊版 WordPress 存下的 slug，
-     * 讀取器無法分辨，交給寫入端以 WordPress 解析的結果判斷（YSCacheAliases）。
+     * 這裡只檢查任何版本的 WordPress 都不會存進 slug 的寫法。. 不在此列：外掛會產生 .html 的正式網址（Permalink Manager、
+     * .html on PAGES），而 /shop./ 這類寫法由寫入端以 WordPress 解析的 slug 比對擋下。標點、重音字母、零寬字元等編碼字元
+     * 可能出現在舊版 WordPress 存下的 slug，讀取器同樣無法分辨，交給寫入端以 WordPress 解析的結果判斷（YSCacheAliases）。
      */
     public static function slugAlias( string $path, array $config ): bool {
         $home = (string) ( $config['home_path'] ?? '/' );
         if ( strlen( $home ) > 1 && str_starts_with( $path, $home ) ) {
             $path = substr( $path, strlen( $home ) - 1 );
         }
-        $dots = ! empty( $config['dotted_permalinks'] );
         $previous = '';
         foreach ( explode( '/', $path ) as $segment ) {
             if ( $segment !== '' && ( str_contains( $segment, '--' ) || $segment[0] === '-' || str_ends_with( $segment, '-' )
-                || str_contains( $segment, '~' ) || ( ! $dots && str_contains( $segment, '.' ) )
+                || str_contains( $segment, '~' )
                 // /page/01/ 與 comment-page-01 是 /page/1/ 與 comment-page-1 的別名。
                 || ( $previous === 'page' && preg_match( '~\A0[0-9]+\z~', $segment ) ) || preg_match( '~\Acomment-page-0[0-9]+\z~', $segment ) ) ) {
                 return true;

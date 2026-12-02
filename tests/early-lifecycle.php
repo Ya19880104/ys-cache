@@ -153,11 +153,33 @@ namespace {
         return $GLOBALS['options'][ $name ] ?? $default;
     }
 
-    /** 與 WordPress 相同：自動載入的選項也出現在 wp_load_alloptions()。 */
+    /**
+     * 與 WordPress 相同：舊值取自這個程序的選項快取（自動載入的在 wp_load_alloptions()）；相同就不寫入，
+     * 快取以為存在、資料庫卻已沒有這一列時，UPDATE 影響 0 列並回傳 false。自動載入的選項也放進 alloptions。
+     */
     function update_option( string $name, $value, $autoload = null ): bool {
+        $cached = array_key_exists( $name, $GLOBALS['alloptions'] ?? [] ) ? $GLOBALS['alloptions'][ $name ]
+            : ( array_key_exists( $name, $GLOBALS['options'] ?? [] ) ? $GLOBALS['options'][ $name ] : false );
+        if ( $cached === $value || ( $cached !== false && ! array_key_exists( $name, $GLOBALS['options'] ?? [] ) ) ) {
+            return false;
+        }
         $GLOBALS['options'][ $name ] = $value;
         if ( $autoload === true ) {
             $GLOBALS['alloptions'][ $name ] = $value;
+        }
+        return true;
+    }
+
+    /** 清掉選項快取：alloptions 改從「資料庫」（$GLOBALS['options']）重新讀取，資料庫已沒有的列不再留著。 */
+    function wp_cache_delete( string $key, string $group = '' ): bool {
+        if ( $group === 'options' && $key === 'alloptions' ) {
+            foreach ( array_keys( $GLOBALS['alloptions'] ?? [] ) as $name ) {
+                if ( array_key_exists( $name, $GLOBALS['options'] ?? [] ) ) {
+                    $GLOBALS['alloptions'][ $name ] = $GLOBALS['options'][ $name ];
+                } else {
+                    unset( $GLOBALS['alloptions'][ $name ] );
+                }
+            }
         }
         return true;
     }
@@ -169,6 +191,11 @@ namespace {
 
     function trailingslashit( $value ): string {
         return rtrim( (string) $value, '/\\' ) . '/';
+    }
+
+    /** 測試替身：頁面的完整路徑（$GLOBALS['page_uris']，以頁面 ID 為鍵）。 */
+    function get_page_uri( $page ) {
+        return $GLOBALS['page_uris'][ (int) $page ] ?? false;
     }
 
     /** 未經篩選的自動載入選項（逐頁停用外掛的工具只篩選 get_option() 的結果）。 */
@@ -267,13 +294,26 @@ namespace {
         unset( $GLOBALS['alloptions'] );
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
+        // 商店私人頁（WooCommerce 的購物車、結帳、我的帳戶，YS CART 的購物車等）寫入端一律不存：讀取器保留它們的追蹤參數。
+        // 只取自已存的頁面設定與未經篩選的外掛清單，TranslatePress 的語言前綴一併列入。
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php', 'ys-cart/ys-cart.php' ] ) ];
+        $GLOBALS['options'] = ( $GLOBALS['options'] ?? [] ) + [ 'woocommerce_cart_page_id' => '7', 'woocommerce_checkout_page_id' => '8', 'woocommerce_myaccount_page_id' => '0',
+            'ys_ec_page_cart_id' => '9', 'trp_settings' => [ 'url-slugs' => [ 'zh_TW' => 'zh-tw', 'en_US' => 'EN', 'bad' => '../x' ] ] ];
+        $GLOBALS['page_uris'] = [ 7 => 'cart', 8 => 'shop/checkout', 9 => '%e8%b3%bc%e7%89%a9%e8%bb%8a' ];
+        expect_same( [ '/members/*', '/cart/*', '/zh-tw/cart/*', '/en/cart/*', '/shop/checkout/*', '/zh-tw/shop/checkout/*', '/en/shop/checkout/*',
+            '/%e8%b3%bc%e7%89%a9%e8%bb%8a/*', '/zh-tw/%e8%b3%bc%e7%89%a9%e8%bb%8a/*', '/en/%e8%b3%bc%e7%89%a9%e8%bb%8a/*' ],
+            Early::config( array_replace( $settings, [ 'exclude_paths' => '/members/*' ] ), true )['never_store_paths'], 'Keep the tracking parameters of private store pages' );
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'ys-cache/ys-cache.php' ] ) ];
+        expect_same( [], Early::config( $settings, true )['never_store_paths'], 'Without WooCommerce or YS CART their page settings are ignored' );
+        unset( $GLOBALS['alloptions'], $GLOBALS['page_uris'], $GLOBALS['options']['woocommerce_cart_page_id'], $GLOBALS['options']['woocommerce_checkout_page_id'],
+            $GLOBALS['options']['woocommerce_myaccount_page_id'], $GLOBALS['options']['ys_ec_page_cart_id'], $GLOBALS['options']['trp_settings'] );
         // 網站位址的路徑取自未經篩選的 home 選項：多語外掛依請求語言改寫 home_url() 時，drop-in 內容不能跟著改變。
         $GLOBALS['options']['home'] = 'https://store.example.test/~shop';
         $GLOBALS['options']['permalink_structure'] = '/%year%/%postname%.html';
         $homeConfig = Early::config( $settings, true );
-        expect_same( [ '/~shop/', true ], [ $homeConfig['home_path'], $homeConfig['dotted_permalinks'] ], 'Read the site path and permalink structure from the stored options' );
+        expect_same( [ '/~shop/', false ], [ $homeConfig['home_path'], array_key_exists( 'dotted_permalinks', $homeConfig ) ], 'Read the site path from the stored home option' );
         unset( $GLOBALS['options']['home'], $GLOBALS['options']['permalink_structure'] );
-        expect_same( [ '/', false ], [ Early::config( $settings, true )['home_path'], Early::config( $settings, true )['dotted_permalinks'] ], 'A root site without dotted permalinks' );
+        expect_same( '/', Early::config( $settings, true )['home_path'], 'A root site' );
         // TranslatePress 在 /en/ 請求改寫 home_url()：drop-in 內容不變，maybeUpgrade() 不會重寫、也不會清除全站。
         $dropinBefore = (string) file_get_contents( $dropin );
         $epochBefore = Store::snapshot( $directory, $path );
@@ -363,18 +403,30 @@ namespace {
         expect_same( true, Early::invalidate( $path ), 'A purge that cannot reach the store detaches the reader' );
         $setDirectory( null );
         $resetStore();
-        expect_same( [ false, 0, 0 ], [ Early::owned(), $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null, $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ],
-            'Remember to reattach the reader in an autoloaded option' );
+        $detachedAt = $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null;
+        expect_same( [ false, true, true ], [ Early::owned(), is_int( $detachedAt ) && $detachedAt >= time() - 5, ( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ) === $detachedAt ],
+            'Remember when the reader was detached, in an autoloaded option' );
+        // 卸下後先等一段時間：長時間的命令列工作一再清除時，不會每清一次就接回並清除全站（這段期間由 WordPress 內的本機快取送出）。
+        Early::maybeUpgrade( $settings );
+        expect_same( false, Early::owned(), 'Wait a while after the reader was detached' );
+        update_option( Early::REATTACH_OPTION, time() - 301, true );
         $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
         Early::maybeUpgrade( $settings );
         expect_same( [ true, false, false ], [ Early::owned(), isset( $GLOBALS['options'][ Early::REATTACH_OPTION ] ), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ],
-            'The next web request reattaches the reader and forgets the record' );
+            'After the wait the next web request reattaches the reader and forgets the record' );
         expect_same( $code, file_get_contents( $dropin ), 'The reattached drop-in is the current one' );
         expect_same( $purges + 1, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'Reattaching purges the whole site so preloading refills it' );
         expect_same( null, Store::read( $directory, $host, $path, $variant ), 'Nothing from before the failed purge is served after reattaching' );
+        // 同一個程序再卸下一次：網頁請求已接回並刪掉紀錄，這個程序的選項快取卻還留著舊值，update_option() 會以為選項還在而只做 UPDATE。
+        $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] = time() - 1000;
+        $setDirectory( $dropin . DIRECTORY_SEPARATOR . 'early' );
+        $resetStore();
+        expect_same( true, Early::invalidate( $path ), 'A second purge from the same process that cannot reach the store detaches again' );
+        $setDirectory( null );
+        $resetStore();
+        expect_same( [ false, true ], [ Early::owned(), is_int( $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null ) && $GLOBALS['options'][ Early::REATTACH_OPTION ] >= time() - 5 ],
+            'The record is written again even though this process cached an old value' );
         // 接不上時每 5 分鐘最多重試一次；設定不再要求早期快取時直接忘掉紀錄。
-        expect_same( true, Early::remove(), 'Detach for the retry checks' );
-        update_option( Early::REATTACH_OPTION, time(), true );
         Early::maybeUpgrade( $settings );
         expect_same( false, Early::owned(), 'Wait before retrying a recent attempt' );
         update_option( Early::REATTACH_OPTION, time() - 301, true );

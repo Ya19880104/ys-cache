@@ -419,14 +419,20 @@ $slugRequest = static function ( string $action, string $nonce, bool $translator
     fire( 'wp_ajax_' . $action );
     fire( 'shutdown' );
 };
-foreach ( [ 'postslug', 'term', 'taxonomy', 'post-type-base', 'other-slug' ] as $type ) {
+// 後三個是 TranslatePress「Load legacy SEO Pack」改載的舊版類型（舊版分類 slug 儲存時只改 term meta）。
+foreach ( [ 'term', 'taxonomy', 'post-type-base', 'other-slug', 'term-slug', 'taxonomy-slug', 'post-type-base-slug' ] as $type ) {
     $slugRequest( 'trp_save_translations_' . $type, 'nonce-string_translation_save_strings_' . $type );
     assert_count( 1, 'Saving or clearing a ' . $type . ' slug translation in String Translation' );
+}
+foreach ( [ 'postslug', 'term', 'taxonomy', 'post-type-base', 'other-slug' ] as $type ) {
     $slugRequest( 'trp_string_translation_delete_' . $type, 'nonce-string_translation_delete_strings' );
     assert_count( 1, 'Deleting a ' . $type . ' slug translation' );
 }
+// 文章 slug 只有 SEO Pack 編輯器的處理器會儲存（postslug_save_translations）；String Translation 的 postslug 儲存什麼都不改。
 $slugRequest( 'trp_save_translations_postslug', 'nonce-postslug_save_translations' );
 assert_count( 1, 'Saving a post slug translation from the post editor' );
+$slugRequest( 'trp_save_translations_postslug', 'nonce-string_translation_save_strings_postslug' );
+assert_count( 0, 'A String Translation nonce saves no post slug, so nothing is cleared' );
 foreach ( [
     [ 'trp_save_translations_other-slug', 'nonce-string_translation_save_strings_term', true, 'POST' ],
     [ 'trp_save_translations_other-slug', 'nonce-string_translation_delete_strings', true, 'POST' ],

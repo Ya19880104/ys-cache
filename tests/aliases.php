@@ -77,13 +77,15 @@ namespace {
     }
 
     function get_taxonomy( string $taxonomy ) {
-        return (object) [ 'name' => $taxonomy, 'query_var' => [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat' ][ $taxonomy ] ?? false ];
+        $var = [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat' ][ $taxonomy ] ?? false;
+        return (object) [ 'name' => $taxonomy, 'query_var' => $var, 'rewrite' => $var === false ? false : [ 'slug' => $taxonomy ] ];
     }
 
     /** 已註冊的分類（含 Polylang 那種以分類記錄語言、查詢變數是 lang 的外掛）。 */
     function get_taxonomies( array $args = [], string $output = 'names' ): array {
         return array_map( 'get_taxonomy', [ 'category', 'post_tag', 'product_cat', 'doc_cat', 'private_tax' ] )
-            + [ 'language' => (object) [ 'name' => 'language', 'query_var' => 'lang' ], 'post_format' => (object) [ 'name' => 'post_format', 'query_var' => 'post_format' ] ];
+            + [ 'language' => (object) [ 'name' => 'language', 'query_var' => 'lang', 'rewrite' => false ],
+                'post_format' => (object) [ 'name' => 'post_format', 'query_var' => 'post_format', 'rewrite' => [ 'slug' => 'type' ] ] ];
     }
 
     function get_post_types( array $args = [], string $output = 'names' ): array {
@@ -113,9 +115,19 @@ namespace {
         return $GLOBALS['terms'][ $id ] ?? null;
     }
 
-    /** TranslatePress 的語言前綴（$GLOBALS['language_prefix']，例如 /de）與 home_url() 篩選器相同，加在固定網址前面。 */
+    /**
+     * TranslatePress 的語言前綴（$GLOBALS['language_prefix']，例如 /de）與 home_url() 篩選器相同，加在固定網址前面。
+     * 與 WordPress 相同，靜態首頁的固定網址是首頁網址；$GLOBALS['permalinks'] 模擬外掛改過的固定網址（Polylang、.html 外掛）。
+     */
     function get_permalink( $post ): string {
-        return 'https://store.example.test' . ( $GLOBALS['language_prefix'] ?? '' ) . '/' . ( $post->post_type === 'attachment' && $post->post_parent === 31 ? 'guides/' : '' ) . get_page_uri( $post ) . '/';
+        if ( isset( $GLOBALS['permalinks'][ $post->ID ] ) ) {
+            return $GLOBALS['permalinks'][ $post->ID ];
+        }
+        $home = 'https://store.example.test' . ( $GLOBALS['language_prefix'] ?? '' ) . '/';
+        if ( ( $GLOBALS['options']['show_on_front'] ?? '' ) === 'page' && (int) ( $GLOBALS['options']['page_on_front'] ?? 0 ) === $post->ID ) {
+            return $home;
+        }
+        return $home . ( $post->post_type === 'attachment' && $post->post_parent === 31 ? 'guides/' : '' ) . get_page_uri( $post ) . '/';
     }
 
     function wp_parse_url( string $url, int $component = -1 ) {
@@ -128,6 +140,10 @@ namespace {
 
     function is_date(): bool {
         return ! empty( $GLOBALS['is_date'] );
+    }
+
+    function is_home(): bool {
+        return ! empty( $GLOBALS['is_home'] );
     }
 
     function apply_filters( string $hook, $value, ...$args ) {
@@ -200,9 +216,11 @@ namespace {
     $product = new WP_Post( 40, '%e8%96%b0%e8%a1%a3%e8%8d%89', 'product' );
     $doc = new WP_Post( 50, 'install', 'doc' );
 
+    // 沒有指定規則時視為有規則比對到（真實的請求都是如此）；'NONE' 代表沒有任何規則比對到（首頁，或查詢變數來自 request 篩選器）。
     $check = static function ( $queried, array $vars, bool $expected, string $label, string $path = '/', string $rule = '', string $request = '', string $query = '' ): void {
         $GLOBALS['queried'] = $queried;
-        $GLOBALS['wp'] = (object) [ 'query_vars' => $vars, 'matched_rule' => $rule, 'request' => $request, 'matched_query' => $query ];
+        $GLOBALS['wp'] = (object) [ 'query_vars' => $vars, 'matched_rule' => $rule === 'NONE' ? '' : ( $rule === '' ? 'test-rule' : $rule ),
+            'request' => $request, 'matched_query' => $query, 'public_query_vars' => $GLOBALS['public_query_vars'] ?? null ];
         expect_same( $expected, Aliases::isAlias( $path ), ( $expected ? 'Refuse the alias: ' : 'Store the address: ' ) . $label );
     };
 
@@ -335,12 +353,23 @@ namespace {
     $check( $hello, [ 'name' => 'hello-world', 'print' => 'large' ], false, 'an endpoint value a plugin allows' );
     unset( $GLOBALS['filters'] );
 
-    // 固定網址結構含 .（/%postname%.html）：WordPress 的規則沒有跳脫 .，網址必須以文章的固定網址開頭。
+    // 固定網址含 .（/%postname%.html 結構，或替頁面、文章加上 .html 的外掛）：產生它的規則可能沒有跳脫 .，網址必須以固定網址開頭。
     $GLOBALS['options']['permalink_structure'] = '/%postname%.html';
     $dotted = new WP_Post( 70, 'hello-dot' );
     $GLOBALS['posts'][70] = $dotted;
+    $GLOBALS['permalinks'][70] = 'https://store.example.test/hello-dot.html';
+    $check( $dotted, [ 'name' => 'hello-dot' ], false, 'a dotted permalink', '/hello-dot.html' );
+    $check( $dotted, [ 'name' => 'hello-dot', 'page' => '2' ], false, 'page 2 of a dotted permalink', '/hello-dot.html/2' );
     $check( $dotted, [ 'name' => 'hello-dot' ], true, 'a dotted permalink written with another character', '/hello-dotxhtml' );
     unset( $GLOBALS['options']['permalink_structure'] );
+    // .html on PAGES 與 Permalink Manager：固定網址結構沒有 .，但外掛產生的正式網址有。
+    $GLOBALS['permalinks'][20] = 'https://store.example.test/parent.html';
+    $check( $GLOBALS['posts'][20], [ 'pagename' => 'parent' ], false, 'a page that a plugin gives a .html address', '/parent.html' );
+    $check( $GLOBALS['posts'][20], [ 'pagename' => 'parent' ], true, 'that page written with another character', '/parentxhtml' );
+    $GLOBALS['permalinks'][10] = 'https://store.example.test/hello-world.html';
+    $check( $hello, [ 'name' => 'hello-world' ], false, 'a post with a custom .html address', '/hello-world.html' );
+    $check( $hello, [ 'name' => 'hello-world.' ], true, 'a dot that WordPress turns into nothing', '/hello-world./' );
+    unset( $GLOBALS['permalinks'] );
 
     // 日期彙整：get_month_link()、get_day_link() 一律補 0。
     $GLOBALS['is_date'] = true;
@@ -389,6 +418,21 @@ namespace {
     $GLOBALS['terms'][10] = new WP_Term( 10, '0-sugar', 'product_cat' );
     $check( $GLOBALS['terms'][10], [ 'product_cat' => '0-sugar' ], false, 'a category slug that starts with 0' );
     $check( $category, [ 'category_name' => 'uncategorized', 'lang' => 'en' ], false, 'a language that Polylang keeps as a taxonomy' );
+    // name、attachment、author_name 是 0 時 WordPress 會照常查詢：標題是 0 的文章、檔名 0.jpg 的附件打得開，照常寫入。
+    $zeroImage = new WP_Post( 62, '0', 'attachment', 10 );
+    $GLOBALS['permalinks'][62] = 'https://store.example.test/hello-world/attachment/0/';
+    $check( $zeroImage, [ 'attachment' => '0' ], false, 'an attachment whose slug is 0', '/hello-world/attachment/0/' );
+    $zeroPost = new WP_Post( 63, '0' );
+    $GLOBALS['post_terms'][63] = [ 1 ];
+    $check( $zeroPost, [ 'category_name' => 'uncategorized', 'name' => '0' ], false, 'a post whose slug is 0 under /%category%/%postname%/' );
+    $check( null, [ 'author_name' => '0' ], false, 'an author name 0, which WordPress answers with 404' );
+    $check( null, [ 'guide' => 'a/0' ], false, 'a hierarchical custom post type path ending in 0, which WordPress looks up' );
+    unset( $GLOBALS['permalinks'], $GLOBALS['post_terms'][63] );
+    // WordPress 解析數字 slug 文章時把 page 設成整數 0（wp_resolve_numeric_slug_conflicts()）：這是文章的正式網址，照常寫入。
+    $check( new WP_Post( 64, '2025' ), [ 'page' => 0, 'name' => '2025' ], false, 'a numeric slug that WordPress resolves with page set to the integer 0', '/2025/' );
+    $check( new WP_Post( 65, '50', 'post', 0, '2026-12-02 08:00:00' ), [ 'page' => 0, 'name' => '50', 'year' => '2026', 'monthnum' => '12' ], false,
+        'a numeric slug under /%year%/%monthnum%/%postname%/', '/2026/12/50/' );
+    $check( $hello, [ 'name' => 'hello-world', 'page' => '0' ], true, 'a post page 0 written in the address', '/hello-world/0/' );
 
     // 日期是 0 或超出範圍：WordPress 以 absint() 讀取，改顯示上一層彙整或首頁（/0000/ 是首頁，is_date() 也不成立）。
     foreach ( [
@@ -416,9 +460,21 @@ namespace {
     $check( $front, [ 'pagename' => 'home', 'cpage' => '1' ], true, 'a comment page of the static front page by its slug', '/home/comment-page-1/' );
     unset( $GLOBALS['options']['page_comments'] );
     $check( $child, [ 'pagename' => 'parent/child' ], false, 'another page while a static front page is set' );
+    // TranslatePress：德文首頁的正式網址是 /de/，以 slug 開啟（/de/home/）是別名。
+    $GLOBALS['language_prefix'] = '/de';
+    $check( $front, [ 'pagename' => 'home' ], true, 'the front page by its slug under a TranslatePress language', '/de/home/' );
+    unset( $GLOBALS['language_prefix'] );
+    // Polylang 預設設定（redirect_lang 關閉）：英文首頁的正式網址就是 /en/home-en/（get_permalink() 與清除都用它），照常寫入。
+    $frontEn = new WP_Post( 81, 'home-en', 'page' );
+    $GLOBALS['options']['page_on_front'] = '81';
+    $GLOBALS['permalinks'][81] = 'https://store.example.test/en/home-en/';
+    $check( $frontEn, [ 'pagename' => 'home-en', 'lang' => 'en' ], false, 'a Polylang front page translation at its own address', '/en/home-en/' );
+    $check( $frontEn, [ 'pagename' => 'home-en', 'lang' => 'en', 'paged' => '2' ], false, 'page 2 of that front page', '/en/home-en/page/2/', '(.?.+?)/page/?([0-9]{1,})/?$', 'en/home-en/page/2' );
+    $check( $frontEn, [ 'pagename' => 'home-en', 'lang' => 'en' ], true, 'that front page under another path', '/en/elsewhere/home-en/' );
+    unset( $GLOBALS['permalinks'] );
     $GLOBALS['options']['page_on_front'] = '5';
     $check( $shop, [ 'pagename' => 'shop', 'ys_ec_product_slug' => 'abc-soap' ], false, 'a YS CART product when the shop page is the front page' );
-    $check( $shop, [ 'pagename' => 'shop' ], true, 'the shop page by its slug when it is the front page' );
+    $check( $shop, [ 'pagename' => 'shop' ], true, 'the shop page by its slug when it is the front page', '/shop/' );
     unset( $GLOBALS['options']['show_on_front'], $GLOBALS['options']['page_on_front'] );
 
     // AMP 這類外掛在 request 篩選器把空的端點值改成 1：以 WordPress 從網址解析出的值（matched_query）判斷，/hello-world/amp/ 照常寫入。
@@ -439,6 +495,66 @@ namespace {
     $check( $hello, [ 'name' => 'hello-world' ], false, 'an endpoint value a plugin allows without a query variable', '/hello-world/share/x/', $shareRule, 'hello-world/share/x', 'name=hello-world&=x' );
     unset( $GLOBALS['filters'] );
     array_pop( $GLOBALS['wp_rewrite']->endpoints );
+
+    // 規則取出的值被 WordPress 丟掉（不是公開查詢變數）：核心的 .*wp-register.php$、非公開卻有改寫規則的文章類型，任意寫法都顯示首頁。
+    $GLOBALS['public_query_vars'] = [ 'p', 'page_id', 'name', 'pagename', 'page', 'paged', 'cpage', 'category_name', 'tag', 'lang', 'print', 'product', 'post_type' ];
+    $GLOBALS['is_home'] = true;
+    $check( null, [], true, 'the core wp-register rule with any text', '/aaa/bbb/wp-register0php/', '.*wp-register.php$', 'aaa/bbb/wp-register0php', 'register=true' );
+    $check( null, [ 'page' => '' ], true, 'a non-public post type that still has rewrite rules', '/gspbstylebook/x/', 'gspbstylebook/([^/]+)(?:/([0-9]+))?/?$', 'gspbstylebook/x', 'gspbstylebook=x&page=' );
+    $check( $hello, [ 'name' => 'hello-world', 'page' => '' ], false, 'a rule with only public variables', '/hello-world/', '([^/]+)(?:/([0-9]+))?/?$', 'hello-world', 'name=hello-world&page=' );
+    // 首頁的其他寫法：只有頁碼的部落格首頁，網址必須是首頁本身或 /page/N/；查詢變數是 0 的首頁不寫入。
+    $check( null, [], false, 'the blog front page', '/', 'NONE', '' );
+    $check( null, [ 'paged' => '2' ], false, 'page 2 of the blog front page', '/page/2/', 'page/?([0-9]{1,})/?$', 'page/2' );
+    $check( null, [], true, 'a rule of another plugin that drops the whole query', '/foo/bar/', 'foo/(.+)/?$', 'foo/bar', '' );
+    $check( null, [ 'lang' => 'en' ], false, 'a Polylang language front page', '/en/', 'en/?$', 'en', 'lang=en' );
+    $check( null, [ 'wc-api-version' => '1', 'wc-api-route' => '0' ], true, 'a WooCommerce API route of 0 that falls back to the front page', '/wc-api/v10/', 'wc-api/v([1-3]{1})/?$', 'wc-api/v10', 'wc-api-version=1&wc-api-route=0' );
+    $check( null, [ 'paged' => 0 ], false, 'an integer 0 that WordPress or a plugin set is not a route value', '/', 'NONE', '' );
+    $check( null, [ 'filter' => '0' ], false, 'a query-string value of 0 on the blog front page, which no rule took from the address', '/', 'NONE', '', '' );
+    // 首頁上的端點本身（值是空的）照常快取，與其他端點相同；沒有查詢變數的端點也一樣。
+    $check( null, [ 'print' => '' ], false, 'an endpoint of the front page', '/print/', 'print(/(.*))?/?$', 'print', 'print=' );
+    $GLOBALS['wp_rewrite']->endpoints[] = [ 1, 'share', false ];
+    $check( null, [], false, 'an endpoint of the front page without a query variable', '/share/', 'share(/(.*))?/?$', 'share', '=' );
+    array_pop( $GLOBALS['wp_rewrite']->endpoints );
+    unset( $GLOBALS['is_home'] );
+    $GLOBALS['options']['show_on_front'] = 'page';
+    $GLOBALS['options']['page_on_front'] = '80';
+    $check( $front, [], false, 'the static front page at its address with no rule', '/', 'NONE', '' );
+    $check( $front, [], true, 'the static front page under a rule that dropped the query', '/foo/bar/', 'foo/(.+)/?$', 'foo/bar', '' );
+    $GLOBALS['options']['page_comments'] = '1';
+    $check( $front, [ 'page_id' => '80', 'cpage' => '1' ], false, 'a comment page of the static front page', '/comment-page-1/', 'comment-page-([0-9]{1,})/?$', 'comment-page-1', 'page_id=80&cpage=1' );
+    unset( $GLOBALS['options']['show_on_front'], $GLOBALS['options']['page_on_front'], $GLOBALS['options']['page_comments'], $GLOBALS['public_query_vars'] );
+    // 外掛在查詢之後換成另一種內容：分類彙整的網址顯示 Elementor 到達頁（到達頁沒有這個分類）。
+    $landing = new WP_Post( 77, 'promo-lp', 'e-landing-page' );
+    $check( $landing, [ 'category_name' => 'promo-lp', 'paged' => '2' ], true, 'a category address that a plugin turned into a landing page', '/category/promo-lp/page/2/',
+        'category/(.+?)/page/?([0-9]{1,})/?$', 'category/promo-lp/page/2' );
+    $check( $landing, [ 'category_name' => 'promo-lp' ], true, 'that landing page without a page number', '/category/promo-lp/', 'category/(.+?)/?$', 'category/promo-lp' );
+    // 在 %category% 結構下，到達頁自己的網址 /promo-lp/ 也被解析成 category_name，再由同一段程式救回：它是正式網址，照常寫入。
+    $check( $landing, [ 'category_name' => 'promo-lp' ], false, 'a landing page at its own address under /%category%/%postname%/', '/promo-lp/', '(.+?)/?$', 'promo-lp', 'category_name=promo-lp' );
+    // 沒有任何規則比對到、查詢變數來自 request 篩選器（Rank Math「移除商品前綴」只看最後一段）：網址必須在商品固定網址的群組裡。
+    $productPath = '/%e8%96%b0%e8%a1%a3%e8%8d%89/';
+    $check( $product, [ 'schema-preview' => '', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'post_type' => 'product' ], false,
+        'a product at its address after a request filter removed the base', $productPath, 'NONE', ltrim( $productPath, '/' ) );
+    $check( $product, [ 'schema-preview' => '', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'post_type' => 'product' ], true,
+        'any prefix and suffix that the request filter ignores', '/x/y' . $productPath . 'schema-preview-zzz/', 'NONE', 'x/y/%e8%96%b0%e8%a1%a3%e8%8d%89/schema-preview-zzz' );
+    $check( $product, [ 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'post_type' => 'product', 'page' => '2' ], false,
+        'page 2 of that product with no rule', rtrim( $productPath, '/' ) . '/2/', 'NONE' );
+    // 兩段式的寫法先被附件規則比對到（matched_query 是 attachment），request 篩選器再把查詢換成商品：物件變數與 matched_query 對不上。
+    $check( $product, [ 'schema-preview' => '', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'post_type' => 'product' ], true,
+        'a two-segment address that an attachment rule matched before a request filter replaced the query', $productPath . 'schema-preview-x/',
+        '[^/]+/([^/]+)/?$', ltrim( $productPath, '/' ) . 'schema-preview-x', 'attachment=schema-preview-x' );
+    $check( $product, [ 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'post_type' => 'product' ], false,
+        'a product whose query matches what the rule took from the address', '/product' . $productPath, 'product/([^/]+)/?$', 'product' . rtrim( $productPath, '/' ),
+        'product=%E8%96%B0%E8%A1%A3%E8%8D%89' );
+    // WordPress 解析數字 slug 的文章時把 year 改寫成 name：仍是文章自己的網址，照常寫入。
+    $check( new WP_Post( 66, '2024' ), [ 'page' => 0, 'name' => '2024' ], false, 'a numeric slug that WordPress rewrote from a year archive', '/2024/', '([0-9]{4})/?$', '2024', 'year=2024' );
+    // Permalink Manager 的自訂網址加上端點、沒有比對到規則：去掉端點後在固定網址的群組裡。
+    $GLOBALS['wp_rewrite']->endpoints[] = [ 1, 'amp', 'amp' ];
+    $GLOBALS['permalinks'][10] = 'https://store.example.test/custom/hello/';
+    $check( $hello, [ 'name' => 'hello-world', 'amp' => '' ], false, 'a custom address with an endpoint and no rewrite rule', '/custom/hello/amp/', 'NONE', 'custom/hello/amp' );
+    $check( $hello, [ 'name' => 'hello-world' ], true, 'that post under another address with no rewrite rule', '/other/hello/', 'NONE', 'other/hello' );
+    array_pop( $GLOBALS['wp_rewrite']->endpoints );
+    unset( $GLOBALS['permalinks'] );
+    $check( $shop, [ 'page_id' => 5, 'ys_ec_product_slug' => 'abc-soap' ], false, 'a YS CART route, whose handler clears the matched rule', '/shop/abc-soap/', 'NONE' );
 
     $GLOBALS['wp'] = null;
     expect_same( false, Aliases::isAlias( '/' ), 'Without a parsed request there is nothing to compare' );

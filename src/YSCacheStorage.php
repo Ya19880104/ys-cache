@@ -26,7 +26,9 @@ final class YSCacheStorage {
              strpos( $normal( $directory ) . '/', $normal( WP_CONTENT_DIR ) . '/' ) === 0 ) {
             return '';
         }
-        if ( ! is_dir( $directory ) && ! @mkdir( $directory, 0700 ) && ! is_dir( $directory ) ) {
+        // 以 wp-content 擁有者以外的身分（例如 root）執行的命令列不建立儲存區：建立後擁有者是它，網頁使用者就再也用不了
+        // （例如 tmpfs 的 /tmp 重開機清空後，第一個碰到 WordPress 的是 root 的系統排程）。交給下一個網頁請求建立。
+        if ( ! is_dir( $directory ) && ( self::foreignCommandLine() || ( ! @mkdir( $directory, 0700 ) && ! is_dir( $directory ) ) ) ) {
             return '';
         }
         clearstatcache( true, $directory );
@@ -37,6 +39,20 @@ final class YSCacheStorage {
             return '';
         }
         return $directory;
+    }
+
+    /** WP-CLI，或系統排程以命令列執行 wp-cron.php：可能是別的使用者，暫存目錄也可能和網頁不同。 */
+    public static function commandLine(): bool {
+        return ( defined( 'WP_CLI' ) && WP_CLI ) || ( PHP_SAPI === 'cli' && defined( 'DOING_CRON' ) && DOING_CRON );
+    }
+
+    /** 命令列的有效使用者不是 wp-content 的擁有者（例如 root 或部署帳號）；無法判斷時（沒有 posix 擴充）視為同一個使用者。 */
+    private static function foreignCommandLine(): bool {
+        if ( ! self::commandLine() || ! function_exists( 'posix_geteuid' ) || ! defined( 'WP_CONTENT_DIR' ) ) {
+            return false;
+        }
+        $owner = @fileowner( WP_CONTENT_DIR );
+        return $owner !== false && $owner !== posix_geteuid();
     }
 
     private static function bucket( string $directory, string $key, bool $create ): string {
