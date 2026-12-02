@@ -26,6 +26,15 @@ namespace YangSheep\Ecommerce\Models {
     }
 }
 
+namespace YangSheep\Cache {
+    /** 測試替身：TranslatePress 各語言的網址（$GLOBALS['translated_urls']，以原網址為鍵）。 */
+    final class YSCacheIntegrations {
+        public static function translatedUrls( array $urls ): array {
+            return array_intersect_key( $GLOBALS['translated_urls'] ?? [], array_flip( array_filter( $urls, 'is_string' ) ) );
+        }
+    }
+}
+
 namespace {
     if ( PHP_SAPI !== 'cli' ) {
         exit;
@@ -555,6 +564,16 @@ namespace {
     array_pop( $GLOBALS['wp_rewrite']->endpoints );
     unset( $GLOBALS['permalinks'] );
     $check( $shop, [ 'page_id' => 5, 'ys_ec_product_slug' => 'abc-soap' ], false, 'a YS CART route, whose handler clears the matched rule', '/shop/abc-soap/', 'NONE' );
+    // 群組比對也接受 TranslatePress 各語言的固定網址（取得固定網址時沒有語言前綴也不誤擋）。
+    $GLOBALS['translated_urls'] = [ 'https://store.example.test/hello-world/' => [ 'https://store.example.test/de/hallo-welt/' ] ];
+    $check( $hello, [ 'name' => 'hello-world' ], false, 'a translated address whose permalink came back without the language', '/de/hallo-welt/', 'NONE', 'de/hallo-welt' );
+    $check( $hello, [ 'name' => 'hello-world' ], true, 'another address of that post with no rule', '/de/anders/', 'NONE', 'de/anders' );
+    unset( $GLOBALS['translated_urls'] );
+    // 被丟掉的查詢變數只在首頁渲染時判斷：停用外掛後殘留的規則不讓一般頁面不寫入。
+    $GLOBALS['public_query_vars'] = [ 'name', 'page' ];
+    $check( $hello, [ 'name' => 'hello-world', 'page' => '' ], false, 'a post under a leftover rule with an unregistered variable', '/hello-world/', '([^/]+)(?:/([0-9]+))?/?$',
+        'hello-world', 'name=hello-world&leftover=x&page=' );
+    unset( $GLOBALS['public_query_vars'] );
 
     $GLOBALS['wp'] = null;
     expect_same( false, Aliases::isAlias( '/' ), 'Without a parsed request there is nothing to compare' );

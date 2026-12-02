@@ -46,18 +46,20 @@ final class YSCacheAliases {
         $rule = (string) ( $wp->matched_rule ?? '' );
         $query = (string) ( $wp->matched_query ?? '' );
         return self::zeroAlias( $vars ) || self::dateAlias( $vars ) || self::pageAlias( $vars, $rule, $request )
-            || self::endpointAlias( $vars, $rule, $query ) || self::droppedVarAlias( $query )
-            || self::objectAlias( $vars, $path, $request ) || self::ysCartAlias( $vars );
+            || self::endpointAlias( $vars, $rule, $query ) || self::objectAlias( $vars, $path, $request ) || self::ysCartAlias( $vars );
     }
 
     /**
-     * 規則從網址取出、卻因為不是公開查詢變數而被 WordPress 丟掉的值（WP::parse_request() 只保留 public_query_vars）：這段網址不影響
-     * 顯示的內容。例如核心的 .*wp-register.php$（register=true，規則裡的點沒有跳脫），以及非公開卻仍有改寫規則的文章類型
-     * （Elementor 4 的 e_global_class、Greenshift 的 gspbstylebook），任意寫法都顯示首頁。
+     * 首頁渲染時，規則從網址取出、卻因為不是公開查詢變數而被 WordPress 丟掉的值（WP::parse_request() 只保留 public_query_vars）：
+     * 這段網址不影響顯示的內容。例如核心的 .*wp-register.php$（register=true，規則裡的點沒有跳脫），以及非公開卻仍有改寫規則的
+     * 文章類型（Elementor 4 的 e_global_class、Greenshift 的 gspbstylebook），任意寫法都顯示首頁（含後面接 /embed/、/wc-api/ 的寫法）。
+     * 只在首頁渲染時判斷：停用外掛後殘留的改寫規則、或之後被 request 篩選器覆蓋的規則，matched_query 也可能帶著沒有註冊的變數，
+     * 一般頁面不能因此不寫入。
      */
-    private static function droppedVarAlias( string $query ): bool {
+    private static function droppedVarAlias(): bool {
         global $wp;
-        if ( $query === '' || ! is_object( $wp ) || ! is_array( $wp->public_query_vars ?? null ) ) {
+        $query = is_object( $wp ) ? (string) ( $wp->matched_query ?? '' ) : '';
+        if ( $query === '' || ! is_array( $wp->public_query_vars ?? null ) ) {
             return false;
         }
         foreach ( array_keys( self::matchedQuery( $query ) ) as $name ) {
@@ -211,7 +213,7 @@ final class YSCacheAliases {
         if ( (string) self::pageValue( $vars, 'cpage' ) !== '' && ! $object instanceof \WP_Post ) {
             return true;
         }
-        if ( self::homeAlias( $vars, $object, $request ) ) {
+        if ( self::homeRender( $vars, $object ) && ( self::droppedVarAlias() || self::homeAlias( $vars, $object, $request ) ) ) {
             return true;
         }
         if ( $object instanceof \WP_Post ) {
@@ -244,14 +246,8 @@ final class YSCacheAliases {
      * （WooCommerce 的 /wc-api/v10/、/wc-auth/v1/0/）。只看網址解析出的字串，WordPress 自己設的整數 0 不算。
      */
     private static function homeAlias( array $vars, $object, string $request ): bool {
-        global $wp_rewrite;
-        $blog = $object === null && function_exists( 'is_home' ) && is_home();
-        $front = $object instanceof \WP_Post && function_exists( 'get_option' ) && get_option( 'show_on_front' ) === 'page'
-            && (int) get_option( 'page_on_front' ) === (int) $object->ID;
-        if ( ! $blog && ! $front ) {
-            return false;
-        }
-        global $wp;
+        global $wp_rewrite, $wp;
+        $blog = $object === null;
         $rule = is_object( $wp ) ? (string) ( $wp->matched_rule ?? '' ) : '';
         $matched = is_object( $wp ) ? self::matchedQuery( (string) ( $wp->matched_query ?? '' ) ) : [];
         $endpoints = [];
@@ -281,8 +277,55 @@ final class YSCacheAliases {
         }
         $base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) && $wp_rewrite->pagination_base !== ''
             ? $wp_rewrite->pagination_base : 'page';
-        $request = trim( $request, '/' );
+        $request = rawurldecode( trim( $request, '/' ) );
         return $request !== '' && preg_match( '~\A' . preg_quote( $base, '~' ) . '/[1-9][0-9]*\z~', $request ) !== 1;
+    }
+
+    /** WordPress 顯示的是首頁：部落格首頁（查詢物件是 null 而且 is_home()），或沒有以 page_id、pagename、p、name 指定的靜態首頁。 */
+    private static function homeRender( array $vars, $object ): bool {
+        if ( $object === null ) {
+            return function_exists( 'is_home' ) && is_home();
+        }
+        if ( ! $object instanceof \WP_Post || ! function_exists( 'get_option' ) || get_option( 'show_on_front' ) !== 'page'
+            || (int) get_option( 'page_on_front' ) !== (int) $object->ID ) {
+            return false;
+        }
+        foreach ( [ 'page_id', 'pagename', 'p', 'name' ] as $name ) {
+            $value = self::text( $vars[ $name ] ?? '' );
+            if ( $value === null || $value !== '' ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 網址（或 WordPress 實際解析的網址，都去掉結尾的端點）在內容固定網址的清除群組裡。TranslatePress 各語言的固定網址也算，
+     * 與隱藏內容時實際清除的網址相同，取得固定網址時沒有加上語言前綴也不會誤擋。取不到固定網址時回傳 null。
+     */
+    private static function inPermalinkGroup( \WP_Post $post, string $path, array $vars ): ?bool {
+        $link = self::permalinkPath( $post );
+        if ( $link === '' ) {
+            return null;
+        }
+        $parsed = self::parsedPath();
+        $groups = [ YSCacheEarlyStore::groupPath( self::withoutEndpoint( $path, $vars ) ) ];
+        if ( $parsed !== '' ) {
+            $groups[] = YSCacheEarlyStore::groupPath( self::withoutEndpoint( $parsed, $vars ) );
+        }
+        if ( in_array( YSCacheEarlyStore::groupPath( $link ), $groups, true ) ) {
+            return true;
+        }
+        if ( class_exists( YSCacheIntegrations::class ) ) {
+            $url = (string) get_permalink( $post );
+            foreach ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] as $variant ) {
+                $variantPath = (string) wp_parse_url( (string) $variant, PHP_URL_PATH );
+                if ( $variantPath !== '' && in_array( YSCacheEarlyStore::groupPath( YSCacheEarlyStore::canonicalPath( $variantPath ) ), $groups, true ) ) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -306,14 +349,7 @@ final class YSCacheAliases {
         if ( (string) ( $wp->matched_rule ?? '' ) !== '' && ! self::objectVarsRewritten( $vars, $query ) && ! self::foreignTerm( $vars, $post ) ) {
             return false;
         }
-        $link = self::permalinkPath( $post );
-        if ( $link === '' ) {
-            return false;
-        }
-        $group = YSCacheEarlyStore::groupPath( $link );
-        $parsed = self::parsedPath();
-        return YSCacheEarlyStore::groupPath( self::withoutEndpoint( $path, $vars ) ) !== $group
-            && ( $parsed === '' || YSCacheEarlyStore::groupPath( self::withoutEndpoint( $parsed, $vars ) ) !== $group );
+        return self::inPermalinkGroup( $post, $path, $vars ) === false;
     }
 
     /** 查詢結果有物件變數，卻沒有一個與規則從網址取出的值相同（兩邊都解碼後比較）。 */
@@ -403,7 +439,7 @@ final class YSCacheAliases {
         if ( self::text( $vars['pagename'] ?? '' ) !== '' && self::text( $vars['ys_ec_product_slug'] ?? '' ) === ''
             && self::text( $vars['ys_ec_category_slug'] ?? '' ) === '' && function_exists( 'get_option' )
             && get_option( 'show_on_front' ) === 'page' && (int) get_option( 'page_on_front' ) === (int) $post->ID
-            && self::frontPageAlias( $post, $path ) ) {
+            && self::frontPageAlias( $post, $path, $vars ) ) {
             return true;
         }
         $slug = rawurldecode( (string) $post->post_name );
@@ -457,14 +493,8 @@ final class YSCacheAliases {
      * /home/、/home/page/2/、/home/comment-page-1/ 的群組是 /home，更新首頁時清不到；Polylang 預設設定下各語言首頁的正式網址是
      * /en/home-en/（get_permalink() 與清除都用它），照常寫入。取不到固定網址時不寫入。
      */
-    private static function frontPageAlias( \WP_Post $post, string $path ): bool {
-        $link = self::permalinkPath( $post );
-        if ( $link === '' ) {
-            return true;
-        }
-        $group = YSCacheEarlyStore::groupPath( $link );
-        $parsed = self::parsedPath();
-        return YSCacheEarlyStore::groupPath( $path ) !== $group && ( $parsed === '' || YSCacheEarlyStore::groupPath( $parsed ) !== $group );
+    private static function frontPageAlias( \WP_Post $post, string $path, array $vars ): bool {
+        return self::inPermalinkGroup( $post, $path, $vars ) !== true;
     }
 
     /** 內容固定網址的標準路徑（十六進位小寫）；取不到時回傳空字串。 */
