@@ -159,6 +159,10 @@ namespace {
      * （$GLOBALS['option_filters']，模擬依語言回傳各語言頁面的多語外掛）。
      */
     function get_option( string $name, $default = false ) {
+        // pre_option_<名稱>（$GLOBALS['pre_option']）直接回傳值時，WordPress 不讀資料庫，原值也不進選項快取。
+        if ( isset( $GLOBALS['pre_option'][ $name ] ) ) {
+            return ( $GLOBALS['pre_option'][ $name ] )();
+        }
         $value = $GLOBALS['options'][ $name ] ?? null;
         if ( $value === null ) {
             return $default;
@@ -166,6 +170,15 @@ namespace {
         $GLOBALS['option_cache'][ $name ] = $value;
         $filter = $GLOBALS['option_filters'][ $name ] ?? null;
         return is_callable( $filter ) ? $filter( $value ) : $value;
+    }
+
+    /** 與 WordPress 6.4 起相同：直接從資料庫讀進選項快取，不經過任何篩選器。 */
+    function wp_prime_option_caches( array $names ): void {
+        foreach ( $names as $name ) {
+            if ( isset( $GLOBALS['options'][ $name ] ) && ! isset( $GLOBALS['alloptions'][ $name ] ) ) {
+                $GLOBALS['option_cache'][ $name ] = $GLOBALS['options'][ $name ];
+            }
+        }
     }
 
     function wp_cache_get( string $key, string $group = '' ) {
@@ -350,6 +363,11 @@ namespace {
         $GLOBALS['option_filters'] = [ 'ys_ec_page_cart_id' => static fn (): string => '7', 'woocommerce_cart_page_id' => static fn (): string => '8' ];
         $GLOBALS['page_uris'] = [ 7 => 'warenkorb', 8 => 'shop/kasse', 9 => 'einkaufswagen' ];
         expect_same( $privatePaths, Early::config( $memberSettings, true )['never_store_paths'], 'Language filters on page settings and page paths leave the drop-in alone' );
+        // pre_option_<名稱> 只在某些語言直接回傳值（不自動載入的頁面設定）：原值由 wp_prime_option_caches() 讀進快取，結果不變。
+        $GLOBALS['pre_option'] = [ 'ys_ec_page_cart_id' => static fn (): string => '7' ];
+        unset( $GLOBALS['option_cache'] );
+        expect_same( $privatePaths, Early::config( $memberSettings, true )['never_store_paths'], 'A pre_option filter for one language leaves the drop-in alone' );
+        unset( $GLOBALS['pre_option'], $GLOBALS['option_cache'] );
         $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'ys-cache/ys-cache.php' ] ) ];
         expect_same( [], Early::config( $settings, true )['never_store_paths'], 'Without WooCommerce or YS CART their page settings are ignored' );
         unset( $GLOBALS['alloptions'], $GLOBALS['page_uris'], $GLOBALS['posts'], $GLOBALS['ancestors'], $GLOBALS['option_filters'],
@@ -604,6 +622,13 @@ namespace {
         // YS CART 的商品與分類下架、刪除或停用時，不論「自動清除」設定都清掉它們自己的網址（讀取器在 WordPress 檢查狀態前送出）。
         $GLOBALS['hooks'] = [];
         Early::observeChanges();
+        // Elementor 的維護模式（即將推出）開關或換範本時，訪客看到的每一頁都換了：清除全站。其他 Elementor 選項不清。
+        foreach ( [ 'elementor_maintenance_mode_mode' => true, 'elementor_maintenance_mode_template_id' => true, 'elementor_maintenance_mode_exclude_mode' => false,
+            'elementor_safe_mode' => false ] as $option => $purges ) {
+            $beforeOption = Store::snapshot( $directory, $path );
+            run_hook( 'updated_option', [ $option ] );
+            expect_same( $purges, $beforeOption !== Store::snapshot( $directory, $path ), 'Saving ' . $option );
+        }
         $resetRows = static function (): void {
             $GLOBALS['ys_products'] = [ 7 => [ 'slug' => 'soap', 'status' => 'publish' ], 9 => [ 'slug' => 'draft-soap', 'status' => 'draft' ],
                 10 => [ 'slug' => 'pretty', 'status' => 'publish' ], 11 => [ 'slug' => 'fresh', 'status' => 'draft' ] ];

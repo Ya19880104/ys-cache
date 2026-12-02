@@ -715,7 +715,8 @@ final class YSCacheInvalidation {
     }
 
     public function optionChanged( $option ): void {
-        if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$)/', $option ) ||
+        // Elementor 的維護模式（即將推出）開關或換範本時，訪客看到的每一頁都換了（伺服器與 CDN 的副本也要清）。
+        if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$|elementor_maintenance_mode_(?:mode|template_id)$)/', $option ) ||
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) ) ) {
             $this->mark();

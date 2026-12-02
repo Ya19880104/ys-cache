@@ -102,6 +102,10 @@ namespace {
         return ! empty( $GLOBALS['is_author'] );
     }
 
+    function is_singular(): bool {
+        return ! empty( $GLOBALS['is_singular'] );
+    }
+
     function is_post_type_hierarchical( string $type ): bool {
         return in_array( $type, [ 'page', 'guide' ], true );
     }
@@ -633,6 +637,34 @@ namespace {
     $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b' ], false, 'a hierarchical custom post type the legacy SEO Pack resolved back', '/de/a-de/b-de/' );
     $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b' ], true, 'that custom post type under its original spelling', '/de/a/b/' );
     unset( $GLOBALS['filters'], $GLOBALS['language_prefix'] );
+
+    // /embed/ 只對單篇內容有作用：彙整與部落格首頁加 /embed/ 顯示的是一般的彙整頁（WordPress 只在單篇或 404 保留 is_embed）。
+    $check( $childCategory, [ 'category_name' => 'parent/child', 'embed' => 'true' ], true, 'a category archive with /embed/', '/category/parent/child/embed/' );
+    $GLOBALS['is_home'] = true;
+    $check( null, [ 'embed' => 'true' ], true, 'the blog front page with /embed/', '/embed/', 'embed/?$', 'embed', '&embed=true' );
+    unset( $GLOBALS['is_home'] );
+    $GLOBALS['is_singular'] = true;
+    $check( $hello, [ 'name' => 'hello-world', 'embed' => 'true' ], false, 'the embed view of a post, which the writer skips as an embed', '/hello-world/embed/' );
+    unset( $GLOBALS['is_singular'] );
+
+    // 規則指定的文章類型被 WordPress 丟掉（不公開、query_var 是 false、卻保留改寫規則），name 照留：另一篇文章以這個網址顯示。
+    $check( $hello, [ 'name' => 'hello-world', 'page' => '' ], true, 'a post shown under the rewrite rule of a post type that is not public', '/custom-css-js/hello-world/',
+        'custom-css-js/([^/]+)(?:/([0-9]+))?/?$', 'custom-css-js/hello-world', 'post_type=custom-css-js&name=hello-world&page=' );
+    $check( $child, [ 'pagename' => 'parent/child' ], false, 'a site rule that names the page post type', '/vanity/', '^vanity/?$', 'vanity', 'post_type=page&pagename=parent/child' );
+    $check( $product, [ 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'post_type' => 'product' ], false,
+        'a product rule that names its own post type', '/product/%e8%96%b0%e8%a1%a3%e8%8d%89/', 'product/([^/]+)/?$', 'product/%e8%96%b0%e8%a1%a3%e8%8d%89',
+        'post_type=product&product=%E8%96%B0%E8%A1%A3%E8%8D%89' );
+
+    // 沒有指派分類的內容：固定網址以預設或替代的分類填入（Custom Post Type Permalinks、post_type_link 篩選器），照常寫入；其他分類仍是別名。
+    $noCategory = new WP_Post( 70, 'no-cat' );
+    $GLOBALS['permalinks'][70] = 'https://store.example.test/news/uncategorized/no-cat/';
+    $check( $noCategory, [ 'category_name' => 'uncategorized', 'name' => 'no-cat' ], false, 'a permalink that carries the default category of a post without one',
+        '/news/uncategorized/no-cat/' );
+    $check( $noCategory, [ 'category_name' => 'uncategorized', 'name' => 'no-cat', 'page' => '2' ], false, 'page 2 of that permalink',
+        '/news/uncategorized/no-cat/2/' );
+    $check( $noCategory, [ 'category_name' => 'parent', 'name' => 'no-cat' ], true, 'that post under another category', '/news/parent/no-cat/' );
+    $check( $hello, [ 'category_name' => 'parent', 'name' => 'hello-world' ], true, 'a post with categories under one it does not have', '/parent/hello-world/' );
+    unset( $GLOBALS['permalinks'] );
 
     $GLOBALS['wp'] = null;
     expect_same( false, Aliases::isAlias( '/' ), 'Without a parsed request there is nothing to compare' );

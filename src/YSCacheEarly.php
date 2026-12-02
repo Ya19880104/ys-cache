@@ -33,6 +33,8 @@ final class YSCacheEarly {
                 if ( preg_match( '/^(?:active_plugins$|template$|stylesheet$|home$|siteurl$|blog_public$|'
                     . 'pys_(?:core|facebook|ga|google_ads|consent|pbid_secret)$|xoo-el-|cpfence|'
                     . 'woocommerce_(?:coming_soon|store_pages_only|cart_page_id|checkout_page_id|myaccount_page_id|default_customer_address|currency|calc_taxes)$|'
+                    // Elementor 的維護模式（即將推出）：開關或換範本時，訪客看到的每一頁都換了。
+                    . 'elementor_maintenance_mode_(?:mode|template_id)$|'
                     . 'trp_settings$|ys_tp_settings$)/i', $option ) ) {
                     self::invalidate();
                 }
@@ -593,19 +595,24 @@ final class YSCacheEarly {
     }
 
     /**
-     * 選項存在資料庫的原值，不套用 option_<名稱> 篩選器：自動載入的取自 wp_load_alloptions()；其他的先以 get_option() 讀進
-     * 選項快取，再取快取裡的原值（WordPress 一律把資料庫的原值放進 options 快取群組，篩選器只作用在回傳值）。
-     * 外掛以 pre_option_<名稱> 直接回傳值時快取裡沒有原值，視為沒有設定（結果同樣不隨請求改變）。
+     * 選項存在資料庫的原值，不套用 option_<名稱> 與 pre_option_<名稱> 篩選器：自動載入的取自 wp_load_alloptions()；其他的以
+     * wp_prime_option_caches()（WordPress 6.4 起）從資料庫讀進 options 快取群組，再取快取裡的值。多語外掛以這些篩選器依這次請求的
+     * 語言回傳各語言的頁面，drop-in 設定若跟著改變，每換一次語言就會改寫並清除全站。更舊的 WordPress 改由 get_option() 讀進快取
+     * （pre_option_<名稱> 直接回傳值時快取裡沒有原值）。
      */
     private static function storedOption( string $name ) {
         $all = function_exists( 'wp_load_alloptions' ) ? wp_load_alloptions() : [];
         if ( is_array( $all ) && array_key_exists( $name, $all ) ) {
             return maybe_unserialize( $all[ $name ] );
         }
-        if ( ! function_exists( 'get_option' ) || ! function_exists( 'wp_cache_get' ) ) {
+        if ( ! function_exists( 'wp_cache_get' ) ) {
             return null;
         }
-        get_option( $name );
+        if ( function_exists( 'wp_prime_option_caches' ) ) {
+            wp_prime_option_caches( [ $name ] );
+        } elseif ( function_exists( 'get_option' ) ) {
+            get_option( $name );
+        }
         $raw = wp_cache_get( $name, 'options' );
         return $raw === false ? null : maybe_unserialize( $raw );
     }

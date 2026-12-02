@@ -7,11 +7,14 @@ defined( 'ABSPATH' ) || exit;
 final class YSCacheStorage {
     private const MAX_BYTES = 1048576;
     private const MAX_FILES_PER_BUCKET = 16;
-    /** 網頁請求的有效使用者（posix_geteuid()），由網頁請求記下；命令列據此判斷自己是不是網頁使用者（foreignCommandLine()）。 */
-    public const WEB_USER_OPTION = 'ys_cache_web_user';
+    /**
+     * 網頁請求記下的儲存環境：有效使用者（posix_geteuid()，沒有 posix 擴充時是 null）與儲存根目錄的識別（裝置:inode）。
+     * 命令列據此判斷自己是不是網頁使用者（foreignCommandLine()）、看到的是不是同一個暫存目錄（foreignRoot()、missing()）。
+     */
+    public const WEB_OPTION = 'ys_cache_web_store';
     /** 測試用：取代 PHP_SAPI。 */
     private static ?string $sapi = null;
-    private static bool $webUserChecked = false;
+    private static bool $webChecked = false;
 
     public static function directory(): string {
         $directory = self::location();
@@ -19,7 +22,11 @@ final class YSCacheStorage {
             return '';
         }
         if ( ! self::commandLine() ) {
-            self::rememberWebUser();
+            self::rememberWeb();
+        } elseif ( self::foreignRoot() ) {
+            // 命令列看到的暫存目錄不是網頁用的那一個（systemd 的 PrivateTmp、獨立的 WP-CLI 容器、不同的 TMPDIR）：
+            // 這裡的儲存區不是網頁在送的那一份，清除它清不到網頁的副本，也不在這裡建立。清除時改為卸下 drop-in。
+            return '';
         }
         // 以網頁使用者以外的身分（例如 root、部署帳號）執行的命令列不建立儲存區：建立後擁有者是它，網頁使用者就再也用不了
         // （例如 tmpfs 的 /tmp 重開機清空後，第一個碰到 WordPress 的是 root 的系統排程）。交給下一個網頁請求建立。
@@ -61,15 +68,42 @@ final class YSCacheStorage {
     /**
      * 儲存區根本不存在（例如 tmpfs 的 /tmp 重開機清空後，網頁請求還沒建立它）：沒有任何副本可送出，清除不必做任何事。
      * 命令列不一定會建立儲存區（foreignCommandLine()），這時的清除不算失敗，不必卸下 drop-in。
-     * 儲存根目錄這個程序寫不進去、看不到裡面時無從判斷，回傳 false。
+     * 無從判斷時回傳 false（清除照舊卸下 drop-in）：儲存根目錄這個程序寫不進去、看不到裡面，或命令列無法確認它看到的暫存目錄
+     * 就是網頁用的那一個（私有的 /tmp 裡同一個路徑是另一個目錄，網頁的儲存區明明存在，命令列卻看不到）。
      */
     public static function missing(): bool {
         $directory = self::location();
-        if ( $directory === '' ) {
+        if ( $directory === '' || ( self::commandLine() && ! self::sameRoot() ) ) {
             return false;
         }
         clearstatcache( true, $directory );
         return ! file_exists( $directory ) && ! is_link( $directory );
+    }
+
+    /** 儲存根目錄的識別（裝置:inode），取不到時是空字串。 */
+    private static function rootIdentity(): string {
+        $root = realpath( defined( 'YS_CACHE_STORAGE_ROOT' ) ? YS_CACHE_STORAGE_ROOT : sys_get_temp_dir() );
+        $stat = $root ? @stat( $root ) : false;
+        return is_array( $stat ) ? $stat['dev'] . ':' . $stat['ino'] : '';
+    }
+
+    /** 網頁請求記下的儲存環境（WEB_OPTION）。 */
+    private static function webRecord(): array {
+        $record = function_exists( 'get_option' ) ? get_option( self::WEB_OPTION, [] ) : [];
+        return is_array( $record ) ? $record : [];
+    }
+
+    /** 這個程序看到的儲存根目錄就是網頁請求記下的那一個；沒有紀錄時無從判斷。 */
+    private static function sameRoot(): bool {
+        $root = (string) ( self::webRecord()['root'] ?? '' );
+        $own = self::rootIdentity();
+        return $root !== '' && $own !== '' && hash_equals( $root, $own );
+    }
+
+    /** 命令列看到的儲存根目錄與網頁請求記下的不同；沒有紀錄時（例如安裝後還沒有網頁請求）不算不同，與先前的版本相同。 */
+    private static function foreignRoot(): bool {
+        $root = (string) ( self::webRecord()['root'] ?? '' );
+        return $root !== '' && ! self::sameRoot();
     }
 
     /**
@@ -81,31 +115,30 @@ final class YSCacheStorage {
     }
 
     /**
-     * 命令列的有效使用者不是網頁使用者（例如 root 或部署帳號）。以網頁請求記下的使用者為準（rememberWebUser()）；
+     * 命令列的有效使用者不是網頁使用者（例如 root 或部署帳號）。以網頁請求記下的使用者為準（rememberWeb()）；
      * 還沒有紀錄時（例如安裝後還沒有網頁請求）以 wp-content 的擁有者推斷。無法判斷時（沒有 posix 擴充）視為同一個使用者。
      */
     private static function foreignCommandLine(): bool {
         if ( ! self::commandLine() || ! function_exists( 'posix_geteuid' ) ) {
             return false;
         }
-        $web = function_exists( 'get_option' ) ? get_option( self::WEB_USER_OPTION, '' ) : '';
-        if ( is_numeric( $web ) ) {
-            return (int) $web !== posix_geteuid();
+        $user = self::webRecord()['user'] ?? null;
+        if ( is_int( $user ) ) {
+            return $user !== posix_geteuid();
         }
         $owner = defined( 'WP_CONTENT_DIR' ) ? @fileowner( WP_CONTENT_DIR ) : false;
         return $owner !== false && $owner !== posix_geteuid();
     }
 
-    /** 記下網頁請求的有效使用者：每個程序最多檢查一次，值改變時才寫入（自動載入，命令列讀取時不必多一次查詢）。 */
-    private static function rememberWebUser(): void {
-        if ( self::$webUserChecked || ! function_exists( 'posix_geteuid' ) || ! function_exists( 'get_option' ) || ! function_exists( 'update_option' ) ) {
+    /** 記下網頁請求的儲存環境：每個程序最多檢查一次，值改變時才寫入（自動載入，命令列讀取時不必多一次查詢）。 */
+    private static function rememberWeb(): void {
+        if ( self::$webChecked || ! function_exists( 'get_option' ) || ! function_exists( 'update_option' ) ) {
             return;
         }
-        self::$webUserChecked = true;
-        $user = posix_geteuid();
-        $saved = get_option( self::WEB_USER_OPTION, '' );
-        if ( ! is_numeric( $saved ) || (int) $saved !== $user ) {
-            update_option( self::WEB_USER_OPTION, $user, true );
+        self::$webChecked = true;
+        $record = [ 'user' => function_exists( 'posix_geteuid' ) ? posix_geteuid() : null, 'root' => self::rootIdentity() ];
+        if ( self::webRecord() !== $record ) {
+            update_option( self::WEB_OPTION, $record, true );
         }
     }
 

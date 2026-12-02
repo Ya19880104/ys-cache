@@ -75,34 +75,46 @@ namespace {
         expect_same( false, $storage::commandLine(), 'A web request is not a command-line run' );
         $sapi->setValue( null, null );
 
-        // 還沒有網頁請求記下使用者：wp-content 的擁有者（Windows 的 fileowner() 是 0）代表網頁使用者，root 或部署帳號 4242 不建立。
+        // 還沒有網頁請求記下環境：wp-content 的擁有者（Windows 的 fileowner() 是 0）代表網頁使用者，root 或部署帳號 4242 不建立；
+        // 也無從確認看到的是網頁的暫存目錄，看不到儲存區不代表它不存在（清除照舊卸下 drop-in）。
         $GLOBALS['test_euid'] = 4242;
-        expect_same( true, $storage::missing(), 'Before anyone creates it, the store is missing: a purge has nothing to clear' );
-        expect_same( '', $storage::directory(), 'A command line run by another user does not create the store' );
-        expect_same( [ [], true ], [ $stores(), $storage::missing() ], 'Nothing is left behind for the web user to trip over' );
+        expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
+            'A command line run by another user does not create the store and cannot tell whether it is missing' );
 
-        // 網頁請求記下自己的使用者（值改變時才寫入），並照常建立儲存區。
+        // 網頁請求記下自己的使用者與儲存根目錄（值改變時才寫入），並照常建立儲存區。
         $sapi->setValue( null, 'fpm-fcgi' );
         $GLOBALS['test_euid'] = 0;
         $directory = $storage::directory();
-        expect_same( [ true, '0', false ], [ $directory !== '' && is_dir( $directory ), (string) ( $GLOBALS['options'][ $storage::WEB_USER_OPTION ] ?? '' ), $storage::missing() ],
-            'A web request creates the store and records its user' );
+        $record = $GLOBALS['options'][ $storage::WEB_OPTION ] ?? [];
+        expect_same( [ true, 0, true, false ], [ $directory !== '' && is_dir( $directory ), $record['user'] ?? null, ( $record['root'] ?? '' ) !== '', $storage::missing() ],
+            'A web request creates the store and records its user and storage root' );
         $storage::directory();
-        expect_same( [ $storage::WEB_USER_OPTION ], $GLOBALS['writes'] ?? [], 'The web user is written only when it changes' );
+        expect_same( [ $storage::WEB_OPTION ], $GLOBALS['writes'] ?? [], 'The record is written only when it changes' );
         $sapi->setValue( null, null );
 
         // 已存在的儲存區：其他使用者的命令列照舊拿到空字串（擁有者檢查），不會改動它。
         $GLOBALS['test_euid'] = 4242;
         expect_same( [ '', true ], [ $storage::directory(), is_dir( $directory ) ], 'Another user cannot use the existing store, which stays in place' );
 
-        // 有紀錄之後以紀錄為準：檔案屬部署帳號（wp-content 擁有者 0）、網頁以 33 執行時，部署帳號的排程不建立儲存區。
+        // 看到的是網頁的暫存目錄、儲存區不在（例如重開機清空 /tmp 之後）：清除沒有東西要清。
         $wipe();
-        $GLOBALS['options'][ $storage::WEB_USER_OPTION ] = 33;
+        expect_same( true, $storage::missing(), 'A command line that sees the web server storage root can tell the store is missing' );
+
+        // 有紀錄之後以紀錄為準：檔案屬部署帳號（wp-content 擁有者 0）、網頁以 33 執行時，部署帳號的排程不建立儲存區。
+        $GLOBALS['options'][ $storage::WEB_OPTION ]['user'] = 33;
         $GLOBALS['test_euid'] = 0;
         expect_same( [ '', [] ], [ $storage::directory(), $stores() ], 'The owner of wp-content does not create the store when the web server runs as another user' );
         $GLOBALS['test_euid'] = 33;
         $storage::directory();
         expect_same( 1, count( $stores() ), 'A command line run as the recorded web user creates the store' );
+
+        // 命令列看到另一個暫存目錄（systemd 的 PrivateTmp、獨立的 WP-CLI 容器、不同的 TMPDIR）：同一個路徑的儲存區不是網頁那一份，
+        // 不使用也不建立；看不到儲存區也不代表網頁的不存在。
+        $GLOBALS['options'][ $storage::WEB_OPTION ]['root'] = 'another:root';
+        expect_same( [ '', false ], [ $storage::directory(), $storage::missing() ], 'A command line in another temporary directory leaves that store alone' );
+        $wipe();
+        expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
+            'It neither creates a store there nor trusts that the web store is missing' );
 
         // WP-CLI 一律是命令列。
         define( 'WP_CLI', true );

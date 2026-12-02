@@ -16,6 +16,7 @@ defined( 'ABSPATH' ) || exit;
  * - 頁碼以 absint() 讀取：/page/01/、/page/0/、/page/1/ 與 /page2/ 都會顯示內容；留言分頁超過最後一頁也會顯示。
  * - slug、文章 ID 或日期是 0 時當成沒有指定（/category/任何字/0/、/archives/000/、/0000/、/2026/00/），改顯示首頁或上一層彙整。
  * - 靜態首頁以自己的 slug 開啟時（/home/page/2/）顯示首頁，但正式網址是 /。
+ * - /embed/ 只對單篇內容有作用：彙整與部落格首頁加 /embed/ 顯示的是一般的彙整頁。
  * 每一種寫法各自是一個快取鍵，也各自是一個清除群組。如果寫入，外人就能無限產生共用副本、擠掉其他頁面，
  * 下架或清除正式網址時也清不到這些副本。
  *
@@ -46,7 +47,20 @@ final class YSCacheAliases {
         $rule = (string) ( $wp->matched_rule ?? '' );
         $query = (string) ( $wp->matched_query ?? '' );
         return self::zeroAlias( $vars ) || self::dateAlias( $vars ) || self::pageAlias( $vars, $rule, $request )
-            || self::endpointAlias( $vars, $rule, $query ) || self::objectAlias( $vars, $path, $request ) || self::ysCartAlias( $vars );
+            || self::endpointAlias( $vars, $rule, $query ) || self::embedAlias( $vars ) || self::objectAlias( $vars, $path, $request )
+            || self::ysCartAlias( $vars );
+    }
+
+    /**
+     * WordPress 只替單篇內容（或 404）保留 embed：彙整與部落格首頁加 /embed/ 顯示的是一般的彙整頁，卻是另一個快取鍵與清除群組，
+     * 清除彙整時清不到。單篇的嵌入頁本來就不寫入（is_embed()）；embed 也是保留的 slug，正式網址不會以 /embed/ 結尾。
+     */
+    private static function embedAlias( array $vars ): bool {
+        if ( ! array_key_exists( 'embed', $vars ) ) {
+            return false;
+        }
+        $value = self::text( $vars['embed'] );
+        return ( $value === null || $value !== '' ) && ! ( function_exists( 'is_singular' ) && is_singular() );
     }
 
     /**
@@ -350,6 +364,9 @@ final class YSCacheAliases {
      * - 查詢變數帶有某個有彙整網址的分類，這個分類卻沒有註冊給查詢到的文章類型：外掛換掉了內容（Elementor 到達頁在 category_name
      *   找不到分類時改顯示同名的到達頁）。到達頁自己的網址在 %category% 結構下也是這樣解析的，所以以群組判斷，而不是一律不寫入。
      *   Polylang 以分類記錄語言（lang，rewrite 是 false），不屬於這種情況。
+     * - 規則指定的文章類型不是查到的內容的類型：WordPress 丟掉了不公開的 post_type（publicly_queryable 是 false、query_var 是
+     *   false 卻保留改寫規則），只留下 name 或 pagename，另一篇文章或頁面就以這個網址顯示（例如 Simple Custom CSS and JS 的
+     *   /custom-css-js/任何文章/）。站台自訂、指定 post_type=page 的規則查到的就是頁面，不受影響。
      * YS CART 的友善網址交給 YS CART 的檢查。
      */
     private static function rewrittenAlias( array $vars, \WP_Post $post, string $path ): bool {
@@ -358,7 +375,9 @@ final class YSCacheAliases {
             return false;
         }
         $query = (string) ( $wp->matched_query ?? '' );
-        if ( (string) ( $wp->matched_rule ?? '' ) !== '' && ! self::objectVarsRewritten( $vars, $query ) && ! self::foreignTerm( $vars, $post ) ) {
+        $type = self::matchedQuery( $query )['post_type'] ?? '';
+        if ( (string) ( $wp->matched_rule ?? '' ) !== '' && ! self::objectVarsRewritten( $vars, $query ) && ! self::foreignTerm( $vars, $post )
+            && ( $type === '' || $type === (string) $post->post_type ) ) {
             return false;
         }
         return self::inPermalinkGroup( $post, $path, $vars ) === false;
@@ -482,7 +501,7 @@ final class YSCacheAliases {
                 return true;
             }
         }
-        return self::postTermsAlias( $vars, $post ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post, $path )
+        return self::postTermsAlias( $vars, $post, $path ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post, $path )
             || self::dottedPermalinkAlias( $post, $path ) || self::rewrittenAlias( $vars, $post, $path );
     }
 
@@ -556,9 +575,10 @@ final class YSCacheAliases {
 
     /**
      * 單篇內容網址裡的分類段（%category%、自訂文章類型的 %分類%）：WP_Query 查單篇內容時不看分類，網址的分類段寫什麼都會顯示，
-     * 所以必須是這篇內容的分類（可帶上層路徑）。
+     * 所以必須是這篇內容的分類（可帶上層路徑）。例外是內容自己的固定網址（在它的清除群組裡）：沒有指派分類的內容，固定網址會以
+     * 預設或替代的分類填入（核心的 %category% 用預設分類，Custom Post Type Permalinks 與外掛的 post_type_link 篩選器也一樣）。
      */
-    private static function postTermsAlias( array $vars, \WP_Post $post ): bool {
+    private static function postTermsAlias( array $vars, \WP_Post $post, string $path ): bool {
         if ( ! function_exists( 'get_object_taxonomies' ) || ! function_exists( 'get_the_terms' ) ) {
             return false;
         }
@@ -585,7 +605,7 @@ final class YSCacheAliases {
                 foreach ( is_array( $terms ) ? $terms : [] as $term ) {
                     $assigned = $assigned || ( $term instanceof \WP_Term && ! self::termPathAlias( $value, $term ) );
                 }
-                if ( ! $assigned ) {
+                if ( ! $assigned && self::inPermalinkGroup( $post, $path, $vars ) !== true ) {
                     return true;
                 }
             }
