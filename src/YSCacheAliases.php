@@ -216,6 +216,11 @@ final class YSCacheAliases {
         if ( self::homeRender( $vars, $object ) && ( self::droppedVarAlias() || self::homeAlias( $vars, $object, $request ) ) ) {
             return true;
         }
+        // 找不到的作者：WordPress 改以 post_author = 0 查詢，網站上有作者是 0 的文章（命令列或匯入時沒有指定作者）時不回 404，
+        // /author/任何字/ 都顯示這些文章。正式的作者彙整有查詢物件（WordPress 的使用者，或 Co-Authors Plus 的訪客作者）。
+        if ( $object === null && function_exists( 'is_author' ) && is_author() ) {
+            return true;
+        }
         if ( $object instanceof \WP_Post ) {
             return self::postAlias( $vars, $object, $path );
         }
@@ -281,12 +286,19 @@ final class YSCacheAliases {
         return $request !== '' && preg_match( '~\A' . preg_quote( $base, '~' ) . '/[1-9][0-9]*\z~', $request ) !== 1;
     }
 
-    /** WordPress 顯示的是首頁：部落格首頁（查詢物件是 null 而且 is_home()），或沒有以 page_id、pagename、p、name 指定的靜態首頁。 */
+    /**
+     * WordPress 顯示的是首頁：部落格首頁（查詢物件是 null 而且 is_home()），或沒有以 page_id、pagename、p、name 指定的靜態首頁。
+     * WooCommerce 的商店頁設為首頁時，首頁顯示的是商品彙整（查詢物件是文章類型），WordPress 也不會把其他寫法轉回首頁，同樣算首頁。
+     */
     private static function homeRender( array $vars, $object ): bool {
         if ( $object === null ) {
             return function_exists( 'is_home' ) && is_home();
         }
-        if ( ! $object instanceof \WP_Post || ! function_exists( 'get_option' ) || get_option( 'show_on_front' ) !== 'page'
+        if ( $object instanceof \WP_Post_Type ) {
+            if ( ! function_exists( 'is_front_page' ) || ! is_front_page() ) {
+                return false;
+            }
+        } elseif ( ! $object instanceof \WP_Post || ! function_exists( 'get_option' ) || get_option( 'show_on_front' ) !== 'page'
             || (int) get_option( 'page_on_front' ) !== (int) $object->ID ) {
             return false;
         }
@@ -417,6 +429,7 @@ final class YSCacheAliases {
      * - 附件只接受它自己的固定網址：附件規則不檢查上層那一段，階層式文章類型底下的附件又會把上層併進 name。
      * - p、page_id（數字型固定網址 /archives/123 等）必須就是內容的 ID，/archives/0123 是別名。
      * - name、pagename 與文章類型自己的查詢變數必須是它的 slug；階層式的頁面與文章類型比對含上層的完整路徑（get_page_uri()）。
+     *   外掛篩選過的路徑與資料庫存的不同時，資料庫的寫法也接受，但網址必須在固定網址的清除群組裡（storedPageUri()）。
      * - 網址裡的分類段、日期段與留言分頁另外檢查（WP_Query 查單篇內容時不看分類與頁數）。
      */
     private static function postAlias( array $vars, \WP_Post $post, string $path ): bool {
@@ -443,16 +456,29 @@ final class YSCacheAliases {
             return true;
         }
         $slug = rawurldecode( (string) $post->post_name );
-        $uri = function_exists( 'get_page_uri' ) ? rawurldecode( (string) get_page_uri( $post ) ) : $slug;
+        $stored = rawurldecode( self::storedPageUri( $post ) );
+        $uri = function_exists( 'get_page_uri' ) ? rawurldecode( (string) get_page_uri( $post ) ) : $stored;
         $hierarchical = function_exists( 'is_post_type_hierarchical' ) && is_post_type_hierarchical( (string) $post->post_type );
         $expected = [ 'name' => $hierarchical ? $uri : $slug, 'pagename' => $uri ];
+        $storedExpected = [ 'name' => $hierarchical ? $stored : $slug, 'pagename' => $stored ];
         $type = function_exists( 'get_post_type_object' ) ? get_post_type_object( (string) $post->post_type ) : null;
         if ( is_object( $type ) && is_string( $type->query_var ?? null ) && $type->query_var !== '' ) {
             $expected[ $type->query_var ] = $expected['name'];
+            $storedExpected[ $type->query_var ] = $storedExpected['name'];
         }
         foreach ( $expected as $name => $value ) {
             $requested = self::text( $vars[ $name ] ?? '' );
-            if ( $requested === null || ( $requested !== '' && rawurldecode( trim( $requested, '/' ) ) !== $value ) ) {
+            if ( $requested === null ) {
+                return true;
+            }
+            if ( $requested === '' ) {
+                continue;
+            }
+            $requested = rawurldecode( trim( $requested, '/' ) );
+            // 外掛以 get_page_uri 篩選器改了路徑、request 篩選器卻把查詢變數換回資料庫存的寫法（TranslatePress 舊版 SEO Pack：
+            // /de/beispiel/ 的 pagename 是 sample-page，get_page_uri() 卻依語言回傳 beispiel）：網址必須在固定網址的清除群組裡，
+            // 混用原文與翻譯的寫法（/de/sample-page/kind/）不寫入。
+            if ( $requested !== $value && ( $requested !== $storedExpected[ $name ] || self::inPermalinkGroup( $post, $path, $vars ) !== true ) ) {
                 return true;
             }
         }
@@ -495,6 +521,21 @@ final class YSCacheAliases {
      */
     private static function frontPageAlias( \WP_Post $post, string $path, array $vars ): bool {
         return self::inPermalinkGroup( $post, $path, $vars ) !== true;
+    }
+
+    /**
+     * 內容存在資料庫的完整路徑：各層上層的 post_name 加上自己的（與 get_page_uri() 相同，但不套用 get_page_uri 篩選器）。
+     * TranslatePress 舊版 SEO Pack 以這個篩選器依這次請求的語言回傳翻譯 slug；drop-in 設定與 slug 比對都需要不隨請求改變的值。
+     */
+    public static function storedPageUri( \WP_Post $post ): string {
+        $uri = (string) $post->post_name;
+        foreach ( function_exists( 'get_post_ancestors' ) && function_exists( 'get_post' ) ? (array) get_post_ancestors( $post ) : [] as $ancestor ) {
+            $parent = get_post( $ancestor );
+            if ( $parent instanceof \WP_Post && (string) $parent->post_name !== '' ) {
+                $uri = $parent->post_name . '/' . $uri;
+            }
+        }
+        return $uri;
     }
 
     /** 內容固定網址的標準路徑（十六進位小寫）；取不到時回傳空字串。 */

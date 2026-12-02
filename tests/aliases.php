@@ -65,16 +65,41 @@ namespace {
         public function __construct( public string $user_nicename ) {}
     }
 
+    class WP_Post_Type {
+        public function __construct( public string $name ) {}
+    }
+
     function get_queried_object() {
         return $GLOBALS['queried'] ?? null;
     }
 
+    function get_post( $id ) {
+        return $GLOBALS['posts'][ (int) $id ] ?? null;
+    }
+
+    function get_post_ancestors( $post ): array {
+        $ancestors = [];
+        for ( $parent = $post->post_parent; $parent > 0; $parent = $GLOBALS['posts'][ $parent ]->post_parent ) {
+            $ancestors[] = $parent;
+        }
+        return $ancestors;
+    }
+
+    /** 與 WordPress 相同，結果經過 get_page_uri 篩選器（TranslatePress 舊版 SEO Pack 以它依語言回傳翻譯 slug）。 */
     function get_page_uri( $post ) {
         $uri = $post->post_name;
-        for ( $parent = $post->post_parent; $parent > 0; $parent = $GLOBALS['posts'][ $parent ]->post_parent ) {
+        foreach ( get_post_ancestors( $post ) as $parent ) {
             $uri = $GLOBALS['posts'][ $parent ]->post_name . '/' . $uri;
         }
-        return $uri;
+        return apply_filters( 'get_page_uri', $uri, $post );
+    }
+
+    function is_front_page(): bool {
+        return ! empty( $GLOBALS['is_front_page'] );
+    }
+
+    function is_author(): bool {
+        return ! empty( $GLOBALS['is_author'] );
     }
 
     function is_post_type_hierarchical( string $type ): bool {
@@ -574,6 +599,40 @@ namespace {
     $check( $hello, [ 'name' => 'hello-world', 'page' => '' ], false, 'a post under a leftover rule with an unregistered variable', '/hello-world/', '([^/]+)(?:/([0-9]+))?/?$',
         'hello-world', 'name=hello-world&leftover=x&page=' );
     unset( $GLOBALS['public_query_vars'] );
+
+    // WooCommerce 的商店頁設為首頁：首頁顯示商品彙整（查詢物件是文章類型），WordPress 不把其他寫法轉回首頁，與其他首頁同樣判斷。
+    $GLOBALS['public_query_vars'] = [ 'p', 'page_id', 'name', 'pagename', 'page', 'paged', 'post_type' ];
+    $GLOBALS['is_front_page'] = true;
+    $shopType = new WP_Post_Type( 'product' );
+    $check( $shopType, [], false, 'the shop page as the front page', '/', 'NONE', '' );
+    $check( $shopType, [ 'paged' => '2' ], false, 'page 2 of the shop front page', '/page/2/', 'page/?([0-9]{1,})/?$', 'page/2' );
+    $check( $shopType, [], true, 'the core wp-register rule on the shop front page', '/aaa/x-wp-registerzphp/', '.*wp-register.php$', 'aaa/x-wp-registerzphp', 'register=true' );
+    $check( $shopType, [ 'page' => '' ], true, 'a non-public post type rule on the shop front page', '/e_global_class/x/', 'e_global_class/([^/]+)(?:/([0-9]+))?/?$',
+        'e_global_class/x', 'e_global_class=x&page=' );
+    $check( $shopType, [], true, 'a rule of another plugin that drops the whole query on the shop front page', '/foo/bar/', 'foo/(.+)/?$', 'foo/bar', '' );
+    unset( $GLOBALS['is_front_page'] );
+    $check( $shopType, [ 'post_type' => 'product' ], false, 'the product archive itself', '/shop/', 'shop/?$', 'shop', 'post_type=product' );
+    unset( $GLOBALS['public_query_vars'] );
+
+    // 找不到的作者：WordPress 改以 post_author = 0 查詢，網站上有作者是 0 的文章時回 200，查詢物件是 null。
+    $GLOBALS['is_author'] = true;
+    $check( null, [ 'author_name' => 'nobody' ], true, 'an author archive for a name that does not exist', '/author/nobody/' );
+    $check( new WP_User( 'demo' ), [ 'author_name' => 'demo' ], false, 'a real author archive', '/author/demo/' );
+    $check( (object) [ 'ID' => 9, 'user_nicename' => 'guest' ], [ 'author_name' => 'guest' ], false, 'a Co-Authors Plus guest author, whose queried object is not a user',
+        '/author/guest/' );
+    unset( $GLOBALS['is_author'] );
+
+    // TranslatePress 舊版 SEO Pack：get_page_uri 篩選器依語言回傳翻譯 slug，request 篩選器卻把 pagename 換回原文。
+    // 網址在翻譯後固定網址的群組裡就寫入，混用原文與翻譯段落的寫法不寫入。
+    $GLOBALS['language_prefix'] = '/de';
+    $GLOBALS['filters']['get_page_uri'] = static fn ( string $uri ): string => strtr( $uri, [ 'parent' => 'eltern', 'child' => 'kind', 'a/b' => 'a-de/b-de' ] );
+    $check( $child, [ 'pagename' => 'parent/child' ], false, 'a translated page that the legacy SEO Pack resolved back to the stored slug', '/de/eltern/kind/' );
+    $check( $child, [ 'pagename' => 'eltern/kind' ], false, 'the filtered path in the query', '/de/eltern/kind/' );
+    $check( $child, [ 'pagename' => 'parent/child' ], true, 'a spelling that mixes original and translated segments', '/de/parent/kind/' );
+    $check( $child, [ 'pagename' => 'parent/other' ], true, 'a path that is neither stored nor translated', '/de/eltern/kind/' );
+    $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b' ], false, 'a hierarchical custom post type the legacy SEO Pack resolved back', '/de/a-de/b-de/' );
+    $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b' ], true, 'that custom post type under its original spelling', '/de/a/b/' );
+    unset( $GLOBALS['filters'], $GLOBALS['language_prefix'] );
 
     $GLOBALS['wp'] = null;
     expect_same( false, Aliases::isAlias( '/' ), 'Without a parsed request there is nothing to compare' );

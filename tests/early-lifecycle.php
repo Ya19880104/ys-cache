@@ -118,7 +118,12 @@ namespace {
     }
 
     function get_post( int $id ) {
-        return null;
+        return $GLOBALS['posts'][ $id ] ?? null;
+    }
+
+    /** 測試替身：上層頁面 ID，由近到遠（$GLOBALS['ancestors']，以頁面 ID 為鍵）。 */
+    function get_post_ancestors( $post ): array {
+        return $GLOBALS['ancestors'][ $post->ID ] ?? [];
     }
 
     function sanitize_title( string $title ): string {
@@ -149,8 +154,22 @@ namespace {
         return $value;
     }
 
+    /**
+     * 與 WordPress 相同：原值留在選項快取（wp_cache_get( 名稱, 'options' )），回傳值才經過 option_<名稱> 篩選器
+     * （$GLOBALS['option_filters']，模擬依語言回傳各語言頁面的多語外掛）。
+     */
     function get_option( string $name, $default = false ) {
-        return $GLOBALS['options'][ $name ] ?? $default;
+        $value = $GLOBALS['options'][ $name ] ?? null;
+        if ( $value === null ) {
+            return $default;
+        }
+        $GLOBALS['option_cache'][ $name ] = $value;
+        $filter = $GLOBALS['option_filters'][ $name ] ?? null;
+        return is_callable( $filter ) ? $filter( $value ) : $value;
+    }
+
+    function wp_cache_get( string $key, string $group = '' ) {
+        return $group === 'options' ? ( $GLOBALS['option_cache'][ $key ] ?? false ) : false;
     }
 
     /**
@@ -172,6 +191,9 @@ namespace {
 
     /** 清掉選項快取：alloptions 改從「資料庫」（$GLOBALS['options']）重新讀取，資料庫已沒有的列不再留著。 */
     function wp_cache_delete( string $key, string $group = '' ): bool {
+        if ( $group === 'options' ) {
+            unset( $GLOBALS['option_cache'][ $key ] );
+        }
         if ( $group === 'options' && $key === 'alloptions' ) {
             foreach ( array_keys( $GLOBALS['alloptions'] ?? [] ) as $name ) {
                 if ( array_key_exists( $name, $GLOBALS['options'] ?? [] ) ) {
@@ -184,8 +206,12 @@ namespace {
         return true;
     }
 
+    /** $GLOBALS['before_delete_option'] 模擬刪除前一刻另一個程序做的事（例如命令列剛好又卸下 drop-in）。 */
     function delete_option( string $name ): bool {
-        unset( $GLOBALS['options'][ $name ], $GLOBALS['alloptions'][ $name ] );
+        if ( isset( $GLOBALS['before_delete_option'] ) ) {
+            ( $GLOBALS['before_delete_option'] )( $name );
+        }
+        unset( $GLOBALS['options'][ $name ], $GLOBALS['alloptions'][ $name ], $GLOBALS['option_cache'][ $name ] );
         return true;
     }
 
@@ -203,8 +229,13 @@ namespace {
         return $GLOBALS['alloptions'] ?? [];
     }
 
+    /** 與 WordPress 相同：只還原序列化過的字串，其他值（例如頁面 ID '7'）原樣回傳。 */
     function maybe_unserialize( $value ) {
-        return is_string( $value ) && $value !== '' ? @unserialize( $value, [ 'allowed_classes' => false ] ) : $value;
+        if ( ! is_string( $value ) || $value === '' ) {
+            return $value;
+        }
+        $result = @unserialize( $value, [ 'allowed_classes' => false ] );
+        return $result === false && $value !== 'b:0;' ? $value : $result;
     }
 
     /** 與 WordPress 相同：外掛目錄裡的檔案回傳相對路徑，其他檔案回傳去掉前後斜線的完整路徑。 */
@@ -232,7 +263,7 @@ namespace {
 
     function expect_same( $expected, $actual, string $message ): void {
         if ( $expected !== $actual ) {
-            throw new RuntimeException( $message );
+            throw new RuntimeException( $message . ': ' . var_export( $actual, true ) );
         }
     }
 
@@ -254,7 +285,14 @@ namespace {
         require YS_CACHE_DIR . 'src/YSCacheEarly.php';
         require YS_CACHE_DIR . 'src/YSCacheEmptyCart.php';
         require YS_CACHE_DIR . 'src/YSCacheIntegrations.php';
+        require YS_CACHE_DIR . 'src/YSCacheAliases.php';
         define( 'DAY_IN_SECONDS', 86400 );
+        // 這支測試在命令列執行，但模擬網頁請求（WP-CLI 的部分另外定義 WP_CLI）。
+        $sapi = new ReflectionProperty( \YangSheep\Cache\YSCacheStorage::class, 'sapi' );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $sapi->setAccessible( true );
+        }
+        $sapi->setValue( null, 'fpm-fcgi' );
 
         $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
         $settings = [ 'early' => true, 'enabled' => true, 'exclude_agents' => "ExampleBot
@@ -295,18 +333,27 @@ namespace {
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
         // 商店私人頁（WooCommerce 的購物車、結帳、我的帳戶，YS CART 的購物車等）寫入端一律不存：讀取器保留它們的追蹤參數。
-        // 只取自已存的頁面設定與未經篩選的外掛清單，TranslatePress 的語言前綴一併列入。
-        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php', 'ys-cart/ys-cart.php' ] ) ];
-        $GLOBALS['options'] = ( $GLOBALS['options'] ?? [] ) + [ 'woocommerce_cart_page_id' => '7', 'woocommerce_checkout_page_id' => '8', 'woocommerce_myaccount_page_id' => '0',
-            'ys_ec_page_cart_id' => '9', 'trp_settings' => [ 'url-slugs' => [ 'zh_TW' => 'zh-tw', 'en_US' => 'EN', 'bad' => '../x' ] ] ];
-        $GLOBALS['page_uris'] = [ 7 => 'cart', 8 => 'shop/checkout', 9 => '%e8%b3%bc%e7%89%a9%e8%bb%8a' ];
-        expect_same( [ '/members/*', '/cart/*', '/zh-tw/cart/*', '/en/cart/*', '/shop/checkout/*', '/zh-tw/shop/checkout/*', '/en/shop/checkout/*',
-            '/%e8%b3%bc%e7%89%a9%e8%bb%8a/*', '/zh-tw/%e8%b3%bc%e7%89%a9%e8%bb%8a/*', '/en/%e8%b3%bc%e7%89%a9%e8%bb%8a/*' ],
-            Early::config( array_replace( $settings, [ 'exclude_paths' => '/members/*' ] ), true )['never_store_paths'], 'Keep the tracking parameters of private store pages' );
+        // 只取自已存的資料：未經篩選的外掛清單、頁面設定的原值（自動載入的，以及 YS CART 這種不自動載入的）與資料庫存的頁面路徑，
+        // TranslatePress 的語言前綴一併列入。
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php', 'ys-cart/ys-cart.php' ] ),
+            'woocommerce_cart_page_id' => '7', 'woocommerce_checkout_page_id' => '8', 'woocommerce_myaccount_page_id' => '0' ];
+        $GLOBALS['options'] = ( $GLOBALS['options'] ?? [] ) + [ 'ys_ec_page_cart_id' => '9', 'trp_settings' => [ 'url-slugs' => [ 'zh_TW' => 'zh-tw', 'en_US' => 'EN', 'bad' => '../x' ] ] ];
+        $GLOBALS['posts'] = [ 6 => new WP_Post( [ 'ID' => 6, 'post_name' => 'shop' ] ), 7 => new WP_Post( [ 'ID' => 7, 'post_name' => 'cart' ] ),
+            8 => new WP_Post( [ 'ID' => 8, 'post_name' => 'checkout' ] ), 9 => new WP_Post( [ 'ID' => 9, 'post_name' => '%e8%b3%bc%e7%89%a9%e8%bb%8a' ] ) ];
+        $GLOBALS['ancestors'] = [ 8 => [ 6 ] ];
+        $privatePaths = [ '/members/*', '/cart/*', '/zh-tw/cart/*', '/en/cart/*', '/shop/checkout/*', '/zh-tw/shop/checkout/*', '/en/shop/checkout/*',
+            '/%e8%b3%bc%e7%89%a9%e8%bb%8a/*', '/zh-tw/%e8%b3%bc%e7%89%a9%e8%bb%8a/*', '/en/%e8%b3%bc%e7%89%a9%e8%bb%8a/*' ];
+        $memberSettings = array_replace( $settings, [ 'exclude_paths' => '/members/*' ] );
+        expect_same( $privatePaths, Early::config( $memberSettings, true )['never_store_paths'], 'Keep the tracking parameters of private store pages' );
+        // 多語外掛依這次請求的語言篩選頁面設定（Polylang for WooCommerce、WCML 的 option_woocommerce_cart_page_id）或頁面路徑
+        // （TranslatePress 舊版 SEO Pack 的 get_page_uri）：drop-in 設定不變，不會每換一次語言就改寫 drop-in、清除全站。
+        $GLOBALS['option_filters'] = [ 'ys_ec_page_cart_id' => static fn (): string => '7', 'woocommerce_cart_page_id' => static fn (): string => '8' ];
+        $GLOBALS['page_uris'] = [ 7 => 'warenkorb', 8 => 'shop/kasse', 9 => 'einkaufswagen' ];
+        expect_same( $privatePaths, Early::config( $memberSettings, true )['never_store_paths'], 'Language filters on page settings and page paths leave the drop-in alone' );
         $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'ys-cache/ys-cache.php' ] ) ];
         expect_same( [], Early::config( $settings, true )['never_store_paths'], 'Without WooCommerce or YS CART their page settings are ignored' );
-        unset( $GLOBALS['alloptions'], $GLOBALS['page_uris'], $GLOBALS['options']['woocommerce_cart_page_id'], $GLOBALS['options']['woocommerce_checkout_page_id'],
-            $GLOBALS['options']['woocommerce_myaccount_page_id'], $GLOBALS['options']['ys_ec_page_cart_id'], $GLOBALS['options']['trp_settings'] );
+        unset( $GLOBALS['alloptions'], $GLOBALS['page_uris'], $GLOBALS['posts'], $GLOBALS['ancestors'], $GLOBALS['option_filters'],
+            $GLOBALS['options']['ys_ec_page_cart_id'], $GLOBALS['options']['trp_settings'] );
         // 網站位址的路徑取自未經篩選的 home 選項：多語外掛依請求語言改寫 home_url() 時，drop-in 內容不能跟著改變。
         $GLOBALS['options']['home'] = 'https://store.example.test/~shop';
         $GLOBALS['options']['permalink_structure'] = '/%year%/%postname%.html';
@@ -357,6 +404,9 @@ namespace {
         expect_same( true, str_contains( $code, 'early-cache.php' ), 'The drop-in calls the renamed reader' );
         expect_same( false, str_contains( $code, 'early-reader.php' ), 'The drop-in never calls the 0.1 reader file' );
         expect_same( true, str_contains( $code, 'catch ( \Throwable' ), 'The reader call is wrapped so a version mismatch falls back to WordPress' );
+        // opcache 不重新檢查檔案時，清空或刪除 drop-in 之後仍會執行已編譯的版本：drop-in 先確認自己的檔案還有內容。
+        expect_same( true, str_contains( $code, "if ( (int) @filesize( __FILE__ ) === 0 ) return;\n\$ysReader" ),
+            'The drop-in stops when its own file was emptied or deleted, even from a stale opcode cache' );
 
         // 審查修正：/tmp（tmpfs）清空後自動重建儲存區，清除時不再卸下 drop-in。
         $wipe = static function ( string $path ): void {
@@ -439,6 +489,51 @@ namespace {
         Early::maybeUpgrade( $settings );
         expect_same( false, Early::owned(), 'Without the record a missing drop-in is left alone' );
         expect_same( true, Early::sync( $settings ), 'Reattach for the following checks' );
+
+        // 卸下期間又有清不到儲存區的清除（長時間的命令列工作，directory() 是空字串）：等待從最近一次這種清除起算，最多每分鐘寫一次。
+        $setDirectory( '' );
+        $resetStore();
+        expect_same( [ true, false ], [ Early::invalidate( $path ), Early::owned() ], 'A purge that cannot reach the store detaches the reader' );
+        update_option( Early::REATTACH_OPTION, time() - 290, true );
+        expect_same( true, Early::invalidate( $path ), 'Another purge that cannot reach the store while the reader is detached' );
+        $refreshed = $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? 0;
+        expect_same( true, $refreshed >= time() - 5, 'The wait restarts from the latest purge that could not reach the store' );
+        update_option( Early::REATTACH_OPTION, $refreshed - 30, true );
+        expect_same( true, Early::invalidate( $path ), 'A purge half a minute later' );
+        expect_same( $refreshed - 30, $GLOBALS['alloptions'][ Early::REATTACH_OPTION ], 'The record is written at most once a minute' );
+        $setDirectory( null );
+        $resetStore();
+        update_option( Early::REATTACH_OPTION, time() - 290, true );
+        expect_same( true, Early::invalidate( $path ), 'A purge from a process that can reach the store while the reader is detached' );
+        expect_same( true, $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] <= time() - 290, 'A process that can reach the store does not delay reattaching' );
+        update_option( Early::REATTACH_OPTION, time() - 301, true );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Reattach once the purges stopped' );
+
+        // 網頁請求接回之後、刪除紀錄之前，命令列剛好又卸下了 drop-in 並在同一秒寫入紀錄：補寫紀錄，之後的網頁請求才會再接回。
+        expect_same( true, Early::remove(), 'Detach before the race' );
+        update_option( Early::REATTACH_OPTION, time() - 301, true );
+        $GLOBALS['before_delete_option'] = static function () use ( $dropin ): void {
+            unset( $GLOBALS['before_delete_option'] );
+            file_put_contents( $dropin, '' );
+            update_option( Early::REATTACH_OPTION, time(), true );
+        };
+        Early::maybeUpgrade( $settings );
+        expect_same( [ false, true ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'A detach that raced with reattaching keeps its record' );
+        update_option( Early::REATTACH_OPTION, time() - 301, true );
+        Early::maybeUpgrade( $settings );
+        expect_same( true, Early::owned(), 'The next web request after the wait reattaches' );
+
+        // 儲存區根本不存在（重開機清空 /tmp 之後、網頁請求還沒建立它），這個程序也不建立它（以其他使用者執行的命令列）：
+        // 沒有東西可清，drop-in 照常接著；下一個網頁請求建立儲存區。
+        $wipe( dirname( $directory ) );
+        $setDirectory( '' );
+        $resetStore();
+        expect_same( [ true, true, false ], [ Early::invalidate( $path ), Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ],
+            'With no store at all a purge has nothing to clear and keeps the reader' );
+        $setDirectory( null );
+        $resetStore();
+        expect_same( true, Early::active( $settings ), 'The next web request creates the store again' );
 
         // 審查修正：drop-in 與目前設定不一致時，maybeUpgrade() 自動重新同步（例如 TranslatePress 網址、排除規則或外掛版本改變）。
         expect_same( true, file_put_contents( $dropin, $code . "// stale\n" ) > 0, 'Simulate a stale drop-in' );

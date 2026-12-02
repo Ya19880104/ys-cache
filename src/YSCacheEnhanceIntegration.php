@@ -162,8 +162,9 @@ final class YSCacheEnhanceIntegration {
                 continue;
             }
             foreach ( $urls as $url ) {
-                // TranslatePress and YS Addons can rewrite both the language prefix and the permalink slugs.
-                $translated = $converter->get_url_for_language( $language, $url, '' );
+                // TranslatePress and YS Addons can rewrite both the language prefix and the permalink slugs; in the admin the
+                // legacy SEO Pack needs the front-end home URL to keep the language prefix (YSCacheIntegrations::urlForLanguage()).
+                $translated = YSCacheIntegrations::urlForLanguage( $converter, $language, (string) $url );
                 if ( is_string( $translated ) ) {
                     self::addPath( $paths, self::sameSitePath( $translated ) );
                 }

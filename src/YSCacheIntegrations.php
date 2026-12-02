@@ -8,6 +8,8 @@ defined( 'ABSPATH' ) || exit;
 final class YSCacheIntegrations {
 
 	public const YS_CART_PAGES = [ 'cart', 'checkout', 'thankyou', 'dashboard', 'login', 'register', 'order_lookup', 'coupon_center' ];
+	/** urlForLanguage() 轉換期間掛上的篩選器（自己的閉包，移除時不會拿掉 TranslatePress 或其他外掛掛上的同名篩選器）。 */
+	private static ?\Closure $frontEndHomeUrls = null;
 	/** Meta 進階比對會帶入的個人資料欄位。 */
 	/** 真正的個人資料欄位。external_id 是 PixelYourSite 以 cookie 產生的識別碼，瀏覽器端會換成訪客自己的值，不在此列。 */
 	private const PERSONAL_MATCHING_KEYS = [ 'em', 'ph', 'fn', 'ln', 'ct', 'st', 'zp', 'db', 'ge', 'country' ];
@@ -72,7 +74,7 @@ final class YSCacheIntegrations {
 			foreach ( $languages as $language ) {
 				// 轉換或它觸發的篩選器出錯時只略過這個網址的這個語言，不讓清除或預載整個中斷。
 				try {
-					$variant = $converter->get_url_for_language( $language, $url, '' );
+					$variant = self::urlForLanguage( $converter, $language, $url );
 				} catch ( \Throwable $failure ) {
 					continue;
 				}
@@ -82,6 +84,29 @@ final class YSCacheIntegrations {
 			}
 		}
 		return $translated;
+	}
+
+	/**
+	 * 以 TranslatePress 取得網址在某個語言的寫法，結果與前台相同。TranslatePress 在後台（包括後台發出的 REST 請求，例如區塊編輯器
+	 * 儲存）不替 home_url() 加語言前綴；舊版 SEO Pack 的相容轉換以 get_permalink() 產生各語言網址，在後台就會少了語言前綴
+	 * （/de/hallo/ 變成 /hallo/），清除時清不到。TranslatePress 自己在後台取得語言網址時，也以 trp_add_language_to_home_url_check_for_admin
+	 * 暫時關掉這個檢查（只在這次轉換期間，不影響其他程式）。
+	 *
+	 * @return mixed TranslatePress 回傳的網址。
+	 */
+	public static function urlForLanguage( object $converter, string $language, string $url ) {
+		self::$frontEndHomeUrls ??= static fn (): bool => false;
+		$wrap = function_exists( 'add_filter' ) && function_exists( 'remove_filter' );
+		if ( $wrap ) {
+			add_filter( 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99 );
+		}
+		try {
+			return $converter->get_url_for_language( $language, $url, '' );
+		} finally {
+			if ( $wrap ) {
+				remove_filter( 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99 );
+			}
+		}
 	}
 
 	/**
