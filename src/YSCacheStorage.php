@@ -131,14 +131,11 @@ final class YSCacheStorage {
     }
 
     /**
-     * 整理紀錄；先前的版本只存時間（整數）。
+     * 整理紀錄。只存時間的舊格式（只有測試版寫過）沒有環境，無從判斷是否仍成立，視為沒有紀錄。
      *
      * @return array{time:int,reason:string,user:?int,root:string}|null
      */
     private static function noteValue( $raw ): ?array {
-        if ( is_int( $raw ) || ( is_string( $raw ) && ctype_digit( $raw ) ) ) {
-            return (int) $raw > 0 ? [ 'time' => (int) $raw, 'reason' => '', 'user' => null, 'root' => '' ] : null;
-        }
         if ( ! is_array( $raw ) || ! is_int( $raw['time'] ?? null ) || $raw['time'] <= 0 ) {
             return null;
         }

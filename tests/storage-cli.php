@@ -134,10 +134,10 @@ namespace {
         $checked->setValue( null, false );
         expect_same( [ true, false ], [ $storage::directory() !== '', isset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ) ],
             'Forget the note once the same command line can reach the store' );
-        // 先前的版本只存時間：照樣讀得到。
+        // 只存時間的舊格式（只有測試版寫過）沒有環境，無從判斷是否仍成立：不顯示。
         $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = (string) ( time() - 60 );
         $sapi->setValue( null, 'fpm-fcgi' );
-        expect_same( '', $storage::commandLineNote()['reason'] ?? 'none', 'Read a note from the previous version' );
+        expect_same( null, $storage::commandLineNote(), 'Ignore a note without its environment' );
         // 設定頁（網頁請求）：命令列記下的使用者或暫存目錄已經與網頁相同時不顯示（例如重開機後網頁請求還沒記下新的暫存目錄）。
         $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'time' => time() - 60, 'reason' => 'root', 'user' => 0, 'root' => $webRoot ];
         expect_same( null, $storage::commandLineNote(), 'Hide a temporary directory note when the web server sees the same one' );
