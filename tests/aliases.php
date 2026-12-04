@@ -314,8 +314,14 @@ namespace {
     $check( $hello, [ 'year' => '2026', 'monthnum' => '09', 'day' => '30', 'name' => 'hello-world' ], false, 'a date permalink' );
     $check( $hello, [ 'year' => '2026', 'monthnum' => '9', 'day' => '30', 'name' => 'hello-world' ], true, 'a date permalink without the zero' );
     $check( $hello, [ 'year' => '2026', 'monthnum' => '09', 'day' => '30', 'hour' => '08', 'minute' => '05', 'second' => '07', 'name' => 'hello-world' ], false, 'a date permalink with the time' );
+    // 自訂文章類型的日期段由外掛產生：沒補 0 的寫法要就是它的固定網址（在清除群組裡）才寫入；Custom Post Type Permalinks 會補 0。
+    $GLOBALS['permalinks'][41] = 'https://store.example.test/2026/1/event/';
     $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event' ], false,
-        'a date in a custom post type permalink, which plugins write their own way' );
+        'a date in a custom post type permalink, which plugins write their own way', '/2026/1/event/' );
+    $GLOBALS['permalinks'][41] = 'https://store.example.test/2026/01/event/';
+    $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event' ], true,
+        'a custom post type date without the zero when the permalink has it', '/2026/1/event/' );
+    unset( $GLOBALS['permalinks'] );
 
     // 留言分頁：只有開啟「分頁顯示留言」時才有；超過最後一頁不寫入。這篇有 3 則最上層留言、2 則回覆，每頁 2 則。
     // 關閉分頁留言時 WordPress 會把 comment-page-N 轉回文章網址；移除標準轉址的外掛（例如 Permalink Manager）下它是別名。
@@ -618,13 +624,39 @@ namespace {
     $check( $shopType, [ 'post_type' => 'product' ], false, 'the product archive itself', '/shop/', 'shop/?$', 'shop', 'post_type=product' );
     unset( $GLOBALS['public_query_vars'] );
 
-    // 找不到的作者：WordPress 改以 post_author = 0 查詢，網站上有作者是 0 的文章時回 200，查詢物件是 null。
-    $GLOBALS['is_author'] = true;
+    // 找不到的作者：WordPress 改以 post_author = 0 查詢（主查詢的 SQL），網站上有作者是 0 的文章時回 200。
+    $GLOBALS['wp_query'] = new class() {
+        public string $request = '';
+        public array $vars = [];
+        public function get( string $name ) {
+            return $this->vars[ $name ] ?? '';
+        }
+    };
+    $GLOBALS['wp_query']->request = 'SELECT wp_posts.ID FROM wp_posts WHERE 1=1 AND (wp_posts.post_author = 0) AND wp_posts.post_type = \'post\'';
+    $GLOBALS['wp_query']->vars = [ 'author_name' => 'nobody' ];
     $check( null, [ 'author_name' => 'nobody' ], true, 'an author archive for a name that does not exist', '/author/nobody/' );
+    $check( false, [ 'author_name' => 'nobody' ], true, 'the same on WordPress 7.0 and earlier, whose queried object is false', '/author/nobody/' );
+    $GLOBALS['wp_query']->vars = [ 'author_name' => 'anyone' ];
+    $check( $hello, [ 'author_name' => 'anyone', 'name' => 'hello-world' ], true, 'any author segment of a %author% permalink for a post without an author', '/anyone/hello-world/' );
+    // 訪客作者外掛（WP Post Author）換掉作者 0 的條件、列出真正的作者頁：照常寫入；WordPress 清理過的名稱不同時是另一種寫法。
+    $GLOBALS['wp_query']->request = 'SELECT wp_posts.ID FROM wp_posts WHERE 1=1 AND wpma_author = \'guest-1\'';
+    $GLOBALS['wp_query']->vars = [ 'author_name' => 'guest-writer' ];
+    $check( null, [ 'author_name' => 'guest-writer' ], false, 'a guest author page of WP Post Author', '/author/guest-writer/' );
+    $check( null, [ 'author_name' => 'guest.writer' ], true, 'another spelling of that guest author', '/author/guest.writer/' );
+    $GLOBALS['wp_query']->request = 'SELECT wp_posts.ID FROM wp_posts WHERE 1=1 AND (wp_posts.post_author = 5)';
+    $GLOBALS['wp_query']->vars = [ 'author_name' => 'demo' ];
     $check( new WP_User( 'demo' ), [ 'author_name' => 'demo' ], false, 'a real author archive', '/author/demo/' );
+    $check( $hello, [ 'author_name' => 'demo', 'name' => 'hello-world' ], false, 'a %author% permalink of a real author', '/demo/hello-world/' );
+    $GLOBALS['wp_query']->vars = [ 'author_name' => 'guest' ];
     $check( (object) [ 'ID' => 9, 'user_nicename' => 'guest' ], [ 'author_name' => 'guest' ], false, 'a Co-Authors Plus guest author, whose queried object is not a user',
         '/author/guest/' );
-    unset( $GLOBALS['is_author'] );
+    unset( $GLOBALS['wp_query'] );
+
+    // WooCommerce 11 把商店頁當首頁時，/shop/ 的查詢物件是商店頁（WP_Post），規則的 post_type=product 仍在查詢變數裡：不是被丟掉的類型。
+    $GLOBALS['options']['show_on_front'] = 'page';
+    $GLOBALS['options']['page_on_front'] = '5';
+    $check( $shop, [ 'post_type' => 'product' ], false, 'the WooCommerce 11 shop archive when the shop page is the front page', '/shop/', 'shop/?$', 'shop', 'post_type=product' );
+    unset( $GLOBALS['options']['show_on_front'], $GLOBALS['options']['page_on_front'] );
 
     // TranslatePress 舊版 SEO Pack：get_page_uri 篩選器依語言回傳翻譯 slug，request 篩選器卻把 pagename 換回原文。
     // 網址在翻譯後固定網址的群組裡就寫入，混用原文與翻譯段落的寫法不寫入。
@@ -636,7 +668,10 @@ namespace {
     $check( $child, [ 'pagename' => 'parent/other' ], true, 'a path that is neither stored nor translated', '/de/eltern/kind/' );
     $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b' ], false, 'a hierarchical custom post type the legacy SEO Pack resolved back', '/de/a-de/b-de/' );
     $check( $GLOBALS['posts'][31], [ 'guide' => 'a/b' ], true, 'that custom post type under its original spelling', '/de/a/b/' );
-    unset( $GLOBALS['filters'], $GLOBALS['language_prefix'] );
+    // 文章列表頁除外：清除時算出的翻譯網址只是在原文 slug 前加語言前綴，翻譯 slug 的副本清不到。
+    $GLOBALS['options']['page_for_posts'] = '21';
+    $check( $child, [ 'pagename' => 'parent/child' ], true, 'the posts page under its translated slug', '/de/eltern/kind/' );
+    unset( $GLOBALS['filters'], $GLOBALS['language_prefix'], $GLOBALS['options']['page_for_posts'] );
 
     // /embed/ 只對單篇內容有作用：彙整與部落格首頁加 /embed/ 顯示的是一般的彙整頁（WordPress 只在單篇或 404 保留 is_embed）。
     $check( $childCategory, [ 'category_name' => 'parent/child', 'embed' => 'true' ], true, 'a category archive with /embed/', '/category/parent/child/embed/' );

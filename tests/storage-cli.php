@@ -47,6 +47,11 @@ namespace {
         return true;
     }
 
+    function delete_option( string $name ): bool {
+        unset( $GLOBALS['options'][ $name ] );
+        return true;
+    }
+
     $root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ys-cache-storage-cli-test-' . bin2hex( random_bytes( 8 ) );
     define( 'ABSPATH', $root . '/public/' );
     define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
@@ -80,8 +85,16 @@ namespace {
         $GLOBALS['test_euid'] = 4242;
         expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
             'A command line run by another user does not create the store and cannot tell whether it is missing' );
+        // 設定頁據此提示：命令列存取不到網頁的儲存區時記下時間（每個程序檢查一次），之後又能存取時刪掉。
+        $noted = (int) ( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? 0 );
+        expect_same( true, $noted >= time() - 5, 'Note that the command line cannot reach the store' );
+        $checked = new ReflectionProperty( $storage, 'mismatchChecked' );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $checked->setAccessible( true );
+        }
 
         // 網頁請求記下自己的使用者與儲存根目錄（值改變時才寫入），並照常建立儲存區。
+        $GLOBALS['writes'] = [];
         $sapi->setValue( null, 'fpm-fcgi' );
         $GLOBALS['test_euid'] = 0;
         $directory = $storage::directory();
@@ -107,6 +120,13 @@ namespace {
         $GLOBALS['test_euid'] = 33;
         $storage::directory();
         expect_same( 1, count( $stores() ), 'A command line run as the recorded web user creates the store' );
+        // 能存取時刪掉提示（Windows 的擁有者檢查會失敗，以 0 這個與 fileowner() 相同的使用者模擬）。
+        $GLOBALS['options'][ $storage::WEB_OPTION ]['user'] = 0;
+        $GLOBALS['test_euid'] = 0;
+        $checked->setValue( null, false );
+        expect_same( [ true, false ], [ $storage::directory() !== '', isset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ) ],
+            'Forget the note once the command line can reach the store' );
+        $GLOBALS['options'][ $storage::WEB_OPTION ]['user'] = 33;
 
         // 命令列看到另一個暫存目錄（systemd 的 PrivateTmp、獨立的 WP-CLI 容器、不同的 TMPDIR）：同一個路徑的儲存區不是網頁那一份，
         // 不使用也不建立；看不到儲存區也不代表網頁的不存在。

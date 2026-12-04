@@ -83,6 +83,8 @@ final class YSCacheInvalidation {
     private array $attachments = [];
     /** Woo CRUD 儲存前記下的變更欄位：商品或變體 ID => 欄位名稱。 */
     private array $wooChanges = [];
+    /** 已在分類變更前記下固定網址的文章 ID（termRelationshipChanging()）。 */
+    private array $termPermalinks = [];
     private bool $dirty = false;
     private bool $flushed = false;
 
@@ -109,6 +111,10 @@ final class YSCacheInvalidation {
         }
         foreach ( [ 'created_term', 'edited_term', 'delete_term' ] as $hook ) {
             add_action( $hook, [ $this, 'termChanged' ], 10, 3 );
+        }
+        // 變更之前：固定網址含分類段（%category%、/product/%product_cat%/）時，換分類就換了網址，舊網址的副本也要清除。
+        foreach ( [ 'add_term_relationship', 'delete_term_relationships' ] as $hook ) {
+            add_action( $hook, [ $this, 'termRelationshipChanging' ], 10, 3 );
         }
         foreach ( [ 'added_term_relationship', 'deleted_term_relationships' ] as $hook ) {
             add_action( $hook, [ $this, 'termRelationshipChanged' ], 10, 3 );
@@ -651,6 +657,25 @@ final class YSCacheInvalidation {
     public function termChanged( $termId, $taxonomyId, $taxonomy ): void {
         if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || $taxonomy === 'product_visibility' ) ) {
             $this->mark();
+        }
+    }
+
+    /**
+     * 文章加入或移出分類之前：記下目前的固定網址。固定網址含分類段時，換分類之後舊網址就不會在 shutdown 算出的網址裡；
+     * 沒有分類段時與之後算出的是同一個網址。每篇文章每次請求只記一次。
+     */
+    public function termRelationshipChanging( $postId, $taxonomyIds, $taxonomy ): void {
+        $id = (int) $postId;
+        if ( isset( $this->termPermalinks[ $id ] ) ) {
+            return;
+        }
+        $this->termPermalinks[ $id ] = true;
+        $post = get_post( $id );
+        if ( $post instanceof \WP_Post && $this->publicPost( $post ) && $this->ownAddress( $post ) ) {
+            $link = get_permalink( $post );
+            if ( is_string( $link ) && $link !== '' ) {
+                $this->addUrls( [ $link ] );
+            }
         }
     }
 

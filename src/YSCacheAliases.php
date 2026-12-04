@@ -230,9 +230,7 @@ final class YSCacheAliases {
         if ( self::homeRender( $vars, $object ) && ( self::droppedVarAlias() || self::homeAlias( $vars, $object, $request ) ) ) {
             return true;
         }
-        // 找不到的作者：WordPress 改以 post_author = 0 查詢，網站上有作者是 0 的文章（命令列或匯入時沒有指定作者）時不回 404，
-        // /author/任何字/ 都顯示這些文章。正式的作者彙整有查詢物件（WordPress 的使用者，或 Co-Authors Plus 的訪客作者）。
-        if ( $object === null && function_exists( 'is_author' ) && is_author() ) {
+        if ( ! $object instanceof \WP_User && self::authorFallback( $vars ) ) {
             return true;
         }
         if ( $object instanceof \WP_Post ) {
@@ -298,6 +296,28 @@ final class YSCacheAliases {
             ? $wp_rewrite->pagination_base : 'page';
         $request = rawurldecode( trim( $request, '/' ) );
         return $request !== '' && preg_match( '~\A' . preg_quote( $base, '~' ) . '/[1-9][0-9]*\z~', $request ) !== 1;
+    }
+
+    /**
+     * 網址的作者名稱（作者彙整，或 %author% 固定網址的作者段）沒有對應到作者：
+     * - WordPress 找不到這個使用者時改以 post_author = 0 查詢，網站上有作者是 0 的文章（命令列或匯入時沒有指定作者）時不回 404，
+     *   任何名稱都顯示這些文章。只看主查詢的 SQL：訪客作者外掛（WP Post Author、Co-Authors Plus）換掉這個條件、列出真正的
+     *   作者頁時照常寫入；PublishPress Authors 會把 is_author() 改成 false，所以不看它。WordPress 7.0 以前查詢物件是 false。
+     * - 網址的寫法與 WordPress 清理後的名稱不同（例如 . 換成 -）：同一位作者的另一種寫法。
+     * 作者是 WordPress 使用者時由 objectAlias() 比對 user_nicename。
+     */
+    private static function authorFallback( array $vars ): bool {
+        global $wp_query;
+        $name = self::text( $vars['author_name'] ?? '' );
+        if ( $name === null ) {
+            return true;
+        }
+        if ( $name === '' || ! is_object( $wp_query ) ) {
+            return false;
+        }
+        $sql = is_string( $wp_query->request ?? null ) ? $wp_query->request : '';
+        $clean = is_callable( [ $wp_query, 'get' ] ) ? (string) $wp_query->get( 'author_name' ) : '';
+        return preg_match( '~\.post_author = 0\)~', $sql ) === 1 || ( $clean !== '' && rawurldecode( $name ) !== rawurldecode( $clean ) );
     }
 
     /**
@@ -376,8 +396,10 @@ final class YSCacheAliases {
         }
         $query = (string) ( $wp->matched_query ?? '' );
         $type = self::matchedQuery( $query )['post_type'] ?? '';
-        if ( (string) ( $wp->matched_rule ?? '' ) !== '' && ! self::objectVarsRewritten( $vars, $query ) && ! self::foreignTerm( $vars, $post )
-            && ( $type === '' || $type === (string) $post->post_type ) ) {
+        // 只在 WordPress 丟掉了規則的 post_type（查詢變數裡沒有、或值不同）而查到別種內容時才算：WooCommerce 11 的商店彙整
+        // 保留 post_type=product，查詢物件卻是商店頁。
+        $dropped = $type !== '' && $type !== (string) $post->post_type && (string) self::text( $vars['post_type'] ?? '' ) !== $type;
+        if ( (string) ( $wp->matched_rule ?? '' ) !== '' && ! self::objectVarsRewritten( $vars, $query ) && ! self::foreignTerm( $vars, $post ) && ! $dropped ) {
             return false;
         }
         return self::inPermalinkGroup( $post, $path, $vars ) === false;
@@ -497,11 +519,13 @@ final class YSCacheAliases {
             // 外掛以 get_page_uri 篩選器改了路徑、request 篩選器卻把查詢變數換回資料庫存的寫法（TranslatePress 舊版 SEO Pack：
             // /de/beispiel/ 的 pagename 是 sample-page，get_page_uri() 卻依語言回傳 beispiel）：網址必須在固定網址的清除群組裡，
             // 混用原文與翻譯的寫法（/de/sample-page/kind/）不寫入。
-            if ( $requested !== $value && ( $requested !== $storedExpected[ $name ] || self::inPermalinkGroup( $post, $path, $vars ) !== true ) ) {
+            // 文章列表頁除外：清除時算出的翻譯網址只是在原文 slug 前加語言前綴，翻譯 slug 的副本清不到。
+            if ( $requested !== $value && ( $requested !== $storedExpected[ $name ] || self::inPermalinkGroup( $post, $path, $vars ) !== true
+                || ( function_exists( 'get_option' ) && (int) get_option( 'page_for_posts' ) === (int) $post->ID ) ) ) {
                 return true;
             }
         }
-        return self::postTermsAlias( $vars, $post, $path ) || self::postDateAlias( $vars, $post ) || self::commentPageAlias( $vars, $post, $path )
+        return self::postTermsAlias( $vars, $post, $path ) || self::postDateAlias( $vars, $post, $path ) || self::commentPageAlias( $vars, $post, $path )
             || self::dottedPermalinkAlias( $post, $path ) || self::rewrittenAlias( $vars, $post, $path );
     }
 
@@ -617,15 +641,16 @@ final class YSCacheAliases {
      * 日期型固定網址（post 文章類型，與 get_permalink() 相同取自發佈日期）：年月日時分秒必須與發佈日期一致，
      * 沒補 0 的寫法（/2026/9/30/hello-world/）也會顯示同一篇，但清除時只清 get_permalink() 的網址。
      */
-    private static function postDateAlias( array $vars, \WP_Post $post ): bool {
-        if ( $post->post_type !== 'post' ) {
-            return false;
-        }
+    /**
+     * 單篇內容網址裡的日期段：WP_Query 以整數比對發佈日期，沒補 0 的寫法（/2026/9/30/）也顯示同一篇，必須與發佈日期（補 0）相同。
+     * 自訂文章類型的日期段由外掛產生（Custom Post Type Permalinks 也補 0），不相同時還要不在固定網址的清除群組裡才算別名。
+     */
+    private static function postDateAlias( array $vars, \WP_Post $post, string $path ): bool {
         $date = explode( ' ', str_replace( [ '-', ':' ], ' ', (string) $post->post_date ) );
         foreach ( [ 'year', 'monthnum', 'day', 'hour', 'minute', 'second' ] as $index => $name ) {
             $value = self::text( $vars[ $name ] ?? '' );
             if ( $value === null || ( $value !== '' && $value !== ( $date[ $index ] ?? '' ) ) ) {
-                return true;
+                return $post->post_type === 'post' || self::inPermalinkGroup( $post, $path, $vars ) !== true;
             }
         }
         return false;

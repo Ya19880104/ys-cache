@@ -450,7 +450,7 @@ final class YSCache {
                 continue;
             }
             $hostname = $layer['hostname'] ?? '';
-            if ( $hostname === '' || $hostname === strtolower( (string) wp_parse_url( home_url( '/' ), PHP_URL_HOST ) ) ) {
+            if ( $hostname === '' || $hostname === strtolower( (string) ( self::siteBase()['host'] ?? '' ) ) ) {
                 return true;
             }
         }
@@ -535,13 +535,35 @@ final class YSCache {
         return compact( 'layer', 'status', 'message' ) + [ 'http' => 0 ];
     }
 
+    /**
+     * 網站的 scheme、主機與路徑：主機與路徑取自未經篩選的 home 選項，scheme 與 home_url() 相同（HTTPS 請求一律是 https）。
+     * TranslatePress 依這次請求的語言改寫 home_url()（非預設語言、或預設語言也加子目錄時加上語言前綴；Multiple Domains 換成
+     * 語言網域），以它為基準時，清除會丟掉其他語言的網址，drop-in 也會隨網域改寫。
+     */
+    private static function siteBase(): array {
+        $request = wp_parse_url( home_url( '/' ) );
+        $home = function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
+        $site = $home !== '' ? wp_parse_url( rtrim( $home, '/' ) . '/' ) : $request;
+        if ( ! is_array( $site ) ) {
+            return [];
+        }
+        if ( is_array( $request ) && isset( $request['scheme'] ) ) {
+            $site['scheme'] = $request['scheme'];
+        }
+        return $site;
+    }
+
     private static function pagePurgeTarget( string $url, array $aliases = [] ): ?array {
         $url = trim( $url );
         if ( strlen( $url ) > 2300 || preg_match( '/[\x00-\x20\x7f\\\\]/', $url ) ) {
             return null;
         }
-        $site = wp_parse_url( home_url( '/' ) );
+        $site = self::siteBase();
         $target = wp_parse_url( $url );
+        // 命令列沒有 HTTPS 時，TranslatePress 產生的同主機網址是 http://：當成網站本身的 https 網址。
+        if ( is_array( $target ) && ( $site['scheme'] ?? '' ) === 'https' && strtolower( (string) ( $target['scheme'] ?? '' ) ) === 'http' && ! isset( $target['port'] ) ) {
+            $target['scheme'] = 'https';
+        }
         if ( ! isset( $site['scheme'], $site['host'], $target['scheme'], $target['host'] ) ||
             ! in_array( $site['scheme'], [ 'http', 'https' ], true ) || $site['scheme'] !== strtolower( $target['scheme'] ) ||
             ( strcasecmp( $site['host'], $target['host'] ) !== 0 && ! in_array( strtolower( $target['host'] ), $aliases, true ) ) ||

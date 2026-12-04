@@ -1353,3 +1353,7 @@ msgid "%1$s public address has a query string that is not cached separately, for
 msgid_plural "%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them."
 msgstr[0] "%1$s 個公開網址帶有未另外快取的查詢字串（例如 %2$s），每次造訪都由 WordPress 渲染，預載也會略過。"
 
+
+#: templates/admin/settings.php:279
+msgid "WP-CLI or a server cron job runs as another user or with another temporary directory than the web server, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user, or define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use."
+msgstr "WP-CLI 或主機排程以不同於網頁伺服器的使用者或暫存目錄執行，存取不到快取資料夾：它的清除會讓提前快取暫停幾分鐘，也無法預載。請改以網頁伺服器的使用者執行，或在 wp-config.php 以 YS_CACHE_STORAGE_ROOT 指定一個位於網站外、兩者都能使用的資料夾。"

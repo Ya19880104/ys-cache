@@ -96,7 +96,7 @@ namespace {
 
     /** 與 TranslatePress 相同：非預設語言的前台請求會在 home_url() 加上語言前綴（$GLOBALS['home_url_prefix']）。 */
     function home_url( string $path ): string {
-        return 'https://store.example.test' . ( $GLOBALS['home_url_prefix'] ?? '' ) . $path;
+        return 'https://' . ( $GLOBALS['home_url_host'] ?? 'store.example.test' ) . ( $GLOBALS['home_url_prefix'] ?? '' ) . $path;
     }
 
     /** 測試替身：文章物件（只帶這些測試用到的欄位）與它的固定網址。 */
@@ -386,6 +386,13 @@ namespace {
         Early::maybeUpgrade( $settings );
         unset( $GLOBALS['home_url_prefix'] );
         expect_same( [ $dropinBefore, $epochBefore ], [ (string) file_get_contents( $dropin ), Store::snapshot( $directory, $path ) ], 'A language-prefixed home_url() never rewrites the drop-in or purges' );
+        // TranslatePress 的 Multiple Domains 依請求的網域改寫 home_url()：drop-in 的主機取自 home 選項，語言網域的請求不改寫、不清除全站。
+        $GLOBALS['options']['home'] = 'https://store.example.test';
+        $GLOBALS['home_url_host'] = 'de.example.test';
+        expect_same( 'store.example.test', Early::host(), 'Read the early cache host from the home option' );
+        Early::maybeUpgrade( $settings );
+        unset( $GLOBALS['home_url_host'], $GLOBALS['options']['home'] );
+        expect_same( [ $dropinBefore, $epochBefore ], [ (string) file_get_contents( $dropin ), Store::snapshot( $directory, $path ) ], 'A request on a language domain never rewrites the drop-in or purges' );
         Early::config( $settings, true );
         expect_same( true, str_contains( $code, "'cache_query'" ) && str_contains( $code, "'ys_ec_page'" ) && str_contains( $code, "'never_store_paths'" ), 'The drop-in carries the cached parameters and never-store paths' );
         Early::config( $settings, true );
@@ -597,7 +604,7 @@ namespace {
         expect_same( true, mkdir( WP_PLUGIN_DIR . '/translatepress-multilingual', 0700, true ) && mkdir( WP_PLUGIN_DIR . '/ys-tp-forced', 0700, true ), 'Create the plugin file fixtures' );
         // TranslatePress 的網址轉換：en_US 在主機後面加上 /en，預設語言不變；$GLOBALS['trp_translate_page'] 模擬 SEO Pack 把分頁前綴翻成 seite。
         file_put_contents( WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php', "<?php\n"
-            . "final class FixtureTrpConverter { public function get_url_for_language( \$language, \$url, \$tag ) { if ( \$language !== 'en_US' ) { return \$url; } \$url = preg_replace( '~^(https://[^/]+)~', '\$1/en', \$url ); return empty( \$GLOBALS['trp_translate_page'] ) ? \$url : str_replace( '/page/', '/seite/', \$url ); } }\n"
+            . "final class FixtureTrpConverter { public function get_url_for_language( \$language, \$url, \$tag ) { if ( \$language !== 'en_US' ) { return \$url; } if ( ! empty( \$GLOBALS['trp_hidden'] ) ) { return 'https://store.example.test/en/?page_id=51'; } \$url = preg_replace( '~^(https://[^/]+)~', '\$1/en', \$url ); return empty( \$GLOBALS['trp_translate_page'] ) ? \$url : str_replace( '/page/', '/seite/', \$url ); } }\n"
             . "final class FixtureTrpPlugin { public static function get_trp_instance(): self { return new self(); } public function get_component( \$name ) { return \$name === 'url_converter' ? new FixtureTrpConverter() : null; } }\n" );
         file_put_contents( WP_PLUGIN_DIR . '/ys-tp-forced/fixture-modules.php', "<?php\nfinal class FixtureTpModulesPlugin { public static function is_enabled( string \$module ): bool { return \$module === 'auto_detect' && ! empty( \$GLOBALS['tp_auto_detect'] ); } }\n" );
         require WP_PLUGIN_DIR . '/translatepress-multilingual/fixture-trp.php';
@@ -805,6 +812,20 @@ namespace {
         }
         expect_same( [ 'paged' => false, 'later' => false, 'other' => true ], $state, 'Clear the translated pagination of a hidden post' );
         unset( $GLOBALS['wp_rewrite'], $GLOBALS['trp_translate_page'] );
+        // 舊版 SEO Pack 依文章「目前」的狀態產生翻譯網址：狀態改變之後就算不出來（$GLOBALS['trp_hidden']）。狀態改變之前先算好的網址一起清除。
+        $GLOBALS['posts'] = [ 51 => $published ];
+        foreach ( $postKeys as $route ) {
+            Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm' );
+        }
+        run_hook( 'pre_post_update', [ 51, [ 'post_status' => 'draft', 'post_password' => '' ] ] );
+        $GLOBALS['trp_hidden'] = true;
+        run_hook( 'post_updated', [ 51, new WP_Post( [ 'ID' => 51, 'post_name' => 'hidden-post', 'post_status' => 'draft', 'post_password' => '' ] ), $published ] );
+        $state = [];
+        foreach ( $postKeys as $name => $route ) {
+            $state[ $name ] = Store::read( $directory, $host, $route, 'm' ) !== null;
+        }
+        expect_same( [ 'post' => false, 'english' => false, 'other' => true ], $state, 'Clear the translated address that was computed before the post was hidden' );
+        unset( $GLOBALS['posts'], $GLOBALS['trp_hidden'] );
 
         // WP-CLI 等程序的 DOCUMENT_ROOT 是空字串：在儲存根目錄的上層執行時，儲存區仍要可用（否則清除會連 drop-in 一起卸下）。
         $documentRoot = $_SERVER['DOCUMENT_ROOT'];

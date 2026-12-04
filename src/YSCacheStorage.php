@@ -12,9 +12,12 @@ final class YSCacheStorage {
      * 命令列據此判斷自己是不是網頁使用者（foreignCommandLine()）、看到的是不是同一個暫存目錄（foreignRoot()、missing()）。
      */
     public const WEB_OPTION = 'ys_cache_web_store';
+    /** 最近一次命令列存取不到網頁儲存區的時間（設定頁據此提示；命令列之後又能存取時刪除）。 */
+    public const COMMAND_LINE_MISMATCH_OPTION = 'ys_cache_cli_mismatch';
     /** 測試用：取代 PHP_SAPI。 */
     private static ?string $sapi = null;
     private static bool $webChecked = false;
+    private static bool $mismatchChecked = false;
 
     public static function directory(): string {
         $directory = self::location();
@@ -26,21 +29,49 @@ final class YSCacheStorage {
         } elseif ( self::foreignRoot() ) {
             // 命令列看到的暫存目錄不是網頁用的那一個（systemd 的 PrivateTmp、獨立的 WP-CLI 容器、不同的 TMPDIR）：
             // 這裡的儲存區不是網頁在送的那一份，清除它清不到網頁的副本，也不在這裡建立。清除時改為卸下 drop-in。
+            self::noteCommandLine( false );
             return '';
         }
         // 以網頁使用者以外的身分（例如 root、部署帳號）執行的命令列不建立儲存區：建立後擁有者是它，網頁使用者就再也用不了
         // （例如 tmpfs 的 /tmp 重開機清空後，第一個碰到 WordPress 的是 root 的系統排程）。交給下一個網頁請求建立。
-        if ( ! is_dir( $directory ) && ( self::foreignCommandLine() || ( ! @mkdir( $directory, 0700 ) && ! is_dir( $directory ) ) ) ) {
-            return '';
+        if ( ! is_dir( $directory ) ) {
+            if ( self::foreignCommandLine() ) {
+                self::noteCommandLine( false );
+                return '';
+            }
+            if ( ! @mkdir( $directory, 0700 ) && ! is_dir( $directory ) ) {
+                return '';
+            }
         }
         clearstatcache( true, $directory );
         $perms = fileperms( $directory );
         if ( is_link( $directory ) || ! is_writable( $directory ) || false === $perms ||
             ( DIRECTORY_SEPARATOR === '/' && ( $perms & 0077 ) !== 0 ) ||
             ( function_exists( 'posix_geteuid' ) && fileowner( $directory ) !== posix_geteuid() ) ) {
+            self::noteCommandLine( false );
             return '';
         }
+        self::noteCommandLine( true );
         return $directory;
+    }
+
+    /**
+     * 命令列能不能存取網頁的儲存區：不能時記下時間（最多每小時寫一次），能時刪掉紀錄。只在命令列、每個程序檢查一次。
+     * 存取不到時，命令列的清除會讓提前快取暫停幾分鐘，也無法預載；設定頁提示改以網頁使用者執行，或設定 YS_CACHE_STORAGE_ROOT。
+     */
+    private static function noteCommandLine( bool $reachable ): void {
+        if ( self::$mismatchChecked || ! self::commandLine() || ! function_exists( 'get_option' ) || ! function_exists( 'update_option' ) ) {
+            return;
+        }
+        self::$mismatchChecked = true;
+        $noted = (int) get_option( self::COMMAND_LINE_MISMATCH_OPTION, 0 );
+        if ( $reachable ) {
+            if ( $noted > 0 && function_exists( 'delete_option' ) ) {
+                delete_option( self::COMMAND_LINE_MISMATCH_OPTION );
+            }
+        } elseif ( $noted < time() - 3600 ) {
+            update_option( self::COMMAND_LINE_MISMATCH_OPTION, time(), false );
+        }
     }
 
     /** 儲存區的位置：儲存根目錄存在、可寫，而且位置不在網站目錄裡；不建立、不檢查擁有者。不能用時回傳空字串。 */

@@ -550,6 +550,20 @@ expect_scoped( [ ...$pageUrls, home_url( '/category/2/' ) ], 'added_term_relatio
 expect_scoped( [ ...$pageUrls, home_url( '/category/2/' ) ], 'deleted_term_relationships', $page->ID, [ 2 ], 'category' );
 expect_scoped( $newsUrls, 'added_term_relationship', $news->ID, 6, 'post_tag' );
 expect_scoped( [ ...$newsUrls, home_url( '/category/2/' ) ], 'deleted_term_relationships', $news->ID, [ 2 ], 'category' );
+// 換分類之前先記下固定網址：固定網址含分類段時（%category%、/product/%product_cat%/），換分類之後舊網址就不在 shutdown 算出的網址裡。
+request();
+$oldNewsUrl = get_permalink( $news );
+fire( 'delete_term_relationships', $news->ID, [ 2 ], 'category' );
+fire( 'add_term_relationship', $news->ID, 6, 'category' );
+$newsSlug = $news->post_name;
+$news->post_name = 'moved-' . $newsSlug;
+fire( 'deleted_term_relationships', $news->ID, [ 2 ], 'category' );
+fire( 'added_term_relationship', $news->ID, 6, 'category' );
+fire( 'shutdown' );
+$news->post_name = $newsSlug;
+if ( ! in_array( $oldNewsUrl, $GLOBALS['scoped_purges'][0] ?? [], true ) || ! in_array( home_url( '/blog/moved-' . $newsSlug . '/' ), $GLOBALS['scoped_purges'][0] ?? [], true ) ) {
+    throw new RuntimeException( 'A category change clears the permalink before and after the change: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
 expect_scoped( urls( '/product_cat/9/', '/product_cat/11/', '/', '/shop/' ), 'updated_term_meta', 3, 9, 'thumbnail_id' );
 expect_scoped( $pageUrls, 'wp_insert_comment', 1, $GLOBALS['comments'][1] );
 expect_scoped( $pageUrls, 'edit_comment', 1 );

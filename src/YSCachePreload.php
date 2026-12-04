@@ -306,6 +306,11 @@ final class YSCachePreload {
         }
         $settings = YSCache::settings();
         if ( empty( $settings['preload'] ) || ! YSCacheEarly::active( $settings ) ) {
+            // 命令列存取不到網頁的儲存區（以其他使用者執行，或看到不同的暫存目錄）：drop-in 還在，只是這個程序不能預載。
+            // 不取消排程，留給網頁請求觸發的 WP-Cron；設定頁會提示（YSCacheStorage::COMMAND_LINE_MISMATCH_OPTION）。
+            if ( ! empty( $settings['preload'] ) && YSCacheStorage::commandLine() && YSCacheEarly::wanted( $settings ) && YSCacheEarly::owned() ) {
+                return;
+            }
             // 停止每分鐘喚醒；早期快取恢復作用後由 maintainSchedule() 重新排程。
             wp_clear_scheduled_hook( self::HOOK );
             return;

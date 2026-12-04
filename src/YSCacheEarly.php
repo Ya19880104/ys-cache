@@ -26,6 +26,8 @@ final class YSCacheEarly {
     private static ?bool $storeReady = null;
     /** YS CART 編輯器存檔前的 slug 與是否公開（rememberYsCartRows()）。 */
     private static array $ysCartBefore = [ 'product' => [], 'category' => [] ];
+    /** 即將隱藏的文章在狀態改變之前算好的各語言網址（以文章 ID 為鍵，post_updated 用完就丟）。 */
+    private static array $hiding = [];
 
     public static function observeChanges(): void {
         foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
@@ -53,11 +55,21 @@ final class YSCacheEarly {
         add_action( 'update_option_active_plugins', [ self::class, 'activePluginsChanged' ], 10, 2 );
         // 一般內容編輯由 YSCacheInvalidation 依「自動清除」設定處理；隱藏內容（下架、設為私人、改密碼、刪除）不論設定都要清掉，
         // 讀取器在 WordPress 載入前送出，不會再檢查文章狀態或密碼。
+        // 各語言網址在狀態改變之前先算好：舊版 SEO Pack 的翻譯網址依文章「目前」的狀態產生，改成草稿、待審或移到回收桶之後，
+        // 就只算得出 ?page_id= 或原文路徑，清不到翻譯後的副本。
+        add_action( 'pre_post_update', static function ( $id, $data = [] ): void {
+            $post = function_exists( 'get_post' ) ? get_post( (int) $id ) : null;
+            if ( $post instanceof \WP_Post && $post->post_status === 'publish' && is_array( $data )
+                && ( ( $data['post_status'] ?? 'publish' ) !== 'publish' || (string) ( $data['post_password'] ?? $post->post_password ) !== $post->post_password ) ) {
+                self::$hiding[ (int) $id ] = self::translatedTargets( get_permalink( $post ) );
+            }
+        }, 10, 2 );
         add_action( 'post_updated', static function ( $id, $after, $before ): void {
             if ( $before instanceof \WP_Post && $after instanceof \WP_Post && $before->post_status === 'publish' &&
                 ( $after->post_status !== 'publish' || $after->post_password !== $before->post_password ) ) {
-                self::invalidateTranslatedUrl( get_permalink( $before ) );
+                self::invalidateTranslatedUrl( get_permalink( $before ), self::$hiding[ (int) $id ] ?? null );
             }
+            unset( self::$hiding[ (int) $id ] );
         }, 10, 3 );
         add_action( 'before_delete_post', static function ( $id, $post = null ): void {
             $post = $post instanceof \WP_Post ? $post : get_post( (int) $id );
@@ -253,6 +265,11 @@ final class YSCacheEarly {
                 continue;
             }
             $query = YSCacheEarlyRequest::queryParts( (string) $parts['query'], [ 'cache_query' => YSCacheEarlyRequest::YS_CART_QUERY_KEYS ] )['query'] ?? null;
+            // 這個程序看不到儲存區（例如以其他使用者執行的命令列）時無從確認有沒有副本：照常清除，清不掉就卸下 drop-in。
+            if ( $query !== null && $directory === '' ) {
+                self::invalidate( $path );
+                continue;
+            }
             foreach ( $query === null ? [] : $variants as $variant ) {
                 if ( YSCacheEarlyStore::cached( $directory, $host, $path, $variant, null, $query ) ) {
                     self::invalidate( $path );
@@ -276,22 +293,37 @@ final class YSCacheEarly {
      * 清除這個網址與 TranslatePress 各語言的網址（含 SEO Pack 翻譯過的 slug），以及 SEO Pack 翻譯分頁前綴後的分頁群組
      * （/de/beispiel-seite/seite/2/ 的群組是 /de/beispiel-seite/seite，不在 /de/beispiel-seite 底下）。
      */
-    private static function invalidateTranslatedUrl( $url ): void {
+    /**
+     * 清除網址與它的各語言網址（含翻譯分頁前綴後的分頁）。$known 是狀態改變之前先算好的各語言網址（translatedTargets()），
+     * 與現在算出的一起清除。
+     *
+     * @param array{urls:string[],paths:string[]}|null $known
+     */
+    private static function invalidateTranslatedUrl( $url, ?array $known = null ): void {
         if ( ! is_string( $url ) || $url === '' ) {
             return;
         }
-        $urls = [ $url ];
-        $paths = [];
-        if ( class_exists( YSCacheIntegrations::class ) ) {
-            array_push( $urls, ...( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) );
-            $paths = YSCacheIntegrations::translatedPaginationPaths( [ $url ] );
-        }
+        $targets = self::translatedTargets( $url );
+        $urls = array_merge( [ $url ], $targets['urls'], $known['urls'] ?? [] );
+        $paths = array_merge( $targets['paths'], $known['paths'] ?? [] );
         foreach ( array_unique( $urls ) as $target ) {
             self::invalidateUrl( $target );
         }
-        foreach ( $paths as $path ) {
+        foreach ( array_unique( $paths ) as $path ) {
             self::invalidate( $path );
         }
+    }
+
+    /**
+     * 網址的各語言網址與翻譯分頁路徑（沒有 TranslatePress 時都是空的）。
+     *
+     * @return array{urls:string[],paths:string[]}
+     */
+    private static function translatedTargets( $url ): array {
+        if ( ! is_string( $url ) || $url === '' || ! class_exists( YSCacheIntegrations::class ) ) {
+            return [ 'urls' => [], 'paths' => [] ];
+        }
+        return [ 'urls' => YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [], 'paths' => YSCacheIntegrations::translatedPaginationPaths( [ $url ] ) ];
     }
 
     private static function invalidateUrl( $url ): void {
@@ -315,9 +347,19 @@ final class YSCacheEarly {
         return self::$directory;
     }
 
+    /**
+     * drop-in 送出的主機：主機與連接埠取自未經篩選的 home 選項（WP_HOME 常數也經由它生效），scheme 與 home_url() 相同。
+     * 多語外掛會依請求的網域改寫 home_url()（TranslatePress 的 Multiple Domains 換成語言網域），drop-in 的主機若跟著改變，
+     * 每換一個網域就重寫 drop-in 並清除全站。其他語言網域的頁面改由 WordPress 內的快取送出。
+     */
     public static function host(): string {
-        $parts = wp_parse_url( home_url( '/' ) );
-        return ( $parts['scheme'] ?? '' ) === 'https' ? strtolower( $parts['host'] ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) : '';
+        $request = wp_parse_url( home_url( '/' ) );
+        $home = function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
+        $stored = $home !== '' ? wp_parse_url( $home ) : $request;
+        if ( ! is_array( $request ) || ( $request['scheme'] ?? '' ) !== 'https' || ! is_array( $stored ) || ! isset( $stored['host'] ) ) {
+            return '';
+        }
+        return strtolower( $stored['host'] ) . ( isset( $stored['port'] ) ? ':' . $stored['port'] : '' );
     }
 
     /** 舊版的路徑清單格式；0.2 起所有公開網址都送早期快取，只在遷移時讀取。 */

@@ -274,6 +274,11 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <?php esc_html_e( 'Preload public pages (desktop and phone)', 'ys-cache' ); ?>
             </label>
             <p class="description" id="ys-cache-preload-help"><?php esc_html_e( 'WordPress Cron renders public pages in the background after purges and before cached copies expire. Cache hits do not start WP-Cron, so run it from a server cron job when most visits are cached.', 'ys-cache' ); ?></p>
+            <?php if ( (int) get_option( YangSheep\Cache\YSCacheStorage::COMMAND_LINE_MISMATCH_OPTION, 0 ) > time() - 3 * DAY_IN_SECONDS ) : ?>
+                <div class="notice notice-warning inline" data-command-line-mismatch>
+                    <p><?php esc_html_e( 'WP-CLI or a server cron job runs as another user or with another temporary directory than the web server, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user, or define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use.', 'ys-cache' ); ?></p>
+                </div>
+            <?php endif; ?>
             <label class="ys-cache-switch">
                 <input name="prefetch" type="checkbox" role="switch" aria-describedby="ys-cache-prefetch-help" <?php checked( ! empty( $settings['prefetch'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>

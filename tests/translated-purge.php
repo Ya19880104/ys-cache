@@ -57,6 +57,17 @@ namespace {
     $GLOBALS['wp_rewrite'] = null;
     expect_same( [], YangSheep\Cache\YSCacheIntegrations::translatedPaginationPaths( [ 'https://store.example.test/' ] ), 'Without rewrite rules there is no pagination to translate' );
 
+    // 命令列沒有 HTTPS 時 TranslatePress 以 http:// 產生同主機的網址：沿用原網址的 scheme。
+    // 別的主機（Multiple Domains 的語言網域）與帶連接埠的網址照 TranslatePress 回傳的寫法。
+    $scheme = new class {
+        public function get_url_for_language( $language, $url, $tag ) {
+            return [ 'de_DE' => 'http://store.example.test/de/hallo/', 'fr_FR' => 'http://fr.example.test/hello/', 'ja' => 'http://store.example.test:8080/ja/hello/' ][ $language ] ?? $url;
+        }
+    };
+    expect_same( [ 'https://store.example.test/de/hallo/', 'http://fr.example.test/hello/', 'http://store.example.test:8080/ja/hello/' ],
+        array_map( static fn ( string $language ) => YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $scheme, $language, 'https://store.example.test/hello/' ), [ 'de_DE', 'fr_FR', 'ja' ] ),
+        'Keep the scheme of the same host; other hosts and ports stay as TranslatePress returns them' );
+
     // 訪客網址：SEO Pack 在 plugins_loaded 把 REQUEST_URI 換回原文 slug。早期讀取器記下的網址優先，
     // 沒有讀取器時用 YS CACHE 載入時記下的網址（快取鍵與「清除此頁」都以訪客的網址為準）。
     require dirname( __DIR__ ) . '/src/YSCache.php';

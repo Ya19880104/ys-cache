@@ -97,16 +97,35 @@ final class YSCacheIntegrations {
 	public static function urlForLanguage( object $converter, string $language, string $url ) {
 		self::$frontEndHomeUrls ??= static fn (): bool => false;
 		$wrap = function_exists( 'add_filter' ) && function_exists( 'remove_filter' );
+		// WP-Cron 與命令列裡 TranslatePress 不掛前台的 home_url 篩選器（define_frontend_hooks() 直接返回）：轉換期間暫時掛上。
+		$homeFilter = [ $converter, 'add_language_to_home_url' ];
+		$hookHome = $wrap && function_exists( 'has_filter' ) && is_callable( $homeFilter ) && has_filter( 'home_url', $homeFilter ) === false;
 		if ( $wrap ) {
 			add_filter( 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99 );
 		}
+		if ( $hookHome ) {
+			add_filter( 'home_url', $homeFilter, 1, 4 );
+		}
 		try {
-			return $converter->get_url_for_language( $language, $url, '' );
+			$variant = $converter->get_url_for_language( $language, $url, '' );
 		} finally {
+			if ( $hookHome ) {
+				remove_filter( 'home_url', $homeFilter, 1 );
+			}
 			if ( $wrap ) {
 				remove_filter( 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99 );
 			}
 		}
+		// 命令列沒有 HTTPS 時 TranslatePress 以 http:// 產生同主機的網址：沿用原網址的 scheme。
+		if ( is_string( $variant ) ) {
+			$from = parse_url( $url );
+			$to = parse_url( $variant );
+			if ( is_array( $from ) && is_array( $to ) && isset( $from['scheme'], $from['host'], $to['scheme'], $to['host'] )
+				&& strcasecmp( $from['host'], $to['host'] ) === 0 && strcasecmp( $from['scheme'], $to['scheme'] ) !== 0 && ! isset( $to['port'] ) ) {
+				$variant = $from['scheme'] . substr( $variant, strlen( $to['scheme'] ) );
+			}
+		}
+		return $variant;
 	}
 
 	/**
