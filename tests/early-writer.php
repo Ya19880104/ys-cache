@@ -196,7 +196,14 @@ namespace {
 
         // 預載、失效收集與 CDN 佇列各有自己的測試；這裡只記錄寫入端如何呼叫它們。
         final class FixturePreload {
+            public const TARGETS = [ 'home', 'pages', 'posts' ];
             public static function register(): void {}
+            public static function speed( array $settings ): array {
+                return [ 45, 0.5 ];
+            }
+            public static function skipped( array $settings ): array {
+                return [];
+            }
             // 測試中只有簽章值 fixture 視為有效的預載請求。
             public static function isPreloadRequest(): bool {
                 return ( $_SERVER['HTTP_X_YS_CACHE_PRELOAD'] ?? '' ) === 'fixture';

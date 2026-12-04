@@ -39,6 +39,11 @@ final class YSCacheSettingsRepo {
             'early'           => true,
             'serve_cart_visitors' => false,
             'preload'         => true,
+            // 預載速度：每輪（每分鐘）最多替幾個網址送出請求、每個請求之間間隔幾秒，預設與 WP Rocket 相同
+            // （YSCachePreload::DEFAULT_RUN_PAGES、DEFAULT_DELAY）；不預載的分組（YSCachePreload::TARGETS），預設全部預載。
+            'preload_pages'   => 45,
+            'preload_delay'   => 0.5,
+            'preload_skip'    => [],
             'prefetch'        => true,
             'ignore_params'   => '',
             // 另外快取的查詢參數（每行一個）：依參數值各存一份；YS CART 啟用時，它的商品、分類與分頁參數固定列入。

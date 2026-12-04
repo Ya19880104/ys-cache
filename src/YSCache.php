@@ -208,6 +208,9 @@ final class YSCache {
             'early'           => ! empty( $settings['early'] ),
             'serve_cart_visitors' => ! empty( $settings['serve_cart_visitors'] ),
             'preload'         => ! empty( $settings['preload'] ),
+            'preload_pages'   => YSCachePreload::speed( $settings )[0],
+            'preload_delay'   => YSCachePreload::speed( $settings )[1],
+            'preload_skip'    => self::preloadSkip( $input, $settings ),
             'prefetch'        => ! empty( $settings['prefetch'] ),
             'ignore_params'   => self::lines( $settings['ignore_params'] ?? '' ),
             'cache_query_params' => self::queryNames( $settings['cache_query_params'] ?? '' ),
@@ -227,6 +230,23 @@ final class YSCache {
                 is_array( $before['providers'] ) ? $before['providers'] : []
             ),
         ];
+    }
+
+    /**
+     * 不預載的分組。設定頁送出這個網站適用的分組（preload_types：分組 => 是否預載），沒送出的分組（例如沒有 WooCommerce 時的商品）
+     * 保留原本的選擇；直接儲存 preload_skip（匯入或程式呼叫）時以它為準。只保留已知的分組。
+     */
+    private static function preloadSkip( array $input, array $settings ): array {
+        $skip = YSCachePreload::skipped( $settings );
+        foreach ( is_array( $input['preload_types'] ?? null ) ? $input['preload_types'] : [] as $key => $enabled ) {
+            if ( is_string( $key ) && in_array( $key, YSCachePreload::TARGETS, true ) ) {
+                $skip = array_diff( $skip, [ $key ] );
+                if ( $enabled !== true ) {
+                    $skip[] = $key;
+                }
+            }
+        }
+        return array_values( array_intersect( YSCachePreload::TARGETS, $skip ) );
     }
 
     /** 另外快取的參數名稱：每行一個，只接受小寫英數、底線與連字號（與 $_GET 的名稱完全相同才算），去除重複。 */

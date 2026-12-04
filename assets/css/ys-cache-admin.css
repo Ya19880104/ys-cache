@@ -196,6 +196,17 @@
 .ys-cache-lifetime-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .ys-cache-lifetime-fields input { width: 100%; margin: 0; }
 .ys-cache-lifetime-fields select { min-width: 5rem; }
+.ys-cache-preload-options { margin-block: 8px 16px; padding-inline-start: 50px; }
+.ys-cache-preload-heading { display: block; margin-block-end: 5px; font-weight: 500; }
+.ys-cache-preload-speed { display: grid; grid-template-columns: max-content 7rem; gap: 6px 10px; align-items: center; }
+.ys-cache-preload-speed .ys-cache-preload-heading { grid-column: 1 / -1; margin: 0; }
+.ys-cache-preload-speed input { width: 100%; margin: 0; }
+.ys-cache-preload-targets { margin-block: 12px 4px; padding: 0; border: 0; }
+.ys-cache-preload-targets label { display: inline-flex; gap: 6px; align-items: center; margin: 2px 16px 2px 0; }
+@media (max-width: 600px) {
+    .ys-cache-preload-options { padding-inline-start: 0; }
+    .ys-cache-preload-targets label { display: flex; }
+}
 .ys-cache-asset-exclusions { max-width: 40rem; }
 .ys-cache-switches { display: grid; justify-items: start; gap: 9px; }
 .ys-cache-detection-types { display: grid; gap: 8px; margin-block: 14px; }

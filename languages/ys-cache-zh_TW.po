@@ -1370,3 +1370,77 @@ msgstr "WP-CLI 或主機排程無法預載：WordPress 的網站位址是 http�
 #, php-format
 msgid "Last seen: %s."
 msgstr "最近一次：%s。"
+
+#: src/YSCachePreload.php:178
+msgid "Front page"
+msgstr "首頁"
+
+#: src/YSCachePreload.php:180
+msgid "Shop page"
+msgstr "商店頁"
+
+#: src/YSCachePreload.php:183
+msgid "Posts page"
+msgstr "文章列表頁"
+
+#: src/YSCachePreload.php:185
+msgid "Pages"
+msgstr "頁面"
+
+#: src/YSCachePreload.php:186
+msgid "Posts"
+msgstr "文章"
+
+#: src/YSCachePreload.php:188
+msgid "WooCommerce products"
+msgstr "WooCommerce 商品"
+
+#: src/YSCachePreload.php:189
+msgid "WooCommerce product categories"
+msgstr "WooCommerce 商品分類"
+
+#: src/YSCachePreload.php:192
+msgid "YS CART products"
+msgstr "YS CART 商品"
+
+#: src/YSCachePreload.php:193
+msgid "YS CART categories"
+msgstr "YS CART 商品分類"
+
+#: src/YSCachePreload.php:195
+msgid "Post categories and other categories"
+msgstr "文章分類與其他分類"
+
+#: src/YSCachePreload.php:196
+msgid "Tags"
+msgstr "標籤"
+
+#. translators: %s: names of custom post types, separated by commas.
+#: src/YSCachePreload.php:206
+#, php-format
+msgid "Other content: %s"
+msgstr "其他內容：%s"
+
+#: templates/admin/settings.php:284
+msgid "Preload speed"
+msgstr "預載速度"
+
+#: templates/admin/settings.php:285
+msgid "Pages per minute"
+msgstr "每分鐘頁數"
+
+#: templates/admin/settings.php:288
+msgid "Seconds between requests"
+msgstr "請求間隔（秒）"
+
+#: templates/admin/settings.php:292
+msgid "The defaults match WP Rocket: up to 45 pages a minute with 0.5 seconds between requests. Each page is rendered for desktop and for phones, one request at a time. Lower these numbers on a small or busy server. Preload also stops for the minute on its own when the server answers slowly or reports that it is busy."
+msgstr "預設與 WP Rocket 相同：每分鐘最多 45 頁，每個請求之間間隔 0.5 秒。每一頁會分別以桌機與手機產生，一次只送一個請求。主機規格較小或較忙時請調低。伺服器回應太慢或回報忙碌時，預載也會自動暫停到下一分鐘。"
+
+#: templates/admin/settings.php:295
+msgid "Preload these pages"
+msgstr "預載這些頁面"
+
+#: templates/admin/settings.php:300
+msgid "Unchecked pages are not preloaded, including after a purge. They are still cached when a visitor opens them. A change applies from the next full preload, which saving the settings starts."
+msgstr "沒有勾選的頁面不會預載，清除後也不會重新產生；訪客開啟時仍會照常快取。變更從下一次整批預載開始生效，儲存設定時就會啟動整批預載。"

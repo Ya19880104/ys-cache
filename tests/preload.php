@@ -265,10 +265,15 @@ namespace {
         return in_array( $type, [ 'page', 'post', 'product', 'portfolio' ], true );
     }
 
+    function get_object_taxonomies( string $type ): array {
+        return $type === 'product' ? [ 'product_cat', 'product_tag' ] : [ 'category', 'post_tag' ];
+    }
+
     function get_posts( array $args ): array {
         $GLOBALS['post_queries'][ $args['post_type'] ] = $args;
         $GLOBALS['post_pages'][ $args['post_type'] ][] = $args['paged'] ?? null;
-        $all = $GLOBALS['fixture_posts'][ $args['post_type'] ] ?? [];
+        $exclude = array_map( 'intval', (array) ( $args['exclude'] ?? [] ) );
+        $all = array_values( array_filter( $GLOBALS['fixture_posts'][ $args['post_type'] ] ?? [], static fn ( object $post ): bool => ! in_array( (int) $post->ID, $exclude, true ) ) );
         $size = (int) ( $args['numberposts'] ?? count( $all ) );
         return array_slice( $all, ( max( 1, (int) ( $args['paged'] ?? 1 ) ) - 1 ) * $size, $size );
     }
@@ -572,6 +577,27 @@ namespace {
         $GLOBALS['fixture_posts']['post'] = [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ];
         $GLOBALS['trp_enabled'] = false;
 
+        // 預載對象：取消的分組不列入；首頁、文章列表頁與商店頁本身也是頁面，取消時也從頁面裡拿掉。分類依文章類型分成商品分類與其他分類。
+        YSCache::$settings['preload_skip'] = [ 'posts', 'tags', 'product_categories', 'ys_products', 'unknown' ];
+        $GLOBALS['term_queries'] = [];
+        expect_same( [ '/', '/shop/', '/store/', '/blog/', '/about/', '/category/news/', '/store/category/gift-box/', '/store/?ys_ec_cat=query-only', '/product/soap/',
+            '/portfolio/work/' ], Preload::paths(), 'Leave out the unchecked groups' );
+        expect_same( [ 'category' ], array_column( $GLOBALS['term_queries'], 'taxonomy' ), 'Query only the categories that are still checked' );
+        YSCache::$settings['preload_skip'] = [ 'home', 'shop', 'blog', 'pages', 'categories', 'product_categories', 'ys_categories', 'products', 'other' ];
+        expect_same( [ '/store/ascii-gift/', '/store/?product=%e4%b8%8a%e5%b8%9d-2', '/2026/11/hello/', '/post_tag/soap/', '/product_tag/gift/' ], Preload::paths(),
+            'Preload only YS CART products, posts and tags' );
+        YSCache::$settings['preload_skip'] = [ 'home', 'shop', 'blog' ];
+        $paths = Preload::paths();
+        expect_same( [ [ false, false, false, true ], [ 5, 6, 7, 41, 42, 13, 8 ] ], [ [ in_array( '/', $paths, true ), in_array( '/shop/', $paths, true ),
+            in_array( '/store/', $paths, true ), in_array( '/about/', $paths, true ) ], $GLOBALS['post_queries']['page']['exclude'] ],
+            'Leave out the front, shop and posts pages, also from the page list' );
+        unset( YSCache::$settings['preload_skip'] );
+        expect_same( [ [ 'home', 'pages' ], [] ], [ Preload::skipped( [ 'preload_skip' => [ 'pages', 'home', 'bad' ] ] ), Preload::skipped( [ 'preload_skip' => 'home' ] ) ],
+            'Keep only known groups, in a fixed order' );
+        expect_same( [ [ 45, 0.5 ], [ 1, 0.0 ], [ 500, 10.0 ], [ 120, 1.3 ] ], [ Preload::speed( [] ), Preload::speed( [ 'preload_pages' => '0', 'preload_delay' => -1 ] ),
+            Preload::speed( [ 'preload_pages' => 9999, 'preload_delay' => '60' ] ), Preload::speed( [ 'preload_pages' => '120', 'preload_delay' => 1.25 ] ) ],
+            'Default to the WP Rocket speed and keep the settings in range' );
+
         $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/landing/', '/wp-admin/', 'https://store.example.test/campaign/', '/members/vip/', '/landing/' ];
         expect_same( [ '/', '/landing/', '/campaign/' ], Preload::paths(), 'Revalidate filtered paths' );
         unset( $GLOBALS['filters']['ys_cache_preload_paths'] );
@@ -796,6 +822,34 @@ namespace {
         $summary = Preload::process( $directory, $fetch, $fresh, 0.0 );
         expect_same( [ 0, 0, 'budget' ], [ $summary['checked'], $summary['requests'], $summary['stopped'] ], 'Respect the time budget' );
         expect_same( $before, Preload::readState( $directory ), 'Leave the queue untouched when no time remains' );
+
+        // 預載速度：每輪最多替幾個網址送出請求（新鮮而不必請求的不算），每個請求之間等待設定的時間；之後的網址留到下一輪。
+        $calls = [];
+        $slept = [];
+        $reset( [ '/fresh/', '/p1/', '/p2/', '/p3/' ] );
+        $pause = static function ( int $microseconds ) use ( &$slept ): void {
+            $slept[] = $microseconds;
+        };
+        $summary = Preload::process( $directory, $fetch, $fresh, 40.0, 2, 0.5, $pause );
+        expect_same( [ [ '/p1/ d', '/p1/ m', '/p2/ d', '/p2/ m' ], 'limit', [ 500000, 500000, 500000 ] ], [ $calls, $summary['stopped'], $slept ],
+            'Render at most the set number of pages per run, with the set pause between requests' );
+        expect_same( [ '/p3/' => 1 ], Preload::readState( $directory )['pending'], 'Leave the remaining pages for the next run' );
+        $calls = [];
+        $slept = [];
+        Preload::process( $directory, $fetch, $fresh, 40.0, 2, 0.0, $pause );
+        expect_same( [ [ '/p3/ d', '/p3/ m' ], [] ], [ $calls, $slept ], 'No pause when the delay is 0' );
+
+        // 預載對象有取消的分組時，只預載上次整批清單裡的網址：單頁清除排入的其他網址與改設定前留下的項目直接移出，不算失敗。
+        $calls = [];
+        $reset( [ '/q1/', '/q2/' ] );
+        $state = Preload::readState( $directory );
+        $state['listed'] = [ '/q2/' ];
+        expect_same( true, file_put_contents( $directory . '/preload.json', json_encode( $state ) ) > 0, 'Record a preload list' );
+        $summary = Preload::process( $directory, $fetch, $fresh, 40.0 );
+        $state = Preload::readState( $directory );
+        expect_same( [ [ '/q2/ d', '/q2/ m' ], [], [] ], [ $calls, $state['pending'], $state['cooldown'] ], 'Skip queued pages that are not on the preload list' );
+        expect_same( [ [], [ '/x/' ] ], [ Preload::normalize( [ 'listed' => 'bad' ], time() )['listed'], Preload::normalize( [ 'listed' => [ '/x/', 'not a path', 7 ] ], time() )['listed'] ],
+            'Keep only valid listed paths' );
 
         // 排程：設定開啟且早期快取作用中時每分鐘執行，關閉時取消。
         $GLOBALS['scheduled'] = [];

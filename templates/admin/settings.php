@@ -302,6 +302,32 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     ?></p>
                 </div>
             <?php endforeach; ?>
+            <?php
+            $preloadSpeed = method_exists( YangSheep\Cache\YSCachePreload::class, 'speed' ) ? YangSheep\Cache\YSCachePreload::speed( $settings ) : [ 45, 0.5 ];
+            $preloadTargets = method_exists( YangSheep\Cache\YSCachePreload::class, 'targets' ) ? YangSheep\Cache\YSCachePreload::targets() : [];
+            $preloadSkip = method_exists( YangSheep\Cache\YSCachePreload::class, 'skipped' ) ? YangSheep\Cache\YSCachePreload::skipped( $settings ) : [];
+            ?>
+            <div class="ys-cache-preload-options">
+                <div class="ys-cache-preload-speed" role="group" aria-labelledby="ys-cache-preload-speed-label" aria-describedby="ys-cache-preload-speed-help">
+                    <span id="ys-cache-preload-speed-label" class="ys-cache-preload-heading"><?php esc_html_e( 'Preload speed', 'ys-cache' ); ?></span>
+                    <label for="ys-cache-preload-pages"><?php esc_html_e( 'Pages per minute', 'ys-cache' ); ?></label>
+                    <input id="ys-cache-preload-pages" name="preload_pages" type="number" min="1" max="<?php echo (int) YangSheep\Cache\YSCachePreload::MAX_RUN_PAGES; ?>" step="1"
+                        value="<?php echo esc_attr( (string) $preloadSpeed[0] ); ?>">
+                    <label for="ys-cache-preload-delay"><?php esc_html_e( 'Seconds between requests', 'ys-cache' ); ?></label>
+                    <input id="ys-cache-preload-delay" name="preload_delay" type="number" min="0" max="<?php echo esc_attr( (string) YangSheep\Cache\YSCachePreload::MAX_DELAY ); ?>" step="0.1"
+                        value="<?php echo esc_attr( (string) $preloadSpeed[1] ); ?>">
+                </div>
+                <p class="description" id="ys-cache-preload-speed-help"><?php esc_html_e( 'The defaults match WP Rocket: up to 45 pages a minute with 0.5 seconds between requests. Each page is rendered for desktop and for phones, one request at a time. Lower these numbers on a small or busy server. Preload also stops for the minute on its own when the server answers slowly or reports that it is busy.', 'ys-cache' ); ?></p>
+                <?php if ( $preloadTargets ) : ?>
+                    <fieldset class="ys-cache-preload-targets" aria-describedby="ys-cache-preload-targets-help">
+                        <legend class="ys-cache-preload-heading"><?php esc_html_e( 'Preload these pages', 'ys-cache' ); ?></legend>
+                        <?php foreach ( $preloadTargets as $preloadKey => $preloadLabel ) : ?>
+                            <label><input type="checkbox" data-preload-type="<?php echo esc_attr( $preloadKey ); ?>" <?php checked( ! in_array( $preloadKey, $preloadSkip, true ) ); ?>> <?php echo esc_html( $preloadLabel ); ?></label>
+                        <?php endforeach; ?>
+                    </fieldset>
+                    <p class="description" id="ys-cache-preload-targets-help"><?php esc_html_e( 'Unchecked pages are not preloaded, including after a purge. They are still cached when a visitor opens them. A change applies from the next full preload, which saving the settings starts.', 'ys-cache' ); ?></p>
+                <?php endif; ?>
+            </div>
             <label class="ys-cache-switch">
                 <input name="prefetch" type="checkbox" role="switch" aria-describedby="ys-cache-prefetch-help" <?php checked( ! empty( $settings['prefetch'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>

@@ -50,6 +50,17 @@ final class YSCachePreload {
     private const STATE = '/preload.json';
     private const LOCK = '/preload.lock';
     private const RUN_LOCK = '/preload-run.lock';
+    /**
+     * 預載速度的預設值與可設定的範圍：每輪（每分鐘）最多替幾個網址送出請求、每個請求之間至少間隔幾秒。
+     * 預設與 WP Rocket 相同（rocket_preload_cache_pending_jobs_cron_rows_count 45、rocket_preload_delay_between_requests 0.5 秒）。
+     */
+    public const DEFAULT_RUN_PAGES = 45;
+    public const MAX_RUN_PAGES = 500;
+    public const DEFAULT_DELAY = 0.5;
+    public const MAX_DELAY = 10.0;
+    /** 預載對象的分組（設定存的是不預載的分組 preload_skip，新增的分組預設照常預載）。 */
+    public const TARGETS = [ 'home', 'shop', 'blog', 'pages', 'posts', 'products', 'product_categories', 'ys_products', 'ys_categories',
+        'categories', 'tags', 'other' ];
 
     private static ?bool $preloadRequest = null;
     private static bool $sessionSkipped = false;
@@ -376,11 +387,14 @@ final class YSCachePreload {
             if ( $siteContext && self::fullDue( self::readState( $directory ), time(), $epoch, $refresh ) ) {
                 $paths = self::paths();
                 $query = self::$queryUrls;
-                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch ): array {
+                $skipping = self::skipped( $settings ) !== [];
+                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch, $skipping ): array {
                     $state = self::withFull( $state, $paths, time(), $epoch );
                     $state['query'] = [ 'count' => count( $query ), 'examples' => array_slice( $query, 0, 5 ) ];
                     // 帶另外快取參數的項目（例如 YS CART 的 ?product=）：清除它們所在的路徑群組時一起重新排入。
                     $state['query_items'] = self::queryItems( $paths );
+                    // 有取消的預載對象時記下這份清單：單頁清除排入的網址與改設定前留下的項目，不在清單裡就不預載。
+                    $state['listed'] = $skipping ? self::listedItems( $paths ) : [];
                     return $state;
                 } );
                 YSCacheEarlyStore::prune( $directory, 2.0 );
@@ -409,7 +423,8 @@ final class YSCachePreload {
                 return [ 'status' => (int) wp_remote_retrieve_response_code( $response ), 'error' => '', 'seconds' => $seconds,
                     'location' => is_string( $location ) ? $location : '' ];
             };
-            self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ) );
+            [ $maxPages, $delay ] = self::speed( $settings );
+            self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
             $state = self::readState( $directory );
             if ( $siteContext && $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
@@ -486,22 +501,32 @@ final class YSCachePreload {
     }
 
     /**
-     * 依序處理佇列（$fetch 與 $fresh 可由測試替換）。
+     * 依序處理佇列（$fetch、$fresh 與 $sleep 可由測試替換）。
      *
      * 每個路徑處理桌機與手機：已有剩餘 30 分鐘以上的新鮮項目就跳過，否則送一次預載請求。
      * 兩個裝置都新鮮或都已嘗試兩次就移出佇列；有兩個回應超過 10 秒、連線失敗或伺服器忙碌時提早結束。
      * 轉址與不存在的頁面不算錯誤：直接放棄並記下原因（轉址記錄目標網址），管理頁據此列出。
+     * 速度限制（設定「預載速度」）：這一輪最多替 $maxPages 個路徑送出請求（新鮮而不必請求的路徑不算），每個請求之間至少間隔
+     * $delay 秒，與 WP Rocket 每分鐘 45 個網址、每個請求間隔 0.5 秒的預設相同；之後的路徑留到下一輪。
      *
      * @param callable(string,string):array{status:int,error:string,seconds:float,location?:string} $fetch
      * @param callable(string,string):bool                                                          $fresh
+     * @param callable(int):void|null                                                               $sleep 等待微秒數，預設 usleep()。
      * @return array{checked:int,requests:int,rendered:int,skipped:int,error:string,stopped:string}
      */
-    public static function process( string $directory, callable $fetch, callable $fresh, float $budget ): array {
+    public static function process( string $directory, callable $fetch, callable $fresh, float $budget, int $maxPages = PHP_INT_MAX, float $delay = 0.0,
+        ?callable $sleep = null ): array {
         $started = microtime( true );
         $state = self::readState( $directory );
         $summary = [ 'checked' => 0, 'requests' => 0, 'rendered' => 0, 'skipped' => 0, 'error' => '', 'stopped' => '' ];
         $results = [];
         $slow = 0;
+        $pages = 0;
+        $pause = max( 0, (int) round( $delay * 1000000 ) );
+        $sleep ??= static function ( int $microseconds ): void {
+            usleep( $microseconds );
+        };
+        $listed = $state['listed'] !== [] ? array_flip( $state['listed'] ) : null;
         foreach ( $state['pending'] as $path => $seq ) {
             if ( microtime( true ) - $started >= $budget ) {
                 $summary['stopped'] = 'budget';
@@ -509,11 +534,17 @@ final class YSCachePreload {
             }
             $path = (string) $path;
             $summary['checked']++;
+            // 設定取消了這個網址所屬的預載對象（不在上次整批預載的清單裡）：移出佇列，不送請求、也不算失敗。
+            if ( $listed !== null && ! isset( $listed[ $path ] ) ) {
+                $results[] = [ $path, (int) $seq, [ 0, 0 ], true, false, false, null ];
+                continue;
+            }
             $attempts = $state['attempts'][ $path ] ?? [ 0, 0 ];
             $done = [ false, false ];
             $failed = false;
             $note = null;
             $stop = '';
+            $requested = false;
             foreach ( self::DEVICES as $index => $device ) {
                 if ( $fresh( $path, $device ) ) {
                     $done[ $index ] = true;
@@ -521,6 +552,13 @@ final class YSCachePreload {
                 }
                 if ( $attempts[ $index ] >= self::MAX_ATTEMPTS ) {
                     continue;
+                }
+                if ( ! $requested && $pages >= $maxPages ) {
+                    $stop = 'limit';
+                    break;
+                }
+                if ( $pause > 0 && $summary['requests'] > 0 ) {
+                    $sleep( $pause );
                 }
                 if ( microtime( true ) - $started >= $budget ) {
                     $stop = 'budget';
@@ -530,6 +568,10 @@ final class YSCachePreload {
                     // 送出請求前先存下進度，程序被中止時不會重做已完成的路徑。
                     self::applyResults( $directory, $results );
                     $results = [];
+                }
+                if ( ! $requested ) {
+                    $requested = true;
+                    $pages++;
                 }
                 $attempts[ $index ]++;
                 $response = $fetch( $path, $device );
@@ -611,39 +653,125 @@ final class YSCachePreload {
         return strlen( $message ) > self::MAX_ERROR_LENGTH ? substr( $message, 0, self::MAX_ERROR_LENGTH ) : $message;
     }
 
+    /** 預載速度：[每輪最多替幾個網址送出請求, 每個請求之間間隔幾秒]（設定「預載速度」，超出範圍時取最接近的值）。 */
+    public static function speed( array $settings ): array {
+        $pages = is_numeric( $settings['preload_pages'] ?? null ) ? (int) $settings['preload_pages'] : self::DEFAULT_RUN_PAGES;
+        $delay = is_numeric( $settings['preload_delay'] ?? null ) ? (float) $settings['preload_delay'] : self::DEFAULT_DELAY;
+        return [ max( 1, min( self::MAX_RUN_PAGES, $pages ) ), round( max( 0.0, min( self::MAX_DELAY, $delay ) ), 1 ) ];
+    }
+
+    /** 不預載的分組（設定存的 preload_skip，只保留已知的鍵）。 */
+    public static function skipped( array $settings ): array {
+        $skip = $settings['preload_skip'] ?? [];
+        return is_array( $skip ) ? array_values( array_intersect( self::TARGETS, $skip ) ) : [];
+    }
+
+    /**
+     * 這個網站適用的預載對象與名稱，設定頁只列出這些；不適用的分組（例如沒有 WooCommerce 時的商品）保留原本的選擇。
+     *
+     * @return array<string,string>
+     */
+    public static function targets(): array {
+        $woo = function_exists( 'wc_get_page_id' ) && post_type_exists( 'product' );
+        $ysCart = YSCacheEarly::ysCartActive();
+        $targets = [ 'home' => __( 'Front page', 'ys-cache' ) ];
+        if ( $woo || $ysCart ) {
+            $targets['shop'] = __( 'Shop page', 'ys-cache' );
+        }
+        if ( (int) get_option( 'page_for_posts' ) > 0 && get_option( 'show_on_front' ) === 'page' ) {
+            $targets['blog'] = __( 'Posts page', 'ys-cache' );
+        }
+        $targets['pages'] = __( 'Pages', 'ys-cache' );
+        $targets['posts'] = __( 'Posts', 'ys-cache' );
+        if ( $woo ) {
+            $targets['products'] = __( 'WooCommerce products', 'ys-cache' );
+            $targets['product_categories'] = __( 'WooCommerce product categories', 'ys-cache' );
+        }
+        if ( $ysCart ) {
+            $targets['ys_products'] = __( 'YS CART products', 'ys-cache' );
+            $targets['ys_categories'] = __( 'YS CART categories', 'ys-cache' );
+        }
+        $targets['categories'] = __( 'Post categories and other categories', 'ys-cache' );
+        $targets['tags'] = __( 'Tags', 'ys-cache' );
+        $others = [];
+        foreach ( self::contentTypes() as $type ) {
+            $object = $type === 'post' ? null : get_post_type_object( $type );
+            if ( is_object( $object ) ) {
+                $others[] = is_string( $object->labels->name ?? null ) && $object->labels->name !== '' ? $object->labels->name : $type;
+            }
+        }
+        if ( $others ) {
+            /* translators: %s: names of custom post types, separated by commas. */
+            $targets['other'] = sprintf( __( 'Other content: %s', 'ys-cache' ), implode( wp_get_list_item_separator(), $others ) );
+        }
+        return $targets;
+    }
+
     /**
      * 要預載的網站路徑，依重要性排列（超過 2,000 個時保留前面的）：
      * 首頁、商店頁（WooCommerce 與 YS CART）、文章列表頁 → 頁面（排除購物車、結帳、帳戶與 YS CART 私有頁）
      * → 分類（商品分類、文章分類、YS CART 分類等階層分類）→ 商品（WooCommerce 與 YS CART）
      * → 全部文章與其他可公開瀏覽的內容類型 → 標籤等非階層分類。
+     * 設定「預載對象」取消的分組不列入（首頁、文章列表頁與商店頁本身也是頁面，取消它們時也從頁面裡拿掉）。
      * 去除排除路徑後最多 2,000 個，可用 ys_cache_preload_paths 調整。YS CART 以 ?product=、?ys_ec_cat= 連結的商品與分類
      * 以「路徑?參數」排入（另外快取的參數）；其他帶查詢字串的網址略過並記下。
      */
     public static function paths(): array {
         $settings = YSCache::settings();
+        $skip = array_flip( self::skipped( $settings ) );
         $host = YSCacheEarly::host();
         $exclude = (string) ( $settings['exclude_paths'] ?? '' );
-        $urls = [ home_url( '/' ) ];
-        if ( function_exists( 'wc_get_page_permalink' ) ) {
-            $urls[] = wc_get_page_permalink( 'shop' );
+        $urls = [];
+        $skipPages = self::privatePages();
+        if ( ! isset( $skip['home'] ) ) {
+            $urls[] = home_url( '/' );
+        } elseif ( get_option( 'show_on_front' ) === 'page' ) {
+            $skipPages[] = (int) get_option( 'page_on_front' );
         }
-        array_push( $urls, ...self::ysCart( 'shop', 1 ) );
+        if ( ! isset( $skip['shop'] ) ) {
+            if ( function_exists( 'wc_get_page_permalink' ) ) {
+                $urls[] = wc_get_page_permalink( 'shop' );
+            }
+            array_push( $urls, ...self::ysCart( 'shop', 1 ) );
+        } else {
+            $skipPages[] = function_exists( 'wc_get_page_id' ) ? (int) wc_get_page_id( 'shop' ) : 0;
+            $skipPages[] = (int) get_option( 'ys_ec_page_shop_id', 0 );
+        }
         $postsPage = (int) get_option( 'page_for_posts' );
         if ( $postsPage > 0 && get_option( 'show_on_front' ) === 'page' ) {
-            $urls[] = get_permalink( $postsPage );
+            if ( isset( $skip['blog'] ) ) {
+                $skipPages[] = $postsPage;
+            } else {
+                $urls[] = get_permalink( $postsPage );
+            }
         }
+        $skipPages = array_values( array_unique( array_filter( $skipPages, static fn ( int $id ): bool => $id > 0 ) ) );
         [ $categories, $tags ] = self::publicTaxonomies();
-        $sources = [
-            static fn ( int $room ): array => self::permalinks( 'page', self::privatePages(), 'menu_order', 'ASC', $room, true ),
-            static fn ( int $room ): array => self::termLinks( $categories, $room ),
-            static fn ( int $room ): array => self::ysCart( 'categories', $room ),
-            static fn ( int $room ): array => self::permalinks( 'product', [], 'date', 'DESC', $room ),
-            static fn ( int $room ): array => self::ysCart( 'products', $room ),
-        ];
-        foreach ( self::contentTypes() as $type ) {
-            $sources[] = static fn ( int $room ): array => self::permalinks( $type, [], 'date', 'DESC', $room );
+        $productTaxonomies = post_type_exists( 'product' ) ? (array) get_object_taxonomies( 'product' ) : [];
+        $categories = array_values( array_filter( $categories, static fn ( string $taxonomy ): bool =>
+            ! isset( $skip[ in_array( $taxonomy, $productTaxonomies, true ) ? 'product_categories' : 'categories' ] ) ) );
+        $sources = [];
+        if ( ! isset( $skip['pages'] ) ) {
+            $sources[] = static fn ( int $room ): array => self::permalinks( 'page', $skipPages, 'menu_order', 'ASC', $room, true );
         }
-        $sources[] = static fn ( int $room ): array => self::termLinks( $tags, $room );
+        $sources[] = static fn ( int $room ): array => self::termLinks( $categories, $room );
+        if ( ! isset( $skip['ys_categories'] ) ) {
+            $sources[] = static fn ( int $room ): array => self::ysCart( 'categories', $room );
+        }
+        if ( ! isset( $skip['products'] ) ) {
+            $sources[] = static fn ( int $room ): array => self::permalinks( 'product', [], 'date', 'DESC', $room );
+        }
+        if ( ! isset( $skip['ys_products'] ) ) {
+            $sources[] = static fn ( int $room ): array => self::ysCart( 'products', $room );
+        }
+        foreach ( self::contentTypes() as $type ) {
+            if ( ! isset( $skip[ $type === 'post' ? 'posts' : 'other' ] ) ) {
+                $sources[] = static fn ( int $room ): array => self::permalinks( $type, [], 'date', 'DESC', $room );
+            }
+        }
+        if ( ! isset( $skip['tags'] ) ) {
+            $sources[] = static fn ( int $room ): array => self::termLinks( $tags, $room );
+        }
         // 清單滿了就不再查詢後面的來源：大型網站不必載入註定會被截掉的文章與標籤。
         foreach ( $sources as $source ) {
             $room = self::MAX_PATHS - count( self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ) );
@@ -1091,6 +1219,7 @@ final class YSCachePreload {
             'coverage'      => self::coverageValue( $data['coverage'] ?? null ),
             'query'         => self::queryValue( $data['query'] ?? null ),
             'query_items'   => self::queryItems( is_array( $data['query_items'] ?? null ) ? $data['query_items'] : [] ),
+            'listed'        => self::listedItems( is_array( $data['listed'] ?? null ) ? $data['listed'] : [] ),
         ];
         foreach ( is_array( $data['pending'] ?? null ) ? $data['pending'] : [] as $path => $seq ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
@@ -1126,6 +1255,23 @@ final class YSCachePreload {
             }
         }
         return self::trimmedNotes( $state );
+    }
+
+    /** 上次整批預載的清單（只在有取消的預載對象時記下；最多 2,000 個、合計 1 MB）。 */
+    private static function listedItems( array $items ): array {
+        $kept = [];
+        $bytes = 0;
+        foreach ( $items as $item ) {
+            if ( ! is_string( $item ) || ! self::validPath( $item ) ) {
+                continue;
+            }
+            $bytes += strlen( $item );
+            if ( count( $kept ) >= self::MAX_PATHS || $bytes > 1048576 ) {
+                break;
+            }
+            $kept[] = $item;
+        }
+        return $kept;
     }
 
     /** 預載清單中帶另外快取參數的項目（最多 2,000 個、合計 256 KB，佇列檔才不會過大）。 */

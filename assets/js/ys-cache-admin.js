@@ -267,6 +267,10 @@
                 early: field('early'),
                 serve_cart_visitors: field('serve_cart_visitors'),
                 preload: field('preload'),
+                // 空白時送出空字串，伺服器改用預設值（YSCachePreload::speed()）。
+                preload_pages: field('preload_pages'),
+                preload_delay: field('preload_delay'),
+                preload_types: Object.fromEntries(Array.from(form.querySelectorAll('[data-preload-type]'), (input) => [input.dataset.preloadType, input.checked])),
                 prefetch: field('prefetch'),
                 ignore_params: field('ignore_params'),
                 cache_query_params: field('cache_query_params'),

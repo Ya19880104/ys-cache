@@ -65,7 +65,14 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     class_alias( FixtureNginx::class, 'YangSheep\Cache\YSCacheNginx' );
     // 預載有自己的測試（tests/preload.php）；這裡只驗證 HTML 標頭與磁碟行為。
     final class FixturePreload {
+        public const TARGETS = [ 'home', 'pages', 'posts' ];
         public static function register(): void {}
+        public static function speed( array $settings ): array {
+            return [ 45, 0.5 ];
+        }
+        public static function skipped( array $settings ): array {
+            return [];
+        }
     }
     class_alias( FixturePreload::class, 'YangSheep\Cache\YSCachePreload' );
     $wpdb = new class( $path ) {
