@@ -205,6 +205,12 @@ namespace {
         return trim( (string) preg_replace( '~[\s-]+~', '-', $title ), '-' );
     }
 
+    /** 簡化的 sanitize_title_with_dashes()：save 情境另外刪掉零寬空白與軟連字號（query 情境保留）。 */
+    function sanitize_title_with_dashes( string $title, string $raw = '', string $context = 'display' ): string {
+        $title = sanitize_title( $title );
+        return $context === 'save' ? str_replace( [ '%e2%80%8b', '%c2%ad' ], '', $title ) : $title;
+    }
+
     // YS CART 分類頁以完整的值查詢可直達的分類（MySQL 不分大小寫、忽略結尾空白）。
     $GLOBALS['wpdb'] = new class() {
         public function prepare( string $sql, ...$args ): array {
@@ -308,9 +314,18 @@ namespace {
     $check( $doc, [ 'doc_cat' => 'any-text-here', 'doc' => 'install', 'name' => 'install' ], true, 'a custom post type permalink with any text as its term' );
     $check( $doc, [ 'taxonomy' => 'private_tax', 'term' => 'x', 'doc' => 'install', 'name' => 'install' ], false, 'a term given as taxonomy and term' );
     $check( $doc, [ 'taxonomy' => 'private_tax', 'term' => 'y', 'doc' => 'install', 'name' => 'install' ], true, 'another term given as taxonomy and term' );
+    // 不公開查詢的分類段：WordPress 丟掉規則取出的值（查詢變數，或 taxonomy／term），改從 matched_query 檢查。
+    $docRule = 'docs/(.+?)/([^/]+)/?$';
+    $check( $doc, [ 'doc' => 'install', 'name' => 'install' ], false, 'a permalink with its term of a taxonomy that is not publicly queryable',
+        '/docs/x/install/', $docRule, '', 'private_tax=x&doc=install' );
+    $check( $doc, [ 'doc' => 'install', 'name' => 'install' ], true, 'any text as the term of a taxonomy that is not publicly queryable',
+        '/docs/zzz/install/', $docRule, '', 'private_tax=zzz&doc=install' );
+    $check( $doc, [ 'doc' => 'install', 'name' => 'install' ], true, 'any text as a dropped taxonomy and term pair',
+        '/docs/zzz/install/', $docRule, '', 'taxonomy=private_tax&term=zzz&doc=install' );
     $check( $product, [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6', 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89' ], false,
         'a product permalink with its Chinese category path' );
-    // 日期型固定網址：年月日必須與發佈日期一致（補 0），沒補 0 的寫法清不到。
+    // 日期型固定網址：年月日必須與發佈日期一致（補 0），沒補 0 的寫法清不到。只看單篇渲染。
+    $GLOBALS['is_singular'] = true;
     $check( $hello, [ 'year' => '2026', 'monthnum' => '09', 'day' => '30', 'name' => 'hello-world' ], false, 'a date permalink' );
     $check( $hello, [ 'year' => '2026', 'monthnum' => '9', 'day' => '30', 'name' => 'hello-world' ], true, 'a date permalink without the zero' );
     $check( $hello, [ 'year' => '2026', 'monthnum' => '09', 'day' => '30', 'hour' => '08', 'minute' => '05', 'second' => '07', 'name' => 'hello-world' ], false, 'a date permalink with the time' );
@@ -321,7 +336,23 @@ namespace {
     $GLOBALS['permalinks'][41] = 'https://store.example.test/2026/01/event/';
     $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event' ], true,
         'a custom post type date without the zero when the permalink has it', '/2026/1/event/' );
+    // 固定網址不補 0 時，補 0 的寫法雖然與發佈日期一致，卻不在固定網址的清除群組裡。
+    $GLOBALS['permalinks'][41] = 'https://store.example.test/2026/1/event/';
+    $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '01', 'product' => 'event', 'name' => 'event' ], true,
+        'a custom post type date with the zero when the permalink has none', '/2026/01/event/' );
+    // 數字 slug 的內容：第 2 頁的群組是 /2026/1/24680，固定網址的群組是 /2026/1；去掉頁碼後就是固定網址，照常寫入。
+    $GLOBALS['permalinks'][42] = 'https://store.example.test/2026/1/24680/';
+    $numeric = new WP_Post( 42, '24680', 'product', 0, '2026-01-02 00:00:00' );
+    $check( $numeric, [ 'year' => '2026', 'monthnum' => '1', 'product' => '24680', 'name' => '24680', 'page' => '2' ], false,
+        'page 2 of a custom post type with a numeric slug', '/2026/1/24680/2/' );
+    $check( $numeric, [ 'year' => '2026', 'monthnum' => '01', 'product' => '24680', 'name' => '24680', 'page' => '2' ], true,
+        'page 2 of a numeric slug written with the zero the permalink does not have', '/2026/01/24680/2/' );
     unset( $GLOBALS['permalinks'] );
+    $GLOBALS['is_singular'] = false;
+    // WooCommerce 11 的商品彙整：查詢物件是商店頁，外掛加的日期彙整（/shop/2026/12/）與商店頁的發佈日期無關。
+    $check( $shop, [ 'year' => '2026', 'monthnum' => '12', 'post_type' => 'product' ], false, 'a product date archive that WooCommerce 11 renders with the shop page',
+        '/shop/2026/12/', 'shop/([0-9]{4})/([0-9]{1,2})/?$', '', 'year=2026&monthnum=12&post_type=product' );
+    unset( $GLOBALS['is_singular'] );
 
     // 留言分頁：只有開啟「分頁顯示留言」時才有；超過最後一頁不寫入。這篇有 3 則最上層留言、2 則回覆，每頁 2 則。
     // 關閉分頁留言時 WordPress 會把 comment-page-N 轉回文章網址；移除標準轉址的外掛（例如 Permalink Manager）下它是別名。
@@ -535,6 +566,12 @@ namespace {
     $check( $hello, [ 'name' => 'hello-world' ], false, 'an endpoint without a query variable or a value', '/hello-world/share/', $shareRule, 'hello-world/share', 'name=hello-world&=' );
     $check( $hello, [ 'name' => 'hello-world' ], true, 'any text after an endpoint without a query variable', '/hello-world/share/x/', $shareRule, 'hello-world/share/x', 'name=hello-world&=x' );
     $check( $hello, [ 'name' => 'hello-world' ], false, 'a rule of no endpoint', '/hello-world/', '([^/]+)(?:/([0-9]+))?/?$', 'hello-world', 'name=hello-world&page=' );
+    // 停用外掛後殘留的端點規則：名稱已不是查詢變數（也不再註冊），WordPress 丟掉它照樣顯示文章。
+    $staleRule = '([^/]+)/v7print(/(.*))?/?$';
+    $check( $hello, [ 'name' => 'hello-world' ], true, 'text after an endpoint rule that a deactivated plugin left', '/hello-world/v7print/x/', $staleRule,
+        'hello-world/v7print/x', 'name=hello-world&v7print=x' );
+    $check( $hello, [ 'name' => 'hello-world' ], false, 'the endpoint itself of a rule that a deactivated plugin left', '/hello-world/v7print/', $staleRule,
+        'hello-world/v7print', 'name=hello-world&v7print=' );
     $GLOBALS['filters']['ys_cache_endpoint_value_allowed'] = static fn ( $allowed, $name, $value ) => $name === 'share' && $value === 'x';
     $check( $hello, [ 'name' => 'hello-world' ], false, 'an endpoint value a plugin allows without a query variable', '/hello-world/share/x/', $shareRule, 'hello-world/share/x', 'name=hello-world&=x' );
     unset( $GLOBALS['filters'] );
@@ -650,6 +687,14 @@ namespace {
     $GLOBALS['wp_query']->vars = [ 'author_name' => 'guest' ];
     $check( (object) [ 'ID' => 9, 'user_nicename' => 'guest' ], [ 'author_name' => 'guest' ], false, 'a Co-Authors Plus guest author, whose queried object is not a user',
         '/author/guest/' );
+    // Co-Authors Plus 以儲存時的清理找訪客作者，零寬空白、軟連字號被刪掉後仍是同一位；查詢時的清理保留它們。
+    foreach ( [ 'guest%e2%80%8b', '%e2%80%8b%e2%80%8bguest', 'gue%c2%adst' ] as $spelling ) {
+        $GLOBALS['wp_query']->vars = [ 'author_name' => $spelling ];
+        $check( (object) [ 'ID' => 9, 'user_nicename' => 'guest' ], [ 'author_name' => $spelling ], true, 'a guest author name with ' . $spelling, '/author/' . $spelling . '/' );
+    }
+    $GLOBALS['wp_query']->vars = [ 'author_name' => '%e5%b0%8f%e6%98%8e' ];
+    $check( (object) [ 'ID' => 9, 'user_nicename' => '%e5%b0%8f%e6%98%8e' ], [ 'author_name' => '%E5%B0%8F%E6%98%8E' ], false, 'a Chinese guest author name',
+        '/author/%E5%B0%8F%E6%98%8E/' );
     unset( $GLOBALS['wp_query'] );
 
     // WooCommerce 11 把商店頁當首頁時，/shop/ 的查詢物件是商店頁（WP_Post），規則的 post_type=product 仍在查詢變數裡：不是被丟掉的類型。

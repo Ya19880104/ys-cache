@@ -196,6 +196,18 @@ final class YSCacheAliases {
                 return true;
             }
         }
+        // 停用外掛後殘留的端點規則（外掛停用時直接 flush_rewrite_rules()，當下端點仍註冊著，規則照樣存回資料庫）：規則仍以
+        //「名稱(/(.*))?/?$」結尾，名稱卻已不是查詢變數，WordPress 丟掉它照樣顯示原內容。值不是空的就是別名；空值是端點本身，照常寫入。
+        // 規則重建（例如開啟固定網址設定頁、WooCommerce 更新）後這些規則就消失。
+        if ( preg_match( '~(?:\A|/)([^/()]+)\(/\(\.\*\)\)\?/\?\$\z~', $rule, $tail ) === 1 ) {
+            $pairs = array_values( array_filter( explode( '&', $query ), static fn ( string $pair ): bool => $pair !== '' ) );
+            [ $last, $value ] = array_pad( explode( '=', (string) end( $pairs ), 2 ), 2, '' );
+            $last = urldecode( $last );
+            $registered = array_map( static fn ( $endpoint ): string => is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '', $endpoints );
+            if ( $last !== '' && $last === $tail[1] && ! array_key_exists( $last, $vars ) && ! in_array( $last, $registered, true ) && urldecode( $value ) !== '' ) {
+                return true;
+            }
+        }
         return false;
     }
 
@@ -304,6 +316,9 @@ final class YSCacheAliases {
      *   任何名稱都顯示這些文章。只看主查詢的 SQL：訪客作者外掛（WP Post Author、Co-Authors Plus）換掉這個條件、列出真正的
      *   作者頁時照常寫入；PublishPress Authors 會把 is_author() 改成 false，所以不看它。WordPress 7.0 以前查詢物件是 false。
      * - 網址的寫法與 WordPress 清理後的名稱不同（例如 . 換成 -）：同一位作者的另一種寫法。
+     * - 網址的寫法與儲存時的清理（save 情境）結果不同：WordPress 與訪客作者外掛產生的 nicename 都經過這種清理，它會刪掉零寬空白、
+     *   軟連字號等字元，查詢時的清理（query 情境）卻保留。Co-Authors Plus 以 save 情境找出訪客作者，/author/guest%e2%80%8b/
+     *   也會顯示同一位訪客，而且零寬空白可以重複任意次。直接呼叫 sanitize_title_with_dashes()，不經過可能改值的轉寫外掛。
      * 作者是 WordPress 使用者時由 objectAlias() 比對 user_nicename。
      */
     private static function authorFallback( array $vars ): bool {
@@ -317,7 +332,9 @@ final class YSCacheAliases {
         }
         $sql = is_string( $wp_query->request ?? null ) ? $wp_query->request : '';
         $clean = is_callable( [ $wp_query, 'get' ] ) ? (string) $wp_query->get( 'author_name' ) : '';
-        return preg_match( '~\.post_author = 0\)~', $sql ) === 1 || ( $clean !== '' && rawurldecode( $name ) !== rawurldecode( $clean ) );
+        $saved = function_exists( 'sanitize_title_with_dashes' ) ? (string) sanitize_title_with_dashes( $name, '', 'save' ) : '';
+        return preg_match( '~\.post_author = 0\)~', $sql ) === 1 || ( $clean !== '' && rawurldecode( $name ) !== rawurldecode( $clean ) )
+            || ( $saved !== '' && rawurldecode( $name ) !== rawurldecode( $saved ) );
     }
 
     /**
@@ -361,6 +378,17 @@ final class YSCacheAliases {
         }
         if ( in_array( YSCacheEarlyStore::groupPath( $link ), $groups, true ) ) {
             return true;
+        }
+        // 數字 slug 的內容（/notices/2026/9/24680/）：群組規則連 slug 都去掉，它的第 2 頁與留言分頁卻在以它為名的群組。網址去掉結尾的
+        // 頁碼或 comment-page-N 後就是固定網址時也算（清除固定網址時一併清除這個群組，見 YSCacheEarlyStore::purgeGroups()）。
+        if ( self::text( $vars['page'] ?? '' ) !== '' || self::text( $vars['cpage'] ?? '' ) !== '' ) {
+            $exact = static fn ( string $value ): string => strtolower( rtrim( rawurldecode( $value ), '/' ) );
+            foreach ( array_filter( [ $path, $parsed ] ) as $candidate ) {
+                $base = (string) preg_replace( '~/(?:[0-9]+|comment-page-[0-9]+)/?\z~', '', self::withoutEndpoint( $candidate, $vars ) );
+                if ( $base !== '' && $exact( $base ) === $exact( $link ) ) {
+                    return true;
+                }
+            }
         }
         if ( class_exists( YSCacheIntegrations::class ) ) {
             $url = (string) get_permalink( $post );
@@ -603,18 +631,31 @@ final class YSCacheAliases {
      * 預設或替代的分類填入（核心的 %category% 用預設分類，Custom Post Type Permalinks 與外掛的 post_type_link 篩選器也一樣）。
      */
     private static function postTermsAlias( array $vars, \WP_Post $post, string $path ): bool {
+        global $wp;
         if ( ! function_exists( 'get_object_taxonomies' ) || ! function_exists( 'get_the_terms' ) ) {
             return false;
         }
+        $matched = is_object( $wp ) ? self::matchedQuery( (string) ( $wp->matched_query ?? '' ) ) : [];
         $taxonomies = get_object_taxonomies( (string) $post->post_type, 'objects' );
         foreach ( is_array( $taxonomies ) ? $taxonomies : [] as $taxonomy ) {
             $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
+            $taxonomyName = is_object( $taxonomy ) && is_string( $taxonomy->name ?? null ) ? $taxonomy->name : '';
             $values = [];
             if ( $name !== '' && array_key_exists( $name, $vars ) ) {
                 $values[] = $vars[ $name ];
             }
-            if ( is_object( $taxonomy ) && ( $vars['taxonomy'] ?? '' ) === ( $taxonomy->name ?? null ) ) {
+            if ( $taxonomyName !== '' && ( $vars['taxonomy'] ?? '' ) === $taxonomyName ) {
                 $values[] = $vars['term'] ?? '';
+            }
+            // 不公開查詢的分類（publicly_queryable 是 false）：WordPress 丟掉規則從網址取出的分類段（查詢變數，或 taxonomy／term），
+            // 網址的這一段寫什麼都顯示同一篇。改從 matched_query 取值，照樣檢查。
+            if ( $values === [] && $taxonomyName !== '' ) {
+                if ( array_key_exists( $taxonomyName, $matched ) && ! array_key_exists( $taxonomyName, $vars ) ) {
+                    $values[] = $matched[ $taxonomyName ];
+                }
+                if ( ( $matched['taxonomy'] ?? '' ) === $taxonomyName && ! array_key_exists( 'term', $vars ) ) {
+                    $values[] = $matched['term'] ?? '';
+                }
             }
             foreach ( $values as $raw ) {
                 $value = self::text( $raw );
@@ -638,22 +679,32 @@ final class YSCacheAliases {
     }
 
     /**
-     * 日期型固定網址（post 文章類型，與 get_permalink() 相同取自發佈日期）：年月日時分秒必須與發佈日期一致，
-     * 沒補 0 的寫法（/2026/9/30/hello-world/）也會顯示同一篇，但清除時只清 get_permalink() 的網址。
-     */
-    /**
-     * 單篇內容網址裡的日期段：WP_Query 以整數比對發佈日期，沒補 0 的寫法（/2026/9/30/）也顯示同一篇，必須與發佈日期（補 0）相同。
-     * 自訂文章類型的日期段由外掛產生（Custom Post Type Permalinks 也補 0），不相同時還要不在固定網址的清除群組裡才算別名。
+     * 單篇內容網址裡的日期段：WP_Query 以整數比對發佈日期，沒補 0 的寫法（/2026/9/30/）也顯示同一篇。
+     * - post：必須與發佈日期（補 0，與 get_permalink() 相同）一致。
+     * - 自訂文章類型：日期段由外掛產生，可能補 0（Custom Post Type Permalinks），也可能不補。網址帶日期段時一律要在固定網址的
+     *   清除群組裡，另一種寫法（補 0 或不補 0）的副本清除時清不到。
+     * 只看單篇渲染：WooCommerce 11 把商品彙整（包括外掛加的 /shop/2026/12/ 日期彙整）的查詢物件設成商店頁，網址的日期與
+     * 商店頁自己的發佈日期無關。
      */
     private static function postDateAlias( array $vars, \WP_Post $post, string $path ): bool {
+        if ( function_exists( 'is_singular' ) && ! is_singular() ) {
+            return false;
+        }
         $date = explode( ' ', str_replace( [ '-', ':' ], ' ', (string) $post->post_date ) );
+        $present = false;
+        $mismatch = false;
         foreach ( [ 'year', 'monthnum', 'day', 'hour', 'minute', 'second' ] as $index => $name ) {
             $value = self::text( $vars[ $name ] ?? '' );
-            if ( $value === null || ( $value !== '' && $value !== ( $date[ $index ] ?? '' ) ) ) {
-                return $post->post_type === 'post' || self::inPermalinkGroup( $post, $path, $vars ) !== true;
+            if ( $value === '' ) {
+                continue;
             }
+            $present = true;
+            $mismatch = $mismatch || $value === null || $value !== ( $date[ $index ] ?? '' );
         }
-        return false;
+        if ( $post->post_type === 'post' ) {
+            return $mismatch;
+        }
+        return $present && self::inPermalinkGroup( $post, $path, $vars ) !== true;
     }
 
     /**

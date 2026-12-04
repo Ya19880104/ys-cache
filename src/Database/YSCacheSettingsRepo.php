@@ -141,11 +141,14 @@ final class YSCacheSettingsRepo {
             return false;
         }
         $table = self::table();
-        if ( false === $wpdb->replace( $table, [
-            'setting_name'  => self::pageKey( $path ),
-            'setting_value' => sprintf( '%010d:%s', time(), wp_generate_uuid4() ),
-        ] ) ) {
-            return false;
+        // 數字結尾的路徑另有它自己的分頁群組（YSCacheEarlyStore::purgeGroups()）。
+        $groups = class_exists( '\YangSheep\Cache\YSCacheEarlyStore' ) ? \YangSheep\Cache\YSCacheEarlyStore::purgeGroups( $path )
+            : [ rtrim( rawurldecode( $path ), '/' ) ?: '/' ];
+        $value = sprintf( '%010d:%s', time(), wp_generate_uuid4() );
+        foreach ( $groups as $group ) {
+            if ( false === $wpdb->replace( $table, [ 'setting_name' => self::groupKey( $group ), 'setting_value' => $value ] ) ) {
+                return false;
+            }
         }
         // A generation is safe to forget after every file it superseded has expired.
         $wpdb->query( $wpdb->prepare(
@@ -165,7 +168,12 @@ final class YSCacheSettingsRepo {
         $path = class_exists( '\YangSheep\Cache\YSCacheEarlyStore' )
             ? \YangSheep\Cache\YSCacheEarlyStore::groupPath( $path )
             : ( rtrim( rawurldecode( $path ), '/' ) ?: '/' );
-        return self::PAGE_PREFIX . substr( hash( 'sha256', $path ), 0, 64 - strlen( self::PAGE_PREFIX ) );
+        return self::groupKey( $path );
+    }
+
+    /** 群組路徑（已套用群組規則）的世代鍵。 */
+    private static function groupKey( string $group ): string {
+        return self::PAGE_PREFIX . substr( hash( 'sha256', $group ), 0, 64 - strlen( self::PAGE_PREFIX ) );
     }
 
     public static function readPurgeRecord( string $name ): array {

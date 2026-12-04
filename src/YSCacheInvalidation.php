@@ -88,6 +88,10 @@ final class YSCacheInvalidation {
      * 不算內容變更（是否為內容變更由 termRelationshipChanged() 決定）。
      */
     private array $termPermalinks = [];
+    /**
+     * 同時記下的各語言網址（TranslatePress）：舊版 SEO Pack 依文章「目前」的分類產生翻譯網址，換分類之後就算不出舊的翻譯網址。
+     */
+    private array $termTranslations = [];
     private bool $dirty = false;
     private bool $flushed = false;
 
@@ -230,10 +234,10 @@ final class YSCacheInvalidation {
                 }
             }
         }
-        // 換分類前的固定網址：與現在的不同（固定網址含分類段）才清除；相同時已在上面的網址裡。
+        // 換分類前的固定網址與它當時的各語言網址：與現在的不同（固定網址含分類段）才清除；相同時已在上面的網址裡。
         foreach ( $this->termPermalinks as $postId => $before ) {
             if ( is_string( $before ) && get_permalink( (int) $postId ) !== $before ) {
-                $urls[] = $before;
+                array_push( $urls, $before, ...( $this->termTranslations[ $postId ] ?? [] ) );
             }
         }
         foreach ( $this->terms as $termTaxonomyId => $taxonomy ) {
@@ -695,6 +699,9 @@ final class YSCacheInvalidation {
         }
         $link = $this->publicPost( $post ) && $this->ownAddress( $post ) ? get_permalink( $post ) : null;
         $this->termPermalinks[ $id ] = is_string( $link ) && $link !== '' ? $link : null;
+        if ( $this->termPermalinks[ $id ] !== null && class_exists( YSCacheIntegrations::class ) ) {
+            $this->termTranslations[ $id ] = YSCacheIntegrations::translatedUrls( [ $link ] )[ $link ] ?? [];
+        }
     }
 
     /** 刪除可公開瀏覽的分類（delete_term 會清除全站）：在 WordPress 逐篇改指派分類之前就標記。 */

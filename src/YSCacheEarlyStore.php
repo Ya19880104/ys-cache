@@ -304,12 +304,35 @@ final class YSCacheEarlyStore {
         return self::locked( $directory, LOCK_EX, [ self::class, 'rotateEpoch' ] ) === true;
     }
 
-    /** 清除一個路徑群組（含該路徑的所有分頁與裝置變體）。 */
+    /** 清除路徑所屬的群組（含該路徑的所有分頁與裝置變體，見 purgeGroups()）。 */
     public static function invalidatePath( string $directory, string $path ): bool {
         if ( ! self::validPathForInvalidation( $path ) ) {
             return false;
         }
-        $key = self::groupKey( $path );
+        foreach ( self::purgeGroups( $path ) as $group ) {
+            if ( ! self::invalidateGroup( $directory, hash( 'sha256', $group ) ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 清除一個路徑時要清的群組。路徑最後一段是數字時（數字 slug 的內容、/2026/09/ 這類日期彙整），groupPath() 連這一段也去掉，
+     * 它自己的分頁與留言分頁（/24680/2/、/2026/09/page/2/）卻在以它為名的群組：一併清除。
+     *
+     * @return string[]
+     */
+    public static function purgeGroups( string $path ): array {
+        $groups = [ self::groupPath( $path ) ];
+        $trimmed = rtrim( $path, '/' );
+        if ( preg_match( '~/[0-9]+\z~', $trimmed ) ) {
+            $groups[] = self::groupPath( $trimmed . '/2' );
+        }
+        return array_values( array_unique( $groups ) );
+    }
+
+    private static function invalidateGroup( string $directory, string $key ): bool {
         return self::locked( $directory, LOCK_EX, static function ( string $directory ) use ( $key ): bool {
             $bucket = $directory . '/' . substr( $key, 0, 2 );
             if ( ! self::createBucket( $bucket ) ) {

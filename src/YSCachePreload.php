@@ -155,12 +155,15 @@ final class YSCachePreload {
         if ( $paths === [] && ! $full ) {
             return;
         }
+        // 先看設定：沒有預載、或早期快取沒有運作時不碰儲存區（命令列不會因此記下存取不到儲存區的提示）。
         $settings = YSCache::settings();
-        $directory = YSCacheEarly::directory();
-        if ( empty( $settings['preload'] ) || ! YSCacheEarly::wanted( $settings ) || ! self::directoryReady( $directory ) ) {
+        if ( empty( $settings['preload'] ) || ! YSCacheEarly::wanted( $settings ) ) {
             return;
         }
-        self::writeQueue( $directory, $paths, $full );
+        $directory = YSCacheEarly::directory();
+        if ( self::directoryReady( $directory ) ) {
+            self::writeQueue( $directory, $paths, $full );
+        }
     }
 
     /**
@@ -299,6 +302,18 @@ final class YSCachePreload {
         return isset( $parts[2] ) ? $primary . '-' . $parts[2] . ',' . $primary . ';q=0.9' : $primary;
     }
 
+    /**
+     * 命令列不能預載時，把下一次執行改成立即到期：wp-cron.php 在呼叫回呼之前已把這個週期事件排到一分鐘後，每分鐘的系統排程
+     * 會一直先拿走到期的事件。立即到期之後，下一個網頁請求觸發的 WP-Cron 就能接手預載。
+     */
+    private static function dueNow(): void {
+        $next = wp_next_scheduled( self::HOOK );
+        if ( is_int( $next ) && $next > time() ) {
+            wp_unschedule_event( $next, self::HOOK );
+            wp_schedule_event( time(), self::SCHEDULE, self::HOOK );
+        }
+    }
+
     /** WP-Cron 回呼：處理佇列，最多約 40 秒。 */
     public static function run(): void {
         if ( ! wp_doing_cron() && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
@@ -306,14 +321,23 @@ final class YSCachePreload {
         }
         $settings = YSCache::settings();
         if ( empty( $settings['preload'] ) || ! YSCacheEarly::active( $settings ) ) {
-            // 命令列存取不到網頁的儲存區（以其他使用者執行，或看到不同的暫存目錄）：drop-in 還在，只是這個程序不能預載。
-            // 不取消排程，留給網頁請求觸發的 WP-Cron；設定頁會提示（YSCacheStorage::COMMAND_LINE_MISMATCH_OPTION）。
+            // 命令列不能預載：存取不到網頁的儲存區（以其他使用者執行，或看到不同的暫存目錄），或網站位址是 http、命令列沒有 HTTPS
+            // （網頁由代理或篩選器提供 https）。drop-in 還在，留給網頁請求觸發的 WP-Cron；設定頁會提示原因
+            // （YSCacheStorage::COMMAND_LINE_MISMATCH_OPTION）。
             if ( ! empty( $settings['preload'] ) && YSCacheStorage::commandLine() && YSCacheEarly::wanted( $settings ) && YSCacheEarly::owned() ) {
+                if ( YSCacheEarly::host() === '' && YSCacheEarly::directory() !== '' ) {
+                    YSCacheStorage::noteCommandLine( false, 'https' );
+                }
+                self::dueNow();
                 return;
             }
             // 停止每分鐘喚醒；早期快取恢復作用後由 maintainSchedule() 重新排程。
             wp_clear_scheduled_hook( self::HOOK );
             return;
+        }
+        // 命令列能以 HTTPS 預載了：刪掉先前「沒有 HTTPS」的提示。
+        if ( class_exists( YSCacheStorage::class ) && YSCacheStorage::commandLine() ) {
+            YSCacheStorage::forgetCommandLine( 'https' );
         }
         $directory = YSCacheEarly::directory();
         $host = YSCacheEarly::host();

@@ -548,7 +548,8 @@ final class YSCache {
     }
 
     /**
-     * 網站的 scheme、主機與路徑：主機與路徑取自未經篩選的 home 選項，scheme 與 home_url() 相同（HTTPS 請求一律是 https）。
+     * 網站的 scheme、主機與路徑：主機與路徑取自 home 選項（get_option()，不經 home_url 篩選器；WP_HOME 與 option_home 篩選器照常生效），
+     * scheme 與 home_url() 相同（HTTPS 請求一律是 https）。
      * TranslatePress 依這次請求的語言改寫 home_url()（非預設語言、或預設語言也加子目錄時加上語言前綴；Multiple Domains 換成
      * 語言網域），以它為基準時，清除會丟掉其他語言的網址，drop-in 也會隨網域改寫。
      */
@@ -665,7 +666,8 @@ final class YSCache {
 
     public function protectPrivateResponse(): void {
         $settings = self::settings();
-        $this->edgeHtml = self::hasEdgeHtml( $settings );
+        // 語言網域（TranslatePress Multiple Domains）的頁面清除時不送 CDN：不以 edge HTML 釋出，CDN 不會留著清不到的副本。
+        $this->edgeHtml = self::hasEdgeHtml( $settings ) && ! self::languageHostRequest();
         $this->liteSpeedHtml = self::usesLiteSpeed( $settings );
         if ( ( ! self::usesLocalHtml( $settings ) && ! self::delegatesHtml( $settings ) && ! $this->edgeHtml && ! $this->liteSpeedHtml ) || headers_sent() ) {
             return;
@@ -827,14 +829,13 @@ final class YSCache {
     }
 
     /**
-     * 這次請求的網域不是 drop-in 服務的網域，而 WordPress 以它為網站位址（home_url() 的主機與請求相同）：多語外掛的語言網域，
-     * 例如 TranslatePress Multiple Domains。drop-in 只服務網站本身的網域（YSCacheEarly::host()），這些網域改用本機快取；
-     * 清除時以路徑清除（YSCacheIntegrations::languageHosts()）。偽造的 Host 標頭過不了 hasCanonicalAuthority()。
+     * 這次請求的網域是多語外掛設定的語言網域（YSCacheIntegrations::languageHosts()，例如 TranslatePress Multiple Domains），
+     * 而且 WordPress 以它為網站位址（home_url() 的主機與請求相同）。drop-in 只服務網站本身的網域（YSCacheEarly::host()），
+     * 這些網域改用本機快取，清除時以路徑清除。只認設定過的網域：其他 Host 標頭（IP、沒有設定的網域）不寫入本機快取。
      */
     private static function languageHostRequest(): bool {
-        $early = YSCacheEarly::host();
-        $request = strtolower( (string) ( $_SERVER['HTTP_HOST'] ?? '' ) );
-        return $early !== '' && $request !== '' && $request !== $early && self::hasCanonicalAuthority();
+        $request = strtolower( (string) preg_replace( '~:[0-9]+\z~', '', (string) ( $_SERVER['HTTP_HOST'] ?? '' ) ) );
+        return $request !== '' && in_array( $request, YSCacheIntegrations::languageHosts(), true ) && self::hasCanonicalAuthority();
     }
 
     private static function hasCanonicalAuthority(): bool {

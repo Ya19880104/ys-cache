@@ -61,9 +61,17 @@ final class YSCacheEarly {
             $post = function_exists( 'get_post' ) ? get_post( (int) $id ) : null;
             if ( $post instanceof \WP_Post && $post->post_status === 'publish' && is_array( $data )
                 && ( ( $data['post_status'] ?? 'publish' ) !== 'publish' || (string) ( $data['post_password'] ?? $post->post_password ) !== $post->post_password ) ) {
-                self::$hiding[ (int) $id ] = self::translatedTargets( get_permalink( $post ) );
+                self::$hiding[ (int) $id ] ??= self::translatedTargets( get_permalink( $post ) );
             }
         }, 10, 2 );
+        // 移到回收桶時，WordPress 在觸發 pre_post_update 之前就把 slug 改成「slug__trashed」（直接寫入資料庫），這時算出的翻譯網址
+        // 不是被快取的那一個：在 wp_trash_post（改名之前）先算好。
+        add_action( 'wp_trash_post', static function ( $id ): void {
+            $post = function_exists( 'get_post' ) ? get_post( (int) $id ) : null;
+            if ( $post instanceof \WP_Post && $post->post_status === 'publish' ) {
+                self::$hiding[ (int) $id ] = self::translatedTargets( get_permalink( $post ) );
+            }
+        }, 10, 1 );
         add_action( 'post_updated', static function ( $id, $after, $before ): void {
             if ( $before instanceof \WP_Post && $after instanceof \WP_Post && $before->post_status === 'publish' &&
                 ( $after->post_status !== 'publish' || $after->post_password !== $before->post_password ) ) {
@@ -348,9 +356,11 @@ final class YSCacheEarly {
     }
 
     /**
-     * drop-in 送出的主機：主機與連接埠取自未經篩選的 home 選項（WP_HOME 常數也經由它生效），scheme 與 home_url() 相同。
-     * 多語外掛會依請求的網域改寫 home_url()（TranslatePress 的 Multiple Domains 換成語言網域），drop-in 的主機若跟著改變，
-     * 每換一個網域就重寫 drop-in 並清除全站。其他語言網域的頁面改由 WordPress 內的快取送出。
+     * drop-in 送出的主機：主機與連接埠取自 home 選項（get_option()，不經 home_url 篩選器；WP_HOME 常數與 option_home 篩選器
+     * 照常生效），scheme 與 home_url() 相同。多語外掛會依請求的網域改寫 home_url()（TranslatePress 的 Multiple Domains 換成語言網域），
+     * drop-in 的主機若跟著改變，每換一個網域就重寫 drop-in 並清除全站；設定的語言網域改由 WordPress 內的快取送出
+     *（YSCacheIntegrations::languageHosts()）。home 本身依請求的主機改變的網站（以 $_SERVER['HTTP_HOST'] 組成 WP_HOME、
+     * 依網域改寫 option_home 的外掛）每換一個主機仍會重寫 drop-in，文件建議固定 WP_HOME 或在伺服器把其他主機名稱轉址。
      */
     public static function host(): string {
         $request = wp_parse_url( home_url( '/' ) );
@@ -455,7 +465,7 @@ final class YSCacheEarly {
             'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ),
                 ...self::privatePagePaths() ] ) ),
             // 網站位址的路徑：判斷 slug 別名時不檢查這一段（YSCacheEarlyRequest::slugAlias()）。
-            // 讀未經篩選的 home 選項：TranslatePress 等多語外掛會依這次請求的語言改寫 home_url()（例如加上 /zh-tw/），
+            // 讀 home 選項（不經 home_url 篩選器）：TranslatePress 等多語外掛會依這次請求的語言改寫 home_url()（例如加上 /zh-tw/），
             // drop-in 內容若跟著改變，每次切換語言都會重新同步並清除全站。
             'home_path'        => rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/',
             'languages'        => $languages,

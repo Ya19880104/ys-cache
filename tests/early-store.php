@@ -217,6 +217,17 @@ try {
     expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/product/LAVENDER-SOAP/' ), 'A purge written with capitals still clears the permalink group' );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, '/product/lavender-soap/', 'd' ), 'The capitalized purge cleared the permalink' );
 
+    // 數字結尾的路徑（數字 slug、/2026/09/ 日期彙整）：群組規則連最後一段都去掉，它的第 2 頁與留言分頁在以它為名的群組，一併清除。
+    expect_same( [ [ '/notices/2026/9', '/notices/2026/9/24680' ], [ '/2026', '/2026/09' ], [ '/hello' ] ],
+        [ YSCacheEarlyStore::purgeGroups( '/notices/2026/9/24680/' ), YSCacheEarlyStore::purgeGroups( '/2026/09/' ), YSCacheEarlyStore::purgeGroups( '/hello/' ) ],
+        'Also purge the own group of a path that ends with a number' );
+    foreach ( [ '/notices/2026/9/24680/2/', '/notices/2026/9/24680/comment-page-1/', '/2026/09/page/2/' ] as $route ) {
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $route, YSCacheEarlyStore::snapshot( $directory, $route ), $headers, $html, 600, 'd' ), 'Store ' . $route );
+    }
+    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/notices/2026/9/24680/' ) && YSCacheEarlyStore::invalidatePath( $directory, '/2026/09/' ), 'Purge the numeric paths' );
+    expect_same( [ null, null, null ], array_map( static fn ( string $route ) => YSCacheEarlyStore::read( $directory, $host, $route, 'd' ),
+        [ '/notices/2026/9/24680/2/', '/notices/2026/9/24680/comment-page-1/', '/2026/09/page/2/' ] ), 'Purging a numeric path clears its pages and comment pages' );
+
     // 審查修正：請求開始之後才發生的清除，代表 WordPress 可能讀到清除前的設定，不能寫入。
     $race = '/race-page/';
     YSCacheEarlyStore::invalidatePath( $directory, $race );

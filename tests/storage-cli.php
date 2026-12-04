@@ -85,9 +85,10 @@ namespace {
         $GLOBALS['test_euid'] = 4242;
         expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
             'A command line run by another user does not create the store and cannot tell whether it is missing' );
-        // 設定頁據此提示：命令列存取不到網頁的儲存區時記下時間（每個程序檢查一次），之後又能存取時刪掉。
-        $noted = (int) ( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? 0 );
-        expect_same( true, $noted >= time() - 5, 'Note that the command line cannot reach the store' );
+        // 設定頁據此提示：命令列存取不到網頁的儲存區時記下時間、原因與它的環境（每個程序檢查一次）。
+        $note = $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? [];
+        expect_same( [ true, 'user', 4242 ], [ ( $note['time'] ?? 0 ) >= time() - 5, $note['reason'] ?? '', $note['user'] ?? null ],
+            'Note that a command line run by another user cannot use the store' );
         $checked = new ReflectionProperty( $storage, 'mismatchChecked' );
         if ( PHP_VERSION_ID < 80100 ) {
             $checked->setAccessible( true );
@@ -120,12 +121,35 @@ namespace {
         $GLOBALS['test_euid'] = 33;
         $storage::directory();
         expect_same( 1, count( $stores() ), 'A command line run as the recorded web user creates the store' );
-        // 能存取時刪掉提示（Windows 的擁有者檢查會失敗，以 0 這個與 fileowner() 相同的使用者模擬）。
+        // 能存取時只刪掉同一個環境留下的提示：另一個命令列（使用者 4242）留下的保留，直到它自己能存取或三天後不再顯示。
+        // （Windows 的擁有者檢查會失敗，以 0 這個與 fileowner() 相同的使用者模擬能存取的命令列。）
         $GLOBALS['options'][ $storage::WEB_OPTION ]['user'] = 0;
         $GLOBALS['test_euid'] = 0;
         $checked->setValue( null, false );
+        $other = $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? null;
+        expect_same( [ true, $other ], [ $storage::directory() !== '', $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? null ],
+            'Keep the note another command line left' );
+        $webRoot = $GLOBALS['options'][ $storage::WEB_OPTION ]['root'];
+        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'time' => time() - 60, 'reason' => 'location', 'user' => 0, 'root' => $webRoot ];
+        $checked->setValue( null, false );
         expect_same( [ true, false ], [ $storage::directory() !== '', isset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ) ],
-            'Forget the note once the command line can reach the store' );
+            'Forget the note once the same command line can reach the store' );
+        // 先前的版本只存時間：照樣讀得到。
+        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = (string) ( time() - 60 );
+        $sapi->setValue( null, 'fpm-fcgi' );
+        expect_same( '', $storage::commandLineNote()['reason'] ?? 'none', 'Read a note from the previous version' );
+        // 設定頁（網頁請求）：命令列記下的使用者或暫存目錄已經與網頁相同時不顯示（例如重開機後網頁請求還沒記下新的暫存目錄）。
+        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'time' => time() - 60, 'reason' => 'root', 'user' => 0, 'root' => $webRoot ];
+        expect_same( null, $storage::commandLineNote(), 'Hide a temporary directory note when the web server sees the same one' );
+        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'time' => time() - 60, 'reason' => 'root', 'user' => 0, 'root' => 'another:root' ];
+        expect_same( 'root', $storage::commandLineNote()['reason'] ?? null, 'Show a temporary directory note while they differ' );
+        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'time' => time() - 3 * 86400 - 60, 'reason' => 'root', 'user' => 0, 'root' => 'another:root' ];
+        expect_same( null, $storage::commandLineNote(), 'Hide notes older than three days' );
+        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'time' => time() - 60, 'reason' => 'https', 'user' => 0, 'root' => $webRoot ];
+        expect_same( 'https', $storage::commandLineNote()['reason'] ?? null, 'Show the https note' );
+        $storage::forgetCommandLine( 'https' );
+        expect_same( false, isset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ), 'Forget the https note' );
+        $sapi->setValue( null, null );
         $GLOBALS['options'][ $storage::WEB_OPTION ]['user'] = 33;
 
         // 命令列看到另一個暫存目錄（systemd 的 PrivateTmp、獨立的 WP-CLI 容器、不同的 TMPDIR）：同一個路徑的儲存區不是網頁那一份，
@@ -135,6 +159,15 @@ namespace {
         $wipe();
         expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
             'It neither creates a store there nor trusts that the web store is missing' );
+
+        // 命令列連儲存根目錄都用不了（例如 YS_CACHE_STORAGE_ROOT 不存在），網頁記下過可用的儲存區：記下原因 location。
+        $wipe();
+        rmdir( YS_CACHE_STORAGE_ROOT );
+        unset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] );
+        $checked->setValue( null, false );
+        expect_same( [ '', 'location' ], [ $storage::directory(), $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['reason'] ?? null ],
+            'Note a storage root that the command line cannot use' );
+        mkdir( YS_CACHE_STORAGE_ROOT, 0700 );
 
         // WP-CLI 一律是命令列。
         define( 'WP_CLI', true );

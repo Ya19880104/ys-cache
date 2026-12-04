@@ -274,9 +274,32 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <?php esc_html_e( 'Preload public pages (desktop and phone)', 'ys-cache' ); ?>
             </label>
             <p class="description" id="ys-cache-preload-help"><?php esc_html_e( 'WordPress Cron renders public pages in the background after purges and before cached copies expire. Cache hits do not start WP-Cron, so run it from a server cron job when most visits are cached.', 'ys-cache' ); ?></p>
-            <?php if ( (int) get_option( YangSheep\Cache\YSCacheStorage::COMMAND_LINE_MISMATCH_OPTION, 0 ) > time() - 3 * DAY_IN_SECONDS ) : ?>
-                <div class="notice notice-warning inline" data-command-line-mismatch>
-                    <p><?php esc_html_e( 'WP-CLI or a server cron job runs as another user or with another temporary directory than the web server, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user, or define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use.', 'ys-cache' ); ?></p>
+            <?php $commandLineNote = YangSheep\Cache\YSCacheEarly::wanted( $settings ) ? YangSheep\Cache\YSCacheStorage::commandLineNote() : null; ?>
+            <?php if ( $commandLineNote !== null ) : ?>
+                <div class="notice notice-warning inline" data-command-line-mismatch="<?php echo esc_attr( $commandLineNote['reason'] ); ?>">
+                    <p><?php
+                    switch ( $commandLineNote['reason'] ) {
+                        case 'user':
+                            esc_html_e( 'WP-CLI or a server cron job runs as another user than the web server, so it cannot use the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user.', 'ys-cache' );
+                            break;
+                        case 'root':
+                            esc_html_e( 'WP-CLI or a server cron job sees another temporary directory than the web server, for example a private /tmp, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use.', 'ys-cache' );
+                            break;
+                        case 'location':
+                            esc_html_e( 'WP-CLI or a server cron job cannot use the folder that holds the cache, for example because YS_CACHE_STORAGE_ROOT does not exist or is not writable for it. Its purges pause the early cache for a few minutes, and it cannot preload. Make that folder available to it, or run it as the web server’s user.', 'ys-cache' );
+                            break;
+                        case 'https':
+                            esc_html_e( 'WP-CLI or a server cron job cannot preload, because the site address in WordPress is http and only web requests use HTTPS. Request wp-cron.php over HTTPS instead, or run WP-CLI with --url and the https address.', 'ys-cache' );
+                            break;
+                        default:
+                            esc_html_e( 'WP-CLI or a server cron job runs as another user or with another temporary directory than the web server, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user, or define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use.', 'ys-cache' );
+                    }
+                    echo ' ', esc_html( sprintf(
+                        /* translators: %s: date and time. */
+                        __( 'Last seen: %s.', 'ys-cache' ),
+                        wp_date( 'Y-m-d H:i', $commandLineNote['time'] )
+                    ) );
+                    ?></p>
                 </div>
             <?php endif; ?>
             <label class="ys-cache-switch">
