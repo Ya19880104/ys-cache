@@ -140,8 +140,9 @@ function get_taxonomy( string $taxonomy ): object {
     } ];
 }
 
+/** department：可公開瀏覽、只註冊給使用者的分類法（使用者 ID 可能與文章 ID 相同）。 */
 function is_taxonomy_viewable( string $taxonomy ): bool {
-    return in_array( $taxonomy, [ 'category', 'post_tag', 'product_cat', 'product_tag' ], true );
+    return in_array( $taxonomy, [ 'category', 'post_tag', 'product_cat', 'product_tag', 'department' ], true );
 }
 
 function get_object_taxonomies( string $type ): array {
@@ -836,6 +837,60 @@ expect_stock_scoped( $availabilityUrls, 'woocommerce_variation_set_stock_status'
 expect_stock_scoped( $availabilityUrls, 'updated_post_meta', 3, $product->ID, '_stock_status' );
 expect_stock_scoped( $availabilityUrls, 'added_term_relationship', $product->ID, 101, 'product_visibility' );
 expect_stock_scoped( $availabilityUrls, 'deleted_term_relationships', $product->ID, [ 101 ], 'product_visibility' );
+// WordPress 先觸發變更前的 add_term_relationship／delete_term_relationships，再觸發變更後的掛鉤：缺貨與補貨仍只是庫存變更
+// （只能整站清除的 YS CLOUD 才不會每次缺貨或補貨就清全站）。
+foreach ( [ [ 'add_term_relationship', 'added_term_relationship', 101 ], [ 'delete_term_relationships', 'deleted_term_relationships', [ 101 ] ] ] as [ $before, $after, $ids ] ) {
+    request();
+    fire( $before, $product->ID, $ids, 'product_visibility' );
+    fire( $after, $product->ID, $ids, 'product_visibility' );
+    fire( 'shutdown' );
+    assert_count( 0, $before . ' then ' . $after . ' never purges the whole site' );
+    assert_scoped( [ $availabilityUrls ], $before . ' then ' . $after . ' after shutdown' );
+    assert_content( [ false ], $before . ' then ' . $after . ' is a stock-only change' );
+}
+
+// 只註冊給使用者的分類法：使用者 ID 與文章相同時不記下、也不清除那篇文章。
+request();
+$GLOBALS['permalink_calls'] = 0;
+fire( 'add_term_relationship', $page->ID, 50, 'department' );
+fire( 'added_term_relationship', $page->ID, 50, 'department' );
+fire( 'shutdown' );
+assert_count( 0, 'a user taxonomy does not purge the site' );
+assert_scoped( [], 'a user taxonomy does not purge the post with the same ID' );
+if ( $GLOBALS['permalink_calls'] !== 0 ) {
+    throw new RuntimeException( 'A user taxonomy should not compute the permalink of the post with the same ID.' );
+}
+
+// 刪除分類：pre_delete_term 先標記全站清除，WordPress 逐篇改指派分類時不再計算固定網址。
+request();
+$GLOBALS['permalink_calls'] = 0;
+fire( 'pre_delete_term', 2, 'category' );
+fire( 'delete_term_relationships', $news->ID, [ 2 ], 'category' );
+fire( 'add_term_relationship', $news->ID, 6, 'category' );
+fire( 'deleted_term_relationships', $news->ID, [ 2 ], 'category' );
+fire( 'added_term_relationship', $news->ID, 6, 'category' );
+fire( 'delete_term', 2, 2, 'category' );
+fire( 'shutdown' );
+assert_count( 1, 'deleting a category' );
+assert_scoped( [], 'deleting a category purges the whole site only' );
+if ( $GLOBALS['permalink_calls'] !== 0 ) {
+    throw new RuntimeException( 'Deleting a category should not compute the permalink of every post in it: ' . $GLOBALS['permalink_calls'] );
+}
+
+// 超過 300 篇換分類（批次編輯、匯入）：改為清除全站，最多計算 300 個固定網址。
+request();
+$GLOBALS['permalink_calls'] = 0;
+for ( $i = 0; $i < 320; $i++ ) {
+    $bulk = new WP_Post( 3000 + $i, 'post', 'publish', 0, 'moved-' . $i );
+    $GLOBALS['posts'][ $bulk->ID ] = $bulk;
+    fire( 'add_term_relationship', $bulk->ID, 6, 'category' );
+}
+fire( 'shutdown' );
+assert_count( 1, 'category changes on 320 posts' );
+if ( $GLOBALS['permalink_calls'] > 300 ) {
+    throw new RuntimeException( 'Category changes on many posts should stop computing permalinks: ' . $GLOBALS['permalink_calls'] );
+}
+$GLOBALS['posts'] = $fixturePosts;
 
 request();
 fire( 'woocommerce_variation_set_stock', new WC_Product( $variation->ID ) );

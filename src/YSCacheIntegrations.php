@@ -87,6 +87,31 @@ final class YSCacheIntegrations {
 	}
 
 	/**
+	 * 多語外掛的語言網域：TranslatePress Multiple Domains 啟用的網域（小寫主機名稱）。drop-in 只服務網站本身的網域，
+	 * 這些網域的頁面由 WordPress 內的本機快取送出；清除時以路徑清除它們的本機副本（不送 CDN）。
+	 * 其他依網域分語言的外掛可以用 ys_cache_language_hosts 篩選器加入。
+	 *
+	 * @return string[]
+	 */
+	public static function languageHosts(): array {
+		$hosts = [];
+		$settings = function_exists( 'get_option' ) ? get_option( 'trp_settings', [] ) : [];
+		$mappings = is_array( $settings ) && is_array( $settings['trp-multiple-domains'] ?? null ) ? $settings['trp-multiple-domains'] : [];
+		foreach ( $mappings as $mapping ) {
+			$domain = is_array( $mapping ) && ! empty( $mapping['enabled'] ) && is_string( $mapping['domain'] ?? null ) ? trim( $mapping['domain'] ) : '';
+			$host = $domain !== '' ? parse_url( str_contains( $domain, '://' ) ? $domain : 'https://' . $domain, PHP_URL_HOST ) : null;
+			if ( is_string( $host ) && $host !== '' ) {
+				$hosts[] = $host;
+			}
+		}
+		if ( function_exists( 'apply_filters' ) ) {
+			$hosts = (array) apply_filters( 'ys_cache_language_hosts', $hosts );
+		}
+		$hosts = array_map( static fn ( $host ): string => is_string( $host ) ? strtolower( trim( $host ) ) : '', $hosts );
+		return array_values( array_unique( array_filter( $hosts, static fn ( string $host ): bool => preg_match( '/\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/', $host ) === 1 ) ) );
+	}
+
+	/**
 	 * 以 TranslatePress 取得網址在某個語言的寫法，結果與前台相同。TranslatePress 在後台（包括後台發出的 REST 請求，例如區塊編輯器
 	 * 儲存）不替 home_url() 加語言前綴；舊版 SEO Pack 的相容轉換以 get_permalink() 產生各語言網址，在後台就會少了語言前綴
 	 * （/de/hallo/ 變成 /hallo/），清除時清不到。TranslatePress 自己在後台取得語言網址時，也以 trp_add_language_to_home_url_check_for_admin
@@ -116,12 +141,13 @@ final class YSCacheIntegrations {
 				remove_filter( 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99 );
 			}
 		}
-		// 命令列沒有 HTTPS 時 TranslatePress 以 http:// 產生同主機的網址：沿用原網址的 scheme。
+		// 命令列沒有 HTTPS 時 TranslatePress 以 http:// 產生同主機、同連接埠的網址：沿用原網址的 scheme。
 		if ( is_string( $variant ) ) {
 			$from = parse_url( $url );
 			$to = parse_url( $variant );
 			if ( is_array( $from ) && is_array( $to ) && isset( $from['scheme'], $from['host'], $to['scheme'], $to['host'] )
-				&& strcasecmp( $from['host'], $to['host'] ) === 0 && strcasecmp( $from['scheme'], $to['scheme'] ) !== 0 && ! isset( $to['port'] ) ) {
+				&& strcasecmp( $from['host'], $to['host'] ) === 0 && strcasecmp( $from['scheme'], $to['scheme'] ) !== 0
+				&& ( $from['port'] ?? null ) === ( $to['port'] ?? null ) ) {
 				$variant = $from['scheme'] . substr( $variant, strlen( $to['scheme'] ) );
 			}
 		}

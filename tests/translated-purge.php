@@ -37,7 +37,7 @@ namespace {
     }
 
     function get_option( $name, $default = false ) {
-        return $name === 'trp_settings' ? [ 'publish-languages' => [ 'zh_TW', 'de_DE', 'fr_FR' ] ] : $default;
+        return $name === 'trp_settings' ? [ 'publish-languages' => [ 'zh_TW', 'de_DE', 'fr_FR' ], 'trp-multiple-domains' => $GLOBALS['language_domains'] ?? [] ] : $default;
     }
 
     function wp_parse_url( $url, $component = -1 ) {
@@ -67,6 +67,25 @@ namespace {
     expect_same( [ 'https://store.example.test/de/hallo/', 'http://fr.example.test/hello/', 'http://store.example.test:8080/ja/hello/' ],
         array_map( static fn ( string $language ) => YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $scheme, $language, 'https://store.example.test/hello/' ), [ 'de_DE', 'fr_FR', 'ja' ] ),
         'Keep the scheme of the same host; other hosts and ports stay as TranslatePress returns them' );
+    // 網站位址帶連接埠（WP_HOME=https://主機:8443）：同主機、同連接埠的 http:// 網址也沿用原網址的 scheme。
+    $port = new class {
+        public function get_url_for_language( $language, $url, $tag ) {
+            return 'http://store.example.test:8443/de/hallo/';
+        }
+    };
+    expect_same( 'https://store.example.test:8443/de/hallo/', YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $port, 'de_DE', 'https://store.example.test:8443/hello/' ),
+        'Keep the scheme of the same host and port' );
+
+    // TranslatePress Multiple Domains：啟用的語言網域（小寫主機名稱），停用或空白的不列入。
+    expect_same( [], YangSheep\Cache\YSCacheIntegrations::languageHosts(), 'Without Multiple Domains there are no language hosts' );
+    $GLOBALS['language_domains'] = [
+        'de_DE' => [ 'enabled' => true, 'domain' => 'https://DE.Example.test' ],
+        'fr_FR' => [ 'enabled' => false, 'domain' => 'https://fr.example.test' ],
+        'ja'    => [ 'enabled' => true, 'domain' => '' ],
+        'it_IT' => [ 'enabled' => '1', 'domain' => 'it.example.test' ],
+    ];
+    expect_same( [ 'de.example.test', 'it.example.test' ], YangSheep\Cache\YSCacheIntegrations::languageHosts(), 'Enabled language domains of Multiple Domains' );
+    unset( $GLOBALS['language_domains'] );
 
     // 訪客網址：SEO Pack 在 plugins_loaded 把 REQUEST_URI 換回原文 slug。早期讀取器記下的網址優先，
     // 沒有讀取器時用 YS CACHE 載入時記下的網址（快取鍵與「清除此頁」都以訪客的網址為準）。

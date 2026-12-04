@@ -298,6 +298,7 @@ final class YSCache {
             return;
         }
         $aliases = (array) ( $settings['providers']['alias_hosts'] ?? [] );
+        $languages = YSCacheIntegrations::languageHosts();
         $urls = array_values( array_filter( (array) apply_filters( 'ys_cache_stock_purge_urls', $urls ), 'is_string' ) );
         $targets = [];
         $paths = [];
@@ -306,13 +307,17 @@ final class YSCache {
             if ( $target !== null ) {
                 $targets[ $target['url'] ] = true;
                 $paths[ $target['path'] ] = true;
+            } elseif ( $languages !== [] && ( $language = self::pagePurgeTarget( $url, $languages ) ) !== null ) {
+                // 語言網域（TranslatePress Multiple Domains）的頁面由 WordPress 內的本機快取送出，本機快取以路徑分群：
+                // 清除這個路徑群組；不送 CDN（語言網域不一定在同一個 CDN 區域）。
+                $paths[ $language['path'] ] = true;
             }
         }
         // TranslatePress SEO Pack 也會翻譯分頁前綴（/de/seite/2/）：這種分頁副本的清除群組是 /de/seite，不在 /de/ 底下，
         // 所以本機另外清除各網址翻譯後的第 2 頁所屬的群組（只清本機，不送 CDN）。這些路徑大多不存在（只有一頁的彙整、
         // 單篇內容），不排進預載。
         $extras = array_diff( YSCacheIntegrations::translatedPaginationPaths( $urls ), array_keys( $paths ) );
-        if ( $targets === [] ) {
+        if ( $paths === [] ) {
             return;
         }
         if ( self::usesLocalHtml( $settings ) ) {
@@ -498,6 +503,13 @@ final class YSCache {
         $settings = self::settings();
         $providers = $settings['providers'];
         $target = self::pagePurgeTarget( $url, (array) ( $providers['alias_hosts'] ?? [] ) );
+        // 語言網域（TranslatePress Multiple Domains）的頁面只在 WordPress 內的本機快取：清除它的路徑群組，不送 CDN。
+        $languageOnly = false;
+        if ( $target === null ) {
+            $languages = YSCacheIntegrations::languageHosts();
+            $target = $languages !== [] ? self::pagePurgeTarget( $url, $languages ) : null;
+            $languageOnly = $target !== null;
+        }
         if ( $target === null ) {
             return [ self::pagePurgeResult( 'YS CACHE', 'error', __( 'Enter a public page URL on this site without a query string or fragment.', 'ys-cache' ) ) ];
         }
@@ -506,7 +518,7 @@ final class YSCache {
         $cleared = ( ! $local && ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) && ! self::usesNginx( $settings ) ) ||
             YSCacheSettingsRepo::invalidatePage( $target['path'] );
         // TranslatePress SEO Pack 翻譯了分頁前綴時（/de/seite/2/），分頁副本的群組不在這個網址底下：本機一併清除，不排入預載。
-        if ( $cleared && $local ) {
+        if ( $cleared && $local && ! $languageOnly ) {
             foreach ( YSCacheIntegrations::translatedPaginationPaths( [ $target['url'] ] ) as $path ) {
                 YSCacheSettingsRepo::invalidatePage( $path, false );
             }
@@ -514,7 +526,7 @@ final class YSCache {
         $results = [ self::pagePurgeResult( 'YS CACHE', $cleared ? ( $local ? 'ok' : 'skipped' ) : 'error', $cleared
             ? ( $local ? __( 'This page’s HTML cache was cleared.', 'ys-cache' ) : __( 'The local HTML cache is disabled.', 'ys-cache' ) )
             : __( 'The page cache generation could not be updated.', 'ys-cache' ) ) ];
-        if ( ! $cleared ) {
+        if ( ! $cleared || $languageOnly ) {
             return $results;
         }
 
@@ -560,8 +572,9 @@ final class YSCache {
         }
         $site = self::siteBase();
         $target = wp_parse_url( $url );
-        // 命令列沒有 HTTPS 時，TranslatePress 產生的同主機網址是 http://：當成網站本身的 https 網址。
-        if ( is_array( $target ) && ( $site['scheme'] ?? '' ) === 'https' && strtolower( (string) ( $target['scheme'] ?? '' ) ) === 'http' && ! isset( $target['port'] ) ) {
+        // 命令列沒有 HTTPS 時，TranslatePress 產生的網址是 http://（連接埠與網站相同）：當成網站本身的 https 網址。
+        if ( is_array( $target ) && ( $site['scheme'] ?? '' ) === 'https' && strtolower( (string) ( $target['scheme'] ?? '' ) ) === 'http' &&
+            ( $target['port'] ?? null ) === ( $site['port'] ?? null ) ) {
             $target['scheme'] = 'https';
         }
         if ( ! isset( $site['scheme'], $site['host'], $target['scheme'], $target['host'] ) ||
@@ -813,6 +826,17 @@ final class YSCache {
         return $uri;
     }
 
+    /**
+     * 這次請求的網域不是 drop-in 服務的網域，而 WordPress 以它為網站位址（home_url() 的主機與請求相同）：多語外掛的語言網域，
+     * 例如 TranslatePress Multiple Domains。drop-in 只服務網站本身的網域（YSCacheEarly::host()），這些網域改用本機快取；
+     * 清除時以路徑清除（YSCacheIntegrations::languageHosts()）。偽造的 Host 標頭過不了 hasCanonicalAuthority()。
+     */
+    private static function languageHostRequest(): bool {
+        $early = YSCacheEarly::host();
+        $request = strtolower( (string) ( $_SERVER['HTTP_HOST'] ?? '' ) );
+        return $early !== '' && $request !== '' && $request !== $early && self::hasCanonicalAuthority();
+    }
+
     private static function hasCanonicalAuthority(): bool {
         $authority = (string) ( $_SERVER['HTTP_HOST'] ?? '' );
         if ( ! preg_match( '/\A(?:\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::[0-9]{1,5})?\z/iD', $authority ) ) {
@@ -883,12 +907,13 @@ final class YSCache {
                 return $template;
             }
             $this->releaseEarlyHold();
-            if ( ! self::publicFormPath( $settings ) ) {
+            if ( ! self::publicFormPath( $settings ) && ! self::languageHostRequest() ) {
                 $this->excludeLiteSpeedResponse();
                 $this->captureAssets( $settings['providers'] );
                 return $template;
             }
-            // 公開表單頁不進早期快取，沿用 WordPress 內的本機快取：每位訪客仍取得各自的新表單欄位。
+            // 公開表單頁與多語外掛的語言網域不進早期快取，沿用 WordPress 內的本機快取：表單頁每位訪客仍取得各自的新表單欄位，
+            // 語言網域（drop-in 只服務網站本身的網域）的頁面照常快取。
         }
 
         $localContactForm = false;

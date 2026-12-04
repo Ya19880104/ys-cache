@@ -83,7 +83,10 @@ final class YSCacheInvalidation {
     private array $attachments = [];
     /** Woo CRUD 儲存前記下的變更欄位：商品或變體 ID => 欄位名稱。 */
     private array $wooChanges = [];
-    /** 已在分類變更前記下固定網址的文章 ID（termRelationshipChanging()）。 */
+    /**
+     * 分類變更前記下的固定網址：文章 ID => 網址（不是公開內容時為 null）。flush 時與目前的固定網址不同才清除，
+     * 不算內容變更（是否為內容變更由 termRelationshipChanged() 決定）。
+     */
     private array $termPermalinks = [];
     private bool $dirty = false;
     private bool $flushed = false;
@@ -116,6 +119,8 @@ final class YSCacheInvalidation {
         foreach ( [ 'add_term_relationship', 'delete_term_relationships' ] as $hook ) {
             add_action( $hook, [ $this, 'termRelationshipChanging' ], 10, 3 );
         }
+        // 刪除分類時 WordPress 逐篇改指派分類，最後 delete_term 會清除全站：先標記，改指派期間不必逐篇計算固定網址。
+        add_action( 'pre_delete_term', [ $this, 'termDeleting' ], 10, 2 );
         foreach ( [ 'added_term_relationship', 'deleted_term_relationships' ] as $hook ) {
             add_action( $hook, [ $this, 'termRelationshipChanged' ], 10, 3 );
         }
@@ -223,6 +228,12 @@ final class YSCacheInvalidation {
                 foreach ( self::postUrls( $post ) as $url ) {
                     $urls[] = $url;
                 }
+            }
+        }
+        // 換分類前的固定網址：與現在的不同（固定網址含分類段）才清除；相同時已在上面的網址裡。
+        foreach ( $this->termPermalinks as $postId => $before ) {
+            if ( is_string( $before ) && get_permalink( (int) $postId ) !== $before ) {
+                $urls[] = $before;
             }
         }
         foreach ( $this->terms as $termTaxonomyId => $taxonomy ) {
@@ -662,20 +673,34 @@ final class YSCacheInvalidation {
 
     /**
      * 文章加入或移出分類之前：記下目前的固定網址。固定網址含分類段時，換分類之後舊網址就不會在 shutdown 算出的網址裡；
-     * 沒有分類段時與之後算出的是同一個網址。每篇文章每次請求只記一次。
+     * 沒有分類段時與之後算出的是同一個網址，flush 時丟掉。每篇文章每次請求只記一次。
+     * 只看會出現在網址裡的分類法：可公開瀏覽、而且註冊給這個文章類型（使用者或連結的分類 ID 可能與文章相同）。
+     * WooCommerce 的 product_visibility（缺貨、補貨時改變）不公開，照舊只當庫存變更處理。
+     * 這次請求已確定清除全站時不再計算；超過 MAX_URLS 篇（批次編輯、匯入）時改為清除全站。
      */
     public function termRelationshipChanging( $postId, $taxonomyIds, $taxonomy ): void {
         $id = (int) $postId;
-        if ( isset( $this->termPermalinks[ $id ] ) ) {
+        if ( $id <= 0 || array_key_exists( $id, $this->termPermalinks ) || ! is_string( $taxonomy ) || ! is_taxonomy_viewable( $taxonomy ) ||
+            $this->globalPending() ) {
             return;
         }
-        $this->termPermalinks[ $id ] = true;
         $post = get_post( $id );
-        if ( $post instanceof \WP_Post && $this->publicPost( $post ) && $this->ownAddress( $post ) ) {
-            $link = get_permalink( $post );
-            if ( is_string( $link ) && $link !== '' ) {
-                $this->addUrls( [ $link ] );
-            }
+        $type = get_taxonomy( $taxonomy );
+        if ( ! ( $post instanceof \WP_Post ) || ! $type || ! in_array( $post->post_type, (array) $type->object_type, true ) ) {
+            return;
+        }
+        if ( count( $this->termPermalinks ) >= self::MAX_URLS ) {
+            $this->mark();
+            return;
+        }
+        $link = $this->publicPost( $post ) && $this->ownAddress( $post ) ? get_permalink( $post ) : null;
+        $this->termPermalinks[ $id ] = is_string( $link ) && $link !== '' ? $link : null;
+    }
+
+    /** 刪除可公開瀏覽的分類（delete_term 會清除全站）：在 WordPress 逐篇改指派分類之前就標記。 */
+    public function termDeleting( $term, $taxonomy ): void {
+        if ( is_string( $taxonomy ) && is_taxonomy_viewable( $taxonomy ) ) {
+            $this->mark();
         }
     }
 
