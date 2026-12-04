@@ -317,7 +317,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     <input id="ys-cache-preload-delay" name="preload_delay" type="number" min="0" max="<?php echo esc_attr( (string) YangSheep\Cache\YSCachePreload::MAX_DELAY ); ?>" step="0.1"
                         value="<?php echo esc_attr( (string) $preloadSpeed[1] ); ?>">
                 </div>
-                <p class="description" id="ys-cache-preload-speed-help"><?php esc_html_e( 'The defaults match WP Rocket: up to 45 pages a minute with 0.5 seconds between requests. Each page is rendered for desktop and for phones, one request at a time. Lower these numbers on a small or busy server. Preload also stops for the minute on its own when the server answers slowly or reports that it is busy.', 'ys-cache' ); ?></p>
+                <p class="description" id="ys-cache-preload-speed-help"><?php esc_html_e( 'The defaults match WP Rocket: at most 45 pages a minute, with 0.5 seconds between requests. Each page is rendered for desktop and for phones, one request at a time, and a run lasts at most 40 seconds, so the pause and the server’s rendering time set the real pace: with 0.5 seconds, a run renders about 40 pages at most. To preload faster, lower the pause. On a small or busy server, lower the pages or raise the pause. Preload also stops for the minute on its own when the server answers slowly or reports that it is busy.', 'ys-cache' ); ?></p>
                 <?php if ( $preloadTargets ) : ?>
                     <fieldset class="ys-cache-preload-targets" aria-describedby="ys-cache-preload-targets-help">
                         <legend class="ys-cache-preload-heading"><?php esc_html_e( 'Preload these pages', 'ys-cache' ); ?></legend>

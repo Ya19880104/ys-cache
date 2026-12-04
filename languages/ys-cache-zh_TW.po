@@ -1440,8 +1440,8 @@ msgid "Seconds between requests"
 msgstr "請求間隔（秒）"
 
 #: templates/admin/settings.php:292
-msgid "The defaults match WP Rocket: up to 45 pages a minute with 0.5 seconds between requests. Each page is rendered for desktop and for phones, one request at a time. Lower these numbers on a small or busy server. Preload also stops for the minute on its own when the server answers slowly or reports that it is busy."
-msgstr "預設與 WP Rocket 相同：每分鐘最多 45 頁，每個請求之間間隔 0.5 秒。每一頁會分別以桌機與手機產生，一次只送一個請求。主機規格較小或較忙時請調低。伺服器回應太慢或回報忙碌時，預載也會自動暫停到下一分鐘。"
+msgid "The defaults match WP Rocket: at most 45 pages a minute, with 0.5 seconds between requests. Each page is rendered for desktop and for phones, one request at a time, and a run lasts at most 40 seconds, so the pause and the server’s rendering time set the real pace: with 0.5 seconds, a run renders about 40 pages at most. To preload faster, lower the pause. On a small or busy server, lower the pages or raise the pause. Preload also stops for the minute on its own when the server answers slowly or reports that it is busy."
+msgstr "預設與 WP Rocket 相同：每分鐘最多 45 頁，每個請求之間間隔 0.5 秒。每一頁會分別以桌機與手機產生，一次只送一個請求，每輪最多 40 秒，所以實際速度取決於間隔與伺服器產生頁面的時間：間隔 0.5 秒時，每輪最多約 40 頁。想預載得更快，請縮短間隔；主機規格較小或較忙時，請調低頁數或拉長間隔。伺服器回應太慢或回報忙碌時，預載也會自動暫停到下一分鐘。"
 
 #: templates/admin/settings.php:295
 msgid "Preload these pages"
