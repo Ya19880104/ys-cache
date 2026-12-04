@@ -236,7 +236,19 @@ namespace {
     }
 
     function wc_get_page_id( string $page ): int {
-        return [ 'cart' => 5, 'checkout' => 6, 'myaccount' => 7 ][ $page ] ?? -1;
+        return [ 'cart' => 5, 'checkout' => 6, 'myaccount' => 7, 'shop' => $GLOBALS['shop_page'] ?? 9 ][ $page ] ?? -1;
+    }
+
+    function url_to_postid( string $url ): int {
+        return $GLOBALS['url_ids'][ $url ] ?? 0;
+    }
+
+    function get_post( int $id ): ?object {
+        return isset( $GLOBALS['post_types'][ $id ] ) ? (object) [ 'ID' => $id, 'post_type' => $GLOBALS['post_types'][ $id ] ] : null;
+    }
+
+    function pll_get_post_translations( int $id ): array {
+        return $GLOBALS['pll_translations'][ $id ] ?? [];
     }
 
     function get_option( string $name, $default = false ) {
@@ -587,11 +599,31 @@ namespace {
         expect_same( [ '/store/ascii-gift/', '/store/?product=%e4%b8%8a%e5%b8%9d-2', '/2026/11/hello/', '/post_tag/soap/', '/product_tag/gift/' ], Preload::paths(),
             'Preload only YS CART products, posts and tags' );
         YSCache::$settings['preload_skip'] = [ 'home', 'shop', 'blog' ];
+        $GLOBALS['pll_translations'] = [ 9 => [ 'zh' => 9, 'en' => 90 ], 8 => [ 'zh' => 8, 'en' => 80 ] ];
         $paths = Preload::paths();
-        expect_same( [ [ false, false, false, true ], [ 5, 6, 7, 41, 42, 13, 8 ] ], [ [ in_array( '/', $paths, true ), in_array( '/shop/', $paths, true ),
+        expect_same( [ [ false, false, false, true ], [ 5, 6, 7, 41, 42, 9, 90, 13, 8, 80 ] ], [ [ in_array( '/', $paths, true ), in_array( '/shop/', $paths, true ),
             in_array( '/store/', $paths, true ), in_array( '/about/', $paths, true ) ], $GLOBALS['post_queries']['page']['exclude'] ],
-            'Leave out the front, shop and posts pages, also from the page list' );
+            'Leave out the front, shop and posts pages and their Polylang translations, also from the page list' );
+        unset( $GLOBALS['pll_translations'] );
+        // WooCommerce 沒有設定商店頁時 wc_get_page_permalink() 退回首頁網址：取消首頁時不能經由「商店頁」加回來。
+        YSCache::$settings['preload_skip'] = [ 'home' ];
+        $GLOBALS['shop_page'] = -1;
+        expect_same( [ false, true ], [ in_array( '/', Preload::paths(), true ), in_array( '/store/', Preload::paths(), true ) ],
+            'Keep the front page out when WooCommerce has no shop page' );
+        unset( $GLOBALS['shop_page'] );
+        // 不取消任何分組的清單（整批預載據此算出取消的對象的網址）。
+        expect_same( true, in_array( '/', Preload::paths( [] ), true ), 'List every group when asked to skip nothing' );
         unset( YSCache::$settings['preload_skip'] );
+
+        // 之後才發布的內容依內容類型判斷屬於哪個預載對象；判斷不出來的照常預載。
+        $GLOBALS['url_ids'] = [ 'https://store.example.test/new-post/' => 70, 'https://store.example.test/new-page/' => 71, 'https://store.example.test/shop/' => 9,
+            'https://store.example.test/blog/' => 8, 'https://store.example.test/product/new/' => 72, 'https://store.example.test/work/new/' => 73 ];
+        $GLOBALS['post_types'] = [ 70 => 'post', 71 => 'page', 9 => 'page', 8 => 'page', 72 => 'product', 73 => 'portfolio' ];
+        expect_same( [ 'posts', 'pages', 'shop', 'blog', 'products', 'other', 'home', 'ys_products', 'ys_categories', '' ],
+            array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+                [ '/new-post/', '/new-page/', '/shop/', '/blog/', '/product/new/', '/work/new/', '/', '/store/?product=gift', '/store/?ys_ec_cat=boxes', '/category/news/' ] ),
+            'Tell the group of content published after the last full preload' );
+        unset( $GLOBALS['url_ids'], $GLOBALS['post_types'] );
         expect_same( [ [ 'home', 'pages' ], [] ], [ Preload::skipped( [ 'preload_skip' => [ 'pages', 'home', 'bad' ] ] ), Preload::skipped( [ 'preload_skip' => 'home' ] ) ],
             'Keep only known groups, in a fixed order' );
         expect_same( [ [ 45, 0.5 ], [ 1, 0.0 ], [ 500, 10.0 ], [ 120, 1.3 ] ], [ Preload::speed( [] ), Preload::speed( [ 'preload_pages' => '0', 'preload_delay' => -1 ] ),
@@ -839,17 +871,38 @@ namespace {
         Preload::process( $directory, $fetch, $fresh, 40.0, 2, 0.0, $pause );
         expect_same( [ [ '/p3/ d', '/p3/ m' ], [] ], [ $calls, $slept ], 'No pause when the delay is 0' );
 
-        // 預載對象有取消的分組時，只預載上次整批清單裡的網址：單頁清除排入的其他網址與改設定前留下的項目直接移出，不算失敗。
+        // 預載對象有取消的分組時：上次整批預載記下的取消清單（excluded）裡的項目直接移出，不算失敗；預載清單（listed）裡的照常處理；
+        // 兩份都沒有的（之後才發布的內容）交給判斷函式依內容類型決定。沒有取消的分組時（判斷函式是 null）不篩選。
         $calls = [];
-        $reset( [ '/q1/', '/q2/' ] );
+        $asked = [];
+        $reset( [ '/q1/', '/q2/', '/new-post/', '/new-page/' ] );
         $state = Preload::readState( $directory );
         $state['listed'] = [ '/q2/' ];
-        expect_same( true, file_put_contents( $directory . '/preload.json', json_encode( $state ) ) > 0, 'Record a preload list' );
-        $summary = Preload::process( $directory, $fetch, $fresh, 40.0 );
+        $state['excluded'] = [ '/q1/' ];
+        expect_same( true, file_put_contents( $directory . '/preload.json', json_encode( $state ) ) > 0, 'Record the preload lists' );
+        $exclude = static function ( string $item ) use ( &$asked ): bool {
+            $asked[] = $item;
+            return $item === '/new-post/';
+        };
+        Preload::process( $directory, $fetch, $fresh, 40.0, PHP_INT_MAX, 0.0, null, $exclude );
         $state = Preload::readState( $directory );
-        expect_same( [ [ '/q2/ d', '/q2/ m' ], [], [] ], [ $calls, $state['pending'], $state['cooldown'] ], 'Skip queued pages that are not on the preload list' );
-        expect_same( [ [], [ '/x/' ] ], [ Preload::normalize( [ 'listed' => 'bad' ], time() )['listed'], Preload::normalize( [ 'listed' => [ '/x/', 'not a path', 7 ] ], time() )['listed'] ],
-            'Keep only valid listed paths' );
+        expect_same( [ [ '/q2/ d', '/q2/ m', '/new-page/ d', '/new-page/ m' ], [ '/new-post/', '/new-page/' ], [], [] ], [ $calls, $asked, $state['pending'], $state['cooldown'] ],
+            'Skip queued pages of unchecked groups, including new content of an unchecked type' );
+        // 取消全部分組時清單是空的，仍然篩選。
+        $calls = [];
+        $reset( [ '/q1/', '/q2/' ] );
+        Preload::process( $directory, $fetch, $fresh, 40.0, PHP_INT_MAX, 0.0, null, static fn ( string $item ): bool => true );
+        expect_same( [ [], [] ], [ $calls, Preload::readState( $directory )['pending'] ], 'Skip everything when every group is unchecked' );
+        // 沒有取消的分組：照常處理，不看清單。
+        $calls = [];
+        $reset( [ '/q1/' ] );
+        $state = Preload::readState( $directory );
+        $state['excluded'] = [ '/q1/' ];
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        Preload::process( $directory, $fetch, $fresh, 40.0 );
+        expect_same( [ '/q1/ d', '/q1/ m' ], $calls, 'Ignore old lists when no group is unchecked' );
+        expect_same( [ [], [ '/x/' ], [ '/y/' ] ], [ Preload::normalize( [ 'listed' => 'bad' ], time() )['listed'], Preload::normalize( [ 'listed' => [ '/x/', 'not a path', 7 ] ], time() )['listed'],
+            Preload::normalize( [ 'excluded' => [ '/y/', 'bad' ] ], time() )['excluded'] ], 'Keep only valid listed and excluded paths' );
 
         // 排程：設定開啟且早期快取作用中時每分鐘執行，關閉時取消。
         $GLOBALS['scheduled'] = [];

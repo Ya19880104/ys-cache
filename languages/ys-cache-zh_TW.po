@@ -571,6 +571,9 @@ msgstr "設定"
 msgid "Settings saved. The existing YS CACHE HTML cache was invalidated."
 msgstr "設定已儲存，原有 YS CACHE HTML 快取已失效。"
 
+msgid "Settings saved. Cached pages were kept."
+msgstr "設定已儲存，已快取的頁面都保留。"
+
 #: templates/admin/settings.php:140
 msgid "Settings sections"
 msgstr "設定分類"
@@ -1398,6 +1401,9 @@ msgstr "WooCommerce 商品"
 #: src/YSCachePreload.php:189
 msgid "WooCommerce product categories"
 msgstr "WooCommerce 商品分類"
+
+msgid "WooCommerce product categories and brands"
+msgstr "WooCommerce 商品分類與品牌"
 
 #: src/YSCachePreload.php:192
 msgid "YS CART products"

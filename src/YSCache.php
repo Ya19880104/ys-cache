@@ -156,7 +156,22 @@ final class YSCache {
             ( self::blockingCache( $settings ) !== '' || YSCacheStorage::directory() === '' ) ) {
             return false;
         }
+        // 只改預載設定（開關、速度、對象）不會改變任何頁面的內容或快取規則：不清除 HTML 快取（主機忙時調低速度，
+        // 不該讓所有頁面同時失效），只重新排入整批預載（新鮮的頁面不會重新產生）。
+        if ( self::onlyPreloadChanged( $settings, $before ) ) {
+            if ( ! YSCacheSettingsRepo::save( $settings ) ) {
+                return false;
+            }
+            YSCachePreload::enqueueAll();
+            return true;
+        }
         return self::persist( $settings, $before );
+    }
+
+    /** 新舊設定只差在預載設定（preload、preload_pages、preload_delay、preload_skip）。 */
+    public static function onlyPreloadChanged( array $settings, array $before ): bool {
+        $preload = array_flip( [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip' ] );
+        return array_diff_key( self::sanitize( [], $settings ), $preload ) === array_diff_key( self::sanitize( [], $before ), $preload );
     }
 
     private static function persist( array $settings, array $before ): bool {

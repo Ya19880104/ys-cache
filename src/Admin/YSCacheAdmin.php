@@ -165,6 +165,8 @@ final class YSCacheAdmin {
             wp_send_json_error( [ 'message' => __( 'Unable to save settings. Check database table and cache directory permissions.', 'ys-cache' ) ], 500 );
         }
         $saved = YSCache::settings();
+        // 只改預載設定時 YSCache::save() 不清除 HTML 快取，伺服器與 CDN 層也不必清除。
+        $preloadOnly = YSCache::onlyPreloadChanged( $saved, $before );
         $autoPurge = ! empty( $saved['auto_purge'] );
         if ( ! $autoPurge && ! empty( $before['auto_purge'] ) ) {
             YSCacheEnhancePurge::cancel();
@@ -181,7 +183,7 @@ final class YSCacheAdmin {
         if ( $wasNginx && ! $usesNginx ) {
             $results = array_merge( $results, YSCacheProviders::purge( $before['providers'], 'nginx' ) );
         }
-        if ( ( $delegated || $usesLiteSpeed || $usesNginx || $wasNginx || $cdnChanged || $rulesChanged ) && ! in_array( 'error', array_column( $results, 'status' ), true ) ) {
+        if ( ! $preloadOnly && ( $delegated || $usesLiteSpeed || $usesNginx || $wasNginx || $cdnChanged || $rulesChanged ) && ! in_array( 'error', array_column( $results, 'status' ), true ) ) {
             if ( $autoPurge ) {
                 YSCacheEnhancePurge::onContentChange( $saved );
             } elseif ( $enablingLiteSpeed ) {
@@ -193,7 +195,8 @@ final class YSCacheAdmin {
             }
         }
         wp_send_json_success( [
-            'message' => __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ),
+            'message' => $preloadOnly ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
+                : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ),
             'delegated' => $delegated,
             'nginx_enabled' => $usesNginx,
             'litespeed_enabled' => $usesLiteSpeed,

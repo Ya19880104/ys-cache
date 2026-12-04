@@ -385,16 +385,21 @@ final class YSCachePreload {
             // （請求一律送到網站本身的網域），整批預載與覆蓋率留給網站本身網域的執行（後台請求、命令列）。
             $siteContext = self::siteContext( $host );
             if ( $siteContext && self::fullDue( self::readState( $directory ), time(), $epoch, $refresh ) ) {
+                // 有取消的預載對象時，另外算出不取消任何對象的清單：多出來的就是取消的對象的網址（不預載）。
+                $skipping = self::skipped( $settings ) !== [];
+                $everything = $skipping ? self::paths( [] ) : [];
                 $paths = self::paths();
                 $query = self::$queryUrls;
-                $skipping = self::skipped( $settings ) !== [];
-                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch, $skipping ): array {
+                $excluded = $skipping ? array_values( array_diff( $everything, $paths ) ) : [];
+                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch, $skipping, $excluded ): array {
                     $state = self::withFull( $state, $paths, time(), $epoch );
                     $state['query'] = [ 'count' => count( $query ), 'examples' => array_slice( $query, 0, 5 ) ];
                     // 帶另外快取參數的項目（例如 YS CART 的 ?product=）：清除它們所在的路徑群組時一起重新排入。
                     $state['query_items'] = self::queryItems( $paths );
-                    // 有取消的預載對象時記下這份清單：單頁清除排入的網址與改設定前留下的項目，不在清單裡就不預載。
+                    // 有取消的預載對象時記下兩份清單：要預載的（listed）與取消的對象的（excluded）。單頁清除排入的網址與改設定前
+                    // 留下的項目在 excluded 裡就不預載；兩份都沒有的（之後才發布的內容）依內容類型判斷（itemGroup()）。
                     $state['listed'] = $skipping ? self::listedItems( $paths ) : [];
+                    $state['excluded'] = $skipping ? self::listedItems( $excluded ) : [];
                     return $state;
                 } );
                 YSCacheEarlyStore::prune( $directory, 2.0 );
@@ -424,7 +429,9 @@ final class YSCachePreload {
                     'location' => is_string( $location ) ? $location : '' ];
             };
             [ $maxPages, $delay ] = self::speed( $settings );
-            self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay );
+            $skipped = array_flip( self::skipped( $settings ) );
+            $exclude = $skipped === [] ? null : static fn ( string $item ): bool => isset( $skipped[ self::itemGroup( $item, $host ) ] );
+            self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay, null, $exclude );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
             $state = self::readState( $directory );
             if ( $siteContext && $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
@@ -511,11 +518,15 @@ final class YSCachePreload {
      *
      * @param callable(string,string):array{status:int,error:string,seconds:float,location?:string} $fetch
      * @param callable(string,string):bool                                                          $fresh
-     * @param callable(int):void|null                                                               $sleep 等待微秒數，預設 usleep()。
+     * 預載對象（設定「預載這些頁面」）：$exclude 不是 null 表示有取消的對象。上次整批預載記下的 excluded 清單裡的項目直接移出，
+     * listed 清單裡的照常處理，兩份都沒有的（之後才發布或改了網址的內容）交給 $exclude 依內容類型判斷。
+     *
+     * @param callable(int):void|null                                                               $sleep   等待微秒數，預設 usleep()。
+     * @param callable(string):bool|null                                                            $exclude 不在兩份清單裡的項目是否屬於取消的對象。
      * @return array{checked:int,requests:int,rendered:int,skipped:int,error:string,stopped:string}
      */
     public static function process( string $directory, callable $fetch, callable $fresh, float $budget, int $maxPages = PHP_INT_MAX, float $delay = 0.0,
-        ?callable $sleep = null ): array {
+        ?callable $sleep = null, ?callable $exclude = null ): array {
         $started = microtime( true );
         $state = self::readState( $directory );
         $summary = [ 'checked' => 0, 'requests' => 0, 'rendered' => 0, 'skipped' => 0, 'error' => '', 'stopped' => '' ];
@@ -526,7 +537,8 @@ final class YSCachePreload {
         $sleep ??= static function ( int $microseconds ): void {
             usleep( $microseconds );
         };
-        $listed = $state['listed'] !== [] ? array_flip( $state['listed'] ) : null;
+        $excluded = $exclude !== null ? array_flip( $state['excluded'] ) : [];
+        $listed = $exclude !== null ? array_flip( $state['listed'] ) : [];
         foreach ( $state['pending'] as $path => $seq ) {
             if ( microtime( true ) - $started >= $budget ) {
                 $summary['stopped'] = 'budget';
@@ -534,8 +546,8 @@ final class YSCachePreload {
             }
             $path = (string) $path;
             $summary['checked']++;
-            // 設定取消了這個網址所屬的預載對象（不在上次整批預載的清單裡）：移出佇列，不送請求、也不算失敗。
-            if ( $listed !== null && ! isset( $listed[ $path ] ) ) {
+            // 設定取消了這個網址所屬的預載對象：移出佇列，不送請求、也不算失敗。
+            if ( $exclude !== null && ( isset( $excluded[ $path ] ) || ( ! isset( $listed[ $path ] ) && $exclude( $path ) ) ) ) {
                 $results[] = [ $path, (int) $seq, [ 0, 0 ], true, false, false, null ];
                 continue;
             }
@@ -660,6 +672,41 @@ final class YSCachePreload {
         return [ max( 1, min( self::MAX_RUN_PAGES, $pages ) ), round( max( 0.0, min( self::MAX_DELAY, $delay ) ), 1 ) ];
     }
 
+    /**
+     * 不在上次整批預載清單裡的項目（之後才發布或改了網址的內容）屬於哪個預載對象。內容以 url_to_postid() 判斷；
+     * 判斷不出來（分類彙整、外掛的網址）時回傳空字串，照常預載。
+     */
+    public static function itemGroup( string $item, string $host ): string {
+        [ $path, $query ] = self::split( $item );
+        if ( $query !== '' ) {
+            return str_starts_with( $query, 'product=' ) ? 'ys_products' : ( str_starts_with( $query, 'ys_ec_cat=' ) ? 'ys_categories' : '' );
+        }
+        if ( $path === (string) ( parse_url( home_url( '/' ), PHP_URL_PATH ) ?: '/' ) ) {
+            return 'home';
+        }
+        $id = $host !== '' && function_exists( 'url_to_postid' ) ? (int) url_to_postid( 'https://' . $host . $path ) : 0;
+        $post = $id > 0 && function_exists( 'get_post' ) ? get_post( $id ) : null;
+        if ( ! is_object( $post ) || ! is_string( $post->post_type ?? null ) ) {
+            return '';
+        }
+        $pageFront = get_option( 'show_on_front' ) === 'page';
+        if ( $pageFront && $id === (int) get_option( 'page_on_front' ) ) {
+            return 'home';
+        }
+        if ( ( function_exists( 'wc_get_page_id' ) && $id === (int) wc_get_page_id( 'shop' ) ) || $id === (int) get_option( 'ys_ec_page_shop_id', 0 ) ) {
+            return 'shop';
+        }
+        if ( $pageFront && $id === (int) get_option( 'page_for_posts' ) ) {
+            return 'blog';
+        }
+        return match ( $post->post_type ) {
+            'page' => 'pages',
+            'post' => 'posts',
+            'product' => 'products',
+            default => 'other',
+        };
+    }
+
     /** 不預載的分組（設定存的 preload_skip，只保留已知的鍵）。 */
     public static function skipped( array $settings ): array {
         $skip = $settings['preload_skip'] ?? [];
@@ -685,7 +732,9 @@ final class YSCachePreload {
         $targets['posts'] = __( 'Posts', 'ys-cache' );
         if ( $woo ) {
             $targets['products'] = __( 'WooCommerce products', 'ys-cache' );
-            $targets['product_categories'] = __( 'WooCommerce product categories', 'ys-cache' );
+            // 這一組包含所有階層式的商品分類法，例如 WooCommerce 9.6 起內建的品牌（product_brand）。
+            $targets['product_categories'] = taxonomy_exists( 'product_brand' ) ? __( 'WooCommerce product categories and brands', 'ys-cache' )
+                : __( 'WooCommerce product categories', 'ys-cache' );
         }
         if ( $ysCart ) {
             $targets['ys_products'] = __( 'YS CART products', 'ys-cache' );
@@ -715,34 +764,47 @@ final class YSCachePreload {
      * 設定「預載對象」取消的分組不列入（首頁、文章列表頁與商店頁本身也是頁面，取消它們時也從頁面裡拿掉）。
      * 去除排除路徑後最多 2,000 個，可用 ys_cache_preload_paths 調整。YS CART 以 ?product=、?ys_ec_cat= 連結的商品與分類
      * 以「路徑?參數」排入（另外快取的參數）；其他帶查詢字串的網址略過並記下。
+     * $skip 指定要取消的分組時以它代替設定（例如傳入 [] 算出不取消任何分組的清單）。
      */
-    public static function paths(): array {
+    public static function paths( ?array $skip = null ): array {
         $settings = YSCache::settings();
-        $skip = array_flip( self::skipped( $settings ) );
+        $skip = array_flip( $skip ?? self::skipped( $settings ) );
         $host = YSCacheEarly::host();
         $exclude = (string) ( $settings['exclude_paths'] ?? '' );
         $urls = [];
         $skipPages = self::privatePages();
+        $shopPage = function_exists( 'wc_get_page_id' ) ? (int) wc_get_page_id( 'shop' ) : 0;
+        $special = [];
         if ( ! isset( $skip['home'] ) ) {
             $urls[] = home_url( '/' );
         } elseif ( get_option( 'show_on_front' ) === 'page' ) {
-            $skipPages[] = (int) get_option( 'page_on_front' );
+            $special[] = (int) get_option( 'page_on_front' );
         }
         if ( ! isset( $skip['shop'] ) ) {
-            if ( function_exists( 'wc_get_page_permalink' ) ) {
+            // 沒有設定商店頁時 wc_get_page_permalink() 退回首頁網址：不能因此把取消的首頁加回來。
+            if ( function_exists( 'wc_get_page_permalink' ) && $shopPage > 0 ) {
                 $urls[] = wc_get_page_permalink( 'shop' );
             }
             array_push( $urls, ...self::ysCart( 'shop', 1 ) );
         } else {
-            $skipPages[] = function_exists( 'wc_get_page_id' ) ? (int) wc_get_page_id( 'shop' ) : 0;
-            $skipPages[] = (int) get_option( 'ys_ec_page_shop_id', 0 );
+            $special[] = $shopPage;
+            $special[] = (int) get_option( 'ys_ec_page_shop_id', 0 );
         }
         $postsPage = (int) get_option( 'page_for_posts' );
         if ( $postsPage > 0 && get_option( 'show_on_front' ) === 'page' ) {
             if ( isset( $skip['blog'] ) ) {
-                $skipPages[] = $postsPage;
+                $special[] = $postsPage;
             } else {
                 $urls[] = get_permalink( $postsPage );
+            }
+        }
+        // 取消的首頁、商店頁與文章列表頁，連同多語外掛的各語言版本（Polylang）一起從「頁面」裡拿掉。
+        foreach ( array_filter( $special, static fn ( int $id ): bool => $id > 0 ) as $id ) {
+            $skipPages[] = $id;
+            if ( function_exists( 'pll_get_post_translations' ) ) {
+                foreach ( (array) pll_get_post_translations( $id ) as $translation ) {
+                    $skipPages[] = (int) $translation;
+                }
             }
         }
         $skipPages = array_values( array_unique( array_filter( $skipPages, static fn ( int $id ): bool => $id > 0 ) ) );
@@ -1220,6 +1282,7 @@ final class YSCachePreload {
             'query'         => self::queryValue( $data['query'] ?? null ),
             'query_items'   => self::queryItems( is_array( $data['query_items'] ?? null ) ? $data['query_items'] : [] ),
             'listed'        => self::listedItems( is_array( $data['listed'] ?? null ) ? $data['listed'] : [] ),
+            'excluded'      => self::listedItems( is_array( $data['excluded'] ?? null ) ? $data['excluded'] : [] ),
         ];
         foreach ( is_array( $data['pending'] ?? null ) ? $data['pending'] : [] as $path => $seq ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
@@ -1257,7 +1320,7 @@ final class YSCachePreload {
         return self::trimmedNotes( $state );
     }
 
-    /** 上次整批預載的清單（只在有取消的預載對象時記下；最多 2,000 個、合計 1 MB）。 */
+    /** 上次整批預載的清單（只在有取消的預載對象時記下；每份最多 2,000 個、合計 1 MB）。 */
     private static function listedItems( array $items ): array {
         $kept = [];
         $bytes = 0;

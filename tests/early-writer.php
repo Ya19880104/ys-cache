@@ -199,7 +199,10 @@ namespace {
             public const TARGETS = [ 'home', 'pages', 'posts' ];
             public static function register(): void {}
             public static function speed( array $settings ): array {
-                return [ 45, 0.5 ];
+                return [ (int) ( $settings['preload_pages'] ?? 45 ), (float) ( $settings['preload_delay'] ?? 0.5 ) ];
+            }
+            public static function enqueueAll(): void {
+                file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/events.log', "preload-all\n", FILE_APPEND );
             }
             public static function skipped( array $settings ): array {
                 return [];
@@ -263,6 +266,16 @@ namespace {
             header( 'Content-Type: application/json' );
             echo json_encode( [ 'saved' => $saved ] + array_intersect_key( YangSheep\Cache\YSCache::settings( true ), array_flip( [
                 'early', 'serve_cart_visitors', 'preload', 'ignore_params', 'early_paths', 'early_pixel_shell', 'guest_template' ] ) ) );
+            return;
+        }
+        if ( $path === '/__save-preload/' ) {
+            // 只改預載設定：不清除 HTML 快取，只重新排入整批預載。
+            $generation = YangSheep\Cache\Database\YSCacheSettingsRepo::generation();
+            $saved = YangSheep\Cache\YSCache::save( [ 'preload_pages' => '10', 'preload_delay' => '2' ] );
+            $settings = YangSheep\Cache\YSCache::settings( true );
+            header( 'Content-Type: application/json' );
+            echo json_encode( [ 'saved' => $saved, 'kept' => $generation === YangSheep\Cache\Database\YSCacheSettingsRepo::generation(),
+                'speed' => [ (int) $settings['preload_pages'], (string) $settings['preload_delay'] ] ] );
             return;
         }
         if ( $path === '/__save-blocked/' ) {
@@ -1177,6 +1190,14 @@ namespace {
         $nextSecond();
         expect_same( 'MISS', $header( $fetch( '/clean/' ), 'x-ys-cache' ), 'Saving settings clears the early cache' );
         expect_same( 'HIT', $header( $fetch( '/clean/?campaign_ref=spring' ), 'x-ys-cache' ), 'The reader honors the newly ignored parameter' );
+        // 只改預載速度：已快取的頁面保留，預載重新排入。
+        file_put_contents( $root . '/events.log', '' );
+        expect_same( [ 'saved' => true, 'kept' => true, 'speed' => [ 10, '2' ] ], json_decode( $fetch( '/__save-preload/' )['body'], true ),
+            'Save the preload speed without invalidating the HTML cache' );
+        $nextSecond();
+        expect_same( [ 'HIT', "preload-all\n" ], [ $header( $fetch( '/clean/' ), 'x-ys-cache' ), (string) @file_get_contents( $root . '/events.log' ) ],
+            'Cached pages stay after saving only the preload settings, and preload checks them again' );
+        file_put_contents( $root . '/events.log', '' );
 
         // 讀取器無法重新接上時，設定仍可儲存，舊的 drop-in 不會繼續以舊規則送出頁面。
         expect_same( [ 'saved' => true, 'dropin' => false, 'ttl' => 30000 ], json_decode( $fetch( '/__save-blocked/' )['body'], true ),
