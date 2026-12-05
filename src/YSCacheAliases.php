@@ -250,7 +250,10 @@ final class YSCacheAliases {
             return self::postAlias( $vars, $object, $path );
         }
         if ( $object instanceof \WP_Term ) {
-            return self::termAlias( $vars, $object, $request );
+            return self::termAlias( $vars, $object, $request ) || self::archiveRouteAlias( $object, $vars, $path );
+        }
+        if ( ( $object instanceof \WP_User || $object instanceof \WP_Post_Type ) && self::archiveRouteAlias( $object, $vars, $path ) ) {
+            return true;
         }
         // 日期彙整沒有查詢物件：get_month_link()、get_day_link() 一律補 0，/2026/9/ 是 /2026/09/ 的別名。
         if ( $object === null && function_exists( 'is_date' ) && is_date() ) {
@@ -476,6 +479,59 @@ final class YSCacheAliases {
             }
         }
         return false;
+    }
+
+    /**
+     * 分類、作者與文章類型彙整的規則有段落不影響顯示的內容時，網址必須在彙整正式網址的清除群組裡（比照單篇的 rewrittenAlias()）：
+     * - 規則從網址取出的值被 WordPress 丟掉（droppedCapture()）：停用外掛後殘留的彙整路由，例如 /product-category/x/filter/任意/。
+     * - 規則有兩組以上 taxonomy=…&term=（自訂文章類型網址帶分類段時，WordPress 替各層目錄產生的規則）：前面幾組被最後一組覆蓋。
+     * 一般的彙整規則與外掛以公開查詢變數註冊的路由不受影響。分頁（含自訂分頁前綴）與端點先去掉；TranslatePress 各語言的網址也算。
+     */
+    private static function archiveRouteAlias( object $object, array $vars, string $path ): bool {
+        global $wp;
+        $query = is_object( $wp ) ? (string) ( $wp->matched_query ?? '' ) : '';
+        if ( ! is_object( $wp ) || (string) ( $wp->matched_rule ?? '' ) === '' || ( count( self::termPairs( $query ) ) < 2 && ! self::droppedCapture( $vars, $query ) ) ) {
+            return false;
+        }
+        $link = '';
+        if ( $object instanceof \WP_Term && function_exists( 'get_term_link' ) ) {
+            $link = get_term_link( $object );
+        } elseif ( $object instanceof \WP_User && function_exists( 'get_author_posts_url' ) ) {
+            $link = get_author_posts_url( (int) ( $object->ID ?? 0 ), (string) ( $object->user_nicename ?? '' ) );
+        } elseif ( $object instanceof \WP_Post_Type && function_exists( 'get_post_type_archive_link' ) ) {
+            $link = get_post_type_archive_link( (string) $object->name );
+        }
+        $linkPath = is_string( $link ) && $link !== '' ? (string) wp_parse_url( $link, PHP_URL_PATH ) : '';
+        if ( $linkPath === '' ) {
+            return true;
+        }
+        $groups = [];
+        foreach ( array_filter( [ $path, self::parsedPath() ] ) as $candidate ) {
+            $groups[] = YSCacheEarlyStore::groupPath( self::withoutPagination( self::withoutEndpoint( $candidate, $vars ), $vars ) );
+        }
+        $variants = [ $linkPath ];
+        if ( class_exists( YSCacheIntegrations::class ) ) {
+            foreach ( YSCacheIntegrations::translatedUrls( [ $link ] )[ $link ] ?? [] as $variant ) {
+                $variants[] = (string) wp_parse_url( (string) $variant, PHP_URL_PATH );
+            }
+        }
+        foreach ( array_filter( $variants ) as $variant ) {
+            if ( in_array( YSCacheEarlyStore::groupPath( YSCacheEarlyStore::canonicalPath( $variant ) ), $groups, true ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** 去掉路徑結尾的分頁（<分頁前綴>/N，前綴不一定是 page）；這次請求沒有頁碼時原樣回傳。 */
+    private static function withoutPagination( string $path, array $vars ): string {
+        global $wp_rewrite;
+        $paged = (string) self::pageValue( $vars, 'paged' );
+        $base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) ? $wp_rewrite->pagination_base : 'page';
+        if ( $paged === '' || $base === '' ) {
+            return $path;
+        }
+        return (string) preg_replace( '~/' . preg_quote( strtolower( rawurlencode( $base ) ), '~' ) . '/' . preg_quote( $paged, '~' ) . '/?\z~', '/', $path );
     }
 
     /** 查詢結果有物件變數，卻沒有一個與規則從網址取出的值相同（兩邊都解碼後比較）。 */

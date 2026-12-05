@@ -172,6 +172,19 @@ namespace {
         return parse_url( $url, $component );
     }
 
+    /** 彙整的正式網址：分類是 /<分類法>/<slug>/，作者是 /author/<nicename>/，商品彙整是 /shop/。 */
+    function get_term_link( $term ) {
+        return 'https://store.example.test/' . $term->taxonomy . '/' . $term->slug . '/';
+    }
+
+    function get_author_posts_url( int $id, string $nicename = '' ): string {
+        return 'https://store.example.test/author/' . $nicename . '/';
+    }
+
+    function get_post_type_archive_link( string $type ) {
+        return 'https://store.example.test/' . ( $type === 'product' ? 'shop' : $type ) . '/';
+    }
+
     function get_option( string $name ) {
         return $GLOBALS['options'][ $name ] ?? false;
     }
@@ -719,6 +732,29 @@ namespace {
         'gadgets/a/b/c/install', 'gline=a%2Fb%2Fc&doc=install&page=' );
     $check( $doc, [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc' ], false, 'an assigned term of a taxonomy name variable is left to the term check',
         '/kits/x/install/', 'kits/([^/]+)/([^/]+)/?$', 'kits/x/install', 'private_tax=x&doc=install' );
+    // 彙整也一樣：停用外掛後殘留的彙整路由、自訂文章類型網址帶分類段時各層目錄的規則（兩組以上 taxonomy/term）。
+    $GLOBALS['rewrite_rules'] += [
+        'product-category/(.+?)/filter/([^/]+)/?$' => 'index.php?product_cat=$matches[1]&r14_filter=$matches[2]',
+        'product-category/(.+?)/?$' => 'index.php?product_cat=$matches[1]&leftover=x',
+        'gizmos/([^/]+)/([^/]+)/?$' => 'index.php?taxonomy=doc_cat&term=$matches[1]&taxonomy=private_tax&term=$matches[2]',
+        'author/([^/]+)/tab/([^/]+)/?$' => 'index.php?author_name=$matches[1]&r14_tab=$matches[2]',
+        'shop/filter/([^/]+)/?$' => 'index.php?post_type=product&r14_filter=$matches[1]',
+    ];
+    $gift = $GLOBALS['terms'][6];
+    $check( $gift, [ 'product_cat' => $gift->slug ], true, 'any value of a term archive route that a deactivated plugin left',
+        '/product_cat/' . $gift->slug . '/filter/zzz/', 'product-category/(.+?)/filter/([^/]+)/?$', '', 'product_cat=' . $gift->slug . '&r14_filter=zzz' );
+    $check( $gift, [ 'product_cat' => $gift->slug ], false, 'a term archive whose rule has a constant the address does not carry',
+        '/product_cat/' . $gift->slug . '/', 'product-category/(.+?)/?$', '', 'product_cat=' . $gift->slug . '&leftover=x' );
+    $check( $GLOBALS['terms'][5], [ 'taxonomy' => 'private_tax', 'term' => 'x' ], true, 'a directory rule whose earlier term pair the last one overrides',
+        '/gizmos/zzz/x/', 'gizmos/([^/]+)/([^/]+)/?$', '', 'taxonomy=doc_cat&term=zzz&taxonomy=private_tax&term=x' );
+    $check( new WP_User( 'demo' ), [ 'author_name' => 'demo' ], true, 'any value of an author archive route that a deactivated plugin left',
+        '/author/demo/tab/zzz/', 'author/([^/]+)/tab/([^/]+)/?$', '', 'author_name=demo&r14_tab=zzz' );
+    $check( new WP_Post_Type( 'product' ), [ 'post_type' => 'product' ], true, 'any value of a shop archive route that a deactivated plugin left',
+        '/shop/filter/zzz/', 'shop/filter/([^/]+)/?$', '', 'post_type=product&r14_filter=zzz' );
+    $GLOBALS['public_query_vars'][] = 'r14_filter';
+    $check( new WP_Post_Type( 'product' ), [ 'post_type' => 'product', 'r14_filter' => 'red' ], false, 'the filter route of an active plugin',
+        '/shop/filter/red/', 'shop/filter/([^/]+)/?$', '', 'post_type=product&r14_filter=red' );
+    array_pop( $GLOBALS['public_query_vars'] );
     unset( $GLOBALS['permalinks'], $GLOBALS['rewrite_rules'], $GLOBALS['public_query_vars'] );
     $GLOBALS['wp_rewrite'] = $plainRewrite;
 
