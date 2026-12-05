@@ -319,6 +319,14 @@ foreach ( [
     expect_same( true, is_array( $hit( array_replace( $request, $override ) ) ), 'Serve the shared copy even with mismatched forwarded headers: ' . json_encode( $override ) );
     expect_same( null, Request::writerPath( array_replace( $request, $override ), [], $config ), 'Never write a render built from other forwarded headers: ' . json_encode( $override ) );
 }
+// 代理以網站主機轉送語言網域（TranslatePress Multiple Domains）的請求、原網域放在轉送標頭：WordPress 會以該語言渲染，不送出網站本身的副本。
+$languageConfig = $config + [ 'language_hosts' => [ 'de.example.test' ] ];
+foreach ( [ [ 'HTTP_X_FORWARDED_HOST' => 'de.example.test' ], [ 'HTTP_X_FORWARDED_HOST' => 'DE.Example.Test:443' ], [ 'HTTP_X_HOST' => 'de.example.test' ],
+    [ 'HTTP_FORWARDED' => 'for=1.1.1.1;host="de.example.test";proto=https' ] ] as $override ) {
+    expect_same( 'host', $hit( array_replace( $request, $override ), [], $languageConfig ), 'Hand a forwarded language domain to WordPress: ' . json_encode( $override ) );
+}
+expect_same( true, is_array( $hit( array_replace( $request, [ 'HTTP_X_FORWARDED_HOST' => 'internal.example' ] ), [], $languageConfig ) ),
+    'Other forwarded hosts still get the shared copy' );
 // 網站設定非標準連接埠時，轉送的主機與連接埠都要帶這個連接埠。
 $portConfig = [ 'host' => $host . ':8443' ];
 $portRequest = array_replace( $request, [ 'HTTP_HOST' => $host . ':8443' ] );

@@ -274,11 +274,14 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <?php esc_html_e( 'Preload public pages (desktop and phone)', 'ys-cache' ); ?>
             </label>
             <p class="description" id="ys-cache-preload-help"><?php esc_html_e( 'WordPress Cron renders public pages in the background after purges and before cached copies expire. Cache hits do not start WP-Cron, so run it from a server cron job when most visits are cached.', 'ys-cache' ); ?></p>
-            <?php $commandLineNote = YangSheep\Cache\YSCacheEarly::wanted( $settings ) ? YangSheep\Cache\YSCacheStorage::commandLineNote() : null; ?>
-            <?php if ( $commandLineNote !== null ) : ?>
-                <div class="notice notice-warning inline" data-command-line-mismatch="<?php echo esc_attr( $commandLineNote['reason'] ); ?>">
+            <?php
+            // 命令列（WP-CLI、主機排程）用不了快取資料夾或無法預載：每個原因各一則，新的在前。網站本身用不了提前快取時不顯示。
+            $commandLineNotes = YangSheep\Cache\YSCacheEarly::possible( $settings ) ? YangSheep\Cache\YSCacheStorage::commandLineNotes() : [];
+            ?>
+            <?php foreach ( $commandLineNotes as $commandLineReason => $commandLineNote ) : ?>
+                <div class="notice notice-warning inline" data-command-line-mismatch="<?php echo esc_attr( $commandLineReason ); ?>">
                     <p><?php
-                    switch ( $commandLineNote['reason'] ) {
+                    switch ( $commandLineReason ) {
                         case 'user':
                             esc_html_e( 'WP-CLI or a server cron job runs as another user than the web server, so it cannot use the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user.', 'ys-cache' );
                             break;
@@ -288,11 +291,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                         case 'location':
                             esc_html_e( 'WP-CLI or a server cron job cannot use the folder that holds the cache, for example because YS_CACHE_STORAGE_ROOT does not exist or is not writable for it. Its purges pause the early cache for a few minutes, and it cannot preload. Make that folder available to it, or run it as the web server’s user.', 'ys-cache' );
                             break;
-                        case 'https':
-                            esc_html_e( 'WP-CLI or a server cron job cannot preload, because the site address in WordPress is http and only web requests use HTTPS. Request wp-cron.php over HTTPS instead, or run WP-CLI with --url and the https address.', 'ys-cache' );
-                            break;
                         default:
-                            esc_html_e( 'WP-CLI or a server cron job runs as another user or with another temporary directory than the web server, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user, or define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use.', 'ys-cache' );
+                            esc_html_e( 'WP-CLI or a server cron job cannot preload, because the site address in WordPress is http and only web requests use HTTPS. Have the server cron job request wp-cron.php over HTTPS instead, for example with curl.', 'ys-cache' );
                     }
                     echo ' ', esc_html( sprintf(
                         /* translators: %s: date and time. */
@@ -301,7 +301,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     ) );
                     ?></p>
                 </div>
-            <?php endif; ?>
+            <?php endforeach; ?>
             <label class="ys-cache-switch">
                 <input name="prefetch" type="checkbox" role="switch" aria-describedby="ys-cache-prefetch-help" <?php checked( ! empty( $settings['prefetch'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>

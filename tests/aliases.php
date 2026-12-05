@@ -572,6 +572,13 @@ namespace {
         'hello-world/v7print/x', 'name=hello-world&v7print=x' );
     $check( $hello, [ 'name' => 'hello-world' ], false, 'the endpoint itself of a rule that a deactivated plugin left', '/hello-world/v7print/', $staleRule,
         'hello-world/v7print', 'name=hello-world&v7print=' );
+    // 端點另取查詢變數名稱，或沒有查詢變數（規則的查詢字串是「&=值」）。
+    $check( $hello, [ 'name' => 'hello-world' ], true, 'text after a left endpoint rule with its own query variable name', '/hello-world/r13named/x/',
+        '([^/]+)/r13named(/(.*))?/?$', 'hello-world/r13named/x', 'name=hello-world&r13named_view=x' );
+    $check( $hello, [ 'name' => 'hello-world' ], true, 'text after a left endpoint rule without a query variable', '/hello-world/r13novar/x/',
+        '([^/]+)/r13novar(/(.*))?/?$', 'hello-world/r13novar/x', 'name=hello-world&=x' );
+    $check( $hello, [ 'name' => 'hello-world', 'print' => 'x' ], true, 'a registered endpoint keeps its own check', '/hello-world/print/x/',
+        '([^/]+)/print(/(.*))?/?$', 'hello-world/print/x', 'name=hello-world&print=x' );
     $GLOBALS['filters']['ys_cache_endpoint_value_allowed'] = static fn ( $allowed, $name, $value ) => $name === 'share' && $value === 'x';
     $check( $hello, [ 'name' => 'hello-world' ], false, 'an endpoint value a plugin allows without a query variable', '/hello-world/share/x/', $shareRule, 'hello-world/share/x', 'name=hello-world&=x' );
     unset( $GLOBALS['filters'] );

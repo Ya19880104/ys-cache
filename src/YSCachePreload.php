@@ -155,9 +155,10 @@ final class YSCachePreload {
         if ( $paths === [] && ! $full ) {
             return;
         }
-        // 先看設定：沒有預載、或早期快取沒有運作時不碰儲存區（命令列不會因此記下存取不到儲存區的提示）。
+        // 先看設定：沒有預載、或這個網站用不了提前快取（只有 HTTP、多站台、WP_CACHE 關閉）時不碰儲存區
+        // （命令列不會因此記下存取不到儲存區的提示）。
         $settings = YSCache::settings();
-        if ( empty( $settings['preload'] ) || ! YSCacheEarly::wanted( $settings ) ) {
+        if ( empty( $settings['preload'] ) || ! YSCacheEarly::possible( $settings ) ) {
             return;
         }
         $directory = YSCacheEarly::directory();
@@ -368,7 +369,11 @@ final class YSCachePreload {
             $snapshot = YSCacheEarlyStore::snapshot( $directory, '/' );
             $epoch = is_array( $snapshot ) ? (string) $snapshot['epoch'] : '';
             [ $refresh, $freshness ] = self::timing( YSCacheEarly::ttl( $settings, '/' ) );
-            if ( self::fullDue( self::readState( $directory ), time(), $epoch, $refresh ) ) {
+            // WP-Cron 在語言網域執行時（TranslatePress Multiple Domains 改寫 site_url()，語言網域的請求觸發的 WP-Cron 就打到
+            // 語言網域），home_url()、get_permalink() 都換成語言網域，算不出網站本身的預載清單：只處理佇列裡已有的路徑
+            // （請求一律送到網站本身的網域），整批預載與覆蓋率留給網站本身網域的執行（後台請求、命令列）。
+            $siteContext = self::siteContext( $host );
+            if ( $siteContext && self::fullDue( self::readState( $directory ), time(), $epoch, $refresh ) ) {
                 $paths = self::paths();
                 $query = self::$queryUrls;
                 self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch ): array {
@@ -407,7 +412,7 @@ final class YSCachePreload {
             self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ) );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
             $state = self::readState( $directory );
-            if ( $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
+            if ( $siteContext && $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
                 $coverage = self::coverage( self::paths(), static function ( string $item, string $device ) use ( $directory, $host, $variant, $policy ): bool {
                     [ $path, $query ] = self::split( $item );
                     $key = $variant( $path, $device );
@@ -422,6 +427,13 @@ final class YSCachePreload {
             flock( $runLock, LOCK_UN );
             fclose( $runLock );
         }
+    }
+
+    /** 這個程序的 home_url() 就是網站本身的網域（drop-in 服務的主機），不是多語外掛換成的語言網域。 */
+    private static function siteContext( string $host ): bool {
+        $parts = parse_url( home_url( '/' ) );
+        $current = is_array( $parts ) && isset( $parts['host'] ) ? strtolower( $parts['host'] ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) : '';
+        return $current === strtolower( $host );
     }
 
     /**

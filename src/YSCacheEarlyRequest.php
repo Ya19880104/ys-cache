@@ -162,6 +162,12 @@ final class YSCacheEarlyRequest {
             strcasecmp( (string) ( $server['HTTP_HOST'] ?? '' ), $host ) !== 0 ) {
             return 'host';
         }
+        // 代理以網站主機轉送語言網域（TranslatePress Multiple Domains）的請求、原網域放在 X-Forwarded-Host 這類標頭時，
+        // WordPress 依轉送標頭以該語言渲染：不送出網站本身（預設語言）的副本。其他轉送主機照常送出（代理常帶內部主機名稱）。
+        $languages = is_array( $config['language_hosts'] ?? null ) ? $config['language_hosts'] : [];
+        if ( $languages !== [] && self::forwardedLanguageHost( $server, $languages ) ) {
+            return 'host';
+        }
         $uri = (string) ( $server['REQUEST_URI'] ?? '' );
         $mark = strpos( $uri, '?' );
         $path = $mark === false ? $uri : substr( $uri, 0, $mark );
@@ -499,6 +505,27 @@ final class YSCacheEarlyRequest {
             }
         }
         return $verified;
+    }
+
+    /** 轉送主機的標頭（X-Forwarded-Host 等，以及 Forwarded 的 host=）指向某個語言網域。 */
+    private static function forwardedLanguageHost( array $server, array $hosts ): bool {
+        $names = [];
+        foreach ( self::FORWARDED_HOST_HEADERS as $key ) {
+            array_push( $names, ...self::headerValues( $server, $key ) );
+        }
+        $forwarded = $server['HTTP_FORWARDED'] ?? '';
+        if ( is_string( $forwarded ) && preg_match_all( '~(?:\A|[;,])\s*host\s*=\s*("[^"]*"|[^;,\s]*)~i', $forwarded, $pairs ) ) {
+            foreach ( $pairs[1] as $value ) {
+                $names[] = trim( $value, '"' );
+            }
+        }
+        foreach ( $names as $name ) {
+            $name = strtolower( (string) preg_replace( '~:[0-9]+\z~', '', trim( (string) $name ) ) );
+            if ( $name !== '' && in_array( $name, $hosts, true ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

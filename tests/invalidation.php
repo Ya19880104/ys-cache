@@ -131,10 +131,11 @@ function get_comment( int $id ): ?WP_Comment {
     return $GLOBALS['comments'][ $id ] ?? null;
 }
 
+/** series：公開但不公開查詢的分類法（固定網址仍可以用它的分類段）。 */
 function get_taxonomy( string $taxonomy ): object {
-    return (object) [ 'object_type' => match ( $taxonomy ) {
+    return (object) [ 'public' => $taxonomy === 'series', 'object_type' => match ( $taxonomy ) {
         'category' => [ 'page', 'post' ],
-        'post_tag' => [ 'post' ],
+        'post_tag', 'series' => [ 'post' ],
         'product_visibility', 'product_cat', 'product_tag' => [ 'product' ],
         default => [ 'user' ],
     } ];
@@ -876,6 +877,33 @@ assert_scoped( [], 'deleting a category purges the whole site only' );
 if ( $GLOBALS['permalink_calls'] !== 0 ) {
     throw new RuntimeException( 'Deleting a category should not compute the permalink of every post in it: ' . $GLOBALS['permalink_calls'] );
 }
+
+// 公開但不公開查詢的分類法（Custom Post Type Permalinks 等以它組固定網址）：換分類前的固定網址照樣記下並清除。
+request();
+$oldNewsUrl = get_permalink( $news );
+fire( 'delete_term_relationships', $news->ID, [ 70 ], 'series' );
+$news->post_name = 'series-' . $newsSlug;
+fire( 'deleted_term_relationships', $news->ID, [ 70 ], 'series' );
+fire( 'shutdown' );
+$news->post_name = $newsSlug;
+if ( ! in_array( $oldNewsUrl, $GLOBALS['scoped_purges'][0] ?? [], true ) ) {
+    throw new RuntimeException( 'A taxonomy that is public but not publicly queryable still clears the permalink before the change: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
+
+// 不公開的內容（回收桶、草稿）的分類變更不記、也不算進 300 篇：清空回收桶、自動刪除回收桶不會清除全站。
+request();
+$GLOBALS['permalink_calls'] = 0;
+for ( $i = 0; $i < 320; $i++ ) {
+    $trashed = new WP_Post( 4000 + $i, 'post', 'trash', 0, 'trashed-' . $i );
+    $GLOBALS['posts'][ $trashed->ID ] = $trashed;
+    fire( 'delete_term_relationships', $trashed->ID, [ 2 ], 'category' );
+}
+fire( 'shutdown' );
+assert_count( 0, 'category changes on 320 trashed posts' );
+if ( $GLOBALS['permalink_calls'] !== 0 ) {
+    throw new RuntimeException( 'Trashed posts should not compute permalinks: ' . $GLOBALS['permalink_calls'] );
+}
+$GLOBALS['posts'] = $fixturePosts;
 
 // 超過 300 篇換分類（批次編輯、匯入）：改為清除全站，最多計算 300 個固定網址。
 request();

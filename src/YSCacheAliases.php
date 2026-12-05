@@ -197,14 +197,15 @@ final class YSCacheAliases {
             }
         }
         // 停用外掛後殘留的端點規則（外掛停用時直接 flush_rewrite_rules()，當下端點仍註冊著，規則照樣存回資料庫）：規則仍以
-        //「名稱(/(.*))?/?$」結尾，名稱卻已不是查詢變數，WordPress 丟掉它照樣顯示原內容。值不是空的就是別名；空值是端點本身，照常寫入。
+        //「名稱(/(.*))?/?$」結尾，端點的值（matched_query 的最後一個變數；端點另取查詢變數名稱，或沒有查詢變數時名稱是空的）
+        // 卻已不是查詢變數，WordPress 丟掉它照樣顯示原內容。這個名稱沒有註冊成端點、值不是空的就是別名；空值是端點本身，照常寫入。
         // 規則重建（例如開啟固定網址設定頁、WooCommerce 更新）後這些規則就消失。
         if ( preg_match( '~(?:\A|/)([^/()]+)\(/\(\.\*\)\)\?/\?\$\z~', $rule, $tail ) === 1 ) {
             $pairs = array_values( array_filter( explode( '&', $query ), static fn ( string $pair ): bool => $pair !== '' ) );
             [ $last, $value ] = array_pad( explode( '=', (string) end( $pairs ), 2 ), 2, '' );
             $last = urldecode( $last );
-            $registered = array_map( static fn ( $endpoint ): string => is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '', $endpoints );
-            if ( $last !== '' && $last === $tail[1] && ! array_key_exists( $last, $vars ) && ! in_array( $last, $registered, true ) && urldecode( $value ) !== '' ) {
+            $labels = array_map( static fn ( $endpoint ): string => is_array( $endpoint ) && is_string( $endpoint[1] ?? null ) ? $endpoint[1] : '', $endpoints );
+            if ( $pairs !== [] && ! in_array( $tail[1], $labels, true ) && ( $last === '' || ! array_key_exists( $last, $vars ) ) && urldecode( $value ) !== '' ) {
                 return true;
             }
         }

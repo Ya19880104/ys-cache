@@ -678,26 +678,29 @@ final class YSCacheInvalidation {
     /**
      * 文章加入或移出分類之前：記下目前的固定網址。固定網址含分類段時，換分類之後舊網址就不會在 shutdown 算出的網址裡；
      * 沒有分類段時與之後算出的是同一個網址，flush 時丟掉。每篇文章每次請求只記一次。
-     * 只看會出現在網址裡的分類法：可公開瀏覽、而且註冊給這個文章類型（使用者或連結的分類 ID 可能與文章相同）。
-     * WooCommerce 的 product_visibility（缺貨、補貨時改變）不公開，照舊只當庫存變更處理。
-     * 這次請求已確定清除全站時不再計算；超過 MAX_URLS 篇（批次編輯、匯入）時改為清除全站。
+     * 只看可能出現在網址裡的分類法：公開（public，固定網址可以用不公開查詢的分類段，例如 Custom Post Type Permalinks）
+     * 或可公開瀏覽，而且註冊給這個文章類型（使用者或連結的分類 ID 可能與文章相同）。WooCommerce 的 product_visibility
+     *（缺貨、補貨時改變）兩者皆否，照舊只當庫存變更處理。只記公開而且有自己網址的內容：清空回收桶、自動刪除回收桶、
+     * 大量建立草稿不會因此清除全站。這次請求已確定清除全站時不再計算；超過 MAX_URLS 篇（批次編輯、匯入）時改為清除全站。
      */
     public function termRelationshipChanging( $postId, $taxonomyIds, $taxonomy ): void {
         $id = (int) $postId;
-        if ( $id <= 0 || array_key_exists( $id, $this->termPermalinks ) || ! is_string( $taxonomy ) || ! is_taxonomy_viewable( $taxonomy ) ||
-            $this->globalPending() ) {
+        if ( $id <= 0 || array_key_exists( $id, $this->termPermalinks ) || ! is_string( $taxonomy ) || $this->globalPending() ) {
+            return;
+        }
+        $type = get_taxonomy( $taxonomy );
+        if ( ! $type || ( empty( $type->public ) && ! is_taxonomy_viewable( $taxonomy ) ) ) {
             return;
         }
         $post = get_post( $id );
-        $type = get_taxonomy( $taxonomy );
-        if ( ! ( $post instanceof \WP_Post ) || ! $type || ! in_array( $post->post_type, (array) $type->object_type, true ) ) {
+        if ( ! ( $post instanceof \WP_Post ) || ! in_array( $post->post_type, (array) $type->object_type, true ) || ! $this->publicPost( $post ) || ! $this->ownAddress( $post ) ) {
             return;
         }
         if ( count( $this->termPermalinks ) >= self::MAX_URLS ) {
             $this->mark();
             return;
         }
-        $link = $this->publicPost( $post ) && $this->ownAddress( $post ) ? get_permalink( $post ) : null;
+        $link = get_permalink( $post );
         $this->termPermalinks[ $id ] = is_string( $link ) && $link !== '' ? $link : null;
         if ( $this->termPermalinks[ $id ] !== null && class_exists( YSCacheIntegrations::class ) ) {
             $this->termTranslations[ $id ] = YSCacheIntegrations::translatedUrls( [ $link ] )[ $link ] ?? [];

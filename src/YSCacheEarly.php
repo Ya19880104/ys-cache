@@ -358,8 +358,8 @@ final class YSCacheEarly {
     /**
      * drop-in 送出的主機：主機與連接埠取自 home 選項（get_option()，不經 home_url 篩選器；WP_HOME 常數與 option_home 篩選器
      * 照常生效），scheme 與 home_url() 相同。多語外掛會依請求的網域改寫 home_url()（TranslatePress 的 Multiple Domains 換成語言網域），
-     * drop-in 的主機若跟著改變，每換一個網域就重寫 drop-in 並清除全站；設定的語言網域改由 WordPress 內的快取送出
-     *（YSCacheIntegrations::languageHosts()）。home 本身依請求的主機改變的網站（以 $_SERVER['HTTP_HOST'] 組成 WP_HOME、
+     * drop-in 的主機若跟著改變，每換一個網域就重寫 drop-in 並清除全站；提前快取開啟時語言網域不快取（讀取器與寫入端都只服務
+     * 網站本身的網域）。home 本身依請求的主機改變的網站（以 $_SERVER['HTTP_HOST'] 組成 WP_HOME、
      * 依網域改寫 option_home 的外掛）每換一個主機仍會重寫 drop-in，文件建議固定 WP_HOME 或在伺服器把其他主機名稱轉址。
      */
     public static function host(): string {
@@ -391,6 +391,18 @@ final class YSCacheEarly {
             && ! self::automaticLanguageRedirect();
     }
 
+    /**
+     * 這個網站能用提前快取：設定要求（wanted()），WP_CACHE 開啟、不是多站台，而且網站位址是 HTTPS（sync() 接上 drop-in 的條件）。
+     * 命令列看不出 HTTPS 時（網站位址是 http、網頁由代理提供 https）以 drop-in 是否在為準。不看 drop-in 現在在不在：
+     * 命令列的清除卸下 drop-in 時，提示與預載佇列仍然有意義。
+     */
+    public static function possible( array $settings ): bool {
+        if ( ! self::wanted( $settings ) || ! defined( 'WP_CACHE' ) || ! WP_CACHE || ( function_exists( 'is_multisite' ) && is_multisite() ) ) {
+            return false;
+        }
+        return self::host() !== '' || ( self::commandLine() && self::owned() );
+    }
+
     /** 早期讀取器已安裝，且這次請求可以使用寫入端。 */
     public static function active( array $settings ): bool {
         // WP_CACHE 關閉時 WordPress 不會載入 drop-in；儲存區不能用時也不能寫入。這兩種情況交還給舊的本機快取。
@@ -405,7 +417,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,never_store_paths:array,languages:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,never_store_paths:array,languages:array,language_hosts:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -471,6 +483,8 @@ final class YSCacheEarly {
             'languages'        => $languages,
             'language_slugs'   => $slugs,
             'default_language' => $default,
+            // TranslatePress Multiple Domains 的語言網域（已存的設定，不套用篩選器）：轉送主機的標頭指向它們時，讀取器交給 WordPress。
+            'language_hosts'   => class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::languageHostsFrom( self::storedOption( 'trp_settings' ) ) : [],
             'writer_cookies'   => array_values( array_filter( $writer, static fn ( $prefix ): bool => is_string( $prefix ) && $prefix !== '' ) ),
             'session_name'     => $session !== '' ? $session : 'PHPSESSID',
             // YS CART 的空購物車工作階段：YSCacheEmptyCart 確認購物車是空的才發出標記，讀取器看到相符的標記就送出快取。

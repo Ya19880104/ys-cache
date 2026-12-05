@@ -13,9 +13,9 @@ final class YSCacheStorage {
      */
     public const WEB_OPTION = 'ys_cache_web_store';
     /**
-     * 最近一次命令列用不了網頁儲存區（或不能預載）的紀錄：['time', 'reason', 'user', 'root']，原因是 user（使用者不同）、
-     * root（暫存目錄不同）、location（儲存根目錄不可用）或 https（命令列沒有 HTTPS，無法預載）。設定頁據此提示；
-     * 同一個命令列環境之後又能存取時刪除（commandLineNote()、noteCommandLine()）。
+     * 命令列用不了網頁儲存區（或不能預載）的紀錄，每個原因一筆：[ 原因 => ['time', 'user', 'root'] ]。原因是 user（使用者不同）、
+     * root（暫存目錄不同）、location（儲存根目錄不可用）或 https（命令列沒有 HTTPS，無法預載）；分開存放，網站有兩種命令列時
+     * 不會互相覆蓋。設定頁據此提示（commandLineNotes()）；同一個命令列環境之後又能存取時刪除（noteCommandLine()）。
      */
     public const COMMAND_LINE_MISMATCH_OPTION = 'ys_cache_cli_mismatch';
     private const NOTE_REASONS = [ 'user', 'root', 'location', 'https' ];
@@ -38,7 +38,8 @@ final class YSCacheStorage {
         } elseif ( self::foreignRoot() ) {
             // 命令列看到的暫存目錄不是網頁用的那一個（systemd 的 PrivateTmp、獨立的 WP-CLI 容器、不同的 TMPDIR）：
             // 這裡的儲存區不是網頁在送的那一份，清除它清不到網頁的副本，也不在這裡建立。清除時改為卸下 drop-in。
-            self::noteCommandLine( false, 'root' );
+            // 使用者也不同時記成 user：重開機後網頁還沒記下新的暫存目錄時，暫存目錄看起來不同，真正的問題卻是使用者。
+            self::noteCommandLine( false, self::foreignCommandLine() ? 'user' : 'root' );
             return '';
         }
         // 以網頁使用者以外的身分（例如 root、部署帳號）執行的命令列不建立儲存區：建立後擁有者是它，網頁使用者就再也用不了
@@ -65,8 +66,8 @@ final class YSCacheStorage {
     }
 
     /**
-     * 記下命令列能不能用網頁的儲存區（只在命令列）。不能時連同原因與這個命令列的環境（使用者、儲存根目錄識別）一起記下，
-     * 環境或原因改變時立即更新，否則最多每小時寫一次；能用時只刪掉同一個環境留下的紀錄，同一個站台另有存取不到的命令列時，
+     * 記下命令列能不能用網頁的儲存區（只在命令列）。不能時連同這個命令列的環境（使用者、儲存根目錄識別）記在這個原因底下，
+     * 環境改變時立即更新，否則最多每小時寫一次；能用時只刪掉同一個環境留下的紀錄，同一個站台另有存取不到的命令列時，
      * 它的提示不會被正常的命令列刪掉。儲存區的檢查每個程序只記一次；https（命令列沒有 HTTPS，無法預載）由預載另外記下。
      * 存取不到時，命令列的清除會讓提前快取暫停幾分鐘，也無法預載；設定頁依原因提示解法。
      */
@@ -81,48 +82,52 @@ final class YSCacheStorage {
             self::$mismatchChecked = true;
         }
         $environment = self::environment();
-        $note = self::noteValue( get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) );
+        $notes = self::notes( get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) );
         if ( $reachable ) {
-            if ( $note !== null && $note['reason'] !== 'https' && $note['user'] === $environment['user'] && $note['root'] === $environment['root']
-                && function_exists( 'delete_option' ) ) {
-                delete_option( self::COMMAND_LINE_MISMATCH_OPTION );
+            $kept = array_filter( $notes, static fn ( array $note, string $cause ): bool => $cause === 'https'
+                || $note['user'] !== $environment['user'] || $note['root'] !== $environment['root'], ARRAY_FILTER_USE_BOTH );
+            if ( $kept !== $notes ) {
+                self::saveNotes( $kept );
             }
             return;
         }
-        $next = [ 'time' => time(), 'reason' => in_array( $reason, self::NOTE_REASONS, true ) ? $reason : '' ] + $environment;
-        if ( $note === null || $note['time'] < time() - 3600 || array_diff_key( $note, [ 'time' => 0 ] ) !== array_diff_key( $next, [ 'time' => 0 ] ) ) {
-            update_option( self::COMMAND_LINE_MISMATCH_OPTION, $next, false );
+        if ( ! in_array( $reason, self::NOTE_REASONS, true ) ) {
+            return;
+        }
+        $note = $notes[ $reason ] ?? null;
+        if ( $note === null || $note['time'] < time() - 3600 || $note['user'] !== $environment['user'] || $note['root'] !== $environment['root'] ) {
+            $notes[ $reason ] = [ 'time' => time() ] + $environment;
+            self::saveNotes( $notes );
         }
     }
 
     /** 刪掉某個原因的命令列紀錄（例如命令列之後能以 HTTPS 預載時刪掉 https）。 */
     public static function forgetCommandLine( string $reason ): void {
-        if ( ! function_exists( 'get_option' ) || ! function_exists( 'delete_option' ) ) {
+        if ( ! function_exists( 'get_option' ) ) {
             return;
         }
-        $note = self::noteValue( get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) );
-        if ( $note !== null && $note['reason'] === $reason ) {
-            delete_option( self::COMMAND_LINE_MISMATCH_OPTION );
+        $notes = self::notes( get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) );
+        if ( isset( $notes[ $reason ] ) ) {
+            unset( $notes[ $reason ] );
+            self::saveNotes( $notes );
         }
     }
 
     /**
-     * 設定頁要顯示的命令列紀錄（三天內）；沒有或已不成立時回傳 null。設定頁在網頁請求中執行：使用者或儲存根目錄與命令列記下的
-     * 已經相同（例如重開機後網頁請求還沒記下新的暫存目錄時，命令列就先記下了），代表兩者其實是同一個環境，不顯示。
+     * 設定頁要顯示的命令列紀錄（三天內），新的在前：[ 原因 => ['time', 'user', 'root'] ]。設定頁在網頁請求中執行：使用者或儲存
+     * 根目錄與命令列記下的已經相同（例如重開機後網頁請求還沒記下新的暫存目錄時，命令列就先記下了），代表兩者其實是同一個環境，
+     * 不顯示。
      *
-     * @return array{time:int,reason:string,user:?int,root:string}|null
+     * @return array<string,array{time:int,user:?int,root:string}>
      */
-    public static function commandLineNote(): ?array {
-        $note = self::noteValue( function_exists( 'get_option' ) ? get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) : null );
-        if ( $note === null || $note['time'] <= time() - 3 * 86400 ) {
-            return null;
-        }
+    public static function commandLineNotes(): array {
+        $notes = self::notes( function_exists( 'get_option' ) ? get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) : null );
         $environment = self::environment();
-        if ( ( $note['reason'] === 'root' && $note['root'] !== '' && $note['root'] === $environment['root'] ) ||
-            ( $note['reason'] === 'user' && $note['user'] !== null && $note['user'] === $environment['user'] ) ) {
-            return null;
-        }
-        return $note;
+        $shown = array_filter( $notes, static fn ( array $note, string $cause ): bool => $note['time'] > time() - 3 * 86400
+            && ! ( $cause === 'root' && $note['root'] !== '' && $note['root'] === $environment['root'] )
+            && ! ( $cause === 'user' && $note['user'] !== null && $note['user'] === $environment['user'] ), ARRAY_FILTER_USE_BOTH );
+        uasort( $shown, static fn ( array $a, array $b ): int => $b['time'] <=> $a['time'] );
+        return $shown;
     }
 
     /** 這個程序的環境：有效使用者（沒有 posix 擴充時是 null）與儲存根目錄的識別。 */
@@ -131,20 +136,32 @@ final class YSCacheStorage {
     }
 
     /**
-     * 整理紀錄。只存時間的舊格式（只有測試版寫過）沒有環境，無從判斷是否仍成立，視為沒有紀錄。
+     * 整理紀錄。只存時間（或只存一筆）的舊格式只有測試版寫過，沒有環境或無法分辨，視為沒有紀錄。
      *
-     * @return array{time:int,reason:string,user:?int,root:string}|null
+     * @return array<string,array{time:int,user:?int,root:string}>
      */
-    private static function noteValue( $raw ): ?array {
-        if ( ! is_array( $raw ) || ! is_int( $raw['time'] ?? null ) || $raw['time'] <= 0 ) {
-            return null;
+    private static function notes( $raw ): array {
+        $notes = [];
+        foreach ( is_array( $raw ) && ! isset( $raw['time'] ) ? $raw : [] as $cause => $note ) {
+            if ( in_array( $cause, self::NOTE_REASONS, true ) && is_array( $note ) && is_int( $note['time'] ?? null ) && $note['time'] > 0 ) {
+                $notes[ $cause ] = [
+                    'time' => $note['time'],
+                    'user' => is_int( $note['user'] ?? null ) ? $note['user'] : null,
+                    'root' => is_string( $note['root'] ?? null ) ? $note['root'] : '',
+                ];
+            }
         }
-        return [
-            'time'   => $raw['time'],
-            'reason' => in_array( $raw['reason'] ?? '', self::NOTE_REASONS, true ) ? $raw['reason'] : '',
-            'user'   => is_int( $raw['user'] ?? null ) ? $raw['user'] : null,
-            'root'   => is_string( $raw['root'] ?? null ) ? $raw['root'] : '',
-        ];
+        return $notes;
+    }
+
+    private static function saveNotes( array $notes ): void {
+        if ( $notes === [] ) {
+            if ( function_exists( 'delete_option' ) ) {
+                delete_option( self::COMMAND_LINE_MISMATCH_OPTION );
+            }
+            return;
+        }
+        update_option( self::COMMAND_LINE_MISMATCH_OPTION, $notes, false );
     }
 
     /** 儲存區的位置：儲存根目錄存在、可寫，而且位置不在網站目錄裡；不建立、不檢查擁有者。不能用時回傳空字串。 */

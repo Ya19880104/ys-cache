@@ -1354,10 +1354,6 @@ msgid_plural "%1$s public addresses have a query string that is not cached separ
 msgstr[0] "%1$s 個公開網址帶有未另外快取的查詢字串（例如 %2$s），每次造訪都由 WordPress 渲染，預載也會略過。"
 
 
-#: templates/admin/settings.php:279
-msgid "WP-CLI or a server cron job runs as another user or with another temporary directory than the web server, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user, or define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use."
-msgstr "WP-CLI 或主機排程以不同於網頁伺服器的使用者或暫存目錄執行，存取不到快取資料夾：它的清除會讓提前快取暫停幾分鐘，也無法預載。請改以網頁伺服器的使用者執行，或在 wp-config.php 以 YS_CACHE_STORAGE_ROOT 指定一個位於網站外、兩者都能使用的資料夾。"
-
 msgid "WP-CLI or a server cron job runs as another user than the web server, so it cannot use the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user."
 msgstr "WP-CLI 或主機排程以不同於網頁伺服器的使用者執行，用不了快取資料夾：它的清除會讓提前快取暫停幾分鐘，也無法預載。請改以網頁伺服器的使用者執行。"
 
@@ -1367,8 +1363,8 @@ msgstr "WP-CLI 或主機排程看到的暫存目錄與網頁伺服器不同（�
 msgid "WP-CLI or a server cron job cannot use the folder that holds the cache, for example because YS_CACHE_STORAGE_ROOT does not exist or is not writable for it. Its purges pause the early cache for a few minutes, and it cannot preload. Make that folder available to it, or run it as the web server’s user."
 msgstr "WP-CLI 或主機排程用不了存放快取的資料夾（例如 YS_CACHE_STORAGE_ROOT 不存在，或它沒有寫入權限）：它的清除會讓提前快取暫停幾分鐘，也無法預載。請讓它能使用這個資料夾，或改以網頁伺服器的使用者執行。"
 
-msgid "WP-CLI or a server cron job cannot preload, because the site address in WordPress is http and only web requests use HTTPS. Request wp-cron.php over HTTPS instead, or run WP-CLI with --url and the https address."
-msgstr "WP-CLI 或主機排程無法預載：WordPress 的網站位址是 http，只有網頁請求使用 HTTPS。請改以 HTTPS 呼叫 wp-cron.php，或執行 WP-CLI 時以 --url 指定 https 網址。"
+msgid "WP-CLI or a server cron job cannot preload, because the site address in WordPress is http and only web requests use HTTPS. Have the server cron job request wp-cron.php over HTTPS instead, for example with curl."
+msgstr "WP-CLI 或主機排程無法預載：WordPress 的網站位址是 http，只有網頁請求使用 HTTPS。請改由主機排程以 HTTPS 呼叫 wp-cron.php（例如用 curl）。"
 
 #. translators: %s: date and time.
 #, php-format

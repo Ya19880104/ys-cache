@@ -87,15 +87,28 @@ final class YSCacheIntegrations {
 	}
 
 	/**
-	 * 多語外掛的語言網域：TranslatePress Multiple Domains 啟用的網域（小寫主機名稱）。drop-in 只服務網站本身的網域，
-	 * 這些網域的頁面由 WordPress 內的本機快取送出；清除時以路徑清除它們的本機副本（不送 CDN）。
-	 * 其他依網域分語言的外掛可以用 ys_cache_language_hosts 篩選器加入。
+	 * 多語外掛的語言網域：TranslatePress Multiple Domains 啟用的網域（小寫主機名稱）。drop-in 只服務網站本身的網域；
+	 * 關閉提前快取時這些網域的頁面由 WordPress 內的本機快取送出，清除時以路徑清除它們的本機副本（不送 CDN、不預載）。
+	 * 其他把頁面放在別的網域、而且 WordPress 以該網域為 home_url() 的外掛，可以用 ys_cache_language_hosts 篩選器加入，
+	 * 清除時同樣接受這些網域的網址。
 	 *
 	 * @return string[]
 	 */
 	public static function languageHosts(): array {
+		$hosts = self::languageHostsFrom( function_exists( 'get_option' ) ? get_option( 'trp_settings', [] ) : [] );
+		if ( function_exists( 'apply_filters' ) ) {
+			$hosts = self::hostNames( (array) apply_filters( 'ys_cache_language_hosts', $hosts ) );
+		}
+		return $hosts;
+	}
+
+	/**
+	 * TranslatePress 設定（trp_settings）裡 Multiple Domains 啟用的語言網域，不套用篩選器：drop-in 設定只能用穩定的已存資料。
+	 *
+	 * @return string[]
+	 */
+	public static function languageHostsFrom( $settings ): array {
 		$hosts = [];
-		$settings = function_exists( 'get_option' ) ? get_option( 'trp_settings', [] ) : [];
 		$mappings = is_array( $settings ) && is_array( $settings['trp-multiple-domains'] ?? null ) ? $settings['trp-multiple-domains'] : [];
 		foreach ( $mappings as $mapping ) {
 			$domain = is_array( $mapping ) && ! empty( $mapping['enabled'] ) && is_string( $mapping['domain'] ?? null ) ? trim( $mapping['domain'] ) : '';
@@ -104,9 +117,11 @@ final class YSCacheIntegrations {
 				$hosts[] = $host;
 			}
 		}
-		if ( function_exists( 'apply_filters' ) ) {
-			$hosts = (array) apply_filters( 'ys_cache_language_hosts', $hosts );
-		}
+		return self::hostNames( $hosts );
+	}
+
+	/** 小寫、去除重複與不合格的主機名稱。 */
+	private static function hostNames( array $hosts ): array {
 		$hosts = array_map( static fn ( $host ): string => is_string( $host ) ? strtolower( trim( $host ) ) : '', $hosts );
 		return array_values( array_unique( array_filter( $hosts, static fn ( string $host ): bool => preg_match( '/\A[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\z/', $host ) === 1 ) ) );
 	}

@@ -24,6 +24,10 @@ namespace YangSheep\Cache {
             return ! empty( $settings['early'] );
         }
 
+        public static function possible( array $settings ): bool {
+            return self::wanted( $settings );
+        }
+
         public static function active( array $settings ): bool {
             return self::wanted( $settings ) && self::$directory !== '';
         }
@@ -222,8 +226,9 @@ namespace {
         return 'zh_TW';
     }
 
+    /** $GLOBALS['home_host'] 模擬多語外掛把 home_url() 換成語言網域的請求（例如 WP-Cron 在語言網域執行）。 */
     function home_url( string $path = '' ): string {
-        return 'https://store.example.test' . $path;
+        return 'https://' . ( $GLOBALS['home_host'] ?? 'store.example.test' ) . $path;
     }
 
     function wc_get_page_permalink( string $page ): string {
@@ -845,6 +850,21 @@ namespace {
         expect_same( 6, count( $GLOBALS['remote'] ), 'Refill everything after a site-wide generation change' );
         expect_same( [ 3, 3 ], [ Preload::status()['coverage']['desktop'], Preload::status()['coverage']['phone'] ], 'Measure the coverage again after the refill' );
         expect_same( true, Preload::status()['coverage']['at'] >= $before, 'Keep the newest coverage measurement' );
+        // WP-Cron 在語言網域執行（home_url() 是語言網域）：只處理已排入的路徑，整批預載留給網站本身網域的執行。
+        $GLOBALS['remote'] = [];
+        $GLOBALS['home_host'] = 'de.example.test';
+        Store::invalidatePath( $directory, '/about/' );
+        Preload::purgedPage( '/about/' );
+        Preload::enqueueAll();
+        Preload::persist();
+        Preload::run();
+        $state = Preload::readState( $directory );
+        expect_same( [ [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], true, 3 ], [ array_column( $GLOBALS['remote'], 0 ), $state['full'], $state['total'] ],
+            'On a language domain, render the queued page on the site itself and keep the full preload for later' );
+        unset( $GLOBALS['home_host'] );
+        $GLOBALS['remote'] = [];
+        Preload::run();
+        expect_same( [ false, 3 ], [ Preload::readState( $directory )['full'], Preload::readState( $directory )['total'] ], 'Expand the full preload on the site itself' );
         // 中文網址：WordPress 固定網址是小寫百分比編碼，回送時被 HTTP 函式庫改成大寫；仍要寫入，並由預載確認完成。
         $GLOBALS['remote'] = [];
         $chinese = '/%e6%89%8b%e5%b7%a5%e7%9a%82/';

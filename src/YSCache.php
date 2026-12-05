@@ -302,22 +302,23 @@ final class YSCache {
         $urls = array_values( array_filter( (array) apply_filters( 'ys_cache_stock_purge_urls', $urls ), 'is_string' ) );
         $targets = [];
         $paths = [];
+        $languagePaths = [];
         foreach ( self::translatedPurgeUrls( $urls ) as $url ) {
             $target = self::pagePurgeTarget( $url, $aliases );
             if ( $target !== null ) {
                 $targets[ $target['url'] ] = true;
                 $paths[ $target['path'] ] = true;
             } elseif ( $languages !== [] && ( $language = self::pagePurgeTarget( $url, $languages ) ) !== null ) {
-                // 語言網域（TranslatePress Multiple Domains）的頁面由 WordPress 內的本機快取送出，本機快取以路徑分群：
-                // 清除這個路徑群組；不送 CDN（語言網域不一定在同一個 CDN 區域）。
-                $paths[ $language['path'] ] = true;
+                // 語言網域（TranslatePress Multiple Domains）的頁面只在關閉提前快取時由 WordPress 內的本機快取送出，本機快取以路徑分群：
+                // 清除這個路徑群組；不送 CDN（語言網域不一定在同一個 CDN 區域），也不排進預載（預載只請求網站本身的網域）。
+                $languagePaths[ $language['path'] ] = true;
             }
         }
         // TranslatePress SEO Pack 也會翻譯分頁前綴（/de/seite/2/）：這種分頁副本的清除群組是 /de/seite，不在 /de/ 底下，
         // 所以本機另外清除各網址翻譯後的第 2 頁所屬的群組（只清本機，不送 CDN）。這些路徑大多不存在（只有一頁的彙整、
         // 單篇內容），不排進預載。
-        $extras = array_diff( YSCacheIntegrations::translatedPaginationPaths( $urls ), array_keys( $paths ) );
-        if ( $paths === [] ) {
+        $extras = array_diff( [ ...YSCacheIntegrations::translatedPaginationPaths( $urls ), ...array_keys( $languagePaths ) ], array_keys( $paths ) );
+        if ( $paths === [] && $extras === [] ) {
             return;
         }
         if ( self::usesLocalHtml( $settings ) ) {
@@ -515,8 +516,9 @@ final class YSCache {
         }
 
         $local = self::usesLocalHtml( $settings );
+        // 語言網域的路徑不排進預載：預載只請求網站本身的網域，那裡沒有這個路徑。
         $cleared = ( ! $local && ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) && ! self::usesNginx( $settings ) ) ||
-            YSCacheSettingsRepo::invalidatePage( $target['path'] );
+            YSCacheSettingsRepo::invalidatePage( $target['path'], ! $languageOnly );
         // TranslatePress SEO Pack 翻譯了分頁前綴時（/de/seite/2/），分頁副本的群組不在這個網址底下：本機一併清除，不排入預載。
         if ( $cleared && $local && ! $languageOnly ) {
             foreach ( YSCacheIntegrations::translatedPaginationPaths( [ $target['url'] ] ) as $path ) {
@@ -830,8 +832,7 @@ final class YSCache {
 
     /**
      * 這次請求的網域是多語外掛設定的語言網域（YSCacheIntegrations::languageHosts()，例如 TranslatePress Multiple Domains），
-     * 而且 WordPress 以它為網站位址（home_url() 的主機與請求相同）。drop-in 只服務網站本身的網域（YSCacheEarly::host()），
-     * 這些網域改用本機快取，清除時以路徑清除。只認設定過的網域：其他 Host 標頭（IP、沒有設定的網域）不寫入本機快取。
+     * 而且 WordPress 以它為網站位址（home_url() 的主機與請求相同）。這種頁面的清除只送到本機快取，不以 edge HTML 交給 CDN。
      */
     private static function languageHostRequest(): bool {
         $request = strtolower( (string) preg_replace( '~:[0-9]+\z~', '', (string) ( $_SERVER['HTTP_HOST'] ?? '' ) ) );
@@ -908,13 +909,14 @@ final class YSCache {
                 return $template;
             }
             $this->releaseEarlyHold();
-            if ( ! self::publicFormPath( $settings ) && ! self::languageHostRequest() ) {
+            // 多語外掛的語言網域（drop-in 只服務網站本身的網域）不改用本機快取：本機快取不分桌機與手機，也沒有提前快取寫入端的
+            // 共用檢查（依所在地計價、別名），只清提前快取的全站清除也清不到它。
+            if ( ! self::publicFormPath( $settings ) ) {
                 $this->excludeLiteSpeedResponse();
                 $this->captureAssets( $settings['providers'] );
                 return $template;
             }
-            // 公開表單頁與多語外掛的語言網域不進早期快取，沿用 WordPress 內的本機快取：表單頁每位訪客仍取得各自的新表單欄位，
-            // 語言網域（drop-in 只服務網站本身的網域）的頁面照常快取。
+            // 公開表單頁不進早期快取，沿用 WordPress 內的本機快取：每位訪客仍取得各自的新表單欄位。
         }
 
         $localContactForm = false;
