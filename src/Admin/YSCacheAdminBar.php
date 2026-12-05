@@ -3,6 +3,7 @@
 namespace YangSheep\Cache\Admin;
 
 use YangSheep\Cache\YSCache;
+use YangSheep\Cache\YSCacheIntegrations;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -56,6 +57,8 @@ final class YSCacheAdminBar {
             'page'     => self::currentPage(),
             'home'     => home_url( '/' ),
             'aliases'  => YSCache::settings()['providers']['alias_hosts'] ?? [],
+            // 多語外掛的語言網域（TranslatePress Multiple Domains）：「清除此頁」在後台也接受它們的網址（只清 WordPress 內的快取）。
+            'languages' => class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::languageHosts() : [],
             'prompt'   => __( 'Enter the URL of the page you want to purge.', 'ys-cache' ),
             'invalid'  => __( 'Enter a valid URL on this site.', 'ys-cache' ),
             'pending'  => __( 'Purging cache…', 'ys-cache' ),

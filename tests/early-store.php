@@ -228,6 +228,39 @@ try {
     expect_same( [ null, null, null ], array_map( static fn ( string $route ) => YSCacheEarlyStore::read( $directory, $host, $route, 'd' ),
         [ '/notices/2026/9/24680/2/', '/notices/2026/9/24680/comment-page-1/', '/2026/09/page/2/' ] ), 'Purging a numeric path clears its pages and comment pages' );
 
+    // 群組標記上限（每桶 64 個）：超過最長效期再加一小時沒有更新的標記先回收，不必全站換代；仍然是滿的才換代。
+    $sameBucket = static function ( string $bucket, int $count, string $prefix ): array {
+        $paths = [];
+        for ( $i = 0; count( $paths ) < $count; $i++ ) {
+            $candidate = '/' . $prefix . '-' . $i . '/';
+            if ( substr( hash( 'sha256', YSCacheEarlyStore::groupPath( $candidate ) ), 0, 2 ) === $bucket ) {
+                $paths[] = $candidate;
+            }
+        }
+        return $paths;
+    };
+    $keeper = '/keeper-page/';
+    $markerBucket = substr( hash( 'sha256', YSCacheEarlyStore::groupPath( $keeper ) ), 0, 2 ) === '7f' ? '7e' : '7f';
+    $fill = $sameBucket( $markerBucket, 65, 'marker' );
+    foreach ( array_slice( $fill, 0, 64 ) as $route ) {
+        YSCacheEarlyStore::invalidatePath( $directory, $route );
+    }
+    expect_same( 64, count( glob( $directory . '/' . $markerBucket . '/*.generation' ) ?: [] ), 'Fill one bucket with group markers' );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, $keeper, YSCacheEarlyStore::snapshot( $directory, $keeper ), $headers, $html, 600, 'd' ), 'Store an unrelated page' );
+    foreach ( glob( $directory . '/' . $markerBucket . '/*.generation' ) ?: [] as $old ) {
+        touch( $old, time() - YSCacheEarlyStore::MAX_TTL - 7200 );
+    }
+    clearstatcache();
+    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, $fill[64] ), 'Purge another group in the full bucket' );
+    expect_same( [ 1, $html ], [ count( glob( $directory . '/' . $markerBucket . '/*.generation' ) ?: [] ), stored_html( YSCacheEarlyStore::read( $directory, $host, $keeper, 'd' ) ) ],
+        'Reclaim markers older than the longest lifetime instead of clearing the site' );
+    $more = $sameBucket( $markerBucket, 64, 'fresh' );
+    foreach ( $more as $route ) {
+        YSCacheEarlyStore::invalidatePath( $directory, $route );
+    }
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, $keeper, 'd' ), 'A bucket full of recent markers still clears the site' );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, YSCacheEarlyStore::snapshot( $directory, $path ), $headers, $html, 600, 'd' ), 'Store the guest page again after the site-wide change' );
+
     // 審查修正：請求開始之後才發生的清除，代表 WordPress 可能讀到清除前的設定，不能寫入。
     $race = '/race-page/';
     YSCacheEarlyStore::invalidatePath( $directory, $race );

@@ -19,7 +19,8 @@
 
         const home = new URL(config.home);
         const target = new URL(page, home);
-        const allowedHost = target.hostname === home.hostname || (config.aliases || []).includes(target.hostname);
+        const allowedHost = target.hostname === home.hostname || (config.aliases || []).includes(target.hostname)
+            || (config.languages || []).includes(target.hostname);
         if (!allowedHost || target.protocol !== home.protocol || target.port !== home.port || target.username || target.password || target.search) {
             throw new Error(config.invalid);
         }

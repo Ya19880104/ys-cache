@@ -340,7 +340,18 @@ final class YSCacheEarlyStore {
             }
             $marker = $bucket . '/' . $key . '.generation';
             if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::MAX_MARKERS_PER_BUCKET ) {
-                // 舊標記不能直接遺忘（可能仍有對應的項目或寫入中的回應），改為全站換代後再清空。
+                // 桶裡的標記滿了：先回收超過最長效期（再加一小時）沒有更新的標記。在它之前寫入的項目都已過期，刪掉它不會讓舊副本
+                // 復活；之後寫入的項目世代對不上，最多多一次 MISS。寫入中的回應會在 write() 比對世代時被擋下。
+                $cutoff = time() - self::MAX_TTL - 3600;
+                foreach ( glob( $bucket . '/*.generation' ) ?: [] as $old ) {
+                    $info = self::stat( $old );
+                    if ( $info !== false && $info['mtime'] < $cutoff && self::safeEntry( $old, 0100000 ) ) {
+                        @unlink( $old );
+                    }
+                }
+            }
+            if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::MAX_MARKERS_PER_BUCKET ) {
+                // 仍然是滿的：其餘標記可能還有對應的項目，不能直接遺忘，改為全站換代後再清空。
                 if ( ! self::rotateEpoch( $directory ) ) {
                     return false;
                 }
