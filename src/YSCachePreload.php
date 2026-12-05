@@ -673,8 +673,9 @@ final class YSCachePreload {
     }
 
     /**
-     * 不在上次整批預載清單裡的項目（之後才發布或改了網址的內容）屬於哪個預載對象。內容以 url_to_postid() 判斷；
-     * 判斷不出來（分類彙整、外掛的網址）時回傳空字串，照常預載。
+     * 不在上次整批預載清單裡的項目（之後才發布或改了網址的內容、清單滿了沒列入的網址）屬於哪個預載對象。內容以 url_to_postid()
+     * 判斷；分類彙整依分類法的改寫前綴（/tag/、/product-category/）判斷；YS CART 的友善網址依商店頁底下的路徑判斷。
+     * 判斷不出來（外掛的網址）時回傳空字串，照常預載。
      */
     public static function itemGroup( string $item, string $host ): string {
         [ $path, $query ] = self::split( $item );
@@ -687,13 +688,22 @@ final class YSCachePreload {
         $id = $host !== '' && function_exists( 'url_to_postid' ) ? (int) url_to_postid( 'https://' . $host . $path ) : 0;
         $post = $id > 0 && function_exists( 'get_post' ) ? get_post( $id ) : null;
         if ( ! is_object( $post ) || ! is_string( $post->post_type ?? null ) ) {
-            return '';
+            return self::termGroup( $path );
+        }
+        // YS CART 的友善網址（商店頁/<slug>/ 是商品、商店頁/category/<slug>/ 是分類）解析成商店頁：依商店頁底下的路徑判斷。
+        $ysShop = (int) get_option( 'ys_ec_page_shop_id', 0 );
+        if ( $ysShop > 0 && $id === $ysShop ) {
+            $shopPath = rtrim( (string) parse_url( (string) get_permalink( $ysShop ), PHP_URL_PATH ), '/' );
+            $rest = $shopPath !== '' && str_starts_with( $path, $shopPath . '/' ) ? trim( substr( $path, strlen( $shopPath ) ), '/' ) : '';
+            if ( $rest !== '' ) {
+                return str_starts_with( $rest, 'category/' ) ? 'ys_categories' : 'ys_products';
+            }
         }
         $pageFront = get_option( 'show_on_front' ) === 'page';
         if ( $pageFront && $id === (int) get_option( 'page_on_front' ) ) {
             return 'home';
         }
-        if ( ( function_exists( 'wc_get_page_id' ) && $id === (int) wc_get_page_id( 'shop' ) ) || $id === (int) get_option( 'ys_ec_page_shop_id', 0 ) ) {
+        if ( ( function_exists( 'wc_get_page_id' ) && $id === (int) wc_get_page_id( 'shop' ) ) || $id === $ysShop ) {
             return 'shop';
         }
         if ( $pageFront && $id === (int) get_option( 'page_for_posts' ) ) {
@@ -705,6 +715,33 @@ final class YSCachePreload {
             'product' => 'products',
             default => 'other',
         };
+    }
+
+    /**
+     * 分類彙整屬於哪個預載對象：網址以公開分類法的改寫前綴開頭（/category/、/tag/、/product-category/，含分頁）。
+     * 分組與 paths() 相同：商品的階層式分類法是 product_categories，其他階層式是 categories，非階層式是 tags。
+     * 沒有前綴的分類法（外掛拿掉了分類前綴）無從判斷，回傳空字串。
+     */
+    private static function termGroup( string $path ): string {
+        global $wp_rewrite;
+        if ( ! is_object( $wp_rewrite ) || ! is_callable( [ $wp_rewrite, 'get_extra_permastruct' ] ) ) {
+            return '';
+        }
+        [ $hierarchical, $flat ] = self::publicTaxonomies();
+        $productTaxonomies = post_type_exists( 'product' ) ? (array) get_object_taxonomies( 'product' ) : [];
+        $home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+        foreach ( [ ...$hierarchical, ...$flat ] as $taxonomy ) {
+            $struct = (string) $wp_rewrite->get_extra_permastruct( $taxonomy );
+            $mark = strpos( $struct, '%' );
+            $prefix = trim( $mark === false ? '' : substr( $struct, 0, $mark ), '/' );
+            if ( $prefix !== '' && str_starts_with( $path, $home . '/' . $prefix . '/' ) ) {
+                if ( in_array( $taxonomy, $flat, true ) ) {
+                    return 'tags';
+                }
+                return in_array( $taxonomy, $productTaxonomies, true ) ? 'product_categories' : 'categories';
+            }
+        }
+        return '';
     }
 
     /** 不預載的分組（設定存的 preload_skip，只保留已知的鍵）。 */
@@ -774,18 +811,23 @@ final class YSCachePreload {
         $urls = [];
         $skipPages = self::privatePages();
         $shopPage = function_exists( 'wc_get_page_id' ) ? (int) wc_get_page_id( 'shop' ) : 0;
+        // 商店頁設定指向已刪除或沒有發布的頁面時，wc_get_page_permalink() 一樣退回首頁網址。
+        $shopPublished = $shopPage > 0 && ( ! function_exists( 'get_post_status' ) || get_post_status( $shopPage ) === 'publish' );
         $special = [];
+        $kept = [];
         if ( ! isset( $skip['home'] ) ) {
             $urls[] = home_url( '/' );
+            $kept[] = get_option( 'show_on_front' ) === 'page' ? (int) get_option( 'page_on_front' ) : 0;
         } elseif ( get_option( 'show_on_front' ) === 'page' ) {
             $special[] = (int) get_option( 'page_on_front' );
         }
         if ( ! isset( $skip['shop'] ) ) {
             // 沒有設定商店頁時 wc_get_page_permalink() 退回首頁網址：不能因此把取消的首頁加回來。
-            if ( function_exists( 'wc_get_page_permalink' ) && $shopPage > 0 ) {
+            if ( function_exists( 'wc_get_page_permalink' ) && $shopPublished ) {
                 $urls[] = wc_get_page_permalink( 'shop' );
             }
             array_push( $urls, ...self::ysCart( 'shop', 1 ) );
+            array_push( $kept, $shopPublished ? $shopPage : 0, (int) get_option( 'ys_ec_page_shop_id', 0 ) );
         } else {
             $special[] = $shopPage;
             $special[] = (int) get_option( 'ys_ec_page_shop_id', 0 );
@@ -796,6 +838,7 @@ final class YSCachePreload {
                 $special[] = $postsPage;
             } else {
                 $urls[] = get_permalink( $postsPage );
+                $kept[] = $postsPage;
             }
         }
         // 取消的首頁、商店頁與文章列表頁，連同多語外掛的各語言版本（Polylang）一起從「頁面」裡拿掉。
@@ -804,6 +847,16 @@ final class YSCachePreload {
             if ( function_exists( 'pll_get_post_translations' ) ) {
                 foreach ( (array) pll_get_post_translations( $id ) as $translation ) {
                     $skipPages[] = (int) $translation;
+                }
+            }
+        }
+        // 反過來：取消「頁面」而保留首頁、商店頁或文章列表頁時，它們的各語言版本（Polylang）也照常預載。
+        if ( isset( $skip['pages'] ) && function_exists( 'pll_get_post_translations' ) ) {
+            foreach ( array_filter( $kept, static fn ( int $id ): bool => $id > 0 ) as $id ) {
+                foreach ( (array) pll_get_post_translations( $id ) as $translation ) {
+                    if ( (int) $translation !== $id && is_string( $link = get_permalink( (int) $translation ) ) ) {
+                        $urls[] = $link;
+                    }
                 }
             }
         }

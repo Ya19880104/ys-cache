@@ -243,6 +243,10 @@ namespace {
         return $GLOBALS['url_ids'][ $url ] ?? 0;
     }
 
+    function get_post_status( int $id ): string {
+        return $GLOBALS['post_status'][ $id ] ?? 'publish';
+    }
+
     function get_post( int $id ): ?object {
         return isset( $GLOBALS['post_types'][ $id ] ) ? (object) [ 'ID' => $id, 'post_type' => $GLOBALS['post_types'][ $id ] ] : null;
     }
@@ -623,7 +627,36 @@ namespace {
             array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
                 [ '/new-post/', '/new-page/', '/shop/', '/blog/', '/product/new/', '/work/new/', '/', '/store/?product=gift', '/store/?ys_ec_cat=boxes', '/category/news/' ] ),
             'Tell the group of content published after the last full preload' );
-        unset( $GLOBALS['url_ids'], $GLOBALS['post_types'] );
+        // 分類彙整依分類法的改寫前綴判斷（清單滿了沒列入的標籤、整批預載時還沒有文章的分類）；YS CART 友善網址解析成商店頁，
+        // 依商店頁底下的路徑分成商品與分類。
+        $GLOBALS['wp_rewrite'] = new class {
+            public function get_extra_permastruct( string $name ): string {
+                return [ 'category' => '/category/%category%', 'post_tag' => '/tag/%post_tag%', 'product_cat' => '/product-category/%product_cat%',
+                    'product_tag' => '/product-tag/%product_tag%' ][ $name ] ?? '';
+            }
+        };
+        $GLOBALS['permalinks'][13] = 'https://store.example.test/store/';
+        $GLOBALS['url_ids'] = [ 'https://store.example.test/store/abc/' => 13, 'https://store.example.test/store/category/boxes/' => 13, 'https://store.example.test/store/' => 13 ];
+        $GLOBALS['post_types'] = [ 13 => 'page' ];
+        expect_same( [ 'categories', 'tags', 'product_categories', 'tags', 'categories', '', 'ys_products', 'ys_categories', 'shop' ],
+            array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+                [ '/category/news/', '/tag/soap/page/2/', '/product-category/gift/', '/product-tag/new/', '/category/a/b/', '/tags/x/', '/store/abc/', '/store/category/boxes/', '/store/' ] ),
+            'Tell the group of term archives and YS CART friendly addresses' );
+        unset( $GLOBALS['wp_rewrite'], $GLOBALS['url_ids'], $GLOBALS['post_types'], $GLOBALS['permalinks'][13] );
+        // 商店頁設定指向已刪除的頁面：同樣不經由「商店頁」把取消的首頁加回來。
+        YSCache::$settings['preload_skip'] = [ 'home' ];
+        $GLOBALS['post_status'] = [ 9 => 'trash' ];
+        expect_same( false, in_array( '/', Preload::paths(), true ), 'Keep the front page out when the shop page was deleted' );
+        unset( $GLOBALS['post_status'] );
+        // 取消「頁面」而保留首頁、商店頁與文章列表頁：它們的 Polylang 各語言版本照常預載。
+        YSCache::$settings['preload_skip'] = [ 'pages' ];
+        $GLOBALS['pll_translations'] = [ 8 => [ 'zh' => 8, 'en' => 80 ], 9 => [ 'zh' => 9, 'en' => 90 ] ];
+        $GLOBALS['permalinks'][80] = 'https://store.example.test/en/blog-en/';
+        $GLOBALS['permalinks'][90] = 'https://store.example.test/en/shop-en/';
+        $kept = Preload::paths();
+        expect_same( [ true, true ], [ in_array( '/en/blog-en/', $kept, true ), in_array( '/en/shop-en/', $kept, true ) ],
+            'Keep the translations of the kept front, shop and posts pages' );
+        unset( $GLOBALS['pll_translations'], $GLOBALS['permalinks'][80], $GLOBALS['permalinks'][90], YSCache::$settings['preload_skip'] );
         expect_same( [ [ 'home', 'pages' ], [] ], [ Preload::skipped( [ 'preload_skip' => [ 'pages', 'home', 'bad' ] ] ), Preload::skipped( [ 'preload_skip' => 'home' ] ) ],
             'Keep only known groups, in a fixed order' );
         expect_same( [ [ 45, 0.5 ], [ 1, 0.0 ], [ 500, 10.0 ], [ 120, 1.3 ] ], [ Preload::speed( [] ), Preload::speed( [ 'preload_pages' => '0', 'preload_delay' => -1 ] ),

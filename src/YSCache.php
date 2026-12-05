@@ -157,9 +157,14 @@ final class YSCache {
             return false;
         }
         // 只改預載設定（開關、速度、對象）不會改變任何頁面的內容或快取規則：不清除 HTML 快取（主機忙時調低速度，
-        // 不該讓所有頁面同時失效），只重新排入整批預載（新鮮的頁面不會重新產生）。
+        // 不該讓所有頁面同時失效），只重新排入整批預載（新鮮的頁面不會重新產生）。drop-in 照常同步：命令列的清除卸下它時，
+        // 存檔仍能接回（sync() 接回前會先換一個世代，舊副本不會復活）。
         if ( self::onlyPreloadChanged( $settings, $before ) ) {
+            if ( ! YSCacheEarly::sync( $settings ) && ! YSCacheEarly::remove() ) {
+                return false;
+            }
             if ( ! YSCacheSettingsRepo::save( $settings ) ) {
+                YSCacheEarly::sync( $before );
                 return false;
             }
             YSCachePreload::enqueueAll();
