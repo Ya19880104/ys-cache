@@ -99,15 +99,9 @@ final class YSCacheEarlyRequest {
         if ( ! is_array( $path ) ) {
             return $path;
         }
-        $deny = (array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() );
-        $emptyCarts = self::verifiedEmptyCarts( $cookies, $config );
-        foreach ( array_keys( $cookies ) as $name ) {
-            if ( ! is_string( $name ) || ( ! isset( $emptyCarts[ $name ] ) && self::matches( $name, $deny ) ) ) {
-                return 'cookie';
-            }
-        }
-        if ( ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' ) {
-            return 'cookie';
+        $cookie = self::cookieReason( $server, $cookies, $config );
+        if ( $cookie !== null ) {
+            return $cookie;
         }
         $variant = self::variant( $server, $config );
         if ( $variant === null ) {
@@ -116,6 +110,97 @@ final class YSCacheEarlyRequest {
         // query：另外快取參數的正規化字串（有才帶）；strip：讀取器交回 WordPress 前要拿掉的追蹤參數段落（有才帶）；
         // tidy：查詢字串有空段落，交回 WordPress 前要一起拿掉（有才帶）；alias：另外快取的參數是編碼過的別名寫法（有才帶）。
         return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true, 'tidy' => true, 'alias' => true ] );
+    }
+
+    /** 帶有排除清單（加上 $extra）裡的 cookie，或 Cookie 標頭解析不出來時回傳 'cookie'。YS CACHE 確認購物車是空的 YS CART 工作階段不算。 */
+    private static function cookieReason( array $server, array $cookies, array $config, array $extra = [] ): ?string {
+        $deny = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...$extra ];
+        $emptyCarts = self::verifiedEmptyCarts( $cookies, $config );
+        foreach ( array_keys( $cookies ) as $name ) {
+            if ( ! is_string( $name ) || ( ! isset( $emptyCarts[ $name ] ) && self::matches( $name, $deny ) ) ) {
+                return 'cookie';
+            }
+        }
+        return ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' ? 'cookie' : null;
+    }
+
+    /**
+     * WooCommerce 迷你購物車片段的請求：cart-fragments.js 在每個分頁的第一頁，把 POST 送到 home_url( '/?wc-ajax=get_refreshed_fragments' )
+     * （TranslatePress 的語言首頁也一樣）。購物車是空的訪客拿到的回應人人相同，WP Rocket 也快取這個回應；讀取器在 WordPress 載入前送出。
+     * 購物車有商品（woocommerce_items_in_cart、woocommerce_cart_hash，不論「對購物車內有商品的顧客也送出快取頁面」的設定）、
+     * 帶排除清單裡的 cookie，或其他標頭不像同網站的 AJAX 時交給 WordPress。
+     *
+     * @return array{path:string,variant:string,query:string}|string|null 不是這種請求（或網站沒有 WooCommerce）時回傳 null，照一般頁面處理；
+     *                                                                    是這種請求但不能送出快取時回傳略過原因；可以送出時回傳快取鍵。
+     */
+    public static function fragmentsRequest( array $server, array $cookies, array $config ): array|string|null {
+        $uri = (string) ( $server['REQUEST_URI'] ?? '' );
+        $mark = strpos( $uri, '?' );
+        $method = (string) ( $server['REQUEST_METHOD'] ?? '' );
+        if ( empty( $config['woo_fragments'] ) || $mark === false || substr( $uri, $mark + 1 ) !== YSCacheEarlyStore::FRAGMENTS_QUERY ||
+            ( $method !== 'POST' && $method !== 'GET' ) ) {
+            return null;
+        }
+        $path = substr( $uri, 0, $mark );
+        if ( ! YSCacheEarlyStore::validRequestPath( $path ) || ! in_array( YSCacheEarlyStore::canonicalPath( $path ), self::homePaths( $config ), true ) ) {
+            return null;
+        }
+        $host = (string) ( $config['host'] ?? '' );
+        if ( $host === '' || ! in_array( strtolower( (string) ( $server['HTTPS'] ?? '' ) ), [ 'on', '1' ], true ) ||
+            strcasecmp( (string) ( $server['HTTP_HOST'] ?? '' ), $host ) !== 0 ||
+            self::forwardedLanguageHost( $server, is_array( $config['language_hosts'] ?? null ) ? $config['language_hosts'] : [] ) ) {
+            return 'host';
+        }
+        if ( isset( $server['QUERY_STRING'] ) && (string) $server['QUERY_STRING'] !== YSCacheEarlyStore::FRAGMENTS_QUERY ) {
+            return 'query';
+        }
+        // 瀏覽器對同網站的 POST 也會帶 Origin：必須是這個網站本身。其他會改變回應意義的標頭與頁面相同。
+        $origin = (string) ( $server['HTTP_ORIGIN'] ?? '' );
+        if ( $origin !== '' && strcasecmp( $origin, 'https://' . $host ) !== 0 ) {
+            return 'header';
+        }
+        foreach ( self::UNSAFE_HEADERS as $name ) {
+            if ( $name !== 'HTTP_ORIGIN' && isset( $server[ $name ] ) && $server[ $name ] !== '' ) {
+                return 'header';
+            }
+        }
+        if ( isset( $server['PHP_AUTH_USER'] ) || isset( $server['PHP_AUTH_PW'] ) || (int) ( $server['CONTENT_LENGTH'] ?? 0 ) > 256 ) {
+            return 'header';
+        }
+        $cookie = self::cookieReason( $server, $cookies, $config, self::CART_COOKIES );
+        if ( $cookie !== null ) {
+            return $cookie;
+        }
+        $agent = (string) ( $server['HTTP_USER_AGENT'] ?? '' );
+        foreach ( (array) ( $config['deny_agents'] ?? [] ) as $excluded ) {
+            if ( is_string( $excluded ) && trim( $excluded ) !== '' && stripos( $agent, trim( $excluded ) ) !== false ) {
+                return 'agent';
+            }
+        }
+        $variant = self::variant( $server, $config );
+        return $variant === null ? 'header' : [ 'path' => YSCacheEarlyStore::canonicalPath( $path ), 'variant' => $variant, 'query' => YSCacheEarlyStore::FRAGMENTS_QUERY ];
+    }
+
+    /** 迷你購物車片段的回應能否寫入共用快取：讀取器可以送出，cookie 只有寫入端接受的那些（與 writerPath() 相同），代理轉送的主機一致。 */
+    public static function fragmentsWriterPath( array $server, array $cookies, array $config ): ?array {
+        $request = self::fragmentsRequest( $server, $cookies, $config );
+        if ( ! is_array( $request ) || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
+            return null;
+        }
+        $allowed = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
+        $session = (string) ( $config['session_name'] ?? 'PHPSESSID' );
+        foreach ( array_keys( $cookies ) as $name ) {
+            if ( (string) $name !== $session && ! self::matches( (string) $name, $allowed ) ) {
+                return null;
+            }
+        }
+        return $request;
+    }
+
+    /** 網站首頁與 TranslatePress 各語言首頁的標準路徑（迷你購物車片段的請求只送到這些路徑，見 YSCacheEarly::fragmentsHomes()）。 */
+    private static function homePaths( array $config ): array {
+        $homes = is_array( $config['fragments_homes'] ?? null ) ? $config['fragments_homes'] : [ (string) ( $config['home_path'] ?? '/' ) ];
+        return array_map( [ YSCacheEarlyStore::class, 'canonicalPath' ], array_values( array_filter( $homes, 'is_string' ) ) );
     }
 
     /**

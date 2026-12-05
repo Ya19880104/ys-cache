@@ -357,6 +357,16 @@ namespace {
                 $GLOBALS['fixture_options']['woocommerce_store_pages_only'] = $path === '/coming-soon/' ? 'no' : 'yes';
             }
         }
+        if ( ( $_GET['wc-ajax'] ?? '' ) === 'get_refreshed_fragments' ) {
+            // WooCommerce 的迷你購物車片段：X-Fixture-Cart-Items 模擬購物車有商品（例如 cookie 被擋掉）。
+            final class FixtureFragmentsCart {
+                public function is_empty(): bool { return ! isset( $_SERVER['HTTP_X_FIXTURE_CART_ITEMS'] ); }
+            }
+            function WC() {
+                static $woocommerce;
+                return $woocommerce ??= (object) [ 'cart' => new FixtureFragmentsCart() ];
+            }
+        }
         if ( str_starts_with( $path, '/pixel-' ) ) {
             define( 'PYS_VERSION', '12.6.8' );
             $GLOBALS['fixture_pys'] = new class( str_starts_with( $path, '/pixel-bot' ) ) {
@@ -473,6 +483,20 @@ namespace {
         $cache->captureGeneration();
         // do_action( 'wp' )：查詢物件已知、PixelYourSite 開 session 之前。
         $cache->reviewSharedRender();
+        if ( ( $_GET['wc-ajax'] ?? '' ) === 'get_refreshed_fragments' ) {
+            // WooCommerce 在 template_redirect 處理 wc-ajax：送出不快取的標頭，處理函式之前是寫入端（wc_ajax_get_refreshed_fragments 優先序 0）。
+            header( 'Content-Type: application/json; charset=UTF-8' );
+            header( 'Cache-Control: no-cache, must-revalidate, max-age=0, no-store, private' );
+            header( 'X-Fixture-Rendered: fragments' );
+            $cache->captureFragments();
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_STATE_COOKIE'] ) ) {
+                header( 'Set-Cookie: woocommerce_cart_hash=abc; path=/', false );
+            }
+            $empty = WC()->cart->is_empty();
+            echo json_encode( [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content"><p>' . ( $empty ? 'No products in the cart.' : '2 items' ) . '</p></div>',
+                'span.count' => '<span class="count">' . ( $empty ? 0 : 2 ) . '</span>' ], 'cart_hash' => $empty ? '' : 'abc' ] );
+            return;
+        }
         if ( $path === '/redirect-canonical/' ) {
             // wp_redirect() 套用 wp_redirect 篩選器後送出 Location（例如 WordPress 補上結尾斜線的標準轉址）。
             header( 'Location: ' . YangSheep\Cache\YSCache::restoreStrippedQuery( 'https://' . FIXTURE_HOST . '/redirect-target/' ), true, 301 );
@@ -1049,6 +1073,57 @@ namespace {
         expect_same( [ 'MISS', 'yes' ], [ $header( $session, 'x-ys-cache' ), $header( $session, 'x-fixture-pys-skip-session' ) ], 'A PHP session visitor renders as a candidate without a PixelYourSite session' );
         expect_same( true, is_array( $stored( '/session-visitor/' ) ), 'The render of a PHP session visitor is stored' );
         expect_same( 'HIT', $header( $fetch( '/session-visitor/', [ 'Cookie: PHPSESSID=abc' ] ), 'x-ys-cache' ), 'A session cookie receives the shared page' );
+        // WooCommerce 迷你購物車片段：cart-fragments.js 以 POST 送到首頁的 ?wc-ajax=get_refreshed_fragments。購物車是空的訪客由讀取器
+        // 在 WordPress 載入前送出存下的 JSON（比照 WP Rocket）；購物車有商品時一律交給 WooCommerce。
+        $post = static function ( string $path, array $extra = [] ) use ( $address ): array {
+            $curl = curl_init( 'http://' . $address . $path );
+            curl_setopt_array( $curl, [
+                CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_POST => true, CURLOPT_POSTFIELDS => 'time=1796400000000', CURLOPT_TIMEOUT => 20,
+                CURLOPT_HTTPHEADER => array_merge( [ 'Host: ' . FIXTURE_HOST, 'User-Agent: ' . FIXTURE_DESKTOP, 'Accept: */*', 'X-Requested-With: XMLHttpRequest',
+                    'Origin: https://' . FIXTURE_HOST ], $extra ),
+            ] );
+            $response = (string) curl_exec( $curl );
+            $size = (int) curl_getinfo( $curl, CURLINFO_HEADER_SIZE );
+            $headers = [];
+            foreach ( explode( "\r\n", substr( $response, 0, $size ) ) as $line ) {
+                if ( str_contains( $line, ':' ) ) {
+                    [ $name, $value ] = explode( ':', $line, 2 );
+                    $headers[ strtolower( trim( $name ) ) ][] = trim( $value );
+                }
+            }
+            return [ 'status' => (int) curl_getinfo( $curl, CURLINFO_RESPONSE_CODE ), 'headers' => $headers, 'body' => substr( $response, $size ) ];
+        };
+        $fragmentsUrl = '/?wc-ajax=get_refreshed_fragments';
+        $fragmentsQuery = 'wc-ajax=get_refreshed_fragments';
+        $firstFragments = $post( $fragmentsUrl );
+        expect_same( [ 'miss', 'fragments', 'yes' ], [ $header( $firstFragments, 'x-ys-cache-early' ), $header( $firstFragments, 'x-fixture-rendered' ), $header( $firstFragments, 'x-fixture-pys-skip-session' ) ],
+            'The first empty-cart fragments request reaches WooCommerce without a PixelYourSite session' );
+        $fragmentsEntry = $stored( '/', 'd', $fragmentsQuery );
+        expect_same( [ [ 'Content-Type: application/json; charset=UTF-8' ], $firstFragments['body'] ], [ $fragmentsEntry['headers'] ?? null, $fragmentsEntry['html'] ?? null ],
+            'Store the empty-cart fragments as JSON' );
+        $cachedFragments = $post( $fragmentsUrl, [ 'Cookie: PHPSESSID=abc; _ga=GA1.1.1' ] );
+        expect_same( [ 200, 'HIT', 'early', '', $firstFragments['body'] ], [ $cachedFragments['status'], $header( $cachedFragments, 'x-ys-cache' ), $header( $cachedFragments, 'x-ys-cache-engine' ),
+            $header( $cachedFragments, 'x-fixture-rendered' ), $cachedFragments['body'] ], 'Serve the fragments before WordPress loads' );
+        expect_same( [ 'application/json; charset=UTF-8', true ], [ $header( $cachedFragments, 'content-type' ), str_contains( $header( $cachedFragments, 'cache-control' ), 'no-store' ) ],
+            'Replay the JSON content type and keep browsers and CDNs from storing it' );
+        $cartFragments = $post( $fragmentsUrl, [ 'Cookie: woocommerce_items_in_cart=1; woocommerce_cart_hash=abc' ] );
+        expect_same( [ 'cookie', 'fragments' ], [ $header( $cartFragments, 'x-ys-cache-early' ), $header( $cartFragments, 'x-fixture-rendered' ) ], 'A cart with items gets live fragments' );
+        $foreignFragments = $post( $fragmentsUrl, [ 'Origin: https://evil.example' ] );
+        expect_same( [ 'header', 'fragments' ], [ $header( $foreignFragments, 'x-ys-cache-early' ), $header( $foreignFragments, 'x-fixture-rendered' ) ], 'Another origin gets live fragments' );
+        expect_same( [ 'miss', true ], [ $header( $post( $fragmentsUrl, [ 'User-Agent: ' . FIXTURE_PHONE ] ), 'x-ys-cache-early' ), is_array( $stored( '/', 'm', $fragmentsQuery ) ) ],
+            'Phones get and store their own fragments' );
+        $homePage = $fetch( '/' );
+        expect_same( [ true, false ], [ str_starts_with( $header( $homePage, 'content-type' ), 'text/html' ), str_contains( $homePage['body'], 'cart_hash' ) ], 'The home page itself never gets the fragments' );
+        // 寫入端不存的回應：購物車其實有商品（cookie 被擋掉）、回應設定了購物車 cookie。清除首頁後，乾淨的請求又會寫入。
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purging the home page clears the fragments' );
+        $nextSecond();
+        foreach ( [ 'X-Fixture-Cart-Items: 1' => 'A cart that still has items', 'X-Fixture-State-Cookie: 1' => 'A reply that sets a cart cookie' ] as $flag => $label ) {
+            expect_same( 'fragments', $header( $post( $fragmentsUrl, [ $flag ] ), 'x-fixture-rendered' ), $label . ' reaches WooCommerce' );
+            expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ' is not stored' );
+        }
+        $post( $fragmentsUrl );
+        expect_same( true, is_array( $stored( '/', 'd', $fragmentsQuery ) ), 'A clean empty-cart request stores the fragments again' );
+
         // 渲染時有外掛開啟這位訪客的 session（包括 read_and_close：狀態回到 NONE，$_SESSION 已讀進來）：頁面可能印出 session 裡的短值，不寫入。
         foreach ( [ '/session-read/' => 'A plugin that opens the visitor\'s PHP session', '/session-read-close/' => 'A plugin that reads the visitor\'s PHP session and closes it' ] as $path => $label ) {
             $bypassed( $fetch( $path, [ 'Cookie: PHPSESSID=abc' ] ), $label );

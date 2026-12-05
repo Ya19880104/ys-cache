@@ -100,6 +100,30 @@ try {
     }
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, $path, $snapshot, [ 'Content-Type: application/json' ], $html, 60, 'd' ), 'Reject non-HTML response' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, $path, $snapshot, $headers, $html, 60, 'D/../x' ), 'Reject malformed variants' );
+
+    // WooCommerce 迷你購物車片段（購物車是空的）：只能以 FRAGMENTS_QUERY 存成 JSON，頁面的鍵不收 JSON，片段的鍵也不收 HTML。
+    $fq = YSCacheEarlyStore::FRAGMENTS_QUERY;
+    $homeSnapshot = YSCacheEarlyStore::snapshot( $directory, '/' );
+    $json = '{"fragments":{"div.widget_shopping_cart_content":"<div class=\"widget_shopping_cart_content\"><p>No products in the cart.<\/p><\/div>","span.count":"<span class=\"count\">0<\/span>"},"cart_hash":""}';
+    $jsonHeaders = [ 'Content-Type: application/json; charset=UTF-8' ];
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $jsonHeaders, $json, 600, 'd', '', null, $fq ), 'Write the empty-cart fragments as JSON' );
+    $fragmentsEntry = YSCacheEarlyStore::read( $directory, $host, '/', 'd', $fq );
+    expect_same( [ $json, $jsonHeaders ], [ gzdecode( $fragmentsEntry['body'] ), $fragmentsEntry['headers'] ], 'Read the fragments back with their JSON content type' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, '/', 'd' ), 'The page key of the home path never returns the fragments' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, '/', 'm', $fq ), 'Fragments are stored per device like pages' );
+    foreach ( [
+        'an HTML body' => [ $jsonHeaders, $html ],
+        'an HTML content type' => [ $headers, $json ],
+        'a cart with items' => [ $jsonHeaders, str_replace( '"cart_hash":""', '"cart_hash":"a1b2c3"', $json ) ],
+        'an error reply' => [ $jsonHeaders, '{"error":true,"fragments":{}}' ],
+        'no fragments' => [ $jsonHeaders, '{"cart_hash":""}' ],
+        'a per-response script nonce' => [ $jsonHeaders, str_replace( '<p>', '<script nonce=\"abc\"><\/script><p>', $json ) ],
+        'invalid JSON' => [ $jsonHeaders, '{"fragments":' ],
+    ] as $label => [ $fragmentHeaders, $fragmentBody ] ) {
+        expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $fragmentHeaders, $fragmentBody, 600, 'm', '', null, $fq ), 'Reject fragments with ' . $label );
+    }
+    expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $jsonHeaders, $json, 600, 'd' ), 'Never store JSON under the page key' );
+    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/' ) && YSCacheEarlyStore::read( $directory, $host, '/', 'd', $fq ) === null, 'Purging the home page clears the fragments too' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/wp-admin/', YSCacheEarlyStore::snapshot( $directory, '/wp-admin/' ) ?? [], $headers, $html, 60, 'd' ), 'Reject private paths' );
 
     // 群組世代：清除分類時連同分頁與兩種裝置一起失效，其他路徑不受影響。

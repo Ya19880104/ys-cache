@@ -51,9 +51,45 @@ return static function ( $config = null ): void {
         return;
     }
     $status = http_response_code();
-    if ( $_POST || ! empty( $_SESSION ) || ( $status !== false && $status !== 200 ) ||
+    if ( ! empty( $_SESSION ) || ( $status !== false && $status !== 200 ) ||
         ( function_exists( 'session_status' ) && session_status() === PHP_SESSION_ACTIVE ) ||
         array_diff( headers_list(), [ 'X-Powered-By: PHP/' . PHP_VERSION ] ) ) {
+        return;
+    }
+
+    // WooCommerce 迷你購物車片段（cart-fragments.js 在每個分頁的第一頁 POST ?wc-ajax=get_refreshed_fragments）：購物車是空的訪客
+    // 拿到的回應人人相同，比照 WP Rocket 由快取送出，而且在 WordPress 載入前（WP Rocket 要等到 init）。未命中時交給 WooCommerce，
+    // 寫入端（YSCache::captureFragments()）存下這次的回應。
+    $fragments = YSCacheEarlyRequest::fragmentsRequest( $_SERVER, $_COOKIE, $config );
+    if ( $fragments !== null ) {
+        $remember();
+        $entry = is_array( $fragments )
+            ? YSCacheEarlyStore::read( (string) ( $config['directory'] ?? '' ), (string) $config['host'], $fragments['path'], $fragments['variant'], $fragments['query'] )
+            : null;
+        $policy = (string) ( $config['policy_file'] ?? '' );
+        if ( $entry === null || $entry['policy'] !== ( $policy !== '' && is_file( $policy ) ? (string) @hash_file( 'sha256', $policy ) : '' ) ) {
+            header( 'X-YS-Cache-Early: ' . ( is_string( $fragments ) ? $fragments : 'miss' ) );
+            return;
+        }
+        $body = @gzdecode( $entry['body'] );
+        if ( ! is_string( $body ) || $body === '' ) {
+            header( 'X-YS-Cache-Early: miss' );
+            return;
+        }
+        foreach ( $entry['headers'] as $header ) {
+            header( $header, false );
+        }
+        // 與 WooCommerce 的 wc-ajax 回應相同，瀏覽器與 CDN 都不存。
+        header( 'Cache-Control: no-cache, must-revalidate, max-age=0, no-store, private', true );
+        header( 'X-Accel-Expires: 0', true );
+        header( 'X-Robots-Tag: noindex', true );
+        header( 'X-YS-Cache: HIT', true );
+        header( 'X-YS-Cache-Engine: early', true );
+        header( 'Content-Length: ' . strlen( $body ), true );
+        echo $body; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
+        exit;
+    }
+    if ( $_POST ) {
         return;
     }
 

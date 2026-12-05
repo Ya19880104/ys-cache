@@ -14,6 +14,11 @@ defined( 'ABSPATH' ) || exit;
  */
 final class YSCacheEarlyStore {
     public const MAX_TTL = 43200;
+    /**
+     * WooCommerce 迷你購物車片段（購物車是空的訪客）的查詢字串：以網站首頁（或語言首頁）的路徑加上它存成 JSON 項目，
+     * 與該路徑的頁面同一個清除群組。
+     */
+    public const FRAGMENTS_QUERY = 'wc-ajax=get_refreshed_fragments';
     /** 另外快取參數正規化後的長度上限（見 YSCacheEarlyRequest::queryParts()）。 */
     public const MAX_QUERY_LENGTH = 1024;
     private const FORMAT = 4;
@@ -144,12 +149,14 @@ final class YSCacheEarlyStore {
      * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組。
      */
     public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '' ): bool {
+        // 迷你購物車片段（FRAGMENTS_QUERY）是 JSON，其他一律是完整 HTML：兩種內容只能存在各自的鍵底下。
+        $fragments = $query === self::FRAGMENTS_QUERY;
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
             ! self::validCacheQuery( $query ) ||
-            $ttl < 1 || ! self::validHtml( $html ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $policy ) ) {
+            $ttl < 1 || ! ( $fragments ? self::validFragments( $html ) : self::validHtml( $html ) ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $policy ) ) {
             return false;
         }
-        $headers = self::safeHeaders( $headers );
+        $headers = self::safeHeaders( $headers, $fragments );
         if ( $headers === null ) {
             return false;
         }
@@ -265,7 +272,7 @@ final class YSCacheEarlyStore {
             ! is_int( $data['created'] ?? null ) || ! is_int( $data['expires'] ?? null ) ||
             $data['expires'] <= $now || $data['expires'] > $now + self::MAX_TTL || $data['created'] > $now + 60 ||
             ! is_array( $data['generation'] ?? null ) || $data['generation'] !== self::generations( $directory, $path ) ||
-            ! is_array( $data['headers'] ?? null ) || self::safeHeaders( $data['headers'] ) !== $data['headers'] ||
+            ! is_array( $data['headers'] ?? null ) || self::safeHeaders( $data['headers'], $query === self::FRAGMENTS_QUERY ) !== $data['headers'] ||
             ! in_array( $data['encoding'] ?? null, [ 'gzip' ], true ) ||
             ! is_string( $data['etag'] ?? null ) || ! preg_match( '~\A[a-f0-9]{32}\z~', $data['etag'] ) ||
             ! is_string( $data['body_hash'] ?? null ) ||
@@ -506,7 +513,21 @@ final class YSCacheEarlyStore {
             preg_match( '~\sdata-ys-ec-partition-(?:key|generation)\s*=~i', $html ) === 0;
     }
 
-    private static function safeHeaders( array $headers ): ?array {
+    /**
+     * 空購物車的迷你購物車片段回應：JSON 物件，fragments 是物件，cart_hash 是空的（購物車有商品時帶雜湊），沒有錯誤，
+     * 也沒有每次回應不同的 nonce 屬性。
+     */
+    private static function validFragments( string $json ): bool {
+        if ( $json === '' || strlen( $json ) > self::MAX_HTML || preg_match( '~<(?:script|style|link)\b[^>]*\snonce\s*=~i', $json ) === 1 ||
+            preg_match( '~\sdata-ys-ec-partition-(?:key|generation)\s*=~i', $json ) === 1 ) {
+            return false;
+        }
+        $data = json_decode( $json, true, 16 );
+        return is_array( $data ) && is_array( $data['fragments'] ?? null ) && ( $data['cart_hash'] ?? '' ) === '' && ! array_key_exists( 'error', $data );
+    }
+
+    /** $json：迷你購物車片段的項目，Content-Type 必須是 application/json（其他項目必須是 text/html）。 */
+    private static function safeHeaders( array $headers, bool $json = false ): ?array {
         $safe = [];
         $seen = [];
         foreach ( $headers as $line ) {
@@ -521,7 +542,7 @@ final class YSCacheEarlyStore {
                 'x-accel-redirect', 'x-sendfile', 'content-encoding', 'content-length', 'content-range',
             ], true ) || ( $name === 'pragma' && stripos( $value, 'no-cache' ) !== false ) ||
                 ( $name === 'vary' && strcasecmp( $value, 'Accept-Encoding' ) !== 0 ) ||
-                ( $name === 'content-type' && ! preg_match( '~\Atext/html(?:\s*;\s*charset\s*=\s*(?:"[a-z0-9._-]+"|[a-z0-9._-]+))?\z~i', $value ) ) ||
+                ( $name === 'content-type' && ! preg_match( '~\A' . ( $json ? 'application/json' : 'text/html' ) . '(?:\s*;\s*charset\s*=\s*(?:"[a-z0-9._-]+"|[a-z0-9._-]+))?\z~i', $value ) ) ||
                 ( str_starts_with( $name, 'content-security-policy' ) && stripos( $value, 'nonce-' ) !== false ) ) {
                 return null;
             }

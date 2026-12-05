@@ -1,6 +1,7 @@
 <?php
 
 use YangSheep\Cache\YSCacheEarlyRequest as Request;
+use YangSheep\Cache\YSCacheEarlyStore as Store;
 
 if ( PHP_SAPI !== 'cli' ) {
     exit;
@@ -231,6 +232,46 @@ foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc'
     'blc_products_wish_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share' ] as $name ) {
     expect_same( 'cookie', $hit( $request, $analytics + [ $name => '1' ] ), 'Bypass state cookie ' . $name );
 }
+// WooCommerce 迷你購物車片段（cart-fragments.js 在每個分頁的第一頁 POST 到首頁的 ?wc-ajax=get_refreshed_fragments）：
+// 購物車是空的訪客由讀取器送出；購物車有商品時不論「對購物車內有商品的顧客也送出快取頁面」設定都交給 WordPress。
+$fragmentsConfig = $config + [ 'woo_fragments' => true, 'home_path' => '/', 'fragments_homes' => [ '/', '/en/' ] ];
+$fragmentsServer = array_replace( $request, [ 'REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?wc-ajax=get_refreshed_fragments', 'QUERY_STRING' => 'wc-ajax=get_refreshed_fragments',
+    'HTTP_X_REQUESTED_WITH' => 'XMLHttpRequest', 'HTTP_ACCEPT' => '*/*', 'HTTP_ORIGIN' => 'https://' . $host, 'CONTENT_LENGTH' => '18' ] );
+$fragmentsKey = [ 'path' => '/', 'variant' => 'd', 'query' => Store::FRAGMENTS_QUERY ];
+expect_same( $fragmentsKey, Request::fragmentsRequest( $fragmentsServer, [], $fragmentsConfig ), 'Serve the empty-cart fragments of a same-site AJAX POST' );
+expect_same( $fragmentsKey, Request::fragmentsRequest( $fragmentsServer, $analytics + [ 'wp_woocommerce_session_abc' => 'x' ], $fragmentsConfig ), 'Serve them with analytics cookies or an empty WooCommerce session' );
+expect_same( [ 'path' => '/en/', 'variant' => 'm', 'query' => Store::FRAGMENTS_QUERY ], Request::fragmentsRequest( array_replace( $fragmentsServer,
+    [ 'REQUEST_URI' => '/en/?wc-ajax=get_refreshed_fragments', 'HTTP_USER_AGENT' => $iphone ] ), [], $fragmentsConfig ), 'Serve the fragments of a language home and a phone separately' );
+expect_same( $fragmentsKey, Request::fragmentsRequest( array_replace( $fragmentsServer, [ 'REQUEST_METHOD' => 'GET', 'CONTENT_LENGTH' => '' ] ), [], $fragmentsConfig ), 'Serve a GET for the same endpoint' );
+foreach ( [
+    'the cart has items' => [ [], [ 'woocommerce_items_in_cart' => '1' ] ],
+    'a cart hash' => [ [], [ 'woocommerce_cart_hash' => 'x' ] ],
+    'a logged-in user' => [ [], [ 'wordpress_logged_in_abc' => '1' ] ],
+    'a currency choice' => [ [], [ 'wmc_current_currency' => 'USD' ] ],
+] as $label => [ $override, $cookies ] ) {
+    expect_same( 'cookie', Request::fragmentsRequest( array_replace( $fragmentsServer, $override ), $cookies, $fragmentsConfig + [ 'deny_cookies' => Request::DENY_COOKIES ] ), 'Hand the fragments to WooCommerce when ' . $label );
+}
+foreach ( [
+    'another origin' => [ 'HTTP_ORIGIN' => 'https://evil.example' ],
+    'an authorization header' => [ 'HTTP_AUTHORIZATION' => 'Bearer x' ],
+    'a large body' => [ 'CONTENT_LENGTH' => '5000' ],
+] as $label => $override ) {
+    expect_same( 'header', Request::fragmentsRequest( array_replace( $fragmentsServer, $override ), [], $fragmentsConfig ), 'Hand the fragments to WooCommerce with ' . $label );
+}
+expect_same( 'host', Request::fragmentsRequest( array_replace( $fragmentsServer, [ 'HTTPS' => '' ] ), [], $fragmentsConfig ), 'Only over HTTPS' );
+foreach ( [
+    'without WooCommerce' => [ $fragmentsServer, $config + [ 'home_path' => '/' ] ],
+    'another endpoint' => [ array_replace( $fragmentsServer, [ 'REQUEST_URI' => '/?wc-ajax=add_to_cart', 'QUERY_STRING' => 'wc-ajax=add_to_cart' ] ), $fragmentsConfig ],
+    'extra parameters' => [ array_replace( $fragmentsServer, [ 'REQUEST_URI' => '/?wc-ajax=get_refreshed_fragments&x=1' ] ), $fragmentsConfig ],
+    'a path that is no home page' => [ array_replace( $fragmentsServer, [ 'REQUEST_URI' => '/shop/?wc-ajax=get_refreshed_fragments' ] ), $fragmentsConfig ],
+    'another method' => [ array_replace( $fragmentsServer, [ 'REQUEST_METHOD' => 'PUT' ] ), $fragmentsConfig ],
+] as $label => [ $server, $settings ] ) {
+    expect_same( null, Request::fragmentsRequest( $server, [], $settings ), 'Leave the request to the page rules ' . $label );
+}
+expect_same( $fragmentsKey, Request::fragmentsWriterPath( $fragmentsServer, [ '_ga' => '1', 'PHPSESSID' => 'abc' ], $fragmentsConfig ), 'Write the fragments with analytics and a PHP session cookie' );
+expect_same( null, Request::fragmentsWriterPath( $fragmentsServer, [ 'wp_woocommerce_session_abc' => 'x' ], $fragmentsConfig ), 'Never write the fragments for a WooCommerce session' );
+expect_same( null, Request::fragmentsWriterPath( array_replace( $fragmentsServer, [ 'HTTP_X_FORWARDED_HOST' => 'evil.example' ] ), [], $fragmentsConfig ), 'Never write the fragments behind a mismatched proxy host' );
+
 $cartAllowed = $config + [ 'deny_cookies' => Request::DENY_COOKIES ];
 expect_same( 'd', $hit( $request, [ 'woocommerce_items_in_cart' => '1', 'woocommerce_cart_hash' => 'x', 'wp_woocommerce_session_abc' => 'x' ], $cartAllowed )['variant'] ?? null, 'Serve cart visitors when the site enables fragments refresh' );
 expect_same( 'cookie', $hit( $request, [ 'wordpress_logged_in_x' => '1' ], $cartAllowed ), 'Logged-in users always bypass' );

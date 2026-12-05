@@ -28,6 +28,9 @@ final class YSCache {
     /** 早期快取寫入候選：YSCacheEarlyRequest::writerPath() 回傳的路徑與變體。 */
     private ?array $earlyRequest = null;
     private ?array $earlySnapshot = null;
+    /** 可以寫入共用快取的迷你購物車片段請求（YSCacheEarlyRequest::fragmentsWriterPath()）與渲染開始時的世代。 */
+    private ?array $fragmentsRequest = null;
+    private ?array $fragmentsSnapshot = null;
     /** 渲染開始時的主機安全政策檔雜湊（寫入早期快取時一併記錄）。 */
     private string $earlyPolicy = '';
     /** TranslatePress 非預設語言：等 trp_translated_html 輸出翻譯結果後再寫入。 */
@@ -457,6 +460,19 @@ final class YSCache {
                 // 用自己的回呼：wp 階段撤掉時不會連帶移除預載或其他外掛加上的 __return_true。
                 add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
             }
+            // 空購物車的迷你購物車片段（WooCommerce 在 template_redirect 處理 wc-ajax）：回應給所有空購物車的訪客共用，
+            // 同樣不讓 PixelYourSite 開 session（它在 wp 開）。購物車是否真的是空的，等 WooCommerce 載入購物車後再確認。
+            $fragments = $request === null && ! $forged && ! is_user_logged_in()
+                ? YSCacheEarlyRequest::fragmentsWriterPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), wp_unslash( $_COOKIE ), YSCacheEarly::config( $settings ) )
+                : null;
+            $fragmentsSnapshot = $fragments === null ? null : YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $fragments['path'] );
+            if ( $fragmentsSnapshot !== null ) {
+                $this->fragmentsRequest = $fragments;
+                $this->fragmentsSnapshot = $fragmentsSnapshot;
+                $this->earlyPolicy = YSCacheEarly::policyDigest();
+                add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+                add_action( 'wc_ajax_get_refreshed_fragments', [ $this, 'captureFragments' ], 0, 0 );
+            }
         }
         // 早期快取的另外快取參數（例如 ?product=）與路徑共用群組世代，同樣要記下渲染開始時的世代。
         if ( in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) && ( empty( $_SERVER['QUERY_STRING'] ) || $this->earlyRequest !== null ) ) {
@@ -486,6 +502,49 @@ final class YSCache {
     /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */
     public static function skipPixelSession(): bool {
         return true;
+    }
+
+    /**
+     * wc_ajax_get_refreshed_fragments 動作（WooCommerce 的處理函式之前）：購物車是空的時，把 WooCommerce 送出的 JSON 存成共用的
+     * 迷你購物車片段（讀取器之後在 WordPress 載入前送出）。購物車有商品、渲染讀了這位訪客的 PHP session、回應設定了狀態 cookie、
+     * 或印出這次請求帶來的訪客身分時不寫入。
+     */
+    public function captureFragments(): void {
+        $cart = $this->fragmentsRequest !== null && function_exists( 'WC' ) ? ( WC()->cart ?? null ) : null;
+        if ( ! is_object( $cart ) || ! is_callable( [ $cart, 'is_empty' ] ) || ! $cart->is_empty() ) {
+            return;
+        }
+        $settings = self::settings();
+        ob_start( function ( string $json, int $phase ) use ( $settings ): string {
+            if ( ! ( $phase & PHP_OUTPUT_HANDLER_FINAL ) || ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
+                return $json;
+            }
+            $status = http_response_code();
+            if ( headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() || self::fragmentsStateCookie( $settings ) ||
+                YSCacheIntegrations::printsRequestIdentity( $json, $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ) {
+                return $json;
+            }
+            YSCacheEarlyStore::write( YSCacheEarly::directory(), YSCacheEarly::host(), (string) $this->fragmentsRequest['path'], (array) $this->fragmentsSnapshot,
+                [ 'Content-Type: application/json; charset=UTF-8' ], $json, (int) $settings['ttl_seconds'], (string) $this->fragmentsRequest['variant'],
+                $this->earlyPolicy, isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, YSCacheEarlyStore::FRAGMENTS_QUERY );
+            return $json;
+        } );
+    }
+
+    /** 迷你購物車片段的回應設定了狀態 cookie（購物車、WooCommerce 工作階段或排除清單裡的名稱；刪除 cookie 不算）。 */
+    private static function fragmentsStateCookie( array $settings ): bool {
+        $state = [ ...YSCacheEarly::config( $settings )['deny_cookies'], ...YSCacheEarlyRequest::CART_COOKIES, 'wp_woocommerce_session_' ];
+        foreach ( headers_list() as $header ) {
+            if ( preg_match( '~\ASet-Cookie:\s*([^=;\s]+)=([^;]*)~i', $header, $cookie ) !== 1 || $cookie[2] === '' || strcasecmp( $cookie[2], 'deleted' ) === 0 ) {
+                continue;
+            }
+            foreach ( $state as $prefix ) {
+                if ( is_string( $prefix ) && $prefix !== '' && str_starts_with( $cookie[1], $prefix ) ) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** 只有 WordPress 才知道的兩項請求檢查（不看頁面內容）：網址不是別名寫法，YS CART 參數是它會連結的形狀。 */

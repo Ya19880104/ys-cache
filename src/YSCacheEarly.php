@@ -479,7 +479,8 @@ final class YSCacheEarly {
         }
         $cacheQuery = self::ysCartActive() ? YSCacheEarlyRequest::YS_CART_QUERY_KEYS : [];
         foreach ( self::lines( $settings['cache_query_params'] ?? '' ) as $name ) {
-            if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) ) {
+            // wc-ajax 保留給迷你購物車片段的 JSON 項目，不能當成頁面的參數另存。
+            if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) && $name !== 'wc-ajax' ) {
                 $cacheQuery[] = $name;
             }
         }
@@ -514,7 +515,29 @@ final class YSCacheEarly {
             // 只依設定決定，不依這次請求有沒有載入 YS CART：逐頁停用外掛的工具或 YS CART 自己的相容性檢查讓某些請求沒有 YS CART 時，
             // drop-in 內容若跟著改變，每次切換都會重新同步並清除全站快取。沒有 YS CART 時不會有人發出標記。
             'empty_cart_sessions' => $emptyCartSessions,
+            // WooCommerce 列在未經篩選的外掛清單：讀取器送出空購物車的迷你購物車片段（與 ysCartActive() 相同，只依已存的清單決定）。
+            'woo_fragments'    => self::pluginListed( '~(?:\A|/)woocommerce\.php\z~' ),
+            'fragments_homes'  => self::fragmentsHomes(),
         ];
+    }
+
+    /**
+     * 迷你購物車片段的請求會送到的首頁路徑（WooCommerce 以 home_url() 組出 wc-ajax 網址）：網站首頁，加上 TranslatePress 各已發佈語言的
+     * 首頁（/en/；預設語言也加子目錄時連同它）。只依已存的 home 與 trp_settings 決定，drop-in 內容不隨請求改變。
+     */
+    private static function fragmentsHomes(): array {
+        $home = rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/';
+        $paths = [ $home ];
+        $trp = self::storedOption( 'trp_settings' );
+        $slugs = is_array( $trp ) && is_array( $trp['url-slugs'] ?? null ) ? $trp['url-slugs'] : [];
+        foreach ( is_array( $trp ) ? (array) ( $trp['publish-languages'] ?? [] ) : [] as $code ) {
+            $slug = is_string( $code ) && is_string( $slugs[ $code ] ?? null ) ? strtolower( trim( $slugs[ $code ], '/' ) ) : '';
+            if ( preg_match( '~\A[a-z0-9_-]{1,32}\z~', $slug ) === 1
+                && ( $code !== ( $trp['default-language'] ?? '' ) || ( $trp['add-subdirectory-to-default-language'] ?? '' ) === 'yes' ) ) {
+                $paths[] = $home . $slug . '/';
+            }
+        }
+        return array_values( array_unique( $paths ) );
     }
 
     /**
@@ -765,6 +788,9 @@ final class YSCacheEarly {
             'language_hosts'   => $config['language_hosts'],
             'policy_file'      => self::policyFile(),
             'empty_cart_sessions' => $config['empty_cart_sessions'],
+            // 空購物車的迷你購物車片段由讀取器送出（YSCacheEarlyRequest::fragmentsRequest()）。
+            'woo_fragments'    => $config['woo_fragments'],
+            'fragments_homes'  => $config['fragments_homes'],
         ];
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $restoreEmpty = is_file( $file ) && ( filesize( $file ) === 0 || str_contains( (string) file_get_contents( $file ), "// Restore empty drop-in\n" ) );

@@ -452,6 +452,16 @@ namespace {
             'The drop-in passes the language domains to the reader' );
         unset( $GLOBALS['options']['trp_settings'], $GLOBALS['option_cache']['trp_settings'] );
         expect_same( true, Early::sync( $settings ), 'Sync the reader again without the language domain' );
+        // 迷你購物車片段的首頁路徑：網站首頁加上 TranslatePress 各已發佈語言的首頁（預設語言加子目錄時連同它），寫進 drop-in。
+        $GLOBALS['options']['trp_settings'] = [ 'publish-languages' => [ 'zh_TW', 'en_US' ], 'default-language' => 'zh_TW', 'url-slugs' => [ 'zh_TW' => 'zh-tw', 'en_US' => 'EN' ] ];
+        unset( $GLOBALS['option_cache']['trp_settings'] );
+        expect_same( [ '/', '/en/' ], Early::config( $settings, true )['fragments_homes'], 'Serve fragments on the home page and each language home' );
+        $GLOBALS['options']['trp_settings']['add-subdirectory-to-default-language'] = 'yes';
+        unset( $GLOBALS['option_cache']['trp_settings'] );
+        expect_same( [ '/', '/zh-tw/', '/en/' ], Early::config( $settings, true )['fragments_homes'], 'Include the default language subdirectory' );
+        expect_same( true, Early::sync( $settings ) && str_contains( (string) file_get_contents( $dropin ), "'fragments_homes' => " ), 'The drop-in passes the fragment home paths to the reader' );
+        unset( $GLOBALS['options']['trp_settings'], $GLOBALS['option_cache']['trp_settings'] );
+        expect_same( true, Early::sync( $settings ), 'Sync the reader again without TranslatePress' );
 
         // 審查修正：/tmp（tmpfs）清空後自動重建儲存區，清除時不再卸下 drop-in。
         $wipe = static function ( string $path ): void {
