@@ -150,9 +150,11 @@ $stripConfig = $config + [ 'never_store_paths' => [ '/landing/*', '/contact/', '
 $tracked = array_replace( $request, [ 'REQUEST_URI' => '/sale/?utm_source=fb' ] );
 expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/sale/' ), 'Strip for a cookieless visitor on a storable path' );
 expect_same( true, Request::strippable( $tracked, [ '_ga' => 'GA1.1.1.1', '_fbp' => 'fb.1', Request::EMPTY_CART_COOKIE => str_repeat( 'a', 32 ) ], $stripConfig, '/sale/' ), 'Strip with analytics cookies only' );
+// PHP session cookie 的訪客也可能寫入（寫入端在輸出時確認渲染沒有開啟這個 session）。
+expect_same( true, Request::strippable( $tracked, [ (string) ini_get( 'session.name' ) => 'abc', '_ga' => 'GA1.1.1.1' ], $stripConfig, '/sale/' ), 'Strip for a PHP session visitor' );
 foreach ( [
-    'a PHP session' => [ [ (string) ini_get( 'session.name' ) => 'abc' ], '/sale/' ],
     'a consent cookie' => [ [ 'cookielawinfo-checkbox-analytics' => 'yes' ], '/sale/' ],
+    'a PHP session cookie with another name' => [ [ 'MYSESSID' => 'abc' ], '/sale/' ],
     'a YS CART session' => [ [ 'ys_ec_session' => 'abc', Request::EMPTY_CART_COOKIE => str_repeat( 'a', 32 ) ], '/sale/' ],
     'an excluded path' => [ [], '/landing/' ],
     'an excluded child path' => [ [], '/landing/spring/' ],
@@ -221,8 +223,11 @@ $analytics = [ '_ga' => 'GA1.1.1.1', '_ga_ABC' => 'x', '_fbp' => 'fb.1', '_fbc' 
     'pysTrafficSource' => 'google.com', 'pys_landing_page' => 'x', 'sbjs_current' => 'x', '_gcl_au' => 'x', 'woocommerce_recently_viewed' => '12|13',
     'ys_ec_src_attr' => 'x', 'wp-settings-1' => 'x', 'cookielawinfo-checkbox' => 'yes' ];
 expect_same( 'd', $hit( $request, $analytics )['variant'] ?? null, 'Ignore analytics, session and history cookies when serving' );
+// 清空購物車或下單後只剩 WooCommerce session（約保留兩天）：購物車是空的，照常送出快取（與 WP Rocket 相同）。
+expect_same( 'd', $hit( $request, $analytics + [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ] )['variant'] ?? null, 'Serve a visitor whose WooCommerce session has an empty cart' );
+expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ], $config ), 'Do not store a render for a WooCommerce session' );
 foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc', 'comment_author_abc', 'comment_author_email_abc',
-    'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_abc', 'ys_ec_session', 'ys_ec_tks_x',
+    'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session', 'ys_ec_tks_x',
     'blc_products_wish_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share' ] as $name ) {
     expect_same( 'cookie', $hit( $request, $analytics + [ $name => '1' ] ), 'Bypass state cookie ' . $name );
 }
@@ -368,7 +373,9 @@ expect_same( '', Request::pageLanguage( '/zh-tw/', [] ), 'Sites without Translat
 // 寫入端只接受乾淨請求。
 expect_same( [ 'path' => '/product-category/soap/', 'variant' => 'd' ], Request::writerPath( $request, [], $config ), 'Write from a cookieless request' );
 expect_same( 'm', Request::writerPath( array_replace( $request, [ 'HTTP_USER_AGENT' => $iphone ] ), [ '_ga' => '1', '_fbp' => '1', 'pys_landing_page' => 'x' ], $config )['variant'] ?? null, 'Write with analytics cookies only' );
-expect_same( null, Request::writerPath( $request, [ 'PHPSESSID' => 'abc' ], $config ), 'Never write from a PHP session' );
+// PHP session cookie 是寫入候選（與 WP Rocket 相同）；渲染時有程式開啟這個 session 時，寫入端在輸出時放棄。
+expect_same( 'd', Request::writerPath( $request, [ 'PHPSESSID' => 'abc', '_ga' => '1' ], $config )['variant'] ?? null, 'A PHP session cookie is a writer candidate' );
+expect_same( null, Request::writerPath( $request, [ 'PHPSESSID' => 'abc' ], $config + [ 'session_name' => 'MYSESSID' ] ), 'Only the PHP session cookie name counts' );
 expect_same( null, Request::writerPath( $request, [ 'woocommerce_recently_viewed' => '12' ], $config ), 'Never write with visitor history' );
 expect_same( null, Request::writerPath( $request, [ 'woocommerce_items_in_cart' => '1' ], $cartAllowed ), 'Never write with a cart even when serving cart visitors' );
 expect_same( null, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/?utm_source=fb' ] ), [], $config ), 'Never write while tracking parameters are still in the request (the reader strips them first)' );
@@ -381,7 +388,7 @@ expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUE
 expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=abc&&', 'QUERY_STRING' => 'product=abc&&' ] ), [], $queryConfig ), 'Never write while empty segments are still in the request (the reader tidies them first)' );
 expect_same( null, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/?', 'QUERY_STRING' => '' ] ), [], $config ), 'Never write a bare question mark the reader left in place' );
 expect_same( null, Request::writerPath( array_replace( $productRequest, [ 'REQUEST_URI' => '/shop/?product=%E6%89%8B%2D', 'QUERY_STRING' => 'product=%E6%89%8B%2D' ] ), [], $queryConfig ), 'Never write an encoded alias of a cached parameter' );
-expect_same( null, Request::writerPath( $request, [ 'mysess' => '1' ], $config + [ 'session_name' => 'mysess', 'writer_cookies' => [ 'mysess' ] ] ), 'Never write from the configured session cookie' );
+expect_same( 'd', Request::writerPath( $request, [ 'mysess' => '1' ], $config + [ 'session_name' => 'mysess' ] )['variant'] ?? null, 'The configured session cookie name is a writer candidate (the writer checks the render)' );
 
 // 百分比編碼的大小寫不影響網址（RFC 3986）：WordPress 的連結是小寫，WordPress 的 HTTP 函式庫、Google 與通訊軟體常送大寫。
 // 讀取與寫入都使用小寫的標準路徑，同一頁只存一份。

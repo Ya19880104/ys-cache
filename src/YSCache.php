@@ -1218,7 +1218,7 @@ final class YSCache {
      * 頁面印出這次請求帶來的訪客身分（請求 cookie、IP、PHP session 裡的值）時不寫入。
      */
     private function earlyHtmlAllowed( string $html ): bool {
-        return self::isCompleteHtml( $html ) && YSCacheIntegrations::shareableHtml( $html ) &&
+        return self::isCompleteHtml( $html ) && YSCacheIntegrations::shareableHtml( $html ) && ! self::readVisitorSession() &&
             ! YSCacheIntegrations::printsRequestIdentity( $html, $_COOKIE, YSCachePreload::isPreloadRequest() ? [] : $_SERVER,
                 isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) &&
             // 另外快取的參數值不合格就不必再比對追蹤參數（較便宜的檢查先跑）。
@@ -1226,6 +1226,23 @@ final class YSCache {
             // 讀取器拿掉的追蹤參數仍出現在頁面上（例如 wp-config.php 先存下了原始網址）：這是這位訪客的值，不寫入。
             ! YSCacheIntegrations::printsStrippedQuery( $html, defined( 'YS_CACHE_STRIPPED_QUERY' ) ? (string) YS_CACHE_STRIPPED_QUERY : '' ) &&
             ! self::trackingSuppressed( $html ) && apply_filters( 'ys_cache_allow_html', true, $html );
+    }
+
+    /**
+     * 這次渲染讀了訪客帶來的 PHP session：請求帶著 session cookie，而且有程式開啟過 session（$_SESSION 有定義；read_and_close
+     * 之後狀態雖然回到 NONE，$_SESSION 仍已讀進來）。頁面可能印出 session 裡比對不出來的短值（名字、驗證碼），所以不寫入。
+     * 沒有程式開啟時，頁面讀不到這位訪客的 session，與沒有 cookie 的訪客相同（共用渲染已請 PixelYourSite 不開 session）。
+     */
+    private static function readVisitorSession(): bool {
+        if ( ! isset( $_SESSION ) ) {
+            return false;
+        }
+        foreach ( [ (string) ini_get( 'session.name' ), function_exists( 'session_name' ) ? (string) session_name() : '' ] as $name ) {
+            if ( $name !== '' && isset( $_COOKIE[ $name ] ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

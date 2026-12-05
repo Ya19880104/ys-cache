@@ -44,8 +44,12 @@ final class YSCacheEarlyRequest {
         'woocommerce_current_currency', 'wmc_current_currency', 'woocs_current_currency', 'aelia_cs_selected_currency',
         'wcml_client_currency', 'trp_language', 'woo-share',
     ];
-    /** 非空購物車與 WooCommerce session。設定允許時改由 WooCommerce fragments 更新迷你購物車。 */
-    public const CART_COOKIES = [ 'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_' ];
+    /**
+     * 購物車有商品：WooCommerce（傳統流程與區塊的 Store API）加入商品時設定這兩個 cookie，購物車清空時刪掉。設定允許時改由
+     * WooCommerce fragments 更新迷你購物車。清空購物車或下單後只剩 wp_woocommerce_session_（約保留兩天）的訪客購物車是空的，
+     * 照常送出快取，與 WP Rocket 相同；寫入端仍不寫入帶這個 session 的渲染。
+     */
+    public const CART_COOKIES = [ 'woocommerce_items_in_cart', 'woocommerce_cart_hash' ];
 
     /** 寫入端可接受的分析 cookie：只供 JavaScript 或伺服器事件讀取，渲染頁面時不會用到。 */
     public const ANALYTICS_COOKIES = [
@@ -137,10 +141,12 @@ final class YSCacheEarlyRequest {
             return null;
         }
         // 工作階段已過期、只剩空購物車標記的訪客和一般訪客相同；帶著工作階段本身仍不寫入。
+        // PHP session cookie（例如 PixelYourSite 在購物車片段請求開的 PHPSESSID）照常是寫入候選，與 WP Rocket 相同：共用渲染請
+        // PixelYourSite 不開 session，渲染時仍有程式開啟這位訪客的 session 時，寫入端在輸出時放棄（YSCache::readVisitorSession()）。
         $allowed = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
         $session = (string) ( $config['session_name'] ?? 'PHPSESSID' );
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name === $session || ! self::matches( (string) $name, $allowed ) ) {
+            if ( (string) $name !== $session && ! self::matches( (string) $name, $allowed ) ) {
                 return null;
             }
         }
@@ -341,8 +347,8 @@ final class YSCacheEarlyRequest {
     }
 
     /**
-     * 讀取器只在這次渲染可能寫入共用快取時才拿掉追蹤參數：排除路徑與公開表單路徑、帶有寫入端不接受的 cookie（PHP session、
-     * 同意聲明、工作階段等）或代理標頭不一致的請求不會寫入，拿掉參數只會讓頁面裡讀取 $_GET 的表單與外掛少了追蹤值，所以原樣交給 WordPress。
+     * 讀取器只在這次渲染可能寫入共用快取時才拿掉追蹤參數：排除路徑與公開表單路徑、帶有寫入端不接受的 cookie（同意聲明、
+     * 工作階段等；PHP session cookie 可以寫入）或代理標頭不一致的請求不會寫入，拿掉參數只會讓頁面裡讀取 $_GET 的表單與外掛少了追蹤值，所以原樣交給 WordPress。
      * cookie 以寫入端預設的分析 cookie 清單判斷（ys_cache_writer_cookie_prefixes 篩選器加入的名稱不在 drop-in 裡，帶這些 cookie 的追蹤造訪照舊不寫入）。
      */
     public static function strippable( array $server, array $cookies, array $config, string $path ): bool {
@@ -355,7 +361,7 @@ final class YSCacheEarlyRequest {
         $session = (string) ini_get( 'session.name' );
         $allowed = [ ...self::ANALYTICS_COOKIES, self::EMPTY_CART_COOKIE ];
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name === $session || ! self::matches( (string) $name, $allowed ) ) {
+            if ( (string) $name !== $session && ! self::matches( (string) $name, $allowed ) ) {
                 return false;
             }
         }

@@ -153,8 +153,11 @@ try {
     $bare = $raw( '/landing/?' );
     expect_same( [ 'miss', '/landing/', '', '-' ], [ $header( $bare, 'x-ys-cache-early' ), $seen( $bare, 'x-test-uri' ), $seen( $bare, 'x-test-query' ), $seen( $bare, 'x-test-stripped' ) ],
         'Drop a bare question mark before WordPress renders' );
+    $bareConsent = $raw( '/landing/?', [ 'Cookie: cookieyes-consent=consent:yes' ] );
+    expect_same( '/landing/?', $seen( $bareConsent, 'x-test-uri' ), 'Keep a bare question mark when the render is never stored' );
+    // PHP session cookie 的訪客也可能寫入（寫入端在輸出時確認渲染沒有開啟這個 session），所以一樣整理。
     $bareSession = $raw( '/landing/?', [ 'Cookie: PHPSESSID=abc' ] );
-    expect_same( '/landing/?', $seen( $bareSession, 'x-test-uri' ), 'Keep a bare question mark when the render is never stored' );
+    expect_same( '/landing/', $seen( $bareSession, 'x-test-uri' ), 'Drop a bare question mark for a PHP session visitor' );
 
     // 空段落與追蹤參數一起拿掉：WordPress 看到、印進頁面的是整理後的網址。
     foreach ( [
@@ -167,7 +170,7 @@ try {
             $seen( $tidied, 'x-test-get' ), $seen( $tidied, 'x-test-stripped' ) ], 'Tidy the query before WordPress renders: ' . $uri );
     }
     expect_same( 'HIT', $header( $fetch( '/shop/?&product=abc-soap&' ), 'x-ys-cache' ), 'Serve the product variant despite empty segments' );
-    $untidy = $fetch( '/landing/?&&', [ 'Cookie: PHPSESSID=abc' ] );
+    $untidy = $fetch( '/landing/?&&', [ 'Cookie: cookieyes-consent=consent:yes' ] );
     expect_same( [ 'miss', '/landing/?&&' ], [ $header( $untidy, 'x-ys-cache-early' ), $seen( $untidy, 'x-test-uri' ) ], 'Leave the query alone when the render is never stored' );
     // 名稱或值是編碼過的別名寫法：已有的副本照常送出；未命中時原樣交給 WordPress（不拿掉追蹤參數，寫入端也不寫入）。
     expect_same( [ 'HIT', $productHtml ], [ $header( $fetch( '/shop/?product=abc%2Dsoap' ), 'x-ys-cache' ), $fetch( '/shop/?%70roduct=abc-soap' )['body'] ], 'Serve an encoded alias from the canonical copy' );
@@ -183,8 +186,10 @@ try {
     expect_same( [ 'miss', '/members/vip/?utm_source=fb', '-' ], [ $header( $excluded, 'x-ys-cache-early' ), $seen( $excluded, 'x-test-uri' ), $seen( $excluded, 'x-test-stripped' ) ], 'Leave excluded paths untouched' );
     $form = $fetch( '/contact/?utm_source=fb' );
     expect_same( [ '/contact/?utm_source=fb', '{"utm_source":"fb"}' ], [ $seen( $form, 'x-test-uri' ), $seen( $form, 'x-test-get' ) ], 'Leave public form paths untouched' );
+    $consent = $fetch( '/landing/?utm_source=fb', [ 'Cookie: cookieyes-consent=consent:yes' ] );
+    expect_same( [ 'miss', '/landing/?utm_source=fb', '-' ], [ $header( $consent, 'x-ys-cache-early' ), $seen( $consent, 'x-test-uri' ), $seen( $consent, 'x-test-stripped' ) ], 'Leave visitors the writer refuses untouched' );
     $session = $fetch( '/landing/?utm_source=fb', [ 'Cookie: PHPSESSID=abc' ] );
-    expect_same( [ 'miss', '/landing/?utm_source=fb', '-' ], [ $header( $session, 'x-ys-cache-early' ), $seen( $session, 'x-test-uri' ), $seen( $session, 'x-test-stripped' ) ], 'Leave visitors the writer refuses untouched' );
+    expect_same( [ '/landing/', 'utm_source=fb' ], [ $seen( $session, 'x-test-uri' ), $seen( $session, 'x-test-stripped' ) ], 'Strip for a PHP session visitor (the writer checks the render)' );
     $analytics = $fetch( '/landing/?utm_source=fb', [ 'Cookie: _ga=GA1.1.1.1' ] );
     expect_same( [ '/landing/', 'utm_source=fb' ], [ $seen( $analytics, 'x-test-uri' ), $seen( $analytics, 'x-test-stripped' ) ], 'Strip for visitors with analytics cookies only' );
     $functional = $fetch( '/landing/?add-to-cart=12&utm_source=fb' );

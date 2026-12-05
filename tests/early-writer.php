@@ -487,7 +487,12 @@ namespace {
         if ( $path === '/plugin-private/' ) {
             header( 'Cache-Control: no-cache, must-revalidate' );
         }
-        if ( in_array( $path, [ '/session-real/', '/session-token/', '/nocache-then-session/', '/session-then-private/' ], true ) ) {
+        if ( $path === '/session-read-close/' ) {
+            // PixelYourSite 在 wc-ajax 的寫法：唯讀開啟後立刻關閉，session 狀態回到 NONE，$_SESSION 仍已讀進來。
+            session_save_path( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) );
+            session_start( [ 'read_and_close' => true ] );
+        }
+        if ( in_array( $path, [ '/session-real/', '/session-read/', '/session-token/', '/nocache-then-session/', '/session-then-private/' ], true ) ) {
             // A plugin opens a PHP session at init or wp (a real session_start()).
             if ( $path === '/nocache-then-session/' ) {
                 header( 'Expires: Wed, 11 Jan 1984 05:00:00 GMT' );
@@ -886,9 +891,13 @@ namespace {
         // 不會寫入的請求不拿掉追蹤參數：排除路徑、公開表單路徑、帶寫入端不接受的 cookie（表單照常讀到 utm）。
         $excludedLanding = $fetch( '/private-page/?utm_source=newsletter' );
         expect_same( [ 'BYPASS', true ], [ $header( $excludedLanding, 'x-ys-cache' ), str_contains( $excludedLanding['body'], 'utm_source' ) ], 'An excluded path keeps its tracking parameters' );
+        $consentLanding = $fetch( '/ad-landing-consent/?utm_source=newsletter', [ 'Cookie: cookieyes-consent=consent:yes' ] );
+        expect_same( [ 'BYPASS', true ], [ $header( $consentLanding, 'x-ys-cache' ), str_contains( $consentLanding['body'], 'utm_source' ) ], 'A visitor the writer refuses keeps the tracking parameters' );
+        expect_same( 'MISS', $header( $fetch( '/ad-landing-consent/?utm_source=newsletter', [ 'Cookie: _ga=GA1.1.1' ] ), 'x-ys-cache' ), 'A visitor with analytics cookies is stripped and cached' );
+        // 帶 PHP session cookie、渲染時沒有開啟 session 的訪客：一樣拿掉追蹤參數並寫入（與 WP Rocket 相同）。
         $sessionLanding = $fetch( '/ad-landing-session/?utm_source=newsletter', [ 'Cookie: PHPSESSID=visitor' ] );
-        expect_same( [ 'BYPASS', true ], [ $header( $sessionLanding, 'x-ys-cache' ), str_contains( $sessionLanding['body'], 'utm_source' ) ], 'A visitor the writer refuses keeps the tracking parameters' );
-        expect_same( 'MISS', $header( $fetch( '/ad-landing-session/?utm_source=newsletter', [ 'Cookie: _ga=GA1.1.1' ] ), 'x-ys-cache' ), 'A visitor with analytics cookies is stripped and cached' );
+        expect_same( [ 'MISS', false ], [ $header( $sessionLanding, 'x-ys-cache' ), str_contains( $sessionLanding['body'], 'utm_source' ) ], 'A PHP session visitor is stripped and cached' );
+        expect_same( true, is_array( $stored( '/ad-landing-session/' ) ), 'The clean render of a PHP session visitor is stored' );
         // 頁面仍從別處印出這位訪客的追蹤值（wp-config.php 先存下原始網址）：不寫入；乾淨的渲染照常寫入。
         $bypassed( $fetch( '/raw-uri/?fbclid=IwAR0abcdefghijklmnop' ), 'A page that prints a stripped click id' );
         $bypassed( $fetch( '/raw-uri/?utm_source=fb' ), 'A page that prints a stripped tracking segment' );
@@ -978,8 +987,8 @@ namespace {
         expect_same( [ 'MISS', true ], [ $header( $tracked, 'x-ys-cache' ), str_contains( $tracked['body'], '/shop/ abc-soap' ) ], 'Tracking tokens around a product link still render the product' );
         $trackedEntry = $stored( '/shop/', 'd', 'product=abc-soap' );
         expect_same( true, is_array( $trackedEntry ) && str_contains( $trackedEntry['html'], '/shop/ abc-soap' ), 'The stored product copy shows the product' );
-        // 沒有拿掉參數的請求（帶 PHP session）不寫入；PHP 漏掉的參數也不會讓別的內容存到這個鍵底下。
-        $bypassed( $fetch( '/shop/?' . str_repeat( '_kx&', 1000 ) . 'ys_ec_cat=soap', [ 'Cookie: PHPSESSID=flood' ] ), 'A flooded request that is not stripped' );
+        // 沒有拿掉參數的請求（帶寫入端不接受的 cookie）不寫入；PHP 漏掉的參數也不會讓別的內容存到這個鍵底下。
+        $bypassed( $fetch( '/shop/?' . str_repeat( '_kx&', 1000 ) . 'ys_ec_cat=soap', [ 'Cookie: cookieyes-consent=consent:yes' ] ), 'A flooded request that is not stripped' );
         expect_same( null, $stored( '/shop/', 'd', 'ys_ec_cat=soap' ), 'Nothing is stored for the flooded category request' );
         $bypassed( $fetch( '/shop/?ys_ec_cat=soap', [ 'X-Fixture-Drop-Get: ys_ec_cat' ] ), 'A render whose $_GET lost the cached parameter' );
         expect_same( null, $stored( '/shop/', 'd', 'ys_ec_cat=soap' ), 'A render without the cached parameter is never stored under it' );
@@ -1019,12 +1028,25 @@ namespace {
         expect_same( 'HIT', $header( $fetch( $upperEncoded ), 'x-ys-cache' ), 'The uppercase address hits the same entry' );
 
         // 不乾淨的請求只讀不寫。
+        $consent = $fetch( '/consent-visitor/', [ 'Cookie: cookieyes-consent=consent:yes; _ga=GA1.1.1' ] );
+        $bypassed( $consent, 'A request with a cookie the writer does not accept' );
+        expect_same( '', $header( $consent, 'x-fixture-pys-skip-session' ), 'Only shared renders skip the PixelYourSite session' );
+        expect_same( null, $stored( '/consent-visitor/' ), 'Nothing was stored from that request' );
+        expect_same( 'MISS', $header( $fetch( '/consent-visitor/', [ 'Cookie: _ga=GA1.1.1; _fbp=fb.1.2' ] ), 'x-ys-cache' ), 'Analytics cookies may write' );
+        expect_same( 'HIT', $header( $fetch( '/consent-visitor/', [ 'Cookie: cookieyes-consent=consent:yes' ] ), 'x-ys-cache' ), 'That cookie still receives the shared page' );
+        // 帶 PHP session cookie 的訪客（PixelYourSite 在購物車片段請求開的 PHPSESSID）：共用渲染不讓 PixelYourSite 開 session，
+        // 沒有程式開啟這個 session 時與一般訪客相同，可以寫入（與 WP Rocket 相同）。
         $session = $fetch( '/session-visitor/', [ 'Cookie: PHPSESSID=abc; _ga=GA1.1.1' ] );
-        $bypassed( $session, 'A PHP session request' );
-        expect_same( '', $header( $session, 'x-fixture-pys-skip-session' ), 'Only shared renders skip the PixelYourSite session' );
-        expect_same( null, $stored( '/session-visitor/' ), 'Nothing was stored from the session request' );
-        expect_same( 'MISS', $header( $fetch( '/session-visitor/', [ 'Cookie: _ga=GA1.1.1; _fbp=fb.1.2' ] ), 'x-ys-cache' ), 'Analytics cookies may write' );
-        expect_same( 'HIT', $header( $fetch( '/session-visitor/', [ 'Cookie: PHPSESSID=abc' ] ), 'x-ys-cache' ), 'A session cookie still receives the shared page' );
+        expect_same( [ 'MISS', 'yes' ], [ $header( $session, 'x-ys-cache' ), $header( $session, 'x-fixture-pys-skip-session' ) ], 'A PHP session visitor renders as a candidate without a PixelYourSite session' );
+        expect_same( true, is_array( $stored( '/session-visitor/' ) ), 'The render of a PHP session visitor is stored' );
+        expect_same( 'HIT', $header( $fetch( '/session-visitor/', [ 'Cookie: PHPSESSID=abc' ] ), 'x-ys-cache' ), 'A session cookie receives the shared page' );
+        // 渲染時有外掛開啟這位訪客的 session（包括 read_and_close：狀態回到 NONE，$_SESSION 已讀進來）：頁面可能印出 session 裡的短值，不寫入。
+        foreach ( [ '/session-read/' => 'A plugin that opens the visitor\'s PHP session', '/session-read-close/' => 'A plugin that reads the visitor\'s PHP session and closes it' ] as $path => $label ) {
+            $bypassed( $fetch( $path, [ 'Cookie: PHPSESSID=abc' ] ), $label );
+            expect_same( null, $stored( $path ), $label . ' is not stored' );
+            expect_same( 'MISS', $header( $fetch( $path ), 'x-ys-cache' ), $label . ': a cookieless render starts a new session and is still a candidate' );
+            expect_same( true, is_array( $stored( $path ) ), $label . ': the cookieless render is stored' );
+        }
         $query = $fetch( '/tracked-query/?orderby=price' );
         expect_same( 'query', $header( $query, 'x-ys-cache-early' ), 'Functional queries bypass the reader' );
         $bypassed( $query, 'A functional query' );
