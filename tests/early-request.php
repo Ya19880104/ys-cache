@@ -224,9 +224,14 @@ $analytics = [ '_ga' => 'GA1.1.1.1', '_ga_ABC' => 'x', '_fbp' => 'fb.1', '_fbc' 
     'pysTrafficSource' => 'google.com', 'pys_landing_page' => 'x', 'sbjs_current' => 'x', '_gcl_au' => 'x', 'woocommerce_recently_viewed' => '12|13',
     'ys_ec_src_attr' => 'x', 'wp-settings-1' => 'x', 'cookielawinfo-checkbox' => 'yes' ];
 expect_same( 'd', $hit( $request, $analytics )['variant'] ?? null, 'Ignore analytics, session and history cookies when serving' );
-// 清空購物車或下單後只剩 WooCommerce session（約保留兩天）：購物車是空的，照常送出快取（與 WP Rocket 相同）。
-expect_same( 'd', $hit( $request, $analytics + [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ] )['variant'] ?? null, 'Serve a visitor whose WooCommerce session has an empty cart' );
+// WooCommerce session 保留約兩天，重開瀏覽器後兩個購物車 cookie 消失、購物車卻可能仍有商品：
+// 關閉「對購物車內有商品的顧客也送出快取頁面」時交給 WordPress；開啟時照常送出（與 WP Rocket 相同）。
+expect_same( 'cookie', $hit( $request, $analytics + [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ] ), 'Hand a WooCommerce session to WordPress when cart visitors are not served' );
+expect_same( 'd', $hit( $request, $analytics + [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ], $config + [ 'deny_cookies' => Request::DENY_COOKIES ] )['variant'] ?? null,
+    'Serve a WooCommerce session when cart visitors are served' );
 expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ], $config ), 'Do not store a render for a WooCommerce session' );
+expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ], $config + [ 'deny_cookies' => Request::DENY_COOKIES ] ),
+    'Do not store a render for a WooCommerce session when cart visitors are served' );
 foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc', 'comment_author_abc', 'comment_author_email_abc',
     'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session', 'ys_ec_tks_x',
     'blc_products_wish_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share' ] as $name ) {
@@ -239,13 +244,16 @@ $fragmentsServer = array_replace( $request, [ 'REQUEST_METHOD' => 'POST', 'REQUE
     'HTTP_X_REQUESTED_WITH' => 'XMLHttpRequest', 'HTTP_ACCEPT' => '*/*', 'HTTP_ORIGIN' => 'https://' . $host, 'CONTENT_LENGTH' => '18' ] );
 $fragmentsKey = [ 'path' => '/', 'variant' => 'd', 'query' => Store::FRAGMENTS_QUERY ];
 expect_same( $fragmentsKey, Request::fragmentsRequest( $fragmentsServer, [], $fragmentsConfig ), 'Serve the empty-cart fragments of a same-site AJAX POST' );
-expect_same( $fragmentsKey, Request::fragmentsRequest( $fragmentsServer, $analytics + [ 'wp_woocommerce_session_abc' => 'x' ], $fragmentsConfig ), 'Serve them with analytics cookies or an empty WooCommerce session' );
+expect_same( $fragmentsKey, Request::fragmentsRequest( $fragmentsServer, $analytics, $fragmentsConfig ), 'Serve them with analytics cookies' );
+// 只剩 WooCommerce session 的顧客購物車可能仍有商品（重開瀏覽器後），片段一律由 WooCommerce 即時產生，並補回購物車 cookie。
+expect_same( 'cookie', Request::fragmentsRequest( $fragmentsServer, $analytics + [ 'wp_woocommerce_session_abc' => 'x' ], $fragmentsConfig ), 'Hand the fragments of a WooCommerce session to WooCommerce' );
 expect_same( [ 'path' => '/en/', 'variant' => 'm', 'query' => Store::FRAGMENTS_QUERY ], Request::fragmentsRequest( array_replace( $fragmentsServer,
     [ 'REQUEST_URI' => '/en/?wc-ajax=get_refreshed_fragments', 'HTTP_USER_AGENT' => $iphone ] ), [], $fragmentsConfig ), 'Serve the fragments of a language home and a phone separately' );
 expect_same( $fragmentsKey, Request::fragmentsRequest( array_replace( $fragmentsServer, [ 'REQUEST_METHOD' => 'GET', 'CONTENT_LENGTH' => '' ] ), [], $fragmentsConfig ), 'Serve a GET for the same endpoint' );
 foreach ( [
     'the cart has items' => [ [], [ 'woocommerce_items_in_cart' => '1' ] ],
     'a cart hash' => [ [], [ 'woocommerce_cart_hash' => 'x' ] ],
+    'a WooCommerce session' => [ [], [ 'wp_woocommerce_session_abc' => 'x' ] ],
     'a logged-in user' => [ [], [ 'wordpress_logged_in_abc' => '1' ] ],
     'a currency choice' => [ [], [ 'wmc_current_currency' => 'USD' ] ],
 ] as $label => [ $override, $cookies ] ) {

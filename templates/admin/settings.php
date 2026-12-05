@@ -283,7 +283,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Serve cached pages to shoppers with items in the cart', 'ys-cache' ); ?>
             </label>
-            <p class="description" id="ys-cache-cart-visitors-help"><?php esc_html_e( 'On by default, as in WP Rocket. Cart, checkout and account pages are never cached, and pages rendered for these shoppers are never stored. WooCommerce cart fragments refresh the mini cart after the page loads. Turn this off only if the theme shows cart-dependent prices or messages on catalog pages.', 'ys-cache' ); ?></p>
+            <p class="description" id="ys-cache-cart-visitors-help"><?php esc_html_e( 'On by default, as in WP Rocket. Shoppers with items in the cart or a WooCommerce session get cached pages too. Cart, checkout and account pages are never cached, and pages rendered for these shoppers are never stored. WooCommerce cart fragments refresh the mini cart after the page loads. Turn this off if the theme shows cart-dependent prices or messages on catalog pages, or shows the WooCommerce login or registration form on every page: on cached pages, the first submission of that form by a shopper with a session does nothing.', 'ys-cache' ); ?></p>
             <label class="ys-cache-switch">
                 <input name="preload" type="checkbox" role="switch" aria-describedby="ys-cache-preload-help<?php echo $preloadStatus !== null || $earlyStats !== null ? ' ys-cache-preload-status' : ''; ?>" <?php checked( ! empty( $settings['preload'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
@@ -414,7 +414,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                                     /* translators: 1: number of addresses, 2: an example address with a query string. */
                                     _n( '%1$s public address has a query string that is not cached separately, for example %2$s, so WordPress renders it on every visit and preload skips it.', '%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them.', $preloadQueryCount, 'ys-cache' ),
                                     number_format_i18n( $preloadQueryCount ),
-                                    rawurldecode( $preloadQueryExample )
+                                    // 例子截在 300 位元組，可能切在百分比編碼的中文字中間：解碼後去掉殘缺的位元組，不讓整段說明變成空白。
+                                    wp_check_invalid_utf8( rawurldecode( $preloadQueryExample ), true )
                                 ) );
                             ?></p>
                         <?php endif; ?>
@@ -429,7 +430,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                             <?php if ( $preloadNotes ) : ?>
                                 <ul class="ys-cache-preload-notes">
                                     <?php foreach ( $preloadNotes as $notePath => $note ) : ?>
-                                        <li><code><?php echo esc_html( rawurldecode( (string) $notePath ) ); ?></code> <?php echo esc_html( is_array( $note ) ? YangSheep\Cache\Admin\YSCacheAdmin::preloadNote( $note ) : '' ); ?></li>
+                                        <li><code><?php echo esc_html( wp_check_invalid_utf8( rawurldecode( (string) $notePath ), true ) ); ?></code> <?php echo esc_html( is_array( $note ) ? YangSheep\Cache\Admin\YSCacheAdmin::preloadNote( $note ) : '' ); ?></li>
                                     <?php endforeach; ?>
                                 </ul>
                             <?php endif; ?>

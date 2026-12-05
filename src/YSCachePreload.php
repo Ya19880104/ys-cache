@@ -167,9 +167,10 @@ final class YSCachePreload {
             return;
         }
         // 先看設定：沒有預載、或這個網站用不了提前快取（只有 HTTP、多站台、WP_CACHE 關閉）時不碰儲存區
-        // （命令列不會因此記下存取不到儲存區的提示）。
+        // （命令列不會因此記下存取不到儲存區的提示）。語言網域存成 http:// 的請求（前台工具列「清除此頁」、語言網域觸發的
+        // WP-Cron）裡 possible() 是 false，網站本身的提前快取卻照常運作，清掉的網站本身頁面照樣排入預載。
         $settings = YSCache::settings();
-        if ( empty( $settings['preload'] ) || ! YSCacheEarly::possible( $settings ) ) {
+        if ( empty( $settings['preload'] ) || ( ! YSCacheEarly::possible( $settings ) && ! YSCacheEarly::activeOnSite( $settings ) ) ) {
             return;
         }
         $directory = YSCacheEarly::directory();
@@ -332,6 +333,10 @@ final class YSCachePreload {
             return;
         }
         $settings = YSCache::settings();
+        // 語言網域（TranslatePress Multiple Domains 存成 http://）觸發的 WP-Cron：home_url() 是語言網域、host() 是空字串，
+        // 網站本身的提前快取卻照常運作。與 https 的語言網域相同，只處理佇列（請求一律送到網站本身的網域，drop-in 是我們的，
+        // 網站本身以 HTTPS 服務），整批預載與覆蓋率留給網站本身網域的執行。
+        $languageDomain = false;
         if ( empty( $settings['preload'] ) || ! YSCacheEarly::active( $settings ) ) {
             // 命令列不能預載：存取不到網頁的儲存區（以其他使用者執行，或看到不同的暫存目錄），或網站位址是 http、命令列沒有 HTTPS
             // （網頁由代理或篩選器提供 https）。drop-in 還在，留給網頁請求觸發的 WP-Cron；設定頁會提示原因
@@ -343,21 +348,20 @@ final class YSCachePreload {
                 self::dueNow();
                 return;
             }
-            // 語言網域（存成 http://）觸發的 WP-Cron：網站本身的提前快取照常運作，保留排程給網站本身的請求。
-            if ( ! empty( $settings['preload'] ) && YSCacheEarly::activeOnSite( $settings ) ) {
+            $languageDomain = ! empty( $settings['preload'] ) && YSCacheEarly::activeOnSite( $settings );
+            if ( ! $languageDomain ) {
+                // 停止每分鐘喚醒；早期快取恢復作用後由 maintainSchedule() 重新排程。
+                wp_clear_scheduled_hook( self::HOOK );
                 return;
             }
-            // 停止每分鐘喚醒；早期快取恢復作用後由 maintainSchedule() 重新排程。
-            wp_clear_scheduled_hook( self::HOOK );
-            return;
         }
         // 命令列能以 HTTPS 預載了：刪掉先前「沒有 HTTPS」的提示。網頁觸發的 WP-Cron 能預載時，也刪掉 10 分鐘以上沒有再記下的
         // 提示：照提示改以 HTTPS 呼叫 wp-cron.php 之後就不會再有命令列執行，仍在失敗的命令列則每 5 分鐘更新一次時間。
-        if ( class_exists( YSCacheStorage::class ) ) {
+        if ( class_exists( YSCacheStorage::class ) && ! $languageDomain ) {
             YSCacheStorage::forgetCommandLine( 'https', YSCacheStorage::commandLine() ? 0 : 600 );
         }
         $directory = YSCacheEarly::directory();
-        $host = YSCacheEarly::host();
+        $host = $languageDomain ? YSCacheEarly::storeHost() : YSCacheEarly::host();
         $runLock = self::directoryReady( $directory ) ? self::openLock( $directory . self::RUN_LOCK ) : null;
         if ( $runLock === null ) {
             return;
@@ -818,7 +822,10 @@ final class YSCachePreload {
                 continue;
             }
             foreach ( array_unique( $ids ) as $candidate ) {
-                $link = $candidate > 0 ? (string) parse_url( (string) get_permalink( $candidate ), PHP_URL_PATH ) : '';
+                // 還沒發布的翻譯（草稿、待審、排程、私人）連結是「語言首頁?page_id=N」，路徑就是語言首頁：不能拿來比對。
+                $permalink = $candidate > 0 && ( ! function_exists( 'get_post_status' ) || get_post_status( $candidate ) === 'publish' )
+                    ? (string) get_permalink( $candidate ) : '';
+                $link = $permalink !== '' && parse_url( $permalink, PHP_URL_QUERY ) === null ? (string) parse_url( $permalink, PHP_URL_PATH ) : '';
                 if ( $link !== '' && YSCacheEarlyStore::canonicalPath( $link ) === $path ) {
                     return $group;
                 }

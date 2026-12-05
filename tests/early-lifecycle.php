@@ -408,6 +408,13 @@ namespace {
         Early::config( $settings, true );
         expect_same( false, str_contains( $code, "'woocommerce_items_in_cart'" ) && Early::sync( array_replace( $settings, [ 'serve_cart_visitors' => true ] ) ) && str_contains( (string) file_get_contents( $dropin ), "'woocommerce_items_in_cart'" ), 'Serving cart visitors removes the cart cookies from the deny list' );
         expect_same( true, Early::sync( $settings ), 'Restore the default cart policy' );
+        // 重開瀏覽器後回訪、購物車仍有商品的顧客只剩 wp_woocommerce_session_（約保留兩天）：設定關閉時它與兩個購物車 cookie
+        // 一起交給 WordPress，drop-in 的排除清單也要有它；開啟時三者都不在排除清單，照常送出快取頁面。
+        $cartCookies = [ 'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_' ];
+        $servedDeny = Early::config( array_replace( $settings, [ 'serve_cart_visitors' => true ] ), true )['deny_cookies'];
+        expect_same( [ [], true, [] ], [ array_values( array_diff( $cartCookies, Early::config( $settings, true )['deny_cookies'] ) ),
+            str_contains( (string) file_get_contents( $dropin ), "'wp_woocommerce_session_'" ), array_values( array_intersect( $cartCookies, $servedDeny ) ) ],
+            'With cart serving off the WooCommerce session cookie is denied with the cart cookies; with it on none of them is' );
         // YS CART 的空購物車工作階段固定寫入讀取器設定；管理員在 Cookie 排除明列它或它的前綴時，改為一律交給 WordPress。
         expect_same( [ 'ys_ec_session' ], Early::config( $settings, true )['empty_cart_sessions'], 'Let the reader verify empty YS CART sessions' );
         foreach ( [ "ys_ec_session\n", "ys_ec_*\n", "ys_ec_session*\n" ] as $optOut ) {
@@ -739,6 +746,23 @@ namespace {
             }
             run_hook( $hook, $args );
             expect_same( $expected, $copies(), 'Clear only the affected copies for ' . $label );
+        }
+        // 語言網域存成 http:// 時，它觸發的 WP-Cron（YS CART 的排程下架）裡 home_url() 是 http://de.example.test；網站位址是 http、
+        // 網頁由代理提供 https 時，命令列也沒有 HTTPS。兩者的 host() 都是空字串：?product= 的副本仍以網站本身的主機（home 選項）確認，
+        // 商店頁照樣清除。
+        foreach ( [
+            'WP-Cron on a language domain saved as http://' => [ 'https://store.example.test', 'de.example.test', 'fpm-fcgi' ],
+            'a command line on an http site address' => [ 'http://store.example.test', 'store.example.test', null ],
+        ] as $label => [ $homeOption, $requestHost, $runtime ] ) {
+            $resetRows();
+            $seed();
+            [ $GLOBALS['options']['home'], $GLOBALS['home_url_host'], $GLOBALS['home_url_scheme'] ] = [ $homeOption, $requestHost, 'http' ];
+            $sapi->setValue( null, $runtime );
+            $hosts = [ Early::host(), Early::storeHost() ];
+            run_hook( 'ys_ec_product_auto_unpublished', [ 7 ] );
+            $sapi->setValue( null, 'fpm-fcgi' );
+            unset( $GLOBALS['options']['home'], $GLOBALS['home_url_host'], $GLOBALS['home_url_scheme'] );
+            expect_same( [ [ '', 'store.example.test' ], $shopCleared ], [ $hosts, $copies() ], 'Clear the store copies of a scheduled unpublish during ' . $label );
         }
         foreach ( [
             'a new draft' => [ 'ys_ec_product_saved', [ 12, [ 'status' => 'draft' ], false ], [] ],

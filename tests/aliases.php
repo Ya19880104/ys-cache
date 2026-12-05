@@ -115,7 +115,7 @@ namespace {
     }
 
     function get_taxonomy( string $taxonomy ) {
-        $var = [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat' ][ $taxonomy ] ?? false;
+        $var = [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat', 'post_format' => 'post_format' ][ $taxonomy ] ?? false;
         return (object) [ 'name' => $taxonomy, 'query_var' => $var, 'rewrite' => $var === false ? false : [ 'slug' => $taxonomy ] ];
     }
 
@@ -161,6 +161,11 @@ namespace {
             }
         }
         return false;
+    }
+
+    /** 分類 meta（$GLOBALS['term_meta'][分類 ID][meta key]），例如舊版 SEO Pack 存的譯名。 */
+    function get_term_meta( int $term_id, string $key = '', bool $single = false ) {
+        return $GLOBALS['term_meta'][ $term_id ][ $key ] ?? ( $single ? '' : [] );
     }
 
     /**
@@ -461,6 +466,51 @@ namespace {
         '/category/topics/child/', 'category/(.+?)/?$', 'category/topics/child', 'category_name=topics%2Fchild' );
     $check( $childCategory, [ 'category_name' => 'child' ], false, 'a child category when nothing was recorded at parse_request',
         '/category/wrong/child/', 'category/(.+?)/?$', 'category/wrong/child', 'category_name=wrong%2Fchild', [] );
+    // 開啟 TranslatePress「Load legacy SEO Pack」（trp_advanced_settings 的 load_legacy_seo_pack 是 yes）時，上面第一種寫法不寫入：改寫規則
+    // 比對到譯名、request 篩選器才換回原文，清除時只算得出原文 slug 的語言網址，翻譯 slug 的副本清不到。譯名存在分類 meta
+    // （人工翻譯 _trp_translated_slug_<語言>、自動翻譯 _trp_automatically_translated_slug_<語言>），語言是 TranslatePress 的 $TRP_LANGUAGE。
+    $GLOBALS['options']['trp_advanced_settings'] = [ 'load_legacy_seo_pack' => 'yes' ];
+    $GLOBALS['TRP_LANGUAGE'] = 'de_DE';
+    $GLOBALS['term_meta'] = [ 1 => [ '_trp_translated_slug_de_DE' => 'unkategorisiert' ], 2 => [ '_trp_automatically_translated_slug_de_DE' => 'eltern' ],
+        3 => [ '_trp_translated_slug_de_DE' => 'kind' ], 4 => [ '_trp_translated_slug_de_DE' => 'nachrichten' ] ];
+    $check( $category, [ 'category_name' => 'uncategorized' ], true, 'a category slug that the legacy SEO Pack translated',
+        '/de/category/unkategorisiert/', 'category/(.+?)/?$', 'category/unkategorisiert', 'category_name=unkategorisiert' );
+    $check( $childCategory, [ 'category_name' => 'parent/child' ], true, 'a category path that the legacy SEO Pack translated',
+        '/de/category/eltern/kind/', 'category/(.+?)/?$', 'category/eltern/kind', 'category_name=eltern%2Fkind' );
+    $check( $childCategory, [ 'category_name' => 'parent/child' ], true, 'a category path that mixes original and translated segments',
+        '/de/category/parent/kind/', 'category/(.+?)/?$', 'category/parent/kind', 'category_name=parent%2Fkind' );
+    $check( $GLOBALS['terms'][4], [ 'tag' => 'news' ], true, 'a tag slug that the legacy SEO Pack translated', '/de/tag/nachrichten/', 'tag/([^/]+)/?$', 'tag/nachrichten', 'tag=nachrichten' );
+    // 不是舊版 SEO Pack 存的譯名就照常判斷：其他 request 篩選器改的值、Permalink Manager 的自訂網址（段數不同）、別的語言的譯名，
+    // 以及 TranslatePress 沒有設定語言的請求。
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a category value that another request filter renamed while the legacy SEO Pack is on',
+        '/de/category/allgemein/', 'category/(.+?)/?$', 'category/allgemein', 'category_name=allgemein' );
+    $check( $childCategory, [ 'category_name' => 'child' ], false, 'a custom term address that a request filter routes while the legacy SEO Pack is on',
+        '/category/topics/child/', 'category/(.+?)/?$', 'category/topics/child', 'category_name=topics%2Fchild' );
+    $GLOBALS['TRP_LANGUAGE'] = 'fr_FR';
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a slug translated for another language while the legacy SEO Pack is on',
+        '/fr/category/unkategorisiert/', 'category/(.+?)/?$', 'category/unkategorisiert', 'category_name=unkategorisiert' );
+    unset( $GLOBALS['TRP_LANGUAGE'] );
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a renamed value without a TranslatePress language while the legacy SEO Pack is on',
+        '/de/category/unkategorisiert/', 'category/(.+?)/?$', 'category/unkategorisiert', 'category_name=unkategorisiert' );
+    $GLOBALS['TRP_LANGUAGE'] = 'de_DE';
+    // 原文寫法照常寫入；只差在編碼（一般伺服器上 matched_query 是再編碼一次的值，訪客寫成大寫十六進位、request 篩選器寫回存的小寫）、
+    // 或記下之後才被外掛縮短（Custom Post Type Permalinks）的值都不是翻譯。
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'the original category slug under a language while the legacy SEO Pack is on',
+        '/de/category/uncategorized/', 'category/(.+?)/?$', 'category/uncategorized', 'category_name=uncategorized' );
+    $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6' ], false, 'an original Chinese category path that differs only in hex case while the legacy SEO Pack is on',
+        '/de/product-category/%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=%25E7%2589%25B9%25E6%2583%25A0%2F%25E4%25BB%25BB2%25E4%25BB%25B6' );
+    $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e4%bb%bb2%e4%bb%b6' ], false, 'a category path that a plugin cut after parse_request while the legacy SEO Pack is on',
+        '/de/product-category/%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=%25e7%2589%25b9%25e6%2583%25a0%2F%25e4%25bb%25bb2%25e4%25bb%25b6',
+        [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6' ] );
+    // 沒有可比較的值時照常判斷：規則沒有從網址取出這個分類（request 篩選器自己指定），或 parse_request 沒有記下它。
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a category that a request filter routes without a rewrite rule while the legacy SEO Pack is on',
+        '/de/themen/', 'NONE', 'themen', '' );
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a category archive when nothing was recorded at parse_request while the legacy SEO Pack is on',
+        '/de/category/uncategorized/', 'category/(.+?)/?$', 'category/uncategorized', 'category_name=uncategorized', [] );
+    $GLOBALS['options']['trp_advanced_settings'] = [ 'load_legacy_seo_pack' => 'no' ];
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a translated category slug while the legacy SEO Pack is off',
+        '/de/category/unkategorisiert/', 'category/(.+?)/?$', 'category/unkategorisiert', 'category_name=unkategorisiert' );
+    unset( $GLOBALS['options']['trp_advanced_settings'], $GLOBALS['TRP_LANGUAGE'], $GLOBALS['term_meta'] );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news' ], false, 'a tag archive' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news,sports' ], true, 'several tags in one address' );
     $check( $GLOBALS['terms'][5], [ 'taxonomy' => 'private_tax', 'term' => 'x' ], false, 'a taxonomy without a query variable' );
@@ -538,6 +588,12 @@ namespace {
     // 規則從網址取出的是 aside（matched_query），request 篩選器才換成 post-format-aside：照常寫入。
     $check( $GLOBALS['terms'][9], [ 'post_format' => 'post-format-aside' ], false, 'a post format archive that the request filter renamed',
         '/type/aside/', 'type/([^/]+)/?$', 'type/aside', 'post_format=aside' );
+    // 開啟舊版 SEO Pack 時也一樣：aside 換成 post-format-aside 是 WordPress 的改值，不是譯名。
+    $GLOBALS['options']['trp_advanced_settings'] = [ 'load_legacy_seo_pack' => 'yes' ];
+    $GLOBALS['TRP_LANGUAGE'] = 'de_DE';
+    $check( $GLOBALS['terms'][9], [ 'post_format' => 'post-format-aside' ], false, 'a post format archive that the request filter renamed while the legacy SEO Pack is on',
+        '/de/type/aside/', 'type/([^/]+)/?$', 'type/aside', 'post_format=aside' );
+    unset( $GLOBALS['options']['trp_advanced_settings'], $GLOBALS['TRP_LANGUAGE'] );
 
     // TranslatePress SEO Pack 翻譯了 slug：wp 階段的固定網址還是原文寫法，與 WordPress 實際解析的網址（改寫後的 REQUEST_URI）相同就照常寫入。
     $GLOBALS['language_prefix'] = '/de';

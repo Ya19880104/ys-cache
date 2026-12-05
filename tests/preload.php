@@ -16,7 +16,13 @@ namespace YangSheep\Cache {
             return self::$directory;
         }
 
+        /** 與正式版相同：home_url() 是 https 時才是儲存區的主機；存成 http:// 的語言網域或只有 HTTP 的網站位址是空字串。 */
         public static function host(): string {
+            return parse_url( home_url( '/' ), PHP_URL_SCHEME ) === 'https' ? self::storeHost() : '';
+        }
+
+        /** home 選項的主機：不隨語言網域或協定改變。 */
+        public static function storeHost(): string {
             return 'store.example.test';
         }
 
@@ -25,11 +31,16 @@ namespace YangSheep\Cache {
         }
 
         public static function possible( array $settings ): bool {
-            return self::wanted( $settings );
+            return self::wanted( $settings ) && self::host() !== '';
         }
 
         public static function active( array $settings ): bool {
-            return self::wanted( $settings ) && self::$directory !== '';
+            return self::wanted( $settings ) && self::$directory !== '' && self::host() !== '';
+        }
+
+        /** 語言網域的請求（home_url() 是別的主機）：host() 是空字串時，網站本身的提前快取仍照常運作。 */
+        public static function activeOnSite( array $settings ): bool {
+            return self::active( $settings ) || ( self::wanted( $settings ) && self::$directory !== '' && parse_url( home_url( '/' ), PHP_URL_HOST ) !== self::storeHost() );
         }
 
         public static function config( array $settings ): array {
@@ -46,6 +57,17 @@ namespace YangSheep\Cache {
 
         public static function policyDigest(): string {
             return $GLOBALS['policy_digest'] ?? '';
+        }
+    }
+
+    /** 測試替身：網頁觸發的 WP-Cron（不是命令列）；記下刪除命令列提示的呼叫。 */
+    final class YSCacheStorage {
+        public static function commandLine(): bool {
+            return false;
+        }
+
+        public static function forgetCommandLine( string $reason, int $olderThan = 0 ): void {
+            $GLOBALS['forgotten'][] = [ $reason, $olderThan ];
         }
     }
 }
@@ -235,9 +257,12 @@ namespace {
         return 'zh_TW';
     }
 
-    /** $GLOBALS['home_host'] 模擬多語外掛把 home_url() 換成語言網域的請求（例如 WP-Cron 在語言網域執行）。 */
+    /**
+     * $GLOBALS['home_host'] 模擬多語外掛把 home_url() 換成語言網域的請求（例如 WP-Cron 在語言網域執行）；
+     * $GLOBALS['home_scheme'] = 'http' 模擬存成 http:// 的語言網域，或只有 HTTP 的網站位址。
+     */
     function home_url( string $path = '' ): string {
-        return 'https://' . ( $GLOBALS['home_host'] ?? 'store.example.test' ) . $path;
+        return ( $GLOBALS['home_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['home_host'] ?? 'store.example.test' ) . $path;
     }
 
     function wc_get_page_permalink( string $page ): string {
@@ -337,9 +362,11 @@ namespace {
         if ( ! Preload::verify( $server, wp_salt( 'auth' ), time() ) ) {
             return [ 'response' => [ 'code' => 403 ] ];
         }
-        $writer = Request::writerPath( $server + [ 'QUERY_STRING' => (string) ( explode( '?', $sent, 2 )[1] ?? '' ) ], $args['cookies'], YSCacheEarly::config( [] ) );
+        // 回送由網站本身的網域以 HTTPS 處理，寫入端的主機是 storeHost()：存成 http:// 的語言網域觸發的預載也一樣。
+        $site = array_replace( YSCacheEarly::config( [] ), [ 'host' => YSCacheEarly::storeHost() ] );
+        $writer = Request::writerPath( $server + [ 'QUERY_STRING' => (string) ( explode( '?', $sent, 2 )[1] ?? '' ) ], $args['cookies'], $site );
         if ( $writer !== null && ! in_array( $writer['path'], $GLOBALS['uncacheable'] ?? [], true ) ) {
-            Store::write( YSCacheEarly::$directory, YSCacheEarly::host(), $writer['path'], Store::snapshot( YSCacheEarly::$directory, $writer['path'] ),
+            Store::write( YSCacheEarly::$directory, YSCacheEarly::storeHost(), $writer['path'], Store::snapshot( YSCacheEarly::$directory, $writer['path'] ),
                 [ 'Content-Type: text/html; charset=UTF-8' ], '<!doctype html><html><body>' . $writer['path'] . '</body></html>', 36000, $writer['variant'], $GLOBALS['policy_digest'] ?? '',
                 null, $writer['query'] ?? '' );
         }
@@ -660,6 +687,15 @@ namespace {
         $GLOBALS['url_ids']['https://store.example.test/en/blog-en/'] = 80;
         $GLOBALS['post_types'][80] = 'page';
         expect_same( 'blog', Preload::itemGroup( '/en/blog-en/', 'store.example.test' ), 'A Polylang translation of the posts page belongs to the posts page' );
+        // 沒有 ID 時以翻譯的固定網址比對：還沒發布的翻譯（草稿的連結是「語言首頁?page_id=N」、私人頁面）與帶查詢字串的連結都不能拿來比對，
+        // 否則語言首頁或私人頁面會被當成文章列表頁、商店頁；已發布翻譯的一般固定網址照常比對。
+        $GLOBALS['pll_translations'] = [ 8 => [ 'zh' => 8, 'en' => 81, 'de' => 82 ], 9 => [ 'zh' => 9, 'fr' => 90, 'it' => 91 ] ];
+        $GLOBALS['post_status'] = [ 81 => 'draft', 82 => 'private' ];
+        $GLOBALS['permalinks'] += [ 81 => 'https://store.example.test/en/?page_id=81', 82 => 'https://store.example.test/de/blog-de/',
+            90 => 'https://store.example.test/fr/?page_id=90', 91 => 'https://store.example.test/it/shop-it/' ];
+        expect_same( [ '', '', '', 'shop' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+            [ '/en/', '/de/blog-de/', '/fr/', '/it/shop-it/' ] ), 'Match the shop and posts pages only by clean permalinks of published translations' );
+        unset( $GLOBALS['post_status'], $GLOBALS['permalinks'][81], $GLOBALS['permalinks'][82], $GLOBALS['permalinks'][90], $GLOBALS['permalinks'][91] );
         unset( $GLOBALS['pll_translations'], $GLOBALS['permalinks'][9] );
         // YS CART 商店頁的 slug 不是 shop、商品網址前綴維持 shop：友善網址解析不到商店頁（url_to_postid() 是 0），依規則的形狀判斷。
         expect_same( [ 'ys_products', 'ys_categories' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
@@ -782,6 +818,19 @@ namespace {
         Preload::cancel();
         Preload::persist();
         expect_same( false, isset( Preload::readState( $directory )['pending']['/cancelled/'] ), 'Cancel drops unsaved work' );
+        // 語言網域存成 http:// 的請求（前台工具列「清除此頁」、語言網域觸發的 WP-Cron）：possible() 不成立，網站本身的提前快取卻照常運作
+        // （activeOnSite()），清掉的網站本身頁面照樣排入。網站位址本身只有 HTTP 時兩者都不成立，不碰儲存區。
+        $GLOBALS['home_scheme'] = 'http';
+        $GLOBALS['home_host'] = 'de.example.test';
+        Preload::enqueuePaths( [ '/language-purge/' ] );
+        Preload::persist();
+        unset( $GLOBALS['home_host'] );
+        Preload::enqueuePaths( [ '/http-only/' ] );
+        Preload::persist();
+        unset( $GLOBALS['home_scheme'] );
+        $pending = Preload::readState( $directory )['pending'];
+        expect_same( [ true, false ], [ isset( $pending['/language-purge/'] ), isset( $pending['/http-only/'] ) ],
+            'Queue purges from an http language domain while the site serves early, but not on an http-only site' );
 
         file_put_contents( $directory . '/preload.json', '{"pending":{"/ok/":3,"/../x/":4,"/neg/":-1},"attempts":{"/ok/":[7,"x"]},"seq":3,"full":"yes","last_error":"bad\u0001byte"}' );
         $state = Preload::readState( $directory );
@@ -1076,10 +1125,25 @@ namespace {
         $state = Preload::readState( $directory );
         expect_same( [ [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], true, 3 ], [ array_column( $GLOBALS['remote'], 0 ), $state['full'], $state['total'] ],
             'On a language domain, render the queued page on the site itself and keep the full preload for later' );
-        unset( $GLOBALS['home_host'] );
+        // 語言網域存成 http://：host() 是空字串、active() 不成立，網站本身的提前快取卻照常運作（activeOnSite()）。同樣只處理佇列：
+        // 以網站本身的主機（storeHost()）檢查新鮮度並送出請求，整批預載留給網站本身；不刪命令列「沒有 HTTPS」的提示，也不取消排程。
+        $GLOBALS['remote'] = [];
+        $GLOBALS['forgotten'] = [];
+        $GLOBALS['scheduled']['ys_cache_preload'] = time();
+        Store::invalidatePath( $directory, '/about/' );
+        Preload::enqueuePaths( [ '/about/', '/' ] );
+        Preload::persist();
+        $GLOBALS['home_scheme'] = 'http';
+        Preload::run();
+        $state = Preload::readState( $directory );
+        expect_same( [ [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], [], true, 3, [], true ], [ array_column( $GLOBALS['remote'], 0 ),
+            $state['pending'], $state['full'], $state['total'], $GLOBALS['forgotten'], isset( $GLOBALS['scheduled']['ys_cache_preload'] ) ],
+            'On an http language domain, render only the stale queued page on the site host and keep the full preload, the command-line note and the schedule' );
+        unset( $GLOBALS['home_host'], $GLOBALS['home_scheme'] );
         $GLOBALS['remote'] = [];
         Preload::run();
         expect_same( [ false, 3 ], [ Preload::readState( $directory )['full'], Preload::readState( $directory )['total'] ], 'Expand the full preload on the site itself' );
+        expect_same( [ [ 'https', 600 ] ], $GLOBALS['forgotten'], 'Forget an old command-line note once web-triggered WP-Cron preloads the site itself' );
         // 中文網址：WordPress 固定網址是小寫百分比編碼，回送時被 HTTP 函式庫改成大寫；仍要寫入，並由預載確認完成。
         $GLOBALS['remote'] = [];
         $chinese = '/%e6%89%8b%e5%b7%a5%e7%9a%82/';

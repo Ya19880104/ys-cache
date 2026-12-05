@@ -169,7 +169,10 @@
             const email = rowInput(row, 'auth_email');
             const hostnameValid = hostname.length <= 253 && hostnamePattern.test(hostname);
             const idValid = (type === 'cloudflare' ? /^[a-f0-9]{32}$/i : /^[1-9][0-9]{0,18}$/).test(id);
-            const savedCredential = savedCdnCredentials.get(row) === credentialIdentity(fields);
+            // 已存的 API Token 列剛改成 Global API Key、還沒填 Email 時，識別與已存的相同，但已存的 Token 不能當 Global API Key 用
+            // （填了 Email 後伺服器也會丟掉它）：顯示「尚未設定」。
+            const savedCredential = savedCdnCredentials.get(row) === credentialIdentity(fields)
+                && !(globalKey && (fields.auth_email || '').trim() === '');
             const hasCredential = !fields.clear_token && (token === '' ? savedCredential : tokenPattern.test(token))
                 && (email.disabled || email.validity.valid);
             const hostRequired = ['code', 'static'].includes(scope.value);

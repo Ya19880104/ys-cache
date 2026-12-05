@@ -1238,8 +1238,8 @@ msgstr "提前快取目前未運作。需使用 HTTPS、在 wp-config.php 啟用
 msgid "Serve cached pages to shoppers with items in the cart"
 msgstr "對購物車內有商品的顧客也送出快取頁面"
 
-msgid "On by default, as in WP Rocket. Cart, checkout and account pages are never cached, and pages rendered for these shoppers are never stored. WooCommerce cart fragments refresh the mini cart after the page loads. Turn this off only if the theme shows cart-dependent prices or messages on catalog pages."
-msgstr "預設開啟，與 WP Rocket 相同。購物車、結帳與帳戶頁一律不快取，也不會從這些顧客的渲染寫入快取。頁面載入後，由 WooCommerce 購物車片段（cart fragments）更新迷你購物車。只有佈景主題會在商品目錄頁顯示隨購物車變動的價格或訊息時才需要關閉。"
+msgid "On by default, as in WP Rocket. Shoppers with items in the cart or a WooCommerce session get cached pages too. Cart, checkout and account pages are never cached, and pages rendered for these shoppers are never stored. WooCommerce cart fragments refresh the mini cart after the page loads. Turn this off if the theme shows cart-dependent prices or messages on catalog pages, or shows the WooCommerce login or registration form on every page: on cached pages, the first submission of that form by a shopper with a session does nothing."
+msgstr "預設開啟，與 WP Rocket 相同。購物車內有商品或帶 WooCommerce 工作階段的顧客也收到快取頁面。購物車、結帳與帳戶頁一律不快取，也不會從這些顧客的渲染寫入快取。頁面載入後，由 WooCommerce 購物車片段（cart fragments）更新迷你購物車。若佈景主題會在商品目錄頁顯示隨購物車變動的價格或訊息，或在每一頁放 WooCommerce 的登入或註冊表單，請關閉這個選項：在快取頁上，帶工作階段的顧客第一次送出這種表單不會有反應。"
 
 msgid "Prefetch links on hover"
 msgstr "滑鼠停留時預先抓取連結"

@@ -44,7 +44,9 @@ function esc_url($text) { return esc_attr($text); }
 function sanitize_email($text) { return filter_var($text, FILTER_VALIDATE_EMAIL) ?: ''; }
 function wp_parse_url($url, $component = -1) { return parse_url($url, $component); }
 function wp_get_upload_dir() { return ['baseurl' => 'https://dev.example.com/wp-content/uploads']; }
-function home_url($path) { return 'https://dev.example.com' . $path; }
+// home_url() 依這次請求改寫（TranslatePress Multiple Domains 換成語言網域），get_option('home') 是存下的網站位址。
+function home_url($path) { return ($GLOBALS['home_url'] ?? 'https://dev.example.com') . $path; }
+function get_option($name, $default = false) { return $name === 'home' ? ($GLOBALS['home_option'] ?? 'https://dev.example.com') : $default; }
 function content_url($path) { return 'https://dev.example.com/wp-content' . $path; }
 function includes_url() { return 'https://dev.example.com/wp-includes/'; }
 function wp_safe_remote_request($url, $args) {
@@ -277,6 +279,14 @@ check(array_column($verified['cdn'], 'html_cache_verified'), [true, true, false,
 check(array_column($verified['cdn'], 'auto_purge'), ['off', 'inherit', 'inherit', 'inherit', 'inherit'], 'Verified HTML respects the CDN purge policy');
 $missingToken = Providers::sanitize(['cdn' => [array_replace($html_row, ['token' => '', 'scope' => 'html'])]]);
 check($missingToken['cdn'][0]['html_cache_verified'], false, 'Verified HTML requires provider credentials');
+// 語言網域的請求（home_url() 是語言網域）儲存設定時，驗證仍比對 home 選項的網站主機，不是語言網域。
+$GLOBALS['home_url'] = 'https://de.example.net';
+$languageVerified = Providers::sanitize(['cdn' => [
+    $html_row + ['scope' => 'all', 'hostname' => 'dev.example.com'],
+    $html_row + ['scope' => 'all', 'hostname' => 'de.example.net'],
+]]);
+unset($GLOBALS['home_url']);
+check(array_column($languageVerified['cdn'], 'html_cache_verified'), [true, false], 'Verified HTML on a language-domain request matches the stored site host');
 
 $GLOBALS['http'] = [];
 $urls = ['/hello/', '/wp-content/uploads/2026/11/img.jpg', 'https://outside.example.org/must-skip', '/archive/%2a'];
@@ -347,6 +357,46 @@ $full['cdn'][0]['purge_entire_zone'] = true;
 $GLOBALS['http'] = [];
 check(Providers::purge($full, 'cdn')[0]['status'], 'ok', 'Explicit entire-zone Cloudflare setting remains supported');
 check(json_decode($GLOBALS['http'][1][1]['body'], true), ['purge_everything' => true], 'Full Cloudflare zone only when selected');
+
+// TranslatePress Multiple Domains 的語言網域請求（或它觸發的 WP-Cron）把 home_url() 換成語言網域：網站主機仍取 home 選項，
+// 整站清除不送出語言網域的主機，網站本身的網址也不被當成外站略過。
+$siteOnly = Providers::sanitize(['cdn' => [$cf]]);
+$GLOBALS['home_url'] = 'https://de.example.net';
+check(Providers::htmlHostsForLayer($aliasConfig, $aliasConfig['cdn'][0]), ['dev.example.com', 'www.example.com'], 'A language-domain request keeps the stored site host among the aliases');
+$GLOBALS['http'] = [];
+Providers::purge($siteOnly, 'cdn');
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['hosts' => ['dev.example.com']], 'A language-domain full purge sends the stored site host');
+$GLOBALS['http'] = [];
+check(array_column(Providers::purge($siteOnly, 'urls', ['https://dev.example.com/zh/product/']), 'status'), ['ok'], 'A language-domain targeted purge keeps the site URL');
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/zh/product/']], 'The site URL is purged on the stored site host');
+// home_url() 是網站本身的主機時照舊沿用它的 scheme（home 選項存成 http、這次是 HTTPS 請求）。
+unset($GLOBALS['home_url']);
+$GLOBALS['home_option'] = 'http://dev.example.com';
+$GLOBALS['http'] = [];
+Providers::purge($siteOnly, 'urls', ['/zh/product/']);
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/zh/product/']], 'The request scheme is kept when home_url() is on the site host');
+
+// 網站位址是 http、網頁由代理提供 https 時，命令列或 WP-Cron 的 home_url() 是 http，背景佇列卻有網頁請求記下的 https 網址：
+// 有網站本身主機、預設連接埠的 https 網址時，這次清除整批以 https 為準（相對網址也一樣）。只有 http 網址，或 https 網址在
+// 別的主機、別的連接埠時照舊以 http 清除。
+$GLOBALS['home_url'] = $GLOBALS['home_option'] = 'http://dev.example.com';
+$GLOBALS['http'] = [];
+check(array_column(Providers::purge($siteOnly, 'urls', ['https://dev.example.com/zh/product/']), 'status'), ['ok'], 'An https site URL is purged when the site address is http');
+$GLOBALS['http'] = [];
+Providers::purge($siteOnly, 'urls', ['/zh/shop/', 'https://dev.example.com/zh/product/']);
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/zh/shop/', 'https://dev.example.com/zh/product/']], 'One https site URL moves the whole targeted purge to https');
+$GLOBALS['http'] = [];
+Providers::purge($siteOnly, 'urls', ['/zh/shop/', 'http://dev.example.com/zh/product/']);
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/shop/', 'http://dev.example.com/zh/product/']], 'Only http URLs keep the http site address');
+// 同一批裡命令列記下的 http 網址（網站本身主機、預設連接埠）也改以 https 清除，不會被當成外站略過。
+$GLOBALS['http'] = [];
+Providers::purge($siteOnly, 'urls', ['https://dev.example.com/a/', 'http://dev.example.com/b/', 'http://DEV.example.com:80/c/?x=1', 'http://dev.example.com:8080/d/']);
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/a/', 'https://dev.example.com/b/', 'https://dev.example.com/c/?x=1']],
+    'A batch with an https site URL purges its http site URLs over https too');
+$GLOBALS['http'] = [];
+Providers::purge($siteOnly, 'urls', ['/zh/shop/', 'https://other.example.org/zh/product/', 'https://dev.example.com:8443/zh/product/']);
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/shop/']], 'An https URL on another host or port keeps the http site address');
+unset($GLOBALS['home_url'], $GLOBALS['home_option']);
 
 $crossZone = Providers::sanitize([
     'alias_hosts' => ['shop.example.net'],

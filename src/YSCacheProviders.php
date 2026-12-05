@@ -63,7 +63,7 @@ final class YSCacheProviders
 
     public static function htmlHostsForLayer(array $settings, array $layer): array
     {
-        $site = self::urlParts(home_url('/'), []);
+        $site = self::siteParts();
         if ($site === []) {
             return [];
         }
@@ -207,7 +207,7 @@ final class YSCacheProviders
         if (!$layer['enabled'] || $layer['zone_id'] === '' || !self::scopeSupportsHtml($layer) || self::cdnToken($layer) === '') {
             return false;
         }
-        $site = self::urlParts(home_url('/'), []);
+        $site = self::siteParts();
         return $site !== [] && ($layer['hostname'] === $site['host'] || in_array($layer['hostname'], $alias_hosts, true)
             || ($layer['hostname'] === '' && self::text($submittedHostname) === ''));
     }
@@ -267,11 +267,18 @@ final class YSCacheProviders
             return $results;
         }
 
-        $site = self::urlParts(home_url('/'), []);
+        $site = self::siteParts();
         if ($site === []) {
             return $results;
         }
         $targeted = $scope === 'urls' || ($scope === 'cdn' && $urls !== []);
+        // 網站位址是 http、網頁由代理提供 https 時，命令列或 WP-Cron 裡的 home_url() 是 http，背景佇列的網址卻是網頁請求記下的
+        // https（YSCache::pagePurgeTarget() 只把同主機、沒有指定連接埠的網址當成網站本身的 https 網址）：這次清除以 https 為準。
+        // 同一批裡命令列記下的 http 網址是同一個網站的頁面，訪客看到的副本也是 https，一起改以 https 清除，不會被當成外站略過。
+        if ($targeted && $site['scheme'] === 'http' && $site['port'] === 80 && self::secureSiteUrl($urls, $site)) {
+            $site = array_replace($site, ['scheme' => 'https', 'port' => 443]);
+            $urls = self::secureUrls($urls, $site['host']);
+        }
         $sources = $targeted ? self::assetSources($site) : [];
         [$aliases, $dedicated, $conflict] = self::aliasTopology($settings, $site);
         if ($conflict) {
@@ -294,6 +301,44 @@ final class YSCacheProviders
             $results[] = self::result('CDN', 'skipped', __('No CDN purge integrations are enabled.', 'ys-cache'));
         }
         return $results;
+    }
+
+    /**
+     * 清除用的網站本身位址。語言網域的請求或它觸發的 WP-Cron 裡（TranslatePress Multiple Domains 依請求的主機改寫 home_url()），
+     * home_url() 是語言網域：以它為網站時，整站清除送出語言網域的主機，網站本身的網址被當成外站略過。這時改以 home 選項
+     * （不經 home_url 篩選器）為準；home_url() 是網站本身的主機時照舊（HTTPS 請求的 scheme 是 https）。
+     */
+    private static function siteParts(): array
+    {
+        $request = self::urlParts(home_url('/'), []);
+        $home = function_exists('get_option') ? (string) get_option('home', '') : '';
+        $stored = $home !== '' ? self::urlParts(rtrim($home, '/') . '/', []) : [];
+        return $stored === [] || ($request !== [] && $request['host'] === $stored['host']) ? $request : $stored;
+    }
+
+    /** 網址中有網站本身主機的 https 網址（預設連接埠）。 */
+    private static function secureSiteUrl(array $urls, array $site): bool
+    {
+        foreach ($urls as $url) {
+            $parts = is_string($url) ? self::urlParts(self::text($url), []) : [];
+            if ($parts !== [] && $parts['scheme'] === 'https' && $parts['port'] === 443 && $parts['host'] === $site['host']) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 把網站本身主機、預設連接埠的 http 網址換成 https；路徑與查詢字串原樣保留，其他網址不變。 */
+    private static function secureUrls(array $urls, string $host): array
+    {
+        return array_map(static function ($url) use ($host) {
+            $text = is_string($url) ? self::text($url) : '';
+            $parts = $text !== '' ? self::urlParts($text, []) : [];
+            if ($parts === [] || $parts['scheme'] !== 'http' || $parts['port'] !== 80 || $parts['host'] !== $host) {
+                return $url;
+            }
+            return preg_replace('~\Ahttp://[^/?#]*~i', 'https://' . $host, $text) ?? $url;
+        }, $urls);
     }
 
     private static function aliasTopology(array $settings, array $site): array

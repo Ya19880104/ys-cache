@@ -263,7 +263,8 @@ final class YSCacheEarly {
             }
         }
         $directory = self::directory();
-        $host = self::host();
+        // 網站本身網域的副本：語言網域存成 http:// 的請求或 WP-Cron、網站位址是 http 而命令列沒有 HTTPS 時，host() 是空字串。
+        $host = self::storeHost();
         foreach ( array_unique( array_filter( $urls, 'is_string' ) ) as $url ) {
             $parts = parse_url( $url );
             if ( ! is_array( $parts ) || ! isset( $parts['path'] ) ) {

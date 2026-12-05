@@ -132,7 +132,8 @@ namespace {
         function get_option( string $name, $default = false ) { return $GLOBALS['fixture_options'][ $name ] ?? $default; }
         function get_site_option( string $name, $default = false ) { return $default; }
         function wp_parse_url( string $url, int $component = -1 ) { return parse_url( $url, $component ); }
-        function home_url( string $path = '' ) { return 'https://' . FIXTURE_HOST . $path; }
+        // TranslatePress Multiple Domains 在語言網域的請求把 home_url() 換成語言網域（fixture_home_host）。
+        function home_url( string $path = '' ) { return 'https://' . ( $GLOBALS['fixture_home_host'] ?? FIXTURE_HOST ) . $path; }
         function wp_normalize_path( string $path ) { return str_replace( '\\', '/', $path ); }
         function wp_salt( string $scheme = 'auth' ) { return 'early-writer-fixture-' . $scheme; }
         function get_current_blog_id() { return 1; }
@@ -308,6 +309,11 @@ namespace {
             return;
         }
         if ( $path === '/__speculation-config/' ) {
+            if ( isset( $_SERVER['HTTP_X_FORWARDED_HOST'] ) ) {
+                // 代理以網站主機的 Host 轉送、語言網域放在 X-Forwarded-Host：TranslatePress 依轉送的主機把 home_url() 換成語言網域，home 選項不變。
+                $GLOBALS['fixture_options']['home'] = 'https://' . FIXTURE_HOST;
+                $GLOBALS['fixture_home_host'] = (string) $_SERVER['HTTP_X_FORWARDED_HOST'];
+            }
             header( 'Content-Type: application/json' );
             $cache = YangSheep\Cache\YSCache::instance();
             echo json_encode( [
@@ -1108,6 +1114,11 @@ namespace {
             'Replay the JSON content type and keep browsers and CDNs from storing it' );
         $cartFragments = $post( $fragmentsUrl, [ 'Cookie: woocommerce_items_in_cart=1; woocommerce_cart_hash=abc' ] );
         expect_same( [ 'cookie', 'fragments' ], [ $header( $cartFragments, 'x-ys-cache-early' ), $header( $cartFragments, 'x-fixture-rendered' ) ], 'A cart with items gets live fragments' );
+        // 重開瀏覽器後回訪的顧客只剩 WooCommerce 工作階段 cookie（購物車 cookie 隨瀏覽器關閉消失），購物車可能仍有商品：不送出存下的空購物車片段。
+        $wooSessionCookie = 'Cookie: wp_woocommerce_session_0a1b2c=t_0a1b2c%7C%7C1800000000%7C%7C1799990000%7C%7Cdef';
+        $returningFragments = $post( $fragmentsUrl, [ $wooSessionCookie, 'X-Fixture-Cart-Items: 1' ] );
+        expect_same( [ 'cookie', 'fragments', true ], [ $header( $returningFragments, 'x-ys-cache-early' ), $header( $returningFragments, 'x-fixture-rendered' ),
+            str_contains( $returningFragments['body'], '2 items' ) ], 'A returning shopper with only a WooCommerce session cookie gets live fragments' );
         $foreignFragments = $post( $fragmentsUrl, [ 'Origin: https://evil.example' ] );
         expect_same( [ 'header', 'fragments' ], [ $header( $foreignFragments, 'x-ys-cache-early' ), $header( $foreignFragments, 'x-fixture-rendered' ) ], 'Another origin gets live fragments' );
         expect_same( [ 'miss', true ], [ $header( $post( $fragmentsUrl, [ 'User-Agent: ' . FIXTURE_PHONE ] ), 'x-ys-cache-early' ), is_array( $stored( '/', 'm', $fragmentsQuery ) ) ],
@@ -1121,6 +1132,10 @@ namespace {
             expect_same( 'fragments', $header( $post( $fragmentsUrl, [ $flag ] ), 'x-fixture-rendered' ), $label . ' reaches WooCommerce' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ' is not stored' );
         }
+        // 只帶 WooCommerce 工作階段 cookie：購物車是空的也交給 WooCommerce，回應不寫入。
+        $sessionFragments = $post( $fragmentsUrl, [ $wooSessionCookie ] );
+        expect_same( [ 'cookie', 'fragments', null ], [ $header( $sessionFragments, 'x-ys-cache-early' ), $header( $sessionFragments, 'x-fixture-rendered' ), $stored( '/', 'd', $fragmentsQuery ) ],
+            'An empty cart behind a WooCommerce session cookie reaches WooCommerce and is not stored' );
         $post( $fragmentsUrl );
         expect_same( true, is_array( $stored( '/', 'd', $fragmentsQuery ) ), 'A clean empty-cart request stores the fragments again' );
 
@@ -1299,6 +1314,9 @@ namespace {
             json_decode( $fetch( '/__speculation/' )['body'], true ), 'Catalog pages stay prefetchable' );
         expect_same( [ 'guest' => [ 'mode' => 'prefetch', 'eagerness' => 'moderate' ], 'disabled' => null ],
             json_decode( $fetch( '/__speculation-config/' )['body'], true ), 'Prefetch on hover while the early cache runs; keep WordPress disabling it for logged-in users' );
+        // 語言網域的頁面一律由 WordPress 產生：請求的主機是網站本身、home_url() 卻是語言網域（代理轉送）時也維持 WordPress 的預設。
+        expect_same( [ 'guest' => [ 'mode' => 'auto', 'eagerness' => 'auto' ], 'disabled' => null ],
+            json_decode( $fetch( '/__speculation-config/', [ 'X-Forwarded-Host: de.example.test' ] )['body'], true ), 'Keep the WordPress default when a proxy forwards a language domain under the site host' );
 
         // 設定：新欄位、停用的舊欄位，以及儲存後同步讀取器設定。
         expect_same( [ 'saved' => true, 'early' => true, 'serve_cart_visitors' => false, 'preload' => false, 'ignore_params' => "campaign_ref\npartner",
@@ -1306,6 +1324,13 @@ namespace {
         $nextSecond();
         expect_same( 'MISS', $header( $fetch( '/clean/' ), 'x-ys-cache' ), 'Saving settings clears the early cache' );
         expect_same( 'HIT', $header( $fetch( '/clean/?campaign_ref=spring' ), 'x-ys-cache' ), 'The reader honors the newly ignored parameter' );
+        // 購物車訪客交給 WordPress（serve_cart_visitors 關閉）時，迷你購物車片段同樣不寫入、也不送給只帶 WooCommerce 工作階段 cookie 的請求。
+        $offFragments = $post( $fragmentsUrl, [ $wooSessionCookie ] );
+        expect_same( [ 'cookie', 'fragments', null ], [ $header( $offFragments, 'x-ys-cache-early' ), $header( $offFragments, 'x-fixture-rendered' ), $stored( '/', 'd', $fragmentsQuery ) ],
+            'With cart shoppers left to WordPress, an empty cart behind a WooCommerce session cookie reaches WooCommerce and is not stored' );
+        $post( $fragmentsUrl );
+        expect_same( [ true, 'cookie' ], [ is_array( $stored( '/', 'd', $fragmentsQuery ) ), $header( $post( $fragmentsUrl, [ $wooSessionCookie, 'X-Fixture-Cart-Items: 1' ] ), 'x-ys-cache-early' ) ],
+            'With cart shoppers left to WordPress, a clean request stores the fragments and a WooCommerce session cookie still gets live ones' );
         // 只改預載速度：已快取的頁面保留，預載重新排入。
         file_put_contents( $root . '/events.log', '' );
         expect_same( [ 'saved' => true, 'kept' => true, 'speed' => [ 10, '2' ] ], json_decode( $fetch( '/__save-preload/' )['body'], true ),

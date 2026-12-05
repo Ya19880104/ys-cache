@@ -950,6 +950,9 @@ final class YSCacheAliases {
         }
         $taxonomy = function_exists( 'get_taxonomy' ) ? get_taxonomy( (string) $term->taxonomy ) : null;
         $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
+        if ( self::legacyTranslatedTerm( $name, (string) $term->taxonomy ) ) {
+            return true;
+        }
         $value = $name !== '' ? self::text( $vars[ $name ] ?? '' ) : '';
         // 外掛可能在解析之後把階層式分類的值縮成最後一段（Custom Post Type Permalinks 的 parse_request），寫錯的上層就看不到。
         // 不用 matched_query：request 篩選器會正當地改值（/type/aside/ 改成 post-format-aside、翻譯過的 slug 換回原文）。
@@ -963,6 +966,62 @@ final class YSCacheAliases {
             return true;
         }
         return $value !== '' && self::termPathAlias( $value, $term );
+    }
+
+    /**
+     * 舊版 SEO Pack（TranslatePress 進階設定「Load legacy SEO Pack」）翻譯過的分類 slug：網址寫的是譯名，request 篩選器換回原文。
+     * 清除時 TranslatePress 的網址轉換器只算得出原文 slug 的語言網址（舊版 SEO Pack 只在前台依這次請求的語言翻譯分類連結），
+     * 這種副本寫入後內容變更時清不到；與舊版 SEO Pack 文章列表頁的翻譯網址相同，不寫入。原文寫法（/de/category/原文/）照常寫入。
+     * 比對改寫規則比對到的原始值（matched_query）與 request 篩選器之後記下的值（recordRequest()），逐段（/ 與 , 分隔）找出被換掉的段落；
+     * 只有換回的分類存著這次請求語言的譯名（舊版 SEO Pack 的 _trp_translated_slug_／_trp_automatically_translated_slug_ 分類 meta），
+     * 而且譯名就是網址寫的那段時才算翻譯。其他正當的改值照常判斷：WordPress 把文章格式 aside 換成 post-format-aside、
+     * Permalink Manager 以自訂網址指定分類（段數不同）。
+     */
+    private static function legacyTranslatedTerm( string $name, string $taxonomy ): bool {
+        global $wp, $TRP_LANGUAGE;
+        if ( $name === '' || ! is_array( self::$requestVars ) || ! is_object( $wp ) || ! is_string( $TRP_LANGUAGE ?? null ) || $TRP_LANGUAGE === ''
+            || ! function_exists( 'get_option' ) || ! function_exists( 'get_term_by' ) || ! function_exists( 'get_term_meta' ) ) {
+            return false;
+        }
+        $advanced = get_option( 'trp_advanced_settings' );
+        if ( ! is_array( $advanced ) || ( $advanced['load_legacy_seo_pack'] ?? '' ) !== 'yes' ) {
+            return false;
+        }
+        parse_str( stripslashes( (string) ( $wp->matched_query ?? '' ) ), $matched );
+        $before = self::text( $matched[ $name ] ?? '' );
+        $after = self::text( self::$requestVars[ $name ] ?? '' );
+        if ( $before === null || $after === null || $before === '' || $after === '' ) {
+            return false;
+        }
+        $segments = static fn ( string $value ): array => array_map( static fn ( string $part ): array => explode( ',', $part ), explode( '/', trim( $value, '/' ) ) );
+        $written = $segments( $before );
+        $original = $segments( $after );
+        if ( count( $written ) !== count( $original ) ) {
+            return false;
+        }
+        foreach ( $written as $index => $values ) {
+            if ( count( $values ) !== count( $original[ $index ] ) ) {
+                return false;
+            }
+            foreach ( $values as $position => $value ) {
+                $translated = strtolower( rawurldecode( $value ) );
+                $slug = $original[ $index ][ $position ];
+                if ( $translated === '' || $translated === strtolower( rawurldecode( $slug ) ) ) {
+                    continue;
+                }
+                $term = get_term_by( 'slug', $slug, $taxonomy );
+                if ( ! $term instanceof \WP_Term ) {
+                    continue;
+                }
+                foreach ( [ '_trp_translated_slug_', '_trp_automatically_translated_slug_' ] as $key ) {
+                    $stored = get_term_meta( $term->term_id, $key . $TRP_LANGUAGE, true );
+                    if ( is_string( $stored ) && strtolower( rawurldecode( trim( $stored, '/\\' ) ) ) === $translated ) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**

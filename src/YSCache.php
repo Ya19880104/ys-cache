@@ -131,7 +131,8 @@ final class YSCache {
         }
         $settings = self::settings();
         // 語言網域的頁面在提前快取開啟時一律由 WordPress 產生：維持 WordPress 的預設，不讓滑鼠停留多一次未快取的渲染。
-        if ( empty( $settings['prefetch'] ) || ! YSCacheEarly::active( $settings ) || self::languageHostRequest() ) {
+        // 代理以網站主機的 Host 轉送、把語言網域放在 X-Forwarded-Host 時，請求的主機不是語言網域，home_url() 卻是。
+        if ( empty( $settings['prefetch'] ) || ! YSCacheEarly::active( $settings ) || self::languageHostRequest() || YSCacheEarly::foreignHomeRequest() ) {
             return $config;
         }
         $config['mode'] = 'prefetch';
@@ -296,7 +297,18 @@ final class YSCache {
         if ( ! is_string( $value ) ) {
             return '';
         }
-        $value = wp_strip_all_tags( wp_check_invalid_utf8( substr( $value, 0, 12000 ) ) );
+        // 超過 12000 位元組時只留完整的規則行：中文一個字三個位元組，直接截斷可能切在字中間，wp_check_invalid_utf8() 會把
+        // 整個欄位換成空字串，所有規則（包括英文規則）都消失。單一行就超過上限時才截在字元邊界。
+        if ( strlen( $value ) > 12000 ) {
+            // 多看一個位元組：第 12000 個位元組之後剛好是換行時，最後一行也是完整的。
+            $cut = substr( $value, 0, 12001 );
+            $break = max( (int) strrpos( $cut, "\n" ), (int) strrpos( $cut, "\r" ) );
+            $value = $break > 0 ? substr( $cut, 0, $break ) : substr( $value, 0, 12000 );
+            for ( $drop = 0; $drop < 3 && preg_match( '//u', $value ) !== 1; $drop++ ) {
+                $value = substr( $value, 0, -1 );
+            }
+        }
+        $value = wp_strip_all_tags( wp_check_invalid_utf8( $value ) );
         return trim( preg_replace( '/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/', '', $value ) ?? '' );
     }
 
@@ -533,7 +545,7 @@ final class YSCache {
 
     /** 迷你購物車片段的回應設定了狀態 cookie（購物車、WooCommerce 工作階段或排除清單裡的名稱；刪除 cookie 不算）。 */
     private static function fragmentsStateCookie( array $settings ): bool {
-        $state = [ ...YSCacheEarly::config( $settings )['deny_cookies'], ...YSCacheEarlyRequest::CART_COOKIES, 'wp_woocommerce_session_' ];
+        $state = [ ...YSCacheEarly::config( $settings )['deny_cookies'], ...YSCacheEarlyRequest::CART_COOKIES ];
         foreach ( headers_list() as $header ) {
             if ( preg_match( '~\ASet-Cookie:\s*([^=;\s]+)=([^;]*)~i', $header, $cookie ) !== 1 || $cookie[2] === '' || strcasecmp( $cookie[2], 'deleted' ) === 0 ) {
                 continue;
@@ -668,7 +680,8 @@ final class YSCache {
      * 網站的 scheme、主機與路徑：主機與路徑取自 home 選項（get_option()，不經 home_url 篩選器；WP_HOME 與 option_home 篩選器照常生效），
      * scheme 與 home_url() 相同（HTTPS 請求一律是 https）。
      * TranslatePress 依這次請求的語言改寫 home_url()（非預設語言、或預設語言也加子目錄時加上語言前綴；Multiple Domains 換成
-     * 語言網域），以它為基準時，清除會丟掉其他語言的網址，drop-in 也會隨網域改寫。
+     * 語言網域），以它為基準時，清除會丟掉其他語言的網址，drop-in 也會隨網域改寫。語言網域的請求（含它觸發的 WP-Cron）裡
+     * home_url() 的 scheme 是語言網域的（可能存成 http://），所以只在 home_url() 是網站本身的主機時沿用它的 scheme。
      */
     private static function siteBase(): array {
         $request = wp_parse_url( home_url( '/' ) );
@@ -677,7 +690,7 @@ final class YSCache {
         if ( ! is_array( $site ) ) {
             return [];
         }
-        if ( is_array( $request ) && isset( $request['scheme'] ) ) {
+        if ( is_array( $request ) && isset( $request['scheme'], $request['host'], $site['host'] ) && strcasecmp( $request['host'], $site['host'] ) === 0 ) {
             $site['scheme'] = $request['scheme'];
         }
         return $site;
@@ -698,6 +711,12 @@ final class YSCache {
         if ( is_array( $target ) && ( $site['scheme'] ?? '' ) === 'https' && strtolower( (string) ( $target['scheme'] ?? '' ) ) === 'http' &&
             ( $target['port'] ?? null ) === ( $site['port'] ?? null ) ) {
             $target['scheme'] = 'https';
+        }
+        // 反方向：網站位址是 http、網頁由代理提供 https 時，沒有 HTTPS 的命令列或 WP-Cron 處理網頁請求記下的 https 網址
+        // （背景清除佇列）。同一個主機、都沒有指定連接埠時是網站本身的網址：以 https 清除，CDN 上的副本才清得到。
+        if ( is_array( $target ) && ( $site['scheme'] ?? '' ) === 'http' && strtolower( (string) ( $target['scheme'] ?? '' ) ) === 'https' &&
+            ! isset( $site['port'] ) && ! isset( $target['port'] ) && isset( $site['host'], $target['host'] ) && strcasecmp( $site['host'], $target['host'] ) === 0 ) {
+            $site['scheme'] = 'https';
         }
         $languageHost = $anyPort && isset( $site['host'], $target['host'] ) && strcasecmp( $site['host'], $target['host'] ) !== 0;
         if ( ! isset( $site['scheme'], $site['host'], $target['scheme'], $target['host'] ) ||

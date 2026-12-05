@@ -45,11 +45,13 @@ final class YSCacheEarlyRequest {
         'wcml_client_currency', 'trp_language', 'woo-share',
     ];
     /**
-     * 購物車有商品：WooCommerce（傳統流程與區塊的 Store API）加入商品時設定這兩個 cookie，購物車清空時刪掉。設定允許時改由
-     * WooCommerce fragments 更新迷你購物車。清空購物車或下單後只剩 wp_woocommerce_session_（約保留兩天）的訪客購物車是空的，
-     * 照常送出快取，與 WP Rocket 相同；寫入端仍不寫入帶這個 session 的渲染。
+     * 購物車可能有商品：WooCommerce（傳統流程與區塊的 Store API）加入商品時設定前兩個 cookie，購物車清空時刪掉；它們在瀏覽器關閉時
+     * 消失，wp_woocommerce_session_ 則保留約兩天，所以重開瀏覽器後回訪、購物車仍有商品的顧客只剩 session cookie。
+     * 「對購物車內有商品的顧客也送出快取頁面」關閉時三者都交給 WordPress（WooCommerce 在那次渲染補回購物車 cookie）；
+     * 開啟時照常送出快取頁面，由 WooCommerce fragments 更新迷你購物車。迷你購物車片段的快取一律不送給這些訪客。
+     * 寫入端不寫入帶這些 cookie 的渲染。
      */
-    public const CART_COOKIES = [ 'woocommerce_items_in_cart', 'woocommerce_cart_hash' ];
+    public const CART_COOKIES = [ 'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_' ];
 
     /** 寫入端可接受的分析 cookie：只供 JavaScript 或伺服器事件讀取，渲染頁面時不會用到。 */
     public const ANALYTICS_COOKIES = [
@@ -127,8 +129,8 @@ final class YSCacheEarlyRequest {
     /**
      * WooCommerce 迷你購物車片段的請求：cart-fragments.js 在每個分頁的第一頁，把 POST 送到 home_url( '/?wc-ajax=get_refreshed_fragments' )
      * （TranslatePress 的語言首頁也一樣）。購物車是空的訪客拿到的回應人人相同，WP Rocket 也快取這個回應；讀取器在 WordPress 載入前送出。
-     * 購物車有商品（woocommerce_items_in_cart、woocommerce_cart_hash，不論「對購物車內有商品的顧客也送出快取頁面」的設定）、
-     * 帶排除清單裡的 cookie，或其他標頭不像同網站的 AJAX 時交給 WordPress。
+     * 帶購物車或 WooCommerce 工作階段的 cookie（CART_COOKIES，不論「對購物車內有商品的顧客也送出快取頁面」的設定：重開瀏覽器後
+     * 只剩工作階段 cookie 的顧客購物車可能仍有商品）、帶排除清單裡的 cookie，或其他標頭不像同網站的 AJAX 時交給 WordPress。
      *
      * @return array{path:string,variant:string,query:string}|string|null 不是這種請求（或網站沒有 WooCommerce）時回傳 null，照一般頁面處理；
      *                                                                    是這種請求但不能送出快取時回傳略過原因；可以送出時回傳快取鍵。
