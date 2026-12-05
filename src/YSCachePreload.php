@@ -700,7 +700,11 @@ final class YSCachePreload {
         if ( $path === (string) ( parse_url( home_url( '/' ), PHP_URL_PATH ) ?: '/' ) ) {
             return 'home';
         }
-        $id = $host !== '' && function_exists( 'url_to_postid' ) ? (int) url_to_postid( 'https://' . $host . $path ) : 0;
+        // url_to_postid() 在網址主機與 home_url() 不同時直接回傳 0：語言網域觸發的 WP-Cron 裡 home_url() 是語言網域，
+        // 這時只傳路徑（佇列裡都是網站本身網域的路徑，規則相同）。
+        $homeHost = strtolower( (string) parse_url( home_url(), PHP_URL_HOST ) );
+        $sameHost = $homeHost === '' || $homeHost === strtolower( (string) preg_replace( '~:[0-9]+\z~', '', $host ) );
+        $id = $host !== '' && function_exists( 'url_to_postid' ) ? (int) url_to_postid( $sameHost ? 'https://' . $host . $path : $path ) : 0;
         $post = $id > 0 && function_exists( 'get_post' ) ? get_post( $id ) : null;
         if ( ! is_object( $post ) || ! is_string( $post->post_type ?? null ) ) {
             return self::termGroup( $path );

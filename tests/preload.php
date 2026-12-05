@@ -673,6 +673,12 @@ namespace {
         };
         expect_same( [ 'product_categories', 'tags' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
             [ '/' . strtolower( rawurlencode( '商品分類' ) ) . '/gift/', '/' . strtolower( rawurlencode( '標籤' ) ) . '/soap/' ] ), 'Tell term archives under a Chinese base' );
+        // 語言網域觸發的 WP-Cron（home_url() 是語言網域）：url_to_postid() 會拒絕網站本身網域的網址，改傳路徑。
+        $GLOBALS['home_host'] = 'de.example.test';
+        $GLOBALS['url_ids'] = [ '/new-post/' => 70 ];
+        $GLOBALS['post_types'] = [ 70 => 'post' ];
+        expect_same( 'posts', Preload::itemGroup( '/new-post/', 'store.example.test' ), 'Tell the group of new content from WP-Cron on a language domain' );
+        unset( $GLOBALS['home_host'], $GLOBALS['url_ids'], $GLOBALS['post_types'] );
         // Polylang 其他語言的分類彙整（/en/商品分類/…）：去掉語言前綴後依分類前綴判斷；判斷不出來的照常預載。
         $GLOBALS['pll_languages'] = [ 'zh', 'en' ];
         expect_same( [ 'product_categories', 'tags', '' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
