@@ -19,9 +19,11 @@
 
         const home = new URL(config.home);
         const target = new URL(page, home);
-        const allowedHost = target.hostname === home.hostname || (config.aliases || []).includes(target.hostname)
-            || (config.languages || []).includes(target.hostname);
-        if (!allowedHost || target.protocol !== home.protocol || target.port !== home.port || target.username || target.password || target.search) {
+        // 語言網域（TranslatePress Multiple Domains）可以設成別的協定或連接埠：由伺服器檢查。
+        const language = (config.languages || []).includes(target.hostname);
+        const allowedHost = target.hostname === home.hostname || (config.aliases || []).includes(target.hostname) || language;
+        if (!allowedHost || (!language && (target.protocol !== home.protocol || target.port !== home.port))
+            || target.username || target.password || target.search) {
             throw new Error(config.invalid);
         }
         target.hash = '';

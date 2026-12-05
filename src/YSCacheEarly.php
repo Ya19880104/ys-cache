@@ -929,13 +929,17 @@ final class YSCacheEarly {
 
     /**
      * 影響全站輸出的設定或程式改變（observeChanges()）：提前快取不論設定一律清除（讀取器在 WordPress 載入前送出，不會再檢查
-     * 這些設定）。開啟「自動清除」時改清全站：WordPress 內的本機快取（關閉提前快取的網站、公開表單頁）一併清除，預載也重新排入
-     * 所有公開網址；只換提前快取的世代時，本機快取繼續送出舊頁面，預載也不會補回。
+     * 這些設定）。開啟「自動清除」時改清全站，與一般內容變更相同：WordPress 內的本機快取（關閉提前快取的網站、公開表單頁）一併
+     * 清除，預載重新排入所有公開網址，Nginx、YS CLOUD、LiteSpeed 與 CDN 也排入整站清除；只換提前快取的世代時，這些層都繼續送出
+     * 舊頁面，預載也不會補回。
      */
     private static function invalidateSite(): void {
         $settings = is_callable( [ YSCache::class, 'settings' ] ) ? YSCache::settings() : [];
         if ( ! empty( $settings['auto_purge'] ) && class_exists( \YangSheep\Cache\Database\YSCacheSettingsRepo::class ) ) {
-            \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
+            // 先清下層，免得重新補滿的上游又拿到舊 HTML（與 YSCache::invalidateOnChange() 相同）。
+            if ( \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate() && class_exists( YSCacheEnhancePurge::class ) ) {
+                YSCacheEnhancePurge::onContentChange( $settings );
+            }
             return;
         }
         self::invalidate();

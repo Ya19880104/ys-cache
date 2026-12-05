@@ -350,7 +350,7 @@ final class YSCache {
             if ( $target !== null ) {
                 $targets[ $target['url'] ] = true;
                 $paths[ $target['path'] ] = true;
-            } elseif ( $languages !== [] && ( $language = self::pagePurgeTarget( $url, $languages ) ) !== null ) {
+            } elseif ( $languages !== [] && ( $language = self::pagePurgeTarget( $url, $languages, true ) ) !== null ) {
                 // 語言網域（TranslatePress Multiple Domains）的頁面只在關閉提前快取時由 WordPress 內的本機快取送出，本機快取以路徑分群：
                 // 清除這個路徑群組；不送 CDN（語言網域不一定在同一個 CDN 區域），也不排進預載（預載只請求網站本身的網域）。
                 $languagePaths[ $language['path'] ] = true;
@@ -550,7 +550,7 @@ final class YSCache {
         $languageOnly = false;
         if ( $target === null ) {
             $languages = YSCacheIntegrations::languageHosts();
-            $target = $languages !== [] ? self::pagePurgeTarget( $url, $languages ) : null;
+            $target = $languages !== [] ? self::pagePurgeTarget( $url, $languages, true ) : null;
             $languageOnly = $target !== null;
         }
         if ( $target === null ) {
@@ -558,9 +558,11 @@ final class YSCache {
         }
 
         $local = self::usesLocalHtml( $settings );
-        // 語言網域的路徑不排進預載：預載只請求網站本身的網域，那裡沒有這個路徑。
+        // 語言網域的路徑不排進預載：預載只請求網站本身的網域，那裡通常沒有這個路徑。但清除群組只看路徑，主網域同一路徑的副本
+        // （語言首頁就是 /、沒有翻譯 slug 的分類）也會一起清掉：清除前主網域有這份副本時照樣排進預載補回。
+        $preload = ! $languageOnly || self::earlyCopyExists( $target['path'] );
         $cleared = ( ! $local && ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) && ! self::usesNginx( $settings ) ) ||
-            YSCacheSettingsRepo::invalidatePage( $target['path'], ! $languageOnly );
+            YSCacheSettingsRepo::invalidatePage( $target['path'], $preload );
         // 分頁前綴不是 page 時（網站自訂，或 TranslatePress SEO Pack 翻譯成 /de/seite/2/），分頁副本的群組不在這個網址底下：
         // 本機一併清除，不排入預載。語言網域的網址也一樣（TranslatePress 能算出它翻譯後的分頁）。
         if ( $cleared && $local ) {
@@ -588,6 +590,14 @@ final class YSCache {
         return array_merge( $results, YSCacheProviders::purge( $providers, 'urls', [ $target['url'] ] ) );
     }
 
+    /** 提前快取裡有網站本身的網域這個路徑（桌機或手機）的有效副本。 */
+    private static function earlyCopyExists( string $path ): bool {
+        $directory = YSCacheEarly::directory();
+        $host = YSCacheEarly::host();
+        return $directory !== '' && $host !== '' && YSCacheEarlyStore::validRequestPath( $path )
+            && ( YSCacheEarlyStore::cached( $directory, $host, $path, 'd' ) || YSCacheEarlyStore::cached( $directory, $host, $path, 'm' ) );
+    }
+
     private static function pagePurgeResult( string $layer, string $status, string $message ): array {
         return compact( 'layer', 'status', 'message' ) + [ 'http' => 0 ];
     }
@@ -611,7 +621,11 @@ final class YSCache {
         return $site;
     }
 
-    private static function pagePurgeTarget( string $url, array $aliases = [] ): ?array {
+    /**
+     * $anyPort：語言網域（WordPress 內的本機快取以路徑分群，不分主機與連接埠）不必與網站的連接埠相同，
+     * 例如 Multiple Domains 設成 https://de.example.com:8443。
+     */
+    private static function pagePurgeTarget( string $url, array $aliases = [], bool $anyPort = false ): ?array {
         $url = trim( $url );
         if ( strlen( $url ) > 2300 || preg_match( '/[\x00-\x20\x7f\\\\]/', $url ) ) {
             return null;
@@ -634,7 +648,7 @@ final class YSCache {
         $path = $target['path'] ?? '/';
         $decoded = rawurldecode( $path );
         $sitePath = rtrim( rawurldecode( $site['path'] ?? '/' ), '/' );
-        if ( ( $site['port'] ?? $defaultPort ) !== ( $target['port'] ?? $defaultPort ) ||
+        if ( ( ! $anyPort && ( $site['port'] ?? $defaultPort ) !== ( $target['port'] ?? $defaultPort ) ) ||
             strlen( $path ) > 2048 || ! str_starts_with( $path, '/' ) || str_contains( $path, '//' ) ||
             preg_match( '~%(?:2f|5c|25)|%(?![0-9a-f]{2})~i', $path ) ||
             preg_match( '~[\x00-\x20\x7f?#\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded ) ||
@@ -961,6 +975,13 @@ final class YSCache {
                 return $template;
             }
             // 公開表單頁不進早期快取，沿用 WordPress 內的本機快取：每位訪客仍取得各自的新表單欄位。
+        } elseif ( self::languageHostRequest() && YSCacheEarly::wanted( $settings ) && YSCacheEarly::owned() && ! self::publicFormPath( $settings ) ) {
+            // 同上：提前快取開啟時語言網域不用本機快取。語言網域存成 http://（Multiple Domains 只在沒寫協定時補 https://）時，
+            // 這種請求的 home_url() 不是 https，active() 是 false，仍要擋在這裡。
+            $this->releaseEarlyHold();
+            $this->excludeLiteSpeedResponse();
+            $this->captureAssets( $settings['providers'] );
+            return $template;
         }
 
         $localContactForm = false;
