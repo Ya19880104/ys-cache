@@ -372,6 +372,8 @@ namespace {
     $GLOBALS['permalinks'][42] = 'https://store.example.test/2026/1/share/';
     $check( new WP_Post( 42, 'share', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'share', 'name' => 'share' ], false,
         'a custom post type whose slug is the name of an endpoint without a query variable', '/2026/1/share/', '([0-9]{4})/([0-9]{1,2})/([^/]+)/?$' );
+    $check( new WP_Post( 42, 'share', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'share', 'name' => 'share' ], false,
+        'the endpoint page of content whose slug is the endpoint name', '/2026/1/share/share/', $eventShareRule );
     array_pop( $GLOBALS['wp_rewrite']->endpoints );
     $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event', 'print' => '' ], false,
         'an endpoint after a custom post type date permalink', '/2026/1/event/print/' );
@@ -418,6 +420,11 @@ namespace {
     $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6' ], false, 'a Chinese child product category under its Chinese parent' );
     $check( $GLOBALS['terms'][7], [ 'product_cat' => '%E7%89%B9%E6%83%A0/%E4%BB%BB2%E4%BB%B6' ], false, 'the same path with uppercase hex' );
     $check( $GLOBALS['terms'][7], [ 'product_cat' => 'x/%e4%bb%bb2%e4%bb%b6' ], true, 'a Chinese child product category under another parent' );
+    // Custom Post Type Permalinks 在解析後把階層式分類縮成最後一段：以規則從網址取出的完整路徑（matched_query）檢查。
+    $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e4%bb%bb2%e4%bb%b6' ], true, 'a wrong parent that a plugin cut from the query variable',
+        '/product-category/wrong/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=wrong%2F%e4%bb%bb2%e4%bb%b6' );
+    $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e4%bb%bb2%e4%bb%b6' ], false, 'the right parent that a plugin cut from the query variable',
+        '/product-category/%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=%e7%89%b9%e6%83%a0%2F%e4%bb%bb2%e4%bb%b6' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news' ], false, 'a tag archive' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news,sports' ], true, 'several tags in one address' );
     $check( $GLOBALS['terms'][5], [ 'taxonomy' => 'private_tax', 'term' => 'x' ], false, 'a taxonomy without a query variable' );
@@ -616,6 +623,12 @@ namespace {
         '([^/]+)/print(/(.*))?/?$', 'hello-world/print/x', 'name=hello-world&print=x' );
     $GLOBALS['filters']['ys_cache_endpoint_value_allowed'] = static fn ( $allowed, $name, $value ) => $name === 'share' && $value === 'x';
     $check( $hello, [ 'name' => 'hello-world' ], false, 'an endpoint value a plugin allows without a query variable', '/hello-world/share/x/', $shareRule, 'hello-world/share/x', 'name=hello-world&=x' );
+    // 篩選器一律收到解碼後的文字：WordPress 把 matched_query 裡的值再編碼一次（中文值是雙重編碼）。
+    $GLOBALS['filters']['ys_cache_endpoint_value_allowed'] = static fn ( $allowed, $name, $value ) => in_array( $name, [ 'share', 'print' ], true ) && $value === '大圖';
+    $check( $hello, [ 'name' => 'hello-world' ], false, 'a Chinese endpoint value a plugin allows without a query variable', '/hello-world/share/%e5%a4%a7%e5%9c%96/', $shareRule,
+        'hello-world/share/%e5%a4%a7%e5%9c%96', 'name=hello-world&=%25e5%25a4%25a7%25e5%259c%2596' );
+    $check( $hello, [ 'name' => 'hello-world', 'print' => '%e5%a4%a7%e5%9c%96' ], false, 'a Chinese endpoint value a plugin allows', '/hello-world/print/%e5%a4%a7%e5%9c%96/',
+        '([^/]+)/print(/(.*))?/?$', 'hello-world/print/%e5%a4%a7%e5%9c%96', 'name=hello-world&print=%25e5%25a4%25a7%25e5%259c%2596' );
     unset( $GLOBALS['filters'] );
     array_pop( $GLOBALS['wp_rewrite']->endpoints );
 
@@ -732,6 +745,13 @@ namespace {
         'gadgets/a/b/c/install', 'gline=a%2Fb%2Fc&doc=install&page=' );
     $check( $doc, [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc' ], false, 'an assigned term of a taxonomy name variable is left to the term check',
         '/kits/x/install/', 'kits/([^/]+)/([^/]+)/?$', 'kits/x/install', 'private_tax=x&doc=install' );
+    // Custom Post Type Permalinks：每條規則都有寫死的擷取群組 (docs) => slug=$matches[1]，值永遠是那段文字，不算被丟掉的網址值；
+    // 它又在解析後把階層式分類縮成最後一段，所以分類段以 matched_query 的完整路徑檢查。
+    $GLOBALS['rewrite_rules']['(docs)/(.+?)/([^/]+)/?$'] = 'index.php?post_type=doc&slug=$matches[1]&doc_cat=$matches[2]&doc=$matches[3]';
+    $check( $doc, [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc', 'doc_cat' => 'setup' ], false, 'another assigned term under a CPTP rule',
+        '/docs/setup/install/', '(docs)/(.+?)/([^/]+)/?$', 'docs/setup/install', 'post_type=doc&slug=docs&doc_cat=setup&doc=install' );
+    $check( $doc, [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc', 'doc_cat' => 'setup' ], true, 'a wrong parent that CPTP cut from the query variable',
+        '/docs/wrong/setup/install/', '(docs)/(.+?)/([^/]+)/?$', 'docs/wrong/setup/install', 'post_type=doc&slug=docs&doc_cat=wrong%2Fsetup&doc=install' );
     // 彙整也一樣：停用外掛後殘留的彙整路由、自訂文章類型網址帶分類段時各層目錄的規則（兩組以上 taxonomy/term）。
     $GLOBALS['rewrite_rules'] += [
         'product-category/(.+?)/filter/([^/]+)/?$' => 'index.php?product_cat=$matches[1]&r14_filter=$matches[2]',

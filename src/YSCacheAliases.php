@@ -26,7 +26,8 @@ defined( 'ABSPATH' ) || exit;
  * 所以兩邊一律解碼再比較。這些查詢變數還沒經過 WP_Query 清理；外掛在 request 篩選器改過的值，以改過的為準。
  * 舊文章存的 slug 就是它的固定網址，照常寫入。
  * 這裡只檢查 WordPress 核心與 YS CART 以 slug 查詢的變數，其他外掛的路由與端點（例如 /amp/）照常快取；
- * 端點後面帶了值（/amp/任何字/）時不寫入，外掛可用 ys_cache_endpoint_value_allowed 篩選器放行。
+ * 端點後面帶了值（/amp/任何字/）時不寫入，外掛可用 ys_cache_endpoint_value_allowed 篩選器放行（參數：false、端點的查詢變數
+ * 名稱或沒有查詢變數時的端點名稱、解碼後的值）。
  * 有些外掛（例如 Permalink Manager）會移除 WordPress 的標準轉址，所以 WordPress 本來會轉走的寫法（單篇文章的 /page/N/、
  * 關閉分頁留言時的 comment-page-N）也在這裡判斷，不依賴轉址。
  */
@@ -180,7 +181,8 @@ final class YSCacheAliases {
                     || preg_match( '~(?:\A|&)=([^&]+)~', $query, $match ) !== 1 ) {
                     continue;
                 }
-                if ( ! apply_filters( 'ys_cache_endpoint_value_allowed', false, $label, $match[1] ) ) {
+                // 篩選器一律收到解碼後的文字：matched_query 裡的值經 WordPress 再編碼一次，要解兩次。
+                if ( ! apply_filters( 'ys_cache_endpoint_value_allowed', false, $label, rawurldecode( urldecode( $match[1] ) ) ) ) {
                     return true;
                 }
                 continue;
@@ -192,7 +194,7 @@ final class YSCacheAliases {
             } else {
                 continue;
             }
-            if ( $value === null || ( $value !== '' && ! apply_filters( 'ys_cache_endpoint_value_allowed', false, $name, $value ) ) ) {
+            if ( $value === null || ( $value !== '' && ! apply_filters( 'ys_cache_endpoint_value_allowed', false, $name, rawurldecode( $value ) ) ) ) {
                 return true;
             }
         }
@@ -442,8 +444,9 @@ final class YSCacheAliases {
      * 規則從網址取出的值（規則樣板裡是 $matches[N]）被 WordPress 丟掉了：這個變數不是公開查詢變數，request 篩選器也沒有放回，
      * 網址的這一段不影響顯示的內容。停用外掛後殘留的虛擬頁規則（pagename=固定頁&x=$matches[1]、name=$matches[1]&x=$matches[2]），
      * 以及不公開的分類以自訂查詢變數寫進固定網址的規則（前台的 WP_Taxonomy 把 query_var 改成 false）都是這樣。
-     * 樣板裡的常數（例如 Custom Post Type Permalinks 的 slug=events）不在網址裡，不算；分類名稱與 taxonomy／term 交給
-     * postTermsAlias()（已指派的其他分類也接受）；名稱是空的（沒有查詢變數的端點）交給 endpointAlias()。
+     * 樣板裡的常數不在網址裡，不算；規則裡寫死的擷取群組也不算（Custom Post Type Permalinks 的 (events)/… => slug=$matches[1]，
+     * 值永遠是那段文字）。分類名稱與 taxonomy／term 交給 postTermsAlias()（已指派的其他分類也接受）；名稱是空的（沒有查詢變數的
+     * 端點）交給 endpointAlias()。
      */
     private static function droppedCapture( array $vars, string $query ): bool {
         global $wp, $wp_rewrite;
@@ -474,7 +477,8 @@ final class YSCacheAliases {
         }
         foreach ( self::matchedQuery( $query ) as $name => $value ) {
             if ( $name !== '' && $value !== '' && isset( $captured[ $name ] ) && ! array_key_exists( $name, $vars )
-                && ! in_array( $name, $wp->public_query_vars, true ) && ! in_array( $name, $taxonomyVars, true ) ) {
+                && ! in_array( $name, $wp->public_query_vars, true ) && ! in_array( $name, $taxonomyVars, true )
+                && ! str_contains( $rule, '(' . $value . ')' ) && ! str_contains( $rule, '(' . preg_quote( $value, '~' ) . ')' ) ) {
                 return true;
             }
         }
@@ -590,14 +594,15 @@ final class YSCacheAliases {
             $var = is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '';
             // 有查詢變數的端點只在這次請求帶著它時去掉；沒有查詢變數的端點（第三個參數是 false）只在比對到的就是它的規則時去掉
             // （slug 剛好和端點同名的內容不是端點頁）。
+            // 取最右邊的端點（前綴是貪婪比對）：內容的 slug 剛好和端點同名時（/…/share/share/），結尾那段才是端點。
             if ( $label === '' || ( $var !== '' && ! array_key_exists( $var, $vars ) ) || ( $var === '' && ! str_ends_with( $rule, $label . '(/(.*))?/?$' ) )
-                || preg_match( '~/' . preg_quote( strtolower( rawurlencode( $label ) ), '~' ) . '(?:/([^/]+))?/?\z~', $path, $match, PREG_OFFSET_CAPTURE ) !== 1 ) {
+                || preg_match( '~\A(.*)/' . preg_quote( strtolower( rawurlencode( $label ) ), '~' ) . '(?:/([^/]+))?/?\z~', $path, $match ) !== 1 ) {
                 continue;
             }
-            // 端點本身，或 ys_cache_endpoint_value_allowed 放行的值（與 endpointAlias() 相同）。
-            $value = isset( $match[1] ) && $match[1][0] !== '' ? rawurldecode( $match[1][0] ) : '';
+            // 端點本身，或 ys_cache_endpoint_value_allowed 放行的值（與 endpointAlias() 相同，傳解碼後的文字）。
+            $value = isset( $match[2] ) && $match[2] !== '' ? rawurldecode( $match[2] ) : '';
             if ( $value === '' || apply_filters( 'ys_cache_endpoint_value_allowed', false, $var !== '' ? $var : $label, $value ) ) {
-                $path = substr( $path, 0, $match[0][1] ) . '/';
+                $path = $match[1] . '/';
             }
         }
         return $path;
@@ -754,7 +759,8 @@ final class YSCacheAliases {
             $taxonomyName = is_object( $taxonomy ) && is_string( $taxonomy->name ?? null ) ? $taxonomy->name : '';
             $values = [];
             if ( $name !== '' && array_key_exists( $name, $vars ) ) {
-                $values[] = $vars[ $name ];
+                // 外掛可能在解析之後把階層式分類的值縮成最後一段（Custom Post Type Permalinks）：網址裡寫的以 matched_query 為準。
+                $values[] = array_key_exists( $name, $matched ) && self::text( $vars[ $name ] ) !== '' ? $matched[ $name ] : $vars[ $name ];
             }
             if ( $taxonomyName !== '' && ( $vars['taxonomy'] ?? '' ) === $taxonomyName ) {
                 $values[] = $vars['term'] ?? '';
@@ -882,9 +888,16 @@ final class YSCacheAliases {
         if ( $term->taxonomy === 'post_format' && str_contains( '/' . trim( $request, '/' ) . '/', '/post-format-' ) ) {
             return true;
         }
+        global $wp;
         $taxonomy = function_exists( 'get_taxonomy' ) ? get_taxonomy( (string) $term->taxonomy ) : null;
         $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
         $value = $name !== '' ? self::text( $vars[ $name ] ?? '' ) : '';
+        // 外掛可能在解析之後把階層式分類的值縮成最後一段（Custom Post Type Permalinks 的 parse_request），寫錯的上層就看不到：
+        // 規則從網址取出的值（matched_query）有這個變數時以它為準。
+        $matched = is_object( $wp ) ? self::matchedQuery( (string) ( $wp->matched_query ?? '' ) ) : [];
+        if ( $name !== '' && $value !== null && $value !== '' && array_key_exists( $name, $matched ) ) {
+            $value = self::text( $matched[ $name ] );
+        }
         if ( $value === '' && ( $vars['taxonomy'] ?? '' ) === $term->taxonomy ) {
             $value = self::text( $vars['term'] ?? '' );
         }
