@@ -96,7 +96,7 @@ namespace {
 
     /** 與 TranslatePress 相同：非預設語言的前台請求會在 home_url() 加上語言前綴（$GLOBALS['home_url_prefix']）。 */
     function home_url( string $path ): string {
-        return 'https://' . ( $GLOBALS['home_url_host'] ?? 'store.example.test' ) . ( $GLOBALS['home_url_prefix'] ?? '' ) . $path;
+        return ( $GLOBALS['home_url_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['home_url_host'] ?? 'store.example.test' ) . ( $GLOBALS['home_url_prefix'] ?? '' ) . $path;
     }
 
     /** 測試替身：文章物件（只帶這些測試用到的欄位）與它的固定網址。 */
@@ -391,7 +391,14 @@ namespace {
         $GLOBALS['home_url_host'] = 'de.example.test';
         expect_same( 'store.example.test', Early::host(), 'Read the early cache host from the home option' );
         Early::maybeUpgrade( $settings );
-        unset( $GLOBALS['home_url_host'], $GLOBALS['options']['home'] );
+        unset( $GLOBALS['home_url_host'] );
+        // 這次請求不是 HTTPS（home_url() 是 http）時沒有提前快取的主機；命令列也一樣，sync() 因此不會在命令列改寫 drop-in。
+        $GLOBALS['home_url_scheme'] = 'http';
+        expect_same( '', Early::host(), 'A request over http has no early cache host' );
+        $sapi->setValue( null, null );
+        expect_same( '', Early::host(), 'Neither has a command line whose home_url() is http' );
+        $sapi->setValue( null, 'fpm-fcgi' );
+        unset( $GLOBALS['home_url_scheme'], $GLOBALS['options']['home'] );
         expect_same( [ $dropinBefore, $epochBefore ], [ (string) file_get_contents( $dropin ), Store::snapshot( $directory, $path ) ], 'A request on a language domain never rewrites the drop-in or purges' );
         Early::config( $settings, true );
         expect_same( true, str_contains( $code, "'cache_query'" ) && str_contains( $code, "'ys_ec_page'" ) && str_contains( $code, "'never_store_paths'" ), 'The drop-in carries the cached parameters and never-store paths' );

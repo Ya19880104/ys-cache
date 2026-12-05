@@ -347,9 +347,10 @@ final class YSCachePreload {
             wp_clear_scheduled_hook( self::HOOK );
             return;
         }
-        // 命令列能以 HTTPS 預載了：刪掉先前「沒有 HTTPS」的提示。
-        if ( class_exists( YSCacheStorage::class ) && YSCacheStorage::commandLine() ) {
-            YSCacheStorage::forgetCommandLine( 'https' );
+        // 命令列能以 HTTPS 預載了：刪掉先前「沒有 HTTPS」的提示。網頁觸發的 WP-Cron 能預載時，也刪掉 10 分鐘以上沒有再記下的
+        // 提示：照提示改以 HTTPS 呼叫 wp-cron.php 之後就不會再有命令列執行，仍在失敗的命令列則每 5 分鐘更新一次時間。
+        if ( class_exists( YSCacheStorage::class ) ) {
+            YSCacheStorage::forgetCommandLine( 'https', YSCacheStorage::commandLine() ? 0 : 600 );
         }
         $directory = YSCacheEarly::directory();
         $host = YSCacheEarly::host();

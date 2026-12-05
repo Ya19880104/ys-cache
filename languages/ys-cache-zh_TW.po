@@ -1450,3 +1450,6 @@ msgstr "預載這些頁面"
 #: templates/admin/settings.php:300
 msgid "Unchecked pages are not preloaded, including after a purge. They are still cached when a visitor opens them. A change applies from the next full preload, which saving the settings starts."
 msgstr "沒有勾選的頁面不會預載，清除後也不會重新產生；訪客開啟時仍會照常快取。變更從下一次整批預載開始生效，儲存設定時就會啟動整批預載。"
+
+msgid "This notice disappears three days after it was last seen."
+msgstr "最近一次發生的三天後，這則提醒會自動消失。"

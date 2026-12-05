@@ -13,12 +13,15 @@ final class YSCacheStorage {
      */
     public const WEB_OPTION = 'ys_cache_web_store';
     /**
-     * 命令列用不了網頁儲存區（或不能預載）的紀錄，每個原因一筆：[ 原因 => ['time', 'user', 'root'] ]。原因是 user（使用者不同）、
+     * 命令列用不了網頁儲存區（或不能預載）的紀錄，每個原因一筆：[ 原因 => ['time', 'user', 'root', 'web'] ]。原因是 user（使用者不同）、
      * root（暫存目錄不同）、location（儲存根目錄不可用）或 https（命令列沒有 HTTPS，無法預載）；分開存放，網站有兩種命令列時
-     * 不會互相覆蓋。設定頁據此提示（commandLineNotes()）；同一個命令列環境之後又能存取時刪除（noteCommandLine()）。
+     * 不會互相覆蓋。web 是記下時網頁使用的儲存根目錄。設定頁據此提示（commandLineNotes()）；同一個命令列環境之後又能存取時刪除
+     * （noteCommandLine()）。
      */
     public const COMMAND_LINE_MISMATCH_OPTION = 'ys_cache_cli_mismatch';
     private const NOTE_REASONS = [ 'user', 'root', 'location', 'https' ];
+    /** 同一個環境、同一個原因的紀錄最多每隔這麼多秒更新一次時間（設定頁的「最近一次」最多晚這麼久）。 */
+    private const NOTE_REFRESH = 300;
     /** 測試用：取代 PHP_SAPI。 */
     private static ?string $sapi = null;
     private static bool $webChecked = false;
@@ -67,8 +70,9 @@ final class YSCacheStorage {
 
     /**
      * 記下命令列能不能用網頁的儲存區（只在命令列）。不能時連同這個命令列的環境（使用者、儲存根目錄識別）記在這個原因底下，
-     * 環境改變時立即更新，否則最多每小時寫一次；能用時只刪掉同一個環境留下的紀錄，同一個站台另有存取不到的命令列時，
-     * 它的提示不會被正常的命令列刪掉。儲存區的檢查每個程序只記一次；https（命令列沒有 HTTPS，無法預載）由預載另外記下。
+     * 環境改變時立即更新，否則最多每 5 分鐘寫一次；能用時只刪掉同一個環境留下的紀錄，同一個站台另有存取不到的命令列時，
+     * 它的提示不會被正常的命令列刪掉。例外是 location：同一個使用者能用了，代表缺的資料夾已經補上（修正前記下的儲存根目錄
+     * 識別是空的，與修正後一定不同）。儲存區的檢查每個程序只記一次；https（命令列沒有 HTTPS，無法預載）由預載另外記下。
      * 存取不到時，命令列的清除會讓提前快取暫停幾分鐘，也無法預載；設定頁依原因提示解法。
      */
     public static function noteCommandLine( bool $reachable, string $reason = '' ): void {
@@ -85,7 +89,8 @@ final class YSCacheStorage {
         $notes = self::notes( get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) );
         if ( $reachable ) {
             $kept = array_filter( $notes, static fn ( array $note, string $cause ): bool => $cause === 'https'
-                || $note['user'] !== $environment['user'] || $note['root'] !== $environment['root'], ARRAY_FILTER_USE_BOTH );
+                || ( ( $note['user'] !== $environment['user'] || $note['root'] !== $environment['root'] )
+                    && ! ( $cause === 'location' && $note['user'] === $environment['user'] ) ), ARRAY_FILTER_USE_BOTH );
             if ( $kept !== $notes ) {
                 self::saveNotes( $kept );
             }
@@ -94,37 +99,44 @@ final class YSCacheStorage {
         if ( ! in_array( $reason, self::NOTE_REASONS, true ) ) {
             return;
         }
+        $web = (string) ( self::webRecord()['root'] ?? '' );
         $note = $notes[ $reason ] ?? null;
-        if ( $note === null || $note['time'] < time() - 3600 || $note['user'] !== $environment['user'] || $note['root'] !== $environment['root'] ) {
-            $notes[ $reason ] = [ 'time' => time() ] + $environment;
+        if ( $note === null || $note['time'] < time() - self::NOTE_REFRESH || $note['user'] !== $environment['user']
+            || $note['root'] !== $environment['root'] || $note['web'] !== $web ) {
+            $notes[ $reason ] = [ 'time' => time() ] + $environment + [ 'web' => $web ];
             self::saveNotes( $notes );
         }
     }
 
-    /** 刪掉某個原因的命令列紀錄（例如命令列之後能以 HTTPS 預載時刪掉 https）。 */
-    public static function forgetCommandLine( string $reason ): void {
+    /**
+     * 刪掉某個原因的命令列紀錄（例如命令列之後能以 HTTPS 預載時刪掉 https）。$olderThan 大於 0 時，只刪掉這麼多秒以上沒有
+     * 再記下的紀錄：仍在發生的會每隔 NOTE_REFRESH 秒更新時間。
+     */
+    public static function forgetCommandLine( string $reason, int $olderThan = 0 ): void {
         if ( ! function_exists( 'get_option' ) ) {
             return;
         }
         $notes = self::notes( get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) );
-        if ( isset( $notes[ $reason ] ) ) {
+        if ( isset( $notes[ $reason ] ) && $notes[ $reason ]['time'] <= time() - $olderThan ) {
             unset( $notes[ $reason ] );
             self::saveNotes( $notes );
         }
     }
 
     /**
-     * 設定頁要顯示的命令列紀錄（三天內），新的在前：[ 原因 => ['time', 'user', 'root'] ]。設定頁在網頁請求中執行：使用者或儲存
-     * 根目錄與命令列記下的已經相同（例如重開機後網頁請求還沒記下新的暫存目錄時，命令列就先記下了），代表兩者其實是同一個環境，
-     * 不顯示。
+     * 設定頁要顯示的命令列紀錄（三天內），新的在前：[ 原因 => ['time', 'user', 'root', 'web'] ]。設定頁在網頁請求中執行：使用者或
+     * 儲存根目錄與命令列記下的已經相同（例如重開機後網頁請求還沒記下新的暫存目錄時，命令列就先記下了），代表兩者其實是同一個環境，
+     * 不顯示。root 記下之後網頁換了儲存根目錄（例如照提示定義了 YS_CACHE_STORAGE_ROOT）也不顯示：那是換之前的狀況，之後仍然
+     * 看到不同暫存目錄的命令列會依新的根目錄重新記下。
      *
-     * @return array<string,array{time:int,user:?int,root:string}>
+     * @return array<string,array{time:int,user:?int,root:string,web:string}>
      */
     public static function commandLineNotes(): array {
         $notes = self::notes( function_exists( 'get_option' ) ? get_option( self::COMMAND_LINE_MISMATCH_OPTION, null ) : null );
         $environment = self::environment();
         $shown = array_filter( $notes, static fn ( array $note, string $cause ): bool => $note['time'] > time() - 3 * 86400
             && ! ( $cause === 'root' && $note['root'] !== '' && $note['root'] === $environment['root'] )
+            && ! ( $cause === 'root' && $note['web'] !== '' && $environment['root'] !== '' && $note['web'] !== $environment['root'] )
             && ! ( $cause === 'user' && $note['user'] !== null && $note['user'] === $environment['user'] ), ARRAY_FILTER_USE_BOTH );
         uasort( $shown, static fn ( array $a, array $b ): int => $b['time'] <=> $a['time'] );
         return $shown;
@@ -138,7 +150,7 @@ final class YSCacheStorage {
     /**
      * 整理紀錄。只存時間（或只存一筆）的舊格式只有測試版寫過，沒有環境或無法分辨，視為沒有紀錄。
      *
-     * @return array<string,array{time:int,user:?int,root:string}>
+     * @return array<string,array{time:int,user:?int,root:string,web:string}>
      */
     private static function notes( $raw ): array {
         $notes = [];
@@ -148,6 +160,7 @@ final class YSCacheStorage {
                     'time' => $note['time'],
                     'user' => is_int( $note['user'] ?? null ) ? $note['user'] : null,
                     'root' => is_string( $note['root'] ?? null ) ? $note['root'] : '',
+                    'web'  => is_string( $note['web'] ?? null ) ? $note['web'] : '',
                 ];
             }
         }

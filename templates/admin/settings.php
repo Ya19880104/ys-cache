@@ -275,8 +275,12 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             </label>
             <p class="description" id="ys-cache-preload-help"><?php esc_html_e( 'WordPress Cron renders public pages in the background after purges and before cached copies expire. Cache hits do not start WP-Cron, so run it from a server cron job when most visits are cached.', 'ys-cache' ); ?></p>
             <?php
-            // 命令列（WP-CLI、主機排程）用不了快取資料夾或無法預載：每個原因各一則，新的在前。網站本身用不了提前快取時不顯示。
+            // 命令列（WP-CLI、主機排程）用不了快取資料夾或無法預載：每個原因各一則，新的在前。網站本身用不了提前快取時不顯示；
+            // https（無法預載）只和預載有關，關閉預載時不顯示。
             $commandLineNotes = YangSheep\Cache\YSCacheEarly::possible( $settings ) ? YangSheep\Cache\YSCacheStorage::commandLineNotes() : [];
+            if ( empty( $settings['preload'] ) ) {
+                unset( $commandLineNotes['https'] );
+            }
             ?>
             <?php foreach ( $commandLineNotes as $commandLineReason => $commandLineNote ) : ?>
                 <div class="notice notice-warning inline" data-command-line-mismatch="<?php echo esc_attr( $commandLineReason ); ?>">
@@ -298,7 +302,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                         /* translators: %s: date and time. */
                         __( 'Last seen: %s.', 'ys-cache' ),
                         wp_date( 'Y-m-d H:i', $commandLineNote['time'] )
-                    ) );
+                    ) ), ' ', esc_html__( 'This notice disappears three days after it was last seen.', 'ys-cache' );
                     ?></p>
                 </div>
             <?php endforeach; ?>
