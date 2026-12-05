@@ -153,6 +153,16 @@ namespace {
         return $GLOBALS['terms'][ $id ] ?? null;
     }
 
+    /** 與 WordPress 相同，以 slug 查詢時先清理（小寫、百分比編碼）再比對存的 slug。 */
+    function get_term_by( string $field, $value, string $taxonomy ) {
+        foreach ( $GLOBALS['terms'] as $term ) {
+            if ( $field === 'slug' && $term->taxonomy === $taxonomy && rawurldecode( $term->slug ) === mb_strtolower( rawurldecode( (string) $value ) ) ) {
+                return $term;
+            }
+        }
+        return false;
+    }
+
     /**
      * TranslatePress 的語言前綴（$GLOBALS['language_prefix']，例如 /de）與 home_url() 篩選器相同，加在固定網址前面。
      * 與 WordPress 相同，靜態首頁的固定網址是首頁網址；$GLOBALS['permalinks'] 模擬外掛改過的固定網址（Polylang、.html 外掛）。
@@ -801,6 +811,18 @@ namespace {
         '/author/demo/tab/zzz/', 'author/([^/]+)/tab/([^/]+)/?$', '', 'author_name=demo&r14_tab=zzz' );
     $check( new WP_Post_Type( 'product' ), [ 'post_type' => 'product' ], true, 'any value of a shop archive route that a deactivated plugin left',
         '/shop/filter/zzz/', 'shop/filter/([^/]+)/?$', '', 'post_type=product&r14_filter=zzz' );
+    // 前台或 WP-Cron 重建規則後，不公開查詢的分類只剩一組 taxonomy=…&term=，WordPress 把它丟掉：那一段寫什麼都顯示同一頁。
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup' ], true, 'any value of a dropped taxonomy and term pair before a term archive',
+        '/gadgets/zzz/setup/', 'gadgets/([^/]+)/([^/]+)/?$', '', 'taxonomy=private_tax&term=zzz&doc_cat=setup' );
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup' ], false, 'the term archive itself', '/doc_cat/setup/', 'doc_cat/(.+?)/?$', '', 'doc_cat=setup' );
+    // 自訂文章類型的目錄層規則帶兩個有查詢變數的分類：第二個分類必須存在（交集頁照常寫入），不存在的值顯示空彙整，不寫入。
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup', 'product_cat' => 'zzz' ], true, 'a second taxonomy value that is no term',
+        '/widgets/setup/zzz/', 'widgets/(.+?)/(.+?)/?$', '', 'doc_cat=setup&product_cat=zzz' );
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup', 'product_cat' => '%e7%89%b9%e6%83%a0' ], false, 'the intersection of two existing terms',
+        '/widgets/setup/%e7%89%b9%e6%83%a0/', 'widgets/(.+?)/(.+?)/?$', '', 'doc_cat=setup&product_cat=%e7%89%b9%e6%83%a0' );
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup', 'product_cat' => 'x/%e4%bb%bb2%e4%bb%b6' ], true, 'a second taxonomy value under the wrong parent',
+        '/widgets/setup/x/%e4%bb%bb2%e4%bb%b6/', 'widgets/(.+?)/(.+?)/?$', '', 'doc_cat=setup&product_cat=x%2F%e4%bb%bb2%e4%bb%b6' );
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup', 'lang' => 'en' ], false, 'a Polylang language on a term archive' );
     // 日期彙整也一樣（查詢物件是 null）：殘留的路由要在日期彙整正式網址的清除群組裡，一般的日期彙整照常寫入。
     $GLOBALS['rewrite_rules'] += [
         '([0-9]{4})/([0-9]{1,2})/events/([^/]+)/?$' => 'index.php?year=$matches[1]&monthnum=$matches[2]&r15_event=$matches[3]',

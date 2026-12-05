@@ -123,6 +123,26 @@ final class YSCacheIntegrations {
 	}
 
 	/**
+	 * TranslatePress「預設語言也使用子目錄」（add-subdirectory-to-default-language）時，去掉路徑開頭的預設語言前綴
+	 * （/en/hello-world/ 換成 /hello-world/）；沒有這個設定或沒有前綴時原樣回傳。WP-Cron 裡 TranslatePress 不處理語言前綴，
+	 * url_to_postid() 與分類前綴都要以沒有前綴的路徑判斷。
+	 */
+	public static function withoutDefaultLanguagePrefix( string $path ): string {
+		$settings = function_exists( 'get_option' ) ? (array) get_option( 'trp_settings', [] ) : [];
+		$default = is_string( $settings['default-language'] ?? null ) ? $settings['default-language'] : '';
+		$slug = is_array( $settings['url-slugs'] ?? null ) && is_string( $settings['url-slugs'][ $default ] ?? null ) ? trim( $settings['url-slugs'][ $default ], '/' ) : '';
+		if ( ( $settings['add-subdirectory-to-default-language'] ?? '' ) !== 'yes' || $slug === '' ) {
+			return $path;
+		}
+		$home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+		$prefix = $home . '/' . $slug;
+		if ( strcasecmp( rtrim( $path, '/' ), $prefix ) === 0 ) {
+			return $home . '/';
+		}
+		return stripos( $path, $prefix . '/' ) === 0 ? $home . '/' . substr( $path, strlen( $prefix ) + 1 ) : $path;
+	}
+
+	/**
 	 * 多語外掛的語言網域：TranslatePress Multiple Domains 啟用的網域（小寫主機名稱）。drop-in 只服務網站本身的網域；
 	 * 關閉提前快取時這些網域的頁面由 WordPress 內的本機快取送出，清除時以路徑清除它們的本機副本（不送 CDN、不預載）。
 	 * 其他把頁面放在別的網域、而且 WordPress 以該網域為 home_url() 的外掛，可以用 ys_cache_language_hosts 篩選器加入，

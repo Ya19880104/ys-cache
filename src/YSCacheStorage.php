@@ -92,8 +92,12 @@ final class YSCacheStorage {
         if ( $reachable ) {
             foreach ( array_diff( self::NOTE_REASONS, [ 'https' ] ) as $cause ) {
                 $note = self::readNote( $cause );
-                if ( $note !== null && ( ( $note['user'] === $environment['user'] && $note['root'] === $environment['root'] )
-                    || ( $cause === 'location' && $note['user'] === $environment['user'] && $note['node'] === $origin['node'] && $note['base'] === $origin['base'] ) ) ) {
+                // location 只由同一個命令列（使用者、主機名稱與儲存根目錄都相同）刪除：唯讀掛載同一個資料夾的另一台主機，
+                // 儲存根目錄識別與網頁相同，不能因為網頁主機上的命令列正常就刪掉它的提示。
+                $same = $cause === 'location'
+                    ? $note !== null && $note['user'] === $environment['user'] && $note['node'] === $origin['node'] && $note['base'] === $origin['base']
+                    : $note !== null && $note['user'] === $environment['user'] && $note['root'] === $environment['root'];
+                if ( $same ) {
                     self::writeNote( $cause, null );
                 }
             }
@@ -110,11 +114,11 @@ final class YSCacheStorage {
         }
     }
 
-    /** 命令列從哪裡執行：主機名稱與設定的儲存根目錄寫法（YS_CACHE_STORAGE_ROOT 或暫存目錄），用來認出同一個命令列。 */
+    /** 命令列從哪裡執行：主機名稱與設定的儲存根目錄（YS_CACHE_STORAGE_ROOT 或暫存目錄，相對路徑已解析），用來認出同一個命令列。 */
     private static function origin(): array {
         return [
             'node' => function_exists( 'php_uname' ) ? (string) php_uname( 'n' ) : '',
-            'base' => defined( 'YS_CACHE_STORAGE_ROOT' ) ? (string) YS_CACHE_STORAGE_ROOT : (string) sys_get_temp_dir(),
+            'base' => self::storageBase(),
         ];
     }
 
@@ -211,10 +215,24 @@ final class YSCacheStorage {
         update_option( $name, $note, false );
     }
 
+    /**
+     * 設定的儲存根目錄：YS_CACHE_STORAGE_ROOT，沒有設定時是系統暫存目錄。相對路徑以 WordPress 目錄（ABSPATH）為基準：
+     * PHP 會切換到被執行的腳本所在的目錄，依工作目錄解析時 wp-admin 與 admin-ajax 的請求用不到前台的儲存區，
+     * 後台一存檔就卸下提前快取。
+     */
+    private static function storageBase(): string {
+        if ( ! defined( 'YS_CACHE_STORAGE_ROOT' ) ) {
+            return (string) sys_get_temp_dir();
+        }
+        $base = (string) YS_CACHE_STORAGE_ROOT;
+        $absolute = $base === '' || str_starts_with( $base, '/' ) || str_starts_with( $base, '\\' ) || preg_match( '~\A[A-Za-z]:[\\\\/]~', $base ) === 1
+            || str_contains( $base, '://' );
+        return $absolute ? $base : rtrim( ABSPATH, '/\\' ) . '/' . $base;
+    }
+
     /** 儲存區的位置：儲存根目錄存在、可寫，而且位置不在網站目錄裡；不建立、不檢查擁有者。不能用時回傳空字串。 */
     private static function location(): string {
-        $base = defined( 'YS_CACHE_STORAGE_ROOT' ) ? YS_CACHE_STORAGE_ROOT : sys_get_temp_dir();
-        $root = realpath( $base );
+        $root = realpath( self::storageBase() );
         // WP-CLI 等程序的 DOCUMENT_ROOT 是空字串，realpath('') 會回傳目前的工作目錄：在 / 或儲存根目錄執行時，
         // 儲存區會被誤判成在網站目錄裡（回傳空字串，清除時連 drop-in 一起卸下）。沒有 DOCUMENT_ROOT 時改用 WordPress 目錄。
         $document = (string) ( $_SERVER['DOCUMENT_ROOT'] ?? '' );
@@ -250,7 +268,7 @@ final class YSCacheStorage {
 
     /** 儲存根目錄的識別（裝置:inode），取不到時是空字串。 */
     private static function rootIdentity(): string {
-        $root = realpath( defined( 'YS_CACHE_STORAGE_ROOT' ) ? YS_CACHE_STORAGE_ROOT : sys_get_temp_dir() );
+        $root = realpath( self::storageBase() );
         $stat = $root ? @stat( $root ) : false;
         return is_array( $stat ) ? $stat['dev'] . ':' . $stat['ino'] : '';
     }

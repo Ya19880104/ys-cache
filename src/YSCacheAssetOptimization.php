@@ -40,7 +40,7 @@ final class YSCacheAssetOptimization {
         }
         $rules = [];
         $pattern = $handlesOnly ? '~\A[A-Za-z0-9_.@/:-]{1,512}\z~D' : '~\A[A-Za-z0-9_.@%/*-]{1,512}\z~D';
-        foreach ( preg_split( '/\R/', substr( $input, 0, 12000 ) ) as $rule ) {
+        foreach ( preg_split( '/\r\n?|\n/', substr( $input, 0, 12000 ) ) as $rule ) {
             $rule = trim( $rule );
             if ( preg_match( $pattern, $rule ) ) {
                 $rules[ $rule ] = true;

@@ -116,7 +116,7 @@ final class YSCacheEnhanceIntegration {
         foreach ( array_filter( array_merge( $urls, $commerce ) ) as $url ) {
             self::addPath( $paths, self::sameSitePath( $url ) );
         }
-        $manual = is_string( $settings['exclude_paths'] ?? null ) ? preg_split( '/\R/', $settings['exclude_paths'] ) : [];
+        $manual = is_string( $settings['exclude_paths'] ?? null ) ? preg_split( '/\r\n?|\n/', $settings['exclude_paths'] ) : [];
         foreach ( $manual as $path ) {
             self::addPath( $paths, trim( $path ) );
         }

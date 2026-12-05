@@ -799,7 +799,8 @@ namespace {
     mkdir( $root . '/storage', 0700 );
     file_put_contents( $root . '/db.json', json_encode( [ 'generation' => '1', 'settings' => json_encode( [
         'enabled' => true, 'early' => true, 'auto_detect' => false, 'auto_purge' => true, 'ttl_seconds' => 36000,
-        'exclude_paths' => '/private-page/', 'public_cf7_paths' => '/contact/', 'providers' => [], 'assets' => [], 'cache_query_params' => "color\nBad Name",
+        'exclude_paths' => "/private-page/\n/全部商品/*", 'public_cf7_paths' => '/contact/', 'providers' => [], 'assets' => [], 'cache_query_params' => "color\nBad Name",
+        'ttl_paths' => "/清潔用品/* 60",
     ] ) ] ) );
     $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
     $address = stream_socket_get_name( $probe, false );
@@ -869,6 +870,14 @@ namespace {
         expect_same( 'yes', $header( $miss, 'x-fixture-pys-skip-session' ), 'PixelYourSite does not start a session for a shared render' );
         $entry = $stored( '/clean/' );
         expect_same( true, is_array( $entry ) && $entry['ttl'] === 36000, 'Store the page with the configured lifetime' );
+        // 直接輸入中文的規則：「全」（E5 85 A8）、「清」（E6 B8 85）這類含 0x85 位元組的字不會把一條規則切成兩段。
+        $cjkExcluded = '/%e5%85%a8%e9%83%a8%e5%95%86%e5%93%81/soap/';
+        $bypassed( $fetch( $cjkExcluded ), 'A page under a Chinese exclusion rule' );
+        expect_same( null, $stored( $cjkExcluded ), 'A page under a Chinese exclusion rule is not stored' );
+        $cjkShort = '/%e6%b8%85%e6%bd%94%e7%94%a8%e5%93%81/';
+        expect_same( 'MISS', $header( $fetch( $cjkShort ), 'x-ys-cache' ), 'A page under a Chinese shorter-lifetime rule renders as a candidate' );
+        $cjkEntry = $stored( $cjkShort );
+        expect_same( true, is_array( $cjkEntry ) && $cjkEntry['ttl'] === 60, 'A Chinese shorter-lifetime rule applies' );
         expect_same( [ 'Content-Type: text/html; charset=UTF-8', 'Strict-Transport-Security: max-age=63072000', 'X-Frame-Options: SAMEORIGIN' ], $entry['headers'], 'Store only the replayable public headers' );
         $hit = $fetch( '/clean/' );
         expect_same( 'HIT', $header( $hit, 'x-ys-cache' ), 'Serve the second request before WordPress' );

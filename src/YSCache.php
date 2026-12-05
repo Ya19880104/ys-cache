@@ -127,7 +127,8 @@ final class YSCache {
             return $config;
         }
         $settings = self::settings();
-        if ( empty( $settings['prefetch'] ) || ! YSCacheEarly::active( $settings ) ) {
+        // 語言網域的頁面在提前快取開啟時一律由 WordPress 產生：維持 WordPress 的預設，不讓滑鼠停留多一次未快取的渲染。
+        if ( empty( $settings['prefetch'] ) || ! YSCacheEarly::active( $settings ) || self::languageHostRequest() ) {
             return $config;
         }
         $config['mode'] = 'prefetch';
@@ -276,7 +277,7 @@ final class YSCache {
     /** 另外快取的參數名稱：每行一個，只接受小寫英數、底線與連字號（與 $_GET 的名稱完全相同才算），去除重複。 */
     private static function queryNames( $value ): string {
         $names = [];
-        foreach ( preg_split( '/\R/', self::lines( $value ) ) ?: [] as $name ) {
+        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value ) ) ?: [] as $name ) {
             $name = trim( $name );
             if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) ) {
                 $names[ $name ] = true;
@@ -396,7 +397,7 @@ final class YSCache {
         $results = [];
         if ( self::usesLocalHtml( $settings ) || self::usesLiteSpeed( $settings ) || self::usesNginx( $settings ) || self::hasEdgeHtml( $settings ) ) {
             // 早期快取的頁面已在變更當下由 invalidateStockOnChange() 同步清除；再清一次只會丟掉預載剛補上的頁面。
-            foreach ( YSCacheEarly::active( $settings ) ? [] : array_keys( $paths ) as $path ) {
+            foreach ( YSCacheEarly::activeOnSite( $settings ) ? [] : array_keys( $paths ) as $path ) {
                 if ( ! YSCacheSettingsRepo::invalidatePage( $path ) ) {
                     return [ self::pagePurgeResult( 'YS CACHE', 'error', __( 'The page cache generation could not be updated.', 'ys-cache' ) ) + [ 'retryable' => true ] ];
                 }
@@ -592,10 +593,10 @@ final class YSCache {
         return array_merge( $results, YSCacheProviders::purge( $providers, 'urls', [ $target['url'] ] ) );
     }
 
-    /** 提前快取裡有網站本身的網域這個路徑（桌機或手機）的有效副本。 */
+    /** 提前快取裡有網站本身的網域這個路徑（桌機或手機）的有效副本（語言網域存成 http:// 時，這次請求的 host() 是空字串）。 */
     private static function earlyCopyExists( string $path ): bool {
         $directory = YSCacheEarly::directory();
-        $host = YSCacheEarly::host();
+        $host = YSCacheEarly::storeHost();
         return $directory !== '' && $host !== '' && YSCacheEarlyStore::validRequestPath( $path )
             && ( YSCacheEarlyStore::cached( $directory, $host, $path, 'd' ) || YSCacheEarlyStore::cached( $directory, $host, $path, 'm' ) );
     }
@@ -624,8 +625,8 @@ final class YSCache {
     }
 
     /**
-     * $anyPort：語言網域（WordPress 內的本機快取以路徑分群，不分主機與連接埠）不必與網站的連接埠相同，
-     * 例如 Multiple Domains 設成 https://de.example.com:8443。
+     * $anyPort：語言網域（WordPress 內的本機快取以路徑分群，不分主機與連接埠）不必與網站的協定與連接埠相同，
+     * 例如 Multiple Domains 設成 https://de.example.com:8443 或 http://de.example.com:8080。
      */
     private static function pagePurgeTarget( string $url, array $aliases = [], bool $anyPort = false ): ?array {
         $url = trim( $url );
@@ -639,8 +640,10 @@ final class YSCache {
             ( $target['port'] ?? null ) === ( $site['port'] ?? null ) ) {
             $target['scheme'] = 'https';
         }
+        $languageHost = $anyPort && isset( $site['host'], $target['host'] ) && strcasecmp( $site['host'], $target['host'] ) !== 0;
         if ( ! isset( $site['scheme'], $site['host'], $target['scheme'], $target['host'] ) ||
-            ! in_array( $site['scheme'], [ 'http', 'https' ], true ) || $site['scheme'] !== strtolower( $target['scheme'] ) ||
+            ! in_array( $site['scheme'], [ 'http', 'https' ], true ) || ! in_array( strtolower( $target['scheme'] ), [ 'http', 'https' ], true ) ||
+            ( $site['scheme'] !== strtolower( $target['scheme'] ) && ! $languageHost ) ||
             ( strcasecmp( $site['host'], $target['host'] ) !== 0 && ! in_array( strtolower( $target['host'] ), $aliases, true ) ) ||
             count( array_intersect( [ 'user', 'pass', 'query', 'fragment' ], array_keys( $target ) ) ) ) {
             return null;
@@ -796,7 +799,7 @@ final class YSCache {
     }
 
     private static function match( string $list, string $subject, string $mode ): bool {
-        foreach ( preg_split( '/\R/', $list, -1, PREG_SPLIT_NO_EMPTY ) as $item ) {
+        foreach ( preg_split( '/\r\n?|\n/', $list, -1, PREG_SPLIT_NO_EMPTY ) as $item ) {
             $item = trim( $item );
             if ( $item === '' ) {
                 continue;
@@ -822,7 +825,7 @@ final class YSCache {
 
     public static function pathLifetime( int $lifetime, string $rules, string $path ): int {
         $decoded = rawurldecode( $path );
-        foreach ( preg_split( '/\R/', $rules, -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
+        foreach ( preg_split( '/\r\n?|\n/', $rules, -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
             if ( preg_match( '~\A(/[^\s?#\\\\]*)\s+([1-9][0-9]{0,5})\z~', trim( $line ), $parts ) &&
                 ( self::match( $parts[1], $path, 'path' ) || self::match( $parts[1], $decoded, 'path' ) ) ) {
                 $lifetime = min( $lifetime, (int) $parts[2] );
@@ -977,9 +980,10 @@ final class YSCache {
                 return $template;
             }
             // 公開表單頁不進早期快取，沿用 WordPress 內的本機快取：每位訪客仍取得各自的新表單欄位。
-        } elseif ( self::languageHostRequest() && YSCacheEarly::wanted( $settings ) && YSCacheEarly::owned() && ! self::publicFormPath( $settings ) ) {
+        } elseif ( self::languageHostRequest() && YSCacheEarly::activeOnSite( $settings ) && ! self::publicFormPath( $settings ) ) {
             // 同上：提前快取開啟時語言網域不用本機快取。語言網域存成 http://（Multiple Domains 只在沒寫協定時補 https://）時，
-            // 這種請求的 home_url() 不是 https，active() 是 false，仍要擋在這裡。
+            // 這種請求的 home_url() 不是 https，active() 是 false，仍要擋在這裡。提前快取在網站本身沒有作用時（WP_CACHE 關閉、
+            // 儲存區不能用）與主網域相同，交還給本機快取。
             $this->releaseEarlyHold();
             $this->excludeLiteSpeedResponse();
             $this->captureAssets( $settings['providers'] );

@@ -343,6 +343,10 @@ final class YSCachePreload {
                 self::dueNow();
                 return;
             }
+            // 語言網域（存成 http://）觸發的 WP-Cron：網站本身的提前快取照常運作，保留排程給網站本身的請求。
+            if ( ! empty( $settings['preload'] ) && YSCacheEarly::activeOnSite( $settings ) ) {
+                return;
+            }
             // 停止每分鐘喚醒；早期快取恢復作用後由 maintainSchedule() 重新排程。
             wp_clear_scheduled_hook( self::HOOK );
             return;
@@ -656,14 +660,28 @@ final class YSCachePreload {
         $location = $status >= 300 && $status < 400 ? self::message( $location ) : '';
         return [
             'status'   => max( 0, min( 999, $status ) ),
-            'location' => strlen( $location ) > self::MAX_LOCATION_LENGTH ? substr( $location, 0, self::MAX_LOCATION_LENGTH ) : $location,
+            'location' => self::cut( $location, self::MAX_LOCATION_LENGTH ),
             'time'     => 0,
         ];
     }
 
     private static function message( string $message ): string {
-        $message = trim( (string) preg_replace( '~[\x00-\x1f\x7f]+~', ' ', $message ) );
-        return strlen( $message ) > self::MAX_ERROR_LENGTH ? substr( $message, 0, self::MAX_ERROR_LENGTH ) : $message;
+        return self::cut( trim( (string) preg_replace( '~[\x00-\x1f\x7f]+~', ' ', $message ) ), self::MAX_ERROR_LENGTH );
+    }
+
+    /**
+     * 截到最多 $limit 位元組，不切在 UTF-8 字元中間：錯誤原因可能是翻譯過的中文，殘缺的位元組會讓 preload.json 整份寫不回去
+     * （writeState() 另以 JSON_INVALID_UTF8_SUBSTITUTE 保險）。
+     */
+    private static function cut( string $text, int $limit ): string {
+        if ( strlen( $text ) <= $limit ) {
+            return $text;
+        }
+        $text = substr( $text, 0, $limit );
+        for ( $drop = 0; $drop < 3 && preg_match( '//u', $text ) !== 1; $drop++ ) {
+            $text = substr( $text, 0, -1 );
+        }
+        return $text;
     }
 
     /** 預載速度：[每輪最多替幾個網址送出請求, 每個請求之間間隔幾秒]（設定「預載速度」，超出範圍時取最接近的值）。 */
@@ -685,9 +703,11 @@ final class YSCachePreload {
         }
         $group = self::pathGroup( $path, $host );
         // 多語外掛的翻譯網址（TranslatePress 的 /de/…、Polylang 其他語言的分類彙整）：換回預設語言的網址再判斷一次。
+        // TranslatePress「預設語言也使用子目錄」時，預設語言的網址也帶前綴（/en/…），WP-Cron 裡沒有人處理它，先去掉。
         if ( $group === '' && $host !== '' && class_exists( YSCacheIntegrations::class ) ) {
             $original = YSCacheIntegrations::defaultLanguageUrl( 'https://' . $host . $path );
             $originalPath = is_string( $original ) ? (string) parse_url( $original, PHP_URL_PATH ) : '';
+            $originalPath = YSCacheIntegrations::withoutDefaultLanguagePrefix( $originalPath !== '' ? $originalPath : $path );
             if ( $originalPath !== '' && $originalPath !== $path ) {
                 $group = self::pathGroup( YSCacheEarlyStore::canonicalPath( $originalPath ), $host );
             }
@@ -700,19 +720,21 @@ final class YSCachePreload {
         if ( $path === (string) ( parse_url( home_url( '/' ), PHP_URL_PATH ) ?: '/' ) ) {
             return 'home';
         }
+        // YS CART 的友善網址：改寫規則寫死 pagename=shop，商店頁的 slug 不是 shop 時 url_to_postid() 認不出來，依規則的形狀判斷。
+        $ysCart = self::ysCartGroup( $path );
+        if ( $ysCart !== '' ) {
+            return $ysCart;
+        }
         // url_to_postid() 在網址主機與 home_url() 不同時直接回傳 0：語言網域觸發的 WP-Cron 裡 home_url() 是語言網域，
         // 這時只傳路徑（佇列裡都是網站本身網域的路徑，規則相同）。
         $homeHost = strtolower( (string) parse_url( home_url(), PHP_URL_HOST ) );
         $sameHost = $homeHost === '' || $homeHost === strtolower( (string) preg_replace( '~:[0-9]+\z~', '', $host ) );
         $id = $host !== '' && function_exists( 'url_to_postid' ) ? (int) url_to_postid( $sameHost ? 'https://' . $host . $path : $path ) : 0;
         $post = $id > 0 && function_exists( 'get_post' ) ? get_post( $id ) : null;
-        if ( ! is_object( $post ) || ! is_string( $post->post_type ?? null ) ) {
-            return self::termGroup( $path );
-        }
         // YS CART 的友善網址（/<商品網址前綴>/<slug>/ 是商品、/<前綴>/category/<slug>/ 是分類，前綴預設 shop，可在 YS CART 改成
         // 例如 product）改寫到商店頁：依前綴底下的路徑判斷。商店頁設成首頁時 url_to_postid() 也回傳商店頁，所以先於首頁判斷。
         $ysShop = (int) get_option( 'ys_ec_page_shop_id', 0 );
-        if ( $ysShop > 0 && $id === $ysShop ) {
+        if ( is_object( $post ) && $ysShop > 0 && $id === $ysShop ) {
             $home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
             $route = '\YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
             $base = is_callable( [ $route, 'route_base' ] ) ? trim( (string) $route::route_base(), '/' ) : '';
@@ -727,15 +749,12 @@ final class YSCachePreload {
                 }
             }
         }
-        $pageFront = get_option( 'show_on_front' ) === 'page';
-        if ( $pageFront && $id === (int) get_option( 'page_on_front' ) ) {
-            return 'home';
+        $special = self::specialPageGroup( $path, $id );
+        if ( $special !== '' ) {
+            return $special;
         }
-        if ( ( function_exists( 'wc_get_page_id' ) && $id === (int) wc_get_page_id( 'shop' ) ) || $id === $ysShop ) {
-            return 'shop';
-        }
-        if ( $pageFront && $id === (int) get_option( 'page_for_posts' ) ) {
-            return 'blog';
+        if ( ! is_object( $post ) || ! is_string( $post->post_type ?? null ) ) {
+            return self::termGroup( $path );
         }
         return match ( $post->post_type ) {
             'page' => 'pages',
@@ -743,6 +762,69 @@ final class YSCachePreload {
             'product' => 'products',
             default => 'other',
         };
+    }
+
+    /**
+     * YS CART 的友善網址（YSShopRoutingBootstrap 的規則：/<前綴>/category/<slug>/ 是分類、/<前綴>/<slug>/ 是商品）。規則寫死
+     * pagename=shop，商店頁的 slug 不是 shop 時 url_to_postid() 回傳 0，所以直接比對路徑。沒有 YS CART 時回傳空字串。
+     */
+    private static function ysCartGroup( string $path ): string {
+        $route = '\YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
+        if ( (int) get_option( 'ys_ec_page_shop_id', 0 ) <= 0 || ! is_callable( [ $route, 'route_base' ] ) ) {
+            return '';
+        }
+        $base = trim( (string) $route::route_base(), '/' );
+        if ( $base === '' ) {
+            return '';
+        }
+        // 佇列裡的路徑是百分比編碼，前綴可能是中文：兩邊都解碼後比對。
+        $prefix = preg_quote( strtolower( rawurldecode( rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' ) . '/' . $base ) ), '~' );
+        $decoded = strtolower( rawurldecode( $path ) );
+        if ( preg_match( '~\A' . $prefix . '/category/[^/]+/?\z~', $decoded ) === 1 ) {
+            return 'ys_categories';
+        }
+        return preg_match( '~\A' . $prefix . '/[^/]+/?\z~', $decoded ) === 1 ? 'ys_products' : '';
+    }
+
+    /**
+     * 首頁、商店頁（WooCommerce 或 YS CART）與文章列表頁，包括它們的 Polylang 翻譯：商店頁與文章列表頁的網址顯示的是彙整，
+     * url_to_postid() 回傳 0，所以也比對它們的固定網址。不是這些頁面時回傳空字串。
+     */
+    private static function specialPageGroup( string $path, int $id ): string {
+        $pages = [];
+        $pageFront = get_option( 'show_on_front' ) === 'page';
+        if ( $pageFront ) {
+            $pages[] = [ 'home', (int) get_option( 'page_on_front' ) ];
+        }
+        if ( function_exists( 'wc_get_page_id' ) ) {
+            $pages[] = [ 'shop', (int) wc_get_page_id( 'shop' ) ];
+        }
+        $pages[] = [ 'shop', (int) get_option( 'ys_ec_page_shop_id', 0 ) ];
+        if ( $pageFront ) {
+            $pages[] = [ 'blog', (int) get_option( 'page_for_posts' ) ];
+        }
+        foreach ( $pages as [ $group, $page ] ) {
+            if ( $page <= 0 ) {
+                continue;
+            }
+            $ids = [ $page ];
+            if ( function_exists( 'pll_get_post_translations' ) ) {
+                array_push( $ids, ...array_map( 'intval', array_values( (array) pll_get_post_translations( $page ) ) ) );
+            }
+            if ( $id > 0 && in_array( $id, $ids, true ) ) {
+                return $group;
+            }
+            if ( $group === 'home' || ! function_exists( 'get_permalink' ) ) {
+                continue;
+            }
+            foreach ( array_unique( $ids ) as $candidate ) {
+                $link = $candidate > 0 ? (string) parse_url( (string) get_permalink( $candidate ), PHP_URL_PATH ) : '';
+                if ( $link !== '' && YSCacheEarlyStore::canonicalPath( $link ) === $path ) {
+                    return $group;
+                }
+            }
+        }
+        return '';
     }
 
     /**
@@ -1167,7 +1249,7 @@ final class YSCachePreload {
     /** 與 YSCache 的 exclude_paths 比對相同：* 為萬用字元，/path/* 也排除 /path 本身，原始與解碼後的路徑都比對。 */
     public static function excluded( string $rules, string $path ): bool {
         $decoded = rawurldecode( $path );
-        foreach ( preg_split( '/\R/', $rules, -1, PREG_SPLIT_NO_EMPTY ) ?: [] as $item ) {
+        foreach ( preg_split( '/\r\n?|\n/', $rules, -1, PREG_SPLIT_NO_EMPTY ) ?: [] as $item ) {
             $item = trim( $item );
             if ( $item === '' ) {
                 continue;
@@ -1492,7 +1574,8 @@ final class YSCachePreload {
     }
 
     private static function writeState( string $directory, array $state ): bool {
-        $json = json_encode( $state, JSON_UNESCAPED_SLASHES );
+        // 外掛或 WordPress 的錯誤訊息可能含無效的 UTF-8：換成替代字元，整份狀態照樣寫回。
+        $json = json_encode( $state, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE );
         if ( ! is_string( $json ) || strlen( $json ) > self::MAX_STATE_BYTES ) {
             return false;
         }

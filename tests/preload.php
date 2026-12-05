@@ -274,7 +274,7 @@ namespace {
 
     function get_option( string $name, $default = false ) {
         return [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42',
-            'trp_settings' => [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK' ] ][ $name ] ?? $default;
+            'trp_settings' => [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK' ] + ( $GLOBALS['trp_extra'] ?? [] ) ][ $name ] ?? $default;
     }
 
     function get_permalink( $post ) {
@@ -506,6 +506,15 @@ namespace {
         expect_same( [ '/sample-page.html', '/product/abc-soap.html' ], Preload::sitePaths( [ '/sample-page.html', '/product/abc-soap.html' ], $host, '', 20 ), 'Preload dotted addresses that plugins generate' );
         expect_same( true, Preload::excluded( '/Members/*', '/members' ), 'Match exclusions case-insensitively like YSCache' );
         expect_same( false, Preload::excluded( '/members/*', '/membership/' ), 'Do not over-match a wildcard base' );
+        // 直接輸入中文的規則：「全」（E5 85 A8）、「清」（E6 B8 85）這類含 0x85 位元組的字不會把一條規則切成兩段。
+        expect_same( true, Preload::excluded( "/全部商品/*\n/清潔用品/", '/%e5%85%a8%e9%83%a8%e5%95%86%e5%93%81/soap/' ), 'Exclude under a Chinese rule whose characters contain the 0x85 byte' );
+        expect_same( true, Preload::excluded( "/全部商品/*\r\n/清潔用品/", '/%e6%b8%85%e6%bd%94%e7%94%a8%e5%93%81/' ), 'Exclude the second Chinese rule after a CRLF' );
+        // 錯誤原因可能是翻譯過的中文：截斷時不切在字元中間，preload.json 才寫得回去。
+        $message = new ReflectionMethod( Preload::class, 'message' );
+        foreach ( [ 0, 1, 2 ] as $shift ) {
+            $cut = $message->invoke( null, str_repeat( 'a', $shift ) . str_repeat( '使用者已封鎖透過 HTTP 傳送的要求。', 20 ) );
+            expect_same( [ true, true ], [ strlen( $cut ) <= 300 && strlen( $cut ) >= 297, preg_match( '//u', $cut ) === 1 ], 'Cut a Chinese error at a character boundary (shift ' . $shift . ')' );
+        }
 
         // paths()：依重要性排列——首頁與商店頁、頁面（排除私有頁）、分類、商品（含 YS CART）、全部文章與其他內容類型、標籤。
         $directory = $root . '/storage';
@@ -637,13 +646,29 @@ namespace {
         unset( YSCache::$settings['preload_skip'] );
 
         // 之後才發布的內容依內容類型判斷屬於哪個預載對象；判斷不出來的照常預載。
-        $GLOBALS['url_ids'] = [ 'https://store.example.test/new-post/' => 70, 'https://store.example.test/new-page/' => 71, 'https://store.example.test/shop/' => 9,
-            'https://store.example.test/blog/' => 8, 'https://store.example.test/product/new/' => 72, 'https://store.example.test/work/new/' => 73 ];
+        // 商店頁與文章列表頁顯示的是彙整，真實的 url_to_postid() 回傳 0：依它們的固定網址判斷。
+        $GLOBALS['url_ids'] = [ 'https://store.example.test/new-post/' => 70, 'https://store.example.test/new-page/' => 71,
+            'https://store.example.test/product/new/' => 72, 'https://store.example.test/work/new/' => 73 ];
         $GLOBALS['post_types'] = [ 70 => 'post', 71 => 'page', 9 => 'page', 8 => 'page', 72 => 'product', 73 => 'portfolio' ];
+        $GLOBALS['permalinks'][9] = home_url( '/shop/' );
         expect_same( [ 'posts', 'pages', 'shop', 'blog', 'products', 'other', 'home', 'ys_products', 'ys_categories', '' ],
             array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
                 [ '/new-post/', '/new-page/', '/shop/', '/blog/', '/product/new/', '/work/new/', '/', '/store/?product=gift', '/store/?ys_ec_cat=boxes', '/category/news/' ] ),
             'Tell the group of content published after the last full preload' );
+        // Polylang 翻譯的文章列表頁：url_to_postid() 回傳翻譯的 ID，仍屬於文章列表頁，不是一般頁面。
+        $GLOBALS['pll_translations'] = [ 8 => [ 'zh' => 8, 'en' => 80 ] ];
+        $GLOBALS['url_ids']['https://store.example.test/en/blog-en/'] = 80;
+        $GLOBALS['post_types'][80] = 'page';
+        expect_same( 'blog', Preload::itemGroup( '/en/blog-en/', 'store.example.test' ), 'A Polylang translation of the posts page belongs to the posts page' );
+        unset( $GLOBALS['pll_translations'], $GLOBALS['permalinks'][9] );
+        // YS CART 商店頁的 slug 不是 shop、商品網址前綴維持 shop：友善網址解析不到商店頁（url_to_postid() 是 0），依規則的形狀判斷。
+        expect_same( [ 'ys_products', 'ys_categories' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+            [ '/shop/abc-soap/', '/shop/category/soap-cat/' ] ), 'Tell YS CART friendly addresses when the shop page has another slug' );
+        // TranslatePress「預設語言也使用子目錄」：預設語言的網址也帶前綴，去掉後再判斷。
+        $GLOBALS['trp_extra'] = [ 'add-subdirectory-to-default-language' => 'yes', 'url-slugs' => [ 'zh_HK' => 'zh', 'en_US' => 'en' ] ];
+        expect_same( [ 'posts', 'home' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+            [ '/zh/new-post/', '/zh/' ] ), 'Tell the group under the default language subdirectory of TranslatePress' );
+        unset( $GLOBALS['trp_extra'] );
         // 分類彙整依分類法的改寫前綴判斷（清單滿了沒列入的標籤、整批預載時還沒有文章的分類）；YS CART 友善網址解析成商店頁，
         // 依商店頁底下的路徑分成商品與分類。
         $GLOBALS['wp_rewrite'] = new class {

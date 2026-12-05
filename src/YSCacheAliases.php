@@ -277,7 +277,7 @@ final class YSCacheAliases {
             return self::postAlias( $vars, $object, $path );
         }
         if ( $object instanceof \WP_Term ) {
-            return self::termAlias( $vars, $object, $request ) || self::archiveRouteAlias( $object, $vars, $path );
+            return self::termAlias( $vars, $object, $request ) || self::otherTermsAlias( $vars, $object ) || self::archiveRouteAlias( $object, $vars, $path );
         }
         if ( ( $object instanceof \WP_User || $object instanceof \WP_Post_Type ) && self::archiveRouteAlias( $object, $vars, $path ) ) {
             return true;
@@ -518,12 +518,19 @@ final class YSCacheAliases {
      * 分類、作者、文章類型與日期彙整的規則有段落不影響顯示的內容時，網址必須在彙整正式網址的清除群組裡（比照單篇的 rewrittenAlias()）：
      * - 規則從網址取出的值被 WordPress 丟掉（droppedCapture()）：停用外掛後殘留的彙整路由，例如 /product-category/x/filter/任意/。
      * - 規則有兩組以上 taxonomy=…&term=（自訂文章類型網址帶分類段時，WordPress 替各層目錄產生的規則）：前面幾組被最後一組覆蓋。
+     * - 規則的 taxonomy=…&term= 被 WordPress 丟掉（不公開查詢的分類在前台或 WP-Cron 重建規則後只剩這種寫法，WP::parse_request()
+     *   把它 unset）：那一段寫什麼都顯示同一頁。
      * 一般的彙整規則與外掛以公開查詢變數註冊的路由不受影響。分頁（含自訂分頁前綴）與端點先去掉；TranslatePress 各語言的網址也算。
      */
     private static function archiveRouteAlias( ?object $object, array $vars, string $path ): bool {
         global $wp;
         $query = is_object( $wp ) ? (string) ( $wp->matched_query ?? '' ) : '';
-        if ( ! is_object( $wp ) || (string) ( $wp->matched_rule ?? '' ) === '' || ( count( self::termPairs( $query ) ) < 2 && ! self::droppedCapture( $vars, $query ) ) ) {
+        $pairs = self::termPairs( $query );
+        $droppedPair = false;
+        foreach ( $pairs as [ $pairTaxonomy, $pairTerm ] ) {
+            $droppedPair = $droppedPair || ( $pairTerm !== '' && ( $vars['taxonomy'] ?? null ) !== $pairTaxonomy );
+        }
+        if ( ! is_object( $wp ) || (string) ( $wp->matched_rule ?? '' ) === '' || ( count( $pairs ) < 2 && ! $droppedPair && ! self::droppedCapture( $vars, $query ) ) ) {
             return false;
         }
         $link = '';
@@ -956,6 +963,46 @@ final class YSCacheAliases {
             return true;
         }
         return $value !== '' && self::termPathAlias( $value, $term );
+    }
+
+    /**
+     * 分類彙整的網址同時帶其他分類的值（自訂文章類型的 rewrite slug 帶兩個分類時，WordPress 替目錄層產生
+     * /<前綴>/<分類 A>/<分類 B>/ 的規則）：查詢物件只是 A，B 寫成不存在的值時 WP_Tax_Query 找不到內容，WordPress 仍以 200 顯示
+     * A 的空彙整，任意值都會各自寫入。其他分類的值（查詢變數，或保留下來的 taxonomy／term）必須是存在的分類（含正確的上層），
+     * 否則不寫入；兩者都存在的交集頁照常寫入。沒有改寫規則的分類（Polylang 記錄語言的 language）不檢查，被 WordPress 丟掉的
+     * taxonomy／term 配對交給 archiveRouteAlias()。
+     */
+    private static function otherTermsAlias( array $vars, \WP_Term $term ): bool {
+        if ( ! function_exists( 'get_taxonomies' ) || ! function_exists( 'get_term_by' ) ) {
+            return false;
+        }
+        $values = [];
+        foreach ( (array) get_taxonomies( [], 'objects' ) as $taxonomy ) {
+            $name = is_object( $taxonomy ) && is_string( $taxonomy->name ?? null ) ? $taxonomy->name : '';
+            $var = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
+            if ( $name !== '' && $var !== '' && $name !== $term->taxonomy && ( $taxonomy->rewrite ?? false ) !== false && array_key_exists( $var, $vars ) ) {
+                $values[] = [ $name, $var, $vars[ $var ] ];
+            }
+        }
+        if ( is_string( $vars['taxonomy'] ?? null ) && $vars['taxonomy'] !== '' && $vars['taxonomy'] !== $term->taxonomy && array_key_exists( 'term', $vars ) ) {
+            $values[] = [ $vars['taxonomy'], '', $vars['term'] ];
+        }
+        foreach ( $values as [ $name, $var, $raw ] ) {
+            $value = self::text( $raw );
+            if ( $value === null ) {
+                return true;
+            }
+            if ( $value === '' ) {
+                continue;
+            }
+            $value = $var !== '' ? self::unshortened( $var, $value ) : $value;
+            $parts = explode( '/', rawurldecode( trim( $value, '/' ) ) );
+            $found = get_term_by( 'slug', (string) end( $parts ), $name );
+            if ( ! $found instanceof \WP_Term || self::termPathAlias( $value, $found ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 網址裡的分類路徑（解碼後）不是這個分類：最後一段不是它的 slug，或寫出的上層不是它真正的上層。 */

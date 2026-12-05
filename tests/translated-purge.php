@@ -101,5 +101,22 @@ namespace {
     define( 'YS_CACHE_REQUEST_URI', '/de/hallo-welt/' );
     expect_same( '/de/hallo-welt/', YangSheep\Cache\YSCache::visitorUri(), 'The address the early reader recorded wins' );
 
+    // 清除語言網域的網址（$anyPort）：存成 http:// 又帶自訂連接埠時也接受，換成網站本身的網址；網站本身的主機仍嚴格比對協定與連接埠。
+    // 有條件地宣告，前面的測試才不會用到這個替身。
+    if ( ! function_exists( 'home_url' ) ) {
+        function home_url( $path = '' ) {
+            return 'https://store.example.test' . $path;
+        }
+    }
+    $target = new ReflectionMethod( YangSheep\Cache\YSCache::class, 'pagePurgeTarget' );
+    $languages = [ 'de.example.test' ];
+    expect_same( [ 'url' => 'https://store.example.test/beispiel-seite/', 'path' => '/beispiel-seite/' ],
+        $target->invoke( null, 'http://de.example.test:8080/beispiel-seite/', $languages, true ), 'Accept a language domain saved as http with its own port' );
+    expect_same( [ 'url' => 'https://store.example.test/beispiel-seite/', 'path' => '/beispiel-seite/' ],
+        $target->invoke( null, 'https://de.example.test:8443/beispiel-seite/', $languages, true ), 'Accept a language domain with its own https port' );
+    expect_same( null, $target->invoke( null, 'http://store.example.test:8080/x/', $languages, true ), 'Keep the strict scheme and port check for the site itself' );
+    expect_same( null, $target->invoke( null, 'ftp://de.example.test/x/', $languages, true ), 'Only http and https language addresses' );
+    expect_same( null, $target->invoke( null, 'http://de.example.test:8080/x/', [], false ), 'A language domain needs the language host list' );
+
     echo "Translated purge checks passed.\n";
 }

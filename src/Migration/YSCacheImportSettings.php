@@ -101,7 +101,7 @@ final class YSCacheImportSettings
     private static function lines($value): array
     {
         if (is_string($value)) {
-            $value = preg_split('/\R/u', $value);
+            $value = preg_split('/\r\n?|\n/', $value);
         }
         if (!is_array($value)) {
             return [];

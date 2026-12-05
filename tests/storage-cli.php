@@ -143,10 +143,15 @@ namespace {
         expect_same( [ true, $other ], [ $storage::directory() !== '', $GLOBALS['options'][ $option( 'user' ) ] ?? null ],
             'Keep the note another command line left' );
         $webRoot = $GLOBALS['options'][ $storage::WEB_OPTION ]['root'];
-        $setNotes( [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => $webRoot ], 'user' => $other ] );
+        $setNotes( [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => $webRoot ] + $here, 'user' => $other ] );
         $checked->setValue( null, false );
         expect_same( [ true, [ 'user' ] ], [ $storage::directory() !== '', $causes() ],
             'Forget only the note the same command line left once it can reach the store' );
+        // 另一台主機唯讀掛載同一個資料夾（儲存根目錄識別與網頁相同，只有不能寫）：網頁主機上正常的命令列不刪它的提醒。
+        $setNotes( [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => $webRoot, 'node' => 'read-only-mount' ] + $here ] );
+        $checked->setValue( null, false );
+        expect_same( [ true, [ 'location' ] ], [ $storage::directory() !== '', $causes() ],
+            'Keep the note of a read-only mount on another host with the same storage root' );
         // 儲存根目錄原本不存在（location 記下的識別是空的，與補上之後一定不同）：同一個使用者之後能用，代表資料夾已補上。
         $setNotes( [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => '' ] + $here, 'user' => $other ] );
         $checked->setValue( null, false );
@@ -233,6 +238,15 @@ namespace {
         $sapi->setValue( null, 'fpm-fcgi' );
         expect_same( true, $storage::commandLine(), 'WP-CLI is a command-line run' );
         $sapi->setValue( null, null );
+
+        // 相對路徑的 YS_CACHE_STORAGE_ROOT 以 WordPress 目錄為基準，不依工作目錄（wp-admin 的請求在 wp-admin 執行）。
+        // 常數只能定義一次，另開一個程序檢查。
+        $probe = $root . '/relative-probe.php';
+        file_put_contents( $probe, '<?php define( "ABSPATH", $argv[1] . "/public/" ); define( "YS_CACHE_STORAGE_ROOT", "../storage" ); require $argv[2];'
+            . ' $m = new ReflectionMethod( YangSheep\Cache\YSCacheStorage::class, "storageBase" ); chdir( $argv[1] . "/public/wp-content" );'
+            . ' echo realpath( $m->invoke( null ) );' );
+        $resolved = shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $probe ) . ' ' . escapeshellarg( $root ) . ' ' . escapeshellarg( dirname( __DIR__ ) . '/src/YSCacheStorage.php' ) );
+        expect_same( realpath( YS_CACHE_STORAGE_ROOT ), $resolved, 'Resolve a relative storage root from the WordPress directory, not the working directory' );
 
         echo "Storage command-line checks passed.\n";
     } finally {

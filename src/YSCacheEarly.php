@@ -37,7 +37,9 @@ final class YSCacheEarly {
                     . 'woocommerce_(?:coming_soon|store_pages_only|cart_page_id|checkout_page_id|myaccount_page_id|default_customer_address|currency|calc_taxes)$|'
                     // Elementor 的維護模式（即將推出）：開關或換範本時，訪客看到的每一頁都換了。
                     . 'elementor_maintenance_mode_(?:mode|template_id)$|'
-                    . 'trp_settings$|ys_tp_settings$)/i', $option ) ) {
+                    // TranslatePress 的各組設定（附加元件頁開關 Multiple Domains、SEO Pack 等，與 YSCacheInvalidation 的清單相同）：
+                    // 關閉自動清除時也要清提前快取，快取頁的 hreflang 與語言切換連結才不會停在舊設定。
+                    . 'trp_(?:settings|advanced_settings|language_switcher_settings|add_ons_settings|ald_settings)$|ys_tp_settings$)/i', $option ) ) {
                     self::invalidateSite();
                 }
             } );
@@ -364,18 +366,39 @@ final class YSCacheEarly {
      */
     public static function host(): string {
         $request = wp_parse_url( home_url( '/' ) );
+        return is_array( $request ) && ( $request['scheme'] ?? '' ) === 'https' ? self::storeHost() : '';
+    }
+
+    /**
+     * 早期儲存區的主機鍵：home 選項的主機（小寫）與連接埠，不看這次請求的協定與 home_url()。語言網域（TranslatePress Multiple
+     * Domains 存成 http://）或沒有 HTTPS 的請求，host() 是空字串，這裡仍是網站本身的主機。
+     */
+    public static function storeHost(): string {
         $home = function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
-        $stored = $home !== '' ? wp_parse_url( $home ) : $request;
-        if ( ! is_array( $request ) || ( $request['scheme'] ?? '' ) !== 'https' || ! is_array( $stored ) || ! isset( $stored['host'] ) ) {
-            return '';
-        }
-        return strtolower( $stored['host'] ) . ( isset( $stored['port'] ) ? ':' . $stored['port'] : '' );
+        $stored = $home !== '' ? wp_parse_url( $home ) : wp_parse_url( home_url( '/' ) );
+        return is_array( $stored ) && isset( $stored['host'] ) ? strtolower( $stored['host'] ) . ( isset( $stored['port'] ) ? ':' . $stored['port'] : '' ) : '';
+    }
+
+    /** 這次請求的 home_url() 是別的主機（TranslatePress Multiple Domains 的語言網域），不是網站本身。 */
+    public static function foreignHomeRequest(): bool {
+        $request = wp_parse_url( home_url( '/' ) );
+        $site = (string) preg_replace( '~:[0-9]+\z~', '', self::storeHost() );
+        return is_array( $request ) && isset( $request['host'] ) && $site !== '' && strtolower( $request['host'] ) !== $site;
+    }
+
+    /**
+     * 提前快取在網站本身的網域運作：active()，或這次是語言網域的請求（home_url() 換成語言網域；存成 http:// 時 host() 是空字串，
+     * active() 因此是 false），網站本身的讀取器與儲存區照常運作。語言網域觸發的 WP-Cron 不能因此取消預載或再清一次本機頁面。
+     */
+    public static function activeOnSite( array $settings ): bool {
+        return self::active( $settings ) || ( self::foreignHomeRequest() && self::wanted( $settings ) && defined( 'WP_CACHE' ) && WP_CACHE
+            && self::owned() && self::storeHost() !== '' && self::ensureStore() );
     }
 
     /** 舊版的路徑清單格式；0.2 起所有公開網址都送早期快取，只在遷移時讀取。 */
     public static function paths( string $input ): array {
         $paths = [];
-        foreach ( preg_split( '/\R/', $input, -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
+        foreach ( preg_split( '/\r\n?|\n/', $input, -1, PREG_SPLIT_NO_EMPTY ) as $line ) {
             $line = trim( $line );
             if ( preg_match( '#\A/[a-zA-Z0-9_%./~-]*\z#D', $line ) && ! str_contains( $line, '..' )
                 && ! str_contains( $line, '//' ) && strlen( $line ) <= 2048 ) {
@@ -937,7 +960,10 @@ final class YSCacheEarly {
         $settings = is_callable( [ YSCache::class, 'settings' ] ) ? YSCache::settings() : [];
         if ( ! empty( $settings['auto_purge'] ) && class_exists( \YangSheep\Cache\Database\YSCacheSettingsRepo::class ) ) {
             // 先清下層，免得重新補滿的上游又拿到舊 HTML（與 YSCache::invalidateOnChange() 相同）。
-            if ( \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate() && class_exists( YSCacheEnhancePurge::class ) ) {
+            // 更新（upgrader_process_complete）的外部整站清除由 YSCacheInvalidation 在請求結束時排入一次：背景自動更新逐項觸發、
+            // 整輪可能超過一分鐘，在這裡就排入的話，更新途中執行的 WP-Cron 會多送幾次 YS CLOUD／CDN 整站清除。
+            if ( \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate() && class_exists( YSCacheEnhancePurge::class )
+                && ! ( function_exists( 'doing_action' ) && doing_action( 'upgrader_process_complete' ) ) ) {
                 YSCacheEnhancePurge::onContentChange( $settings );
             }
             return;
@@ -1003,7 +1029,7 @@ final class YSCacheEarly {
         if ( ! is_string( $value ) ) {
             return [];
         }
-        return array_values( array_filter( array_map( 'trim', preg_split( '/\R/', $value, -1, PREG_SPLIT_NO_EMPTY ) ?: [] ),
+        return array_values( array_filter( array_map( 'trim', preg_split( '/\r\n?|\n/', $value, -1, PREG_SPLIT_NO_EMPTY ) ?: [] ),
             static fn ( string $line ): bool => $line !== '' ) );
     }
 }

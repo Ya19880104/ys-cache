@@ -345,6 +345,9 @@ namespace {
         unset( $GLOBALS['alloptions'] );
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
+        // 直接輸入中文的規則：「全」（E5 85 A8）、「公」（E5 85 AC）這類含 0x85 位元組的字不會把一條規則切成兩段。
+        $cjkConfig = Early::config( array_replace( $settings, [ 'exclude_paths' => "/全部商品/*\r\n/會員專區/*", 'public_cf7_paths' => "/公司簡介/" ] ), true );
+        expect_same( [ '/全部商品/*', '/會員專區/*', '/公司簡介/' ], $cjkConfig['never_store_paths'], 'Chinese rules with the 0x85 byte stay whole for the reader' );
         // 商店私人頁（WooCommerce 的購物車、結帳、我的帳戶，YS CART 的購物車等）寫入端一律不存：讀取器保留它們的追蹤參數。
         // 只取自已存的資料：未經篩選的外掛清單、頁面設定的原值（自動載入的，以及 YS CART 這種不自動載入的）與資料庫存的頁面路徑，
         // TranslatePress 的語言前綴一併列入。
