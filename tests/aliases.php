@@ -185,6 +185,18 @@ namespace {
         return 'https://store.example.test/' . ( $type === 'product' ? 'shop' : $type ) . '/';
     }
 
+    function get_year_link( $year ): string {
+        return sprintf( 'https://store.example.test/%04d/', $year );
+    }
+
+    function get_month_link( $year, $month ): string {
+        return sprintf( 'https://store.example.test/%04d/%02d/', $year, $month );
+    }
+
+    function get_day_link( $year, $month, $day ): string {
+        return sprintf( 'https://store.example.test/%04d/%02d/%02d/', $year, $month, $day );
+    }
+
     function get_option( string $name ) {
         return $GLOBALS['options'][ $name ] ?? false;
     }
@@ -274,10 +286,12 @@ namespace {
     $doc = new WP_Post( 50, 'install', 'doc' );
 
     // 沒有指定規則時視為有規則比對到（真實的請求都是如此）；'NONE' 代表沒有任何規則比對到（首頁，或查詢變數來自 request 篩選器）。
-    $check = static function ( $queried, array $vars, bool $expected, string $label, string $path = '/', string $rule = '', string $request = '', string $query = '' ): void {
+    // $recorded 是 parse_request 一開始（request 篩選器之後）的查詢變數；沒有指定時與最後的查詢變數相同（沒有外掛在 parse_request 改值）。
+    $check = static function ( $queried, array $vars, bool $expected, string $label, string $path = '/', string $rule = '', string $request = '', string $query = '', ?array $recorded = null ): void {
         $GLOBALS['queried'] = $queried;
         $GLOBALS['wp'] = (object) [ 'query_vars' => $vars, 'matched_rule' => $rule === 'NONE' ? '' : ( $rule === '' ? 'test-rule' : $rule ),
             'request' => $request, 'matched_query' => $query, 'public_query_vars' => $GLOBALS['public_query_vars'] ?? null ];
+        Aliases::recordRequest( (object) [ 'query_vars' => $recorded ?? $vars ] );
         expect_same( $expected, Aliases::isAlias( $path ), ( $expected ? 'Refuse the alias: ' : 'Store the address: ' ) . $label );
     };
 
@@ -323,6 +337,9 @@ namespace {
     $check( $hello, [ 'category_name' => 'parent/child', 'name' => 'hello-world' ], false, 'a %category% permalink with the full category path' );
     $check( $hello, [ 'category_name' => 'news', 'name' => 'hello-world' ], true, 'a %category% permalink with a category the post does not have' );
     $check( $hello, [ 'category_name' => 'other/child', 'name' => 'hello-world' ], true, 'a %category% permalink with the wrong parent' );
+    // 舊版 SEO Pack 在 request 篩選器把翻譯過的分類段換回原文：以換回的值檢查，不看 matched_query。
+    $check( $hello, [ 'category_name' => 'parent/child', 'name' => 'hello-world' ], false, 'a translated category segment that the request filter maps back',
+        '/de/eltern/kind/hello-world/', '(.+?)/([^/]+)(?:/([0-9]+))?/?$', 'eltern/kind/hello-world', 'category_name=eltern%2Fkind&name=hello-world&page=' );
     $check( $doc, [ 'doc_cat' => 'setup', 'doc' => 'install', 'name' => 'install' ], false, 'a custom post type permalink with its own term' );
     $check( $doc, [ 'doc_cat' => 'any-text-here', 'doc' => 'install', 'name' => 'install' ], true, 'a custom post type permalink with any text as its term' );
     $check( $doc, [ 'taxonomy' => 'private_tax', 'term' => 'x', 'doc' => 'install', 'name' => 'install' ], false, 'a term given as taxonomy and term' );
@@ -420,11 +437,20 @@ namespace {
     $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6' ], false, 'a Chinese child product category under its Chinese parent' );
     $check( $GLOBALS['terms'][7], [ 'product_cat' => '%E7%89%B9%E6%83%A0/%E4%BB%BB2%E4%BB%B6' ], false, 'the same path with uppercase hex' );
     $check( $GLOBALS['terms'][7], [ 'product_cat' => 'x/%e4%bb%bb2%e4%bb%b6' ], true, 'a Chinese child product category under another parent' );
-    // Custom Post Type Permalinks 在解析後把階層式分類縮成最後一段：以規則從網址取出的完整路徑（matched_query）檢查。
+    // Custom Post Type Permalinks 在 parse_request 把階層式分類縮成最後一段：以縮短前（parse_request 一開始）的完整路徑檢查。
     $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e4%bb%bb2%e4%bb%b6' ], true, 'a wrong parent that a plugin cut from the query variable',
-        '/product-category/wrong/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=wrong%2F%e4%bb%bb2%e4%bb%b6' );
+        '/product-category/wrong/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=wrong%2F%e4%bb%bb2%e4%bb%b6', [ 'product_cat' => 'wrong/%e4%bb%bb2%e4%bb%b6' ] );
     $check( $GLOBALS['terms'][7], [ 'product_cat' => '%e4%bb%bb2%e4%bb%b6' ], false, 'the right parent that a plugin cut from the query variable',
-        '/product-category/%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=%e7%89%b9%e6%83%a0%2F%e4%bb%bb2%e4%bb%b6' );
+        '/product-category/%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6/', 'product-category/(.+?)/?$', '', 'product_cat=%e7%89%b9%e6%83%a0%2F%e4%bb%bb2%e4%bb%b6',
+        [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6' ] );
+    // request 篩選器正當地改過的值以改過的為準，不看 matched_query：舊版 SEO Pack 把翻譯過的分類 slug 換回原文，
+    // Permalink Manager 以自訂網址指定分類（網址剛好被分類規則比對到時，matched_query 是網址裡的整段路徑）。
+    $check( $childCategory, [ 'category_name' => 'parent/child' ], false, 'a translated category path that the request filter maps back',
+        '/de/kategorie/eltern/kind/', 'kategorie/(.+?)/?$', 'kategorie/eltern/kind', 'category_name=eltern%2Fkind' );
+    $check( $childCategory, [ 'category_name' => 'child' ], false, 'a custom term address that a request filter routes',
+        '/category/topics/child/', 'category/(.+?)/?$', 'category/topics/child', 'category_name=topics%2Fchild' );
+    $check( $childCategory, [ 'category_name' => 'child' ], false, 'a child category when nothing was recorded at parse_request',
+        '/category/wrong/child/', 'category/(.+?)/?$', 'category/wrong/child', 'category_name=wrong%2Fchild', [] );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news' ], false, 'a tag archive' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news,sports' ], true, 'several tags in one address' );
     $check( $GLOBALS['terms'][5], [ 'taxonomy' => 'private_tax', 'term' => 'x' ], false, 'a taxonomy without a query variable' );
@@ -499,6 +525,9 @@ namespace {
     $GLOBALS['terms'][9] = new WP_Term( 9, 'post-format-aside', 'post_format' );
     $check( $GLOBALS['terms'][9], [ 'post_format' => 'post-format-aside' ], false, 'a post format archive', '/', '', 'type/aside' );
     $check( $GLOBALS['terms'][9], [ 'post_format' => 'post-format-aside' ], true, 'a post format archive with the internal slug', '/', '', 'type/post-format-aside' );
+    // 規則從網址取出的是 aside（matched_query），request 篩選器才換成 post-format-aside：照常寫入。
+    $check( $GLOBALS['terms'][9], [ 'post_format' => 'post-format-aside' ], false, 'a post format archive that the request filter renamed',
+        '/type/aside/', 'type/([^/]+)/?$', 'type/aside', 'post_format=aside' );
 
     // TranslatePress SEO Pack 翻譯了 slug：wp 階段的固定網址還是原文寫法，與 WordPress 實際解析的網址（改寫後的 REQUEST_URI）相同就照常寫入。
     $GLOBALS['language_prefix'] = '/de';
@@ -751,7 +780,8 @@ namespace {
     $check( $doc, [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc', 'doc_cat' => 'setup' ], false, 'another assigned term under a CPTP rule',
         '/docs/setup/install/', '(docs)/(.+?)/([^/]+)/?$', 'docs/setup/install', 'post_type=doc&slug=docs&doc_cat=setup&doc=install' );
     $check( $doc, [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc', 'doc_cat' => 'setup' ], true, 'a wrong parent that CPTP cut from the query variable',
-        '/docs/wrong/setup/install/', '(docs)/(.+?)/([^/]+)/?$', 'docs/wrong/setup/install', 'post_type=doc&slug=docs&doc_cat=wrong%2Fsetup&doc=install' );
+        '/docs/wrong/setup/install/', '(docs)/(.+?)/([^/]+)/?$', 'docs/wrong/setup/install', 'post_type=doc&slug=docs&doc_cat=wrong%2Fsetup&doc=install',
+        [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc', 'doc_cat' => 'wrong/setup' ] );
     // 彙整也一樣：停用外掛後殘留的彙整路由、自訂文章類型網址帶分類段時各層目錄的規則（兩組以上 taxonomy/term）。
     $GLOBALS['rewrite_rules'] += [
         'product-category/(.+?)/filter/([^/]+)/?$' => 'index.php?product_cat=$matches[1]&r14_filter=$matches[2]',
@@ -771,6 +801,17 @@ namespace {
         '/author/demo/tab/zzz/', 'author/([^/]+)/tab/([^/]+)/?$', '', 'author_name=demo&r14_tab=zzz' );
     $check( new WP_Post_Type( 'product' ), [ 'post_type' => 'product' ], true, 'any value of a shop archive route that a deactivated plugin left',
         '/shop/filter/zzz/', 'shop/filter/([^/]+)/?$', '', 'post_type=product&r14_filter=zzz' );
+    // 日期彙整也一樣（查詢物件是 null）：殘留的路由要在日期彙整正式網址的清除群組裡，一般的日期彙整照常寫入。
+    $GLOBALS['rewrite_rules'] += [
+        '([0-9]{4})/([0-9]{1,2})/events/([^/]+)/?$' => 'index.php?year=$matches[1]&monthnum=$matches[2]&r15_event=$matches[3]',
+        '([0-9]{4})/([0-9]{1,2})/?$' => 'index.php?year=$matches[1]&monthnum=$matches[2]',
+    ];
+    $GLOBALS['is_date'] = true;
+    $check( null, [ 'year' => '2026', 'monthnum' => '09' ], true, 'any value of a date archive route that a deactivated plugin left',
+        '/2026/09/events/zzz/', '([0-9]{4})/([0-9]{1,2})/events/([^/]+)/?$', '2026/09/events/zzz', 'year=2026&monthnum=09&r15_event=zzz' );
+    $check( null, [ 'year' => '2026', 'monthnum' => '09' ], false, 'a month archive',
+        '/2026/09/', '([0-9]{4})/([0-9]{1,2})/?$', '2026/09', 'year=2026&monthnum=09' );
+    unset( $GLOBALS['is_date'] );
     $GLOBALS['public_query_vars'][] = 'r14_filter';
     $check( new WP_Post_Type( 'product' ), [ 'post_type' => 'product', 'r14_filter' => 'red' ], false, 'the filter route of an active plugin',
         '/shop/filter/red/', 'shop/filter/([^/]+)/?$', '', 'post_type=product&r14_filter=red' );

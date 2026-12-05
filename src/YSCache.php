@@ -58,6 +58,8 @@ final class YSCache {
             add_filter( 'wp_redirect', [ self::class, 'restoreStrippedQuery' ], PHP_INT_MAX );
         }
         add_action( 'init', [ $this, 'holdExternalHtml' ], 0, 0 );
+        // 最先執行：記下 request 篩選器之後、其他外掛在 parse_request 改值之前的查詢變數（別名判斷用，見 YSCacheAliases::unshortened()）。
+        add_action( 'parse_request', [ YSCacheAliases::class, 'recordRequest' ], PHP_INT_MIN );
         add_action( 'parse_request', [ $this, 'captureGeneration' ], 0, 0 );
         add_action( 'wp', [ $this, 'reviewSharedRender' ], 0, 0 );
         add_action( 'wp', [ $this, 'protectCartHeaders' ], PHP_INT_MAX );

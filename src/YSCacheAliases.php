@@ -33,6 +33,31 @@ defined( 'ABSPATH' ) || exit;
  */
 final class YSCacheAliases {
 
+    /** parse_request 動作一開始的查詢變數（request 篩選器之後、其他外掛的 parse_request 之前）；沒有記錄時是 null。 */
+    private static ?array $requestVars = null;
+
+    /**
+     * parse_request 動作（最先執行）：記下這時的查詢變數。request 篩選器已經跑完，外掛改過的值（文章格式的 post-format-aside、
+     * 舊版 SEO Pack 翻譯過的分類 slug、Permalink Manager 的自訂網址）都在裡面；Custom Post Type Permalinks 之類的外掛之後才在
+     * parse_request 把階層式分類的值縮成最後一段。
+     */
+    public static function recordRequest( $wp = null ): void {
+        self::$requestVars = is_object( $wp ) && is_array( $wp->query_vars ?? null ) ? $wp->query_vars : null;
+    }
+
+    /**
+     * 分類查詢變數被外掛在 parse_request 縮成最後一段時（Custom Post Type Permalinks），取回縮短前的完整路徑，寫錯的上層才看得到。
+     * 只在記下的值有上層、最後一段就是現在的值時採用；其他情況（包括 request 篩選器改過的值）以現在的值為準。
+     */
+    private static function unshortened( string $name, string $value ): string {
+        $recorded = $value !== '' && is_array( self::$requestVars ) ? self::text( self::$requestVars[ $name ] ?? '' ) : '';
+        if ( $recorded === null || ! str_contains( trim( $recorded, '/' ), '/' ) ) {
+            return $value;
+        }
+        $parts = explode( '/', rawurldecode( trim( $recorded, '/' ) ) );
+        return end( $parts ) === rawurldecode( trim( $value, '/' ) ) ? $recorded : $value;
+    }
+
     /**
      * 這次渲染的網址是別名寫法時回傳 true（不寫入早期快取）。
      *
@@ -265,6 +290,10 @@ final class YSCacheAliases {
                     return true;
                 }
             }
+            // 停用外掛後殘留的日期彙整路由（例如 /2026/09/events/任意/）：網址要在日期彙整正式網址的清除群組裡。
+            if ( self::archiveRouteAlias( null, $vars, $path ) ) {
+                return true;
+            }
         }
         if ( $object instanceof \WP_User ) {
             $value = self::text( $vars['author_name'] ?? '' );
@@ -486,12 +515,12 @@ final class YSCacheAliases {
     }
 
     /**
-     * 分類、作者與文章類型彙整的規則有段落不影響顯示的內容時，網址必須在彙整正式網址的清除群組裡（比照單篇的 rewrittenAlias()）：
+     * 分類、作者、文章類型與日期彙整的規則有段落不影響顯示的內容時，網址必須在彙整正式網址的清除群組裡（比照單篇的 rewrittenAlias()）：
      * - 規則從網址取出的值被 WordPress 丟掉（droppedCapture()）：停用外掛後殘留的彙整路由，例如 /product-category/x/filter/任意/。
      * - 規則有兩組以上 taxonomy=…&term=（自訂文章類型網址帶分類段時，WordPress 替各層目錄產生的規則）：前面幾組被最後一組覆蓋。
      * 一般的彙整規則與外掛以公開查詢變數註冊的路由不受影響。分頁（含自訂分頁前綴）與端點先去掉；TranslatePress 各語言的網址也算。
      */
-    private static function archiveRouteAlias( object $object, array $vars, string $path ): bool {
+    private static function archiveRouteAlias( ?object $object, array $vars, string $path ): bool {
         global $wp;
         $query = is_object( $wp ) ? (string) ( $wp->matched_query ?? '' ) : '';
         if ( ! is_object( $wp ) || (string) ( $wp->matched_rule ?? '' ) === '' || ( count( self::termPairs( $query ) ) < 2 && ! self::droppedCapture( $vars, $query ) ) ) {
@@ -504,6 +533,12 @@ final class YSCacheAliases {
             $link = get_author_posts_url( (int) ( $object->ID ?? 0 ), (string) ( $object->user_nicename ?? '' ) );
         } elseif ( $object instanceof \WP_Post_Type && function_exists( 'get_post_type_archive_link' ) ) {
             $link = get_post_type_archive_link( (string) $object->name );
+        } elseif ( $object === null ) {
+            // 日期彙整：網址沒有年份（例如只有 m 或 w）時無從比對，照常寫入。
+            $link = self::dateLink( $vars );
+            if ( $link === '' ) {
+                return false;
+            }
         }
         $linkPath = is_string( $link ) && $link !== '' ? (string) wp_parse_url( $link, PHP_URL_PATH ) : '';
         if ( $linkPath === '' ) {
@@ -525,6 +560,23 @@ final class YSCacheAliases {
             }
         }
         return true;
+    }
+
+    /** 日期彙整的正式網址（get_day_link()、get_month_link()、get_year_link()）；沒有年份時回傳空字串。 */
+    private static function dateLink( array $vars ): string {
+        $year = (int) self::text( $vars['year'] ?? '' );
+        $month = (int) self::text( $vars['monthnum'] ?? '' );
+        $day = (int) self::text( $vars['day'] ?? '' );
+        if ( $year < 1 ) {
+            return '';
+        }
+        if ( $month > 0 && $day > 0 ) {
+            return function_exists( 'get_day_link' ) ? (string) get_day_link( $year, $month, $day ) : '';
+        }
+        if ( $month > 0 ) {
+            return function_exists( 'get_month_link' ) ? (string) get_month_link( $year, $month ) : '';
+        }
+        return function_exists( 'get_year_link' ) ? (string) get_year_link( $year ) : '';
     }
 
     /** 去掉路徑結尾的分頁（<分頁前綴>/N，前綴不一定是 page）；這次請求沒有頁碼時原樣回傳。 */
@@ -759,8 +811,9 @@ final class YSCacheAliases {
             $taxonomyName = is_object( $taxonomy ) && is_string( $taxonomy->name ?? null ) ? $taxonomy->name : '';
             $values = [];
             if ( $name !== '' && array_key_exists( $name, $vars ) ) {
-                // 外掛可能在解析之後把階層式分類的值縮成最後一段（Custom Post Type Permalinks）：網址裡寫的以 matched_query 為準。
-                $values[] = array_key_exists( $name, $matched ) && self::text( $vars[ $name ] ) !== '' ? $matched[ $name ] : $vars[ $name ];
+                // 外掛可能在解析之後把階層式分類的值縮成最後一段（Custom Post Type Permalinks）：取回縮短前的完整路徑。
+                $current = self::text( $vars[ $name ] );
+                $values[] = $current === null ? $vars[ $name ] : self::unshortened( $name, $current );
             }
             if ( $taxonomyName !== '' && ( $vars['taxonomy'] ?? '' ) === $taxonomyName ) {
                 $values[] = $vars['term'] ?? '';
@@ -888,15 +941,13 @@ final class YSCacheAliases {
         if ( $term->taxonomy === 'post_format' && str_contains( '/' . trim( $request, '/' ) . '/', '/post-format-' ) ) {
             return true;
         }
-        global $wp;
         $taxonomy = function_exists( 'get_taxonomy' ) ? get_taxonomy( (string) $term->taxonomy ) : null;
         $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
         $value = $name !== '' ? self::text( $vars[ $name ] ?? '' ) : '';
-        // 外掛可能在解析之後把階層式分類的值縮成最後一段（Custom Post Type Permalinks 的 parse_request），寫錯的上層就看不到：
-        // 規則從網址取出的值（matched_query）有這個變數時以它為準。
-        $matched = is_object( $wp ) ? self::matchedQuery( (string) ( $wp->matched_query ?? '' ) ) : [];
-        if ( $name !== '' && $value !== null && $value !== '' && array_key_exists( $name, $matched ) ) {
-            $value = self::text( $matched[ $name ] );
+        // 外掛可能在解析之後把階層式分類的值縮成最後一段（Custom Post Type Permalinks 的 parse_request），寫錯的上層就看不到。
+        // 不用 matched_query：request 篩選器會正當地改值（/type/aside/ 改成 post-format-aside、翻譯過的 slug 換回原文）。
+        if ( $value !== null ) {
+            $value = self::unshortened( $name, $value );
         }
         if ( $value === '' && ( $vars['taxonomy'] ?? '' ) === $term->taxonomy ) {
             $value = self::text( $vars['term'] ?? '' );
