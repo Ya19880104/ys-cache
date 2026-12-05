@@ -29,6 +29,13 @@ $fullPurgeReady = $localPurgeReady || $nginxPurgeReady || $liteSpeedPurgeReady |
 $assetSettings = $settings['assets'] ?? [];
 $credentialMissing = __( 'Not configured', 'ys-cache' );
 $credentialSaved = __( 'Saved. Leave blank to keep it.', 'ys-cache' );
+// 憑證欄位依服務商與 Cloudflare 驗證方式顯示不同名稱（JS 切換時讀取 data-*）。
+$credentialLabels = [
+    'cloudflare-token' => __( 'Cloudflare API Token', 'ys-cache' ),
+    'cloudflare-global-key' => __( 'Cloudflare Global API Key', 'ys-cache' ),
+    'bunny' => __( 'Bunny account API key', 'ys-cache' ),
+    'gcore' => __( 'Gcore API token', 'ys-cache' ),
+];
 $ttlUnits = [ 's' => [ 'S', 1 ], 'min' => [ 'MIN', 60 ], 'hr' => [ 'HR', 3600 ], 'day' => [ 'DAY', 86400 ] ];
 $ttlUnit = $settings['ttl_unit'] ?? 's';
 if ( ! is_string( $ttlUnit ) || ! isset( $ttlUnits[ $ttlUnit ] ) ) {
@@ -70,8 +77,11 @@ $sections = [
         'import' => __( 'Automatic import', 'ys-cache' ),
     ] ],
 ];
-$renderRow = static function ( array $row, ?int $index = null ) use ( $credentialMissing, $credentialSaved ): void {
+$renderRow = static function ( array $row, ?int $index = null ) use ( $credentialMissing, $credentialSaved, $credentialLabels ): void {
     $type = $row['provider'] ?? 'cloudflare';
+    // Cloudflare 只有 Global API Key 需要帳號 Email；已存的 Email 代表使用 Global API Key。
+    $globalKey = $type === 'cloudflare' && ( $row['auth_email'] ?? '' ) !== '';
+    $credentialLabel = $credentialLabels[ $type === 'cloudflare' ? ( $globalKey ? 'cloudflare-global-key' : 'cloudflare-token' ) : $type ] ?? $credentialLabels['cloudflare-token'];
     $scope = $row['scope'] ?? ( ( $row['role'] ?? '' ) === 'images' || $type === 'cname' ? 'static' : 'all' );
     $purgePolicy = \YangSheep\Cache\YSCacheProviders::autoPurgePolicy( $row );
     $hasCredential = $index !== null && \YangSheep\Cache\YSCacheProviders::cdnHasCredential( $row );
@@ -105,11 +115,17 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <label data-api-only><?php esc_html_e( 'Zone / Resource ID', 'ys-cache' ); ?>
                 <input type="text" data-key="zone_id" value="<?php echo esc_attr( $row['zone_id'] ?? '' ); ?>">
             </label>
-            <label data-api-only><?php esc_html_e( 'API Token / Key', 'ys-cache' ); ?>
+            <label data-api-only data-cloudflare-only><?php esc_html_e( 'Cloudflare credential type', 'ys-cache' ); ?>
+                <select data-key="auth_type">
+                    <option value="token" <?php selected( ! $globalKey ); ?>><?php esc_html_e( 'API Token (recommended, no email)', 'ys-cache' ); ?></option>
+                    <option value="global_key" <?php selected( $globalKey ); ?>><?php esc_html_e( 'Global API Key (needs the account email)', 'ys-cache' ); ?></option>
+                </select>
+            </label>
+            <label data-api-only><span data-credential-label<?php foreach ( $credentialLabels as $kind => $label ) : ?> data-<?php echo esc_attr( $kind ); ?>="<?php echo esc_attr( $label ); ?>"<?php endforeach; ?>><?php echo esc_html( $credentialLabel ); ?></span>
                 <input type="password" data-key="token" autocomplete="new-password" placeholder="<?php echo esc_attr( $hasCredential ? $credentialSaved : $credentialMissing ); ?>">
             </label>
-            <label data-api-only data-cloudflare-only><?php esc_html_e( 'Cloudflare account email (Global API Key)', 'ys-cache' ); ?>
-                <input type="email" data-key="auth_email" value="<?php echo esc_attr( $row['auth_email'] ?? '' ); ?>">
+            <label data-api-only data-cloudflare-only data-global-key-only <?php echo $globalKey ? '' : 'hidden'; ?>><?php esc_html_e( 'Cloudflare account email', 'ys-cache' ); ?>
+                <input type="email" data-key="auth_email" autocomplete="email" value="<?php echo esc_attr( $row['auth_email'] ?? '' ); ?>" <?php echo $globalKey ? 'required' : 'disabled'; ?>>
             </label>
             <label data-api-only><?php esc_html_e( 'Automatic purge policy', 'ys-cache' ); ?>
                 <select data-key="auto_purge">
@@ -129,7 +145,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <label data-api-only><input type="checkbox" data-key="clear_token"> <?php esc_html_e( 'Remove stored credential', 'ys-cache' ); ?></label>
         </div>
         <div class="description" data-cdn-provider-notes>
-            <p data-cdn-provider-note="cloudflare" hidden><?php esc_html_e( 'Look up an existing Cloudflare zone by its hostname, or enter the zone ID to verify it. Use a Cloudflare API token with access to that zone.', 'ys-cache' ); ?></p>
+            <p data-cdn-provider-note="cloudflare" hidden><?php esc_html_e( 'Look up an existing Cloudflare zone by its hostname, or enter the zone ID to verify it. An API Token needs no account email; give it Zone Read and Cache Purge for that zone. Choose Global API Key only for an older setup, and also enter the Cloudflare account email.', 'ys-cache' ); ?></p>
             <p data-cdn-provider-note="bunny" hidden><?php esc_html_e( 'Look up an existing Bunny CDN Pull Zone by its hostname, or enter the Pull Zone ID to verify it. Use your Bunny account API key.', 'ys-cache' ); ?></p>
             <p data-cdn-provider-note="gcore" hidden><?php esc_html_e( 'Look up an existing Gcore CDN resource by its hostname, or enter the resource ID to verify it. Use your Gcore API token.', 'ys-cache' ); ?></p>
             <p data-cdn-provider-note="cname" hidden><?php esc_html_e( 'CNAME mode rewrites eligible URLs to an existing CDN hostname that already works in DNS. Use a provider layer for API lookup and purging.', 'ys-cache' ); ?></p>
@@ -746,7 +762,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <h2><?php esc_html_e( 'Connection setup', 'ys-cache' ); ?></h2>
             <p><?php esc_html_e( 'Connect an existing CDN resource using its delivery hostname or its ID from the provider dashboard. Use an API credential that can read the resource and purge its cache. Resource lookup checks your connection to a resource and its hostname.', 'ys-cache' ); ?></p>
             <h3>Cloudflare</h3>
-            <p><?php esc_html_e( 'Use a user API token scoped to the existing zone. Include Zone Read for hostname lookup and Cache Purge for clearing. Enter the zone hostname to look up its ID, or enter the Zone ID to verify it.', 'ys-cache' ); ?></p>
+            <p><?php esc_html_e( 'Choose API Token and use a user API token scoped to the existing zone. Include Zone Read for hostname lookup and Cache Purge for clearing. An API Token does not use the account email. Enter the zone hostname to look up its ID, or enter the Zone ID to verify it.', 'ys-cache' ); ?></p>
+            <p><?php esc_html_e( 'Global API Key is the older Cloudflare credential, also used by settings imported from WP Rocket. It needs the email address of the Cloudflare account that owns the key.', 'ys-cache' ); ?></p>
             <h3>Bunny CDN</h3>
             <p><?php esc_html_e( 'In the bunny.net dashboard, open Account → API Key. Copy the account-level key into the Bunny CDN layer. Enter the Pull Zone hostname to find its ID, or enter the Pull Zone ID directly.', 'ys-cache' ); ?></p>
             <p><a href="https://bunny.net/docs/account/api-keys"><?php esc_html_e( 'Bunny CDN API key instructions', 'ys-cache' ); ?></a></p>

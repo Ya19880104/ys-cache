@@ -12,10 +12,6 @@ msgstr ""
 msgid "A supported server integration or connected provider is needed to purge those caches."
 msgstr "清除這些快取需要相容的伺服器整合或已連線的供應商。"
 
-#: templates/admin/settings.php:74
-msgid "API Token / Key"
-msgstr "API Token／金鑰"
-
 #: src/Admin/YSCacheAdminBar.php:102
 msgid "Access or verification failed. Reload the page."
 msgstr "權限或驗證失效，請重新載入頁面。"
@@ -131,10 +127,6 @@ msgstr "請確認資源 ID、CDN 主機名稱及 Cloudflare 帳號 Email 的格�
 #: src/Admin/YSCacheAdmin.php:90
 msgid "Choose one server integration to manage HTML caching."
 msgstr "請選擇一個伺服器整合來管理 HTML 快取。"
-
-#: templates/admin/settings.php:77
-msgid "Cloudflare account email (Global API Key)"
-msgstr "Cloudflare Global Key 帳號 Email"
 
 #: src/YSCacheProviders.php:519
 msgid "Cloudflare did not accept the purge."
@@ -975,8 +967,8 @@ msgstr "請先填寫資源 ID 和有效的憑證資料，並啟用和儲存該 C
 msgid "Nginx Cache (Beta)"
 msgstr "Nginx 快取（Beta）"
 
-msgid "Look up an existing Cloudflare zone by its hostname, or enter the zone ID to verify it. Use a Cloudflare API token with access to that zone."
-msgstr "可用主機名稱查詢現有的 Cloudflare 網域區域，或輸入 Zone ID 驗證。請使用有權存取該區域的 Cloudflare API 權杖。"
+msgid "Look up an existing Cloudflare zone by its hostname, or enter the zone ID to verify it. An API Token needs no account email; give it Zone Read and Cache Purge for that zone. Choose Global API Key only for an older setup, and also enter the Cloudflare account email."
+msgstr "可用主機名稱查詢現有的 Cloudflare 網域區域，或輸入 Zone ID 驗證。API Token 不需要帳號 Email，請授予該區域的 Zone Read 與 Cache Purge 權限。只有舊式設定才選 Global API Key，並另外填入 Cloudflare 帳號 Email。"
 
 msgid "Look up an existing Bunny CDN Pull Zone by its hostname, or enter the Pull Zone ID to verify it. Use your Bunny account API key."
 msgstr "可用主機名稱查詢現有的 Bunny CDN Pull Zone，或輸入 Pull Zone ID 驗證。請使用 Bunny 帳戶 API 金鑰。"
@@ -1011,8 +1003,8 @@ msgstr "使用 Nginx 管理 HTML 快取與來源站清除"
 msgid "Connect an existing CDN resource using its delivery hostname or its ID from the provider dashboard. Use an API credential that can read the resource and purge its cache. Resource lookup checks your connection to a resource and its hostname."
 msgstr "使用發送內容的主機名稱，或從服務商控制台取得資源 ID，以連接既有 CDN 資源。請使用可以讀取該資源及清除快取的 API 憑證。資源查詢會驗證憑證能否連接該資源，以及主機名稱是否相符。"
 
-msgid "Use a user API token scoped to the existing zone. Include Zone Read for hostname lookup and Cache Purge for clearing. Enter the zone hostname to look up its ID, or enter the Zone ID to verify it."
-msgstr "請使用限於該網域區域的使用者 API 權杖。以主機名稱查詢需有 Zone Read 權限，清除快取需有 Cache Purge 權限。輸入主機名稱以查詢 ID，或輸入 Zone ID 驗證。"
+msgid "Choose API Token and use a user API token scoped to the existing zone. Include Zone Read for hostname lookup and Cache Purge for clearing. An API Token does not use the account email. Enter the zone hostname to look up its ID, or enter the Zone ID to verify it."
+msgstr "請選擇 API Token，並使用限於該網域區域的使用者 API 權杖。以主機名稱查詢需有 Zone Read 權限，清除快取需有 Cache Purge 權限。API Token 不使用帳號 Email。輸入主機名稱以查詢 ID，或輸入 Zone ID 驗證。"
 
 msgid "Clear up to %d Nginx page URLs per request."
 msgstr "每次請求最多可清除 %d 個 Nginx 頁面網址。"
@@ -1453,3 +1445,33 @@ msgstr "沒有勾選的頁面不會預載，清除後也不會重新產生；訪
 
 msgid "This notice disappears three days after it was last seen."
 msgstr "最近一次發生的三天後，這則提醒會自動消失。"
+
+msgid "Cloudflare credential type"
+msgstr "Cloudflare 驗證方式"
+
+msgid "API Token (recommended, no email)"
+msgstr "API Token（建議，不需 Email）"
+
+msgid "Global API Key (needs the account email)"
+msgstr "Global API Key（需要帳號 Email）"
+
+msgid "Cloudflare API Token"
+msgstr "Cloudflare API Token"
+
+msgid "Cloudflare Global API Key"
+msgstr "Cloudflare Global API Key"
+
+msgid "Bunny account API key"
+msgstr "Bunny 帳戶 API 金鑰"
+
+msgid "Gcore API token"
+msgstr "Gcore API Token"
+
+msgid "Cloudflare account email"
+msgstr "Cloudflare 帳號 Email"
+
+msgid "Enter the email address of the Cloudflare account that owns the Global API Key."
+msgstr "請輸入擁有此 Global API Key 的 Cloudflare 帳號 Email。"
+
+msgid "Global API Key is the older Cloudflare credential, also used by settings imported from WP Rocket. It needs the email address of the Cloudflare account that owns the key."
+msgstr "Global API Key 是 Cloudflare 的舊式憑證，從 WP Rocket 匯入的設定也使用它。它需要擁有該金鑰的 Cloudflare 帳號 Email。"

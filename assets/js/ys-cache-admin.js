@@ -144,10 +144,17 @@
                 option.disabled = type === 'cname' && !['code', 'static'].includes(option.value);
             });
             if (scope.selectedOptions[0]?.disabled) scope.value = 'static';
+            // Cloudflare API Token 不需要帳號 Email；只有 Global API Key 才顯示並要求 Email。
+            const globalKey = type === 'cloudflare' && rowInput(row, 'auth_type').value === 'global_key';
             row.querySelectorAll('[data-cloudflare-only]').forEach((item) => {
-                item.hidden = type !== 'cloudflare' || (item.hasAttribute('data-full-zone-only') && scope.value !== 'all');
-                item.querySelector('input').disabled = item.hidden;
+                item.hidden = type !== 'cloudflare' || (item.hasAttribute('data-full-zone-only') && scope.value !== 'all')
+                    || (item.hasAttribute('data-global-key-only') && !globalKey);
+                item.querySelectorAll('input, select').forEach((input) => { input.disabled = item.hidden; });
             });
+            const credentialLabel = row.querySelector('[data-credential-label]');
+            const credentialName = credentialLabel.dataset[type === 'cloudflare' ? (globalKey ? 'cloudflareGlobalKey' : 'cloudflareToken') : type];
+            if (credentialName) credentialLabel.textContent = credentialName;
+            rowInput(row, 'auth_email').required = globalKey;
             row.querySelectorAll('[data-rewrite-option]').forEach((item) => {
                 item.hidden = scope.value === 'html';
                 item.querySelector('input').disabled = item.hidden;
@@ -340,7 +347,7 @@
 
     form.addEventListener('input', (event) => {
         const input = event.target;
-        if (['hostname', 'zone_id', 'auth_email', 'token'].includes(input.dataset.key)) {
+        if (['hostname', 'zone_id', 'auth_type', 'auth_email', 'token'].includes(input.dataset.key)) {
             input.closest('[data-cdn-row]').querySelector('[data-cdn-status]').textContent = '';
             refreshCdnRows();
         }
@@ -352,6 +359,7 @@
         if (input.dataset.key === 'provider') {
             const row = input.closest('[data-cdn-row]');
             for (const key of ['token', 'zone_id', 'auth_email']) rowInput(row, key).value = '';
+            rowInput(row, 'auth_type').value = 'token';
             rowInput(row, 'enabled').checked = false;
             rowInput(row, 'clear_token').checked = false;
             row.querySelector('[data-cdn-status]').textContent = '';

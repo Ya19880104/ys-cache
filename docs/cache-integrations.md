@@ -32,7 +32,7 @@ Add each CDN layer from the origin outward and choose whether it follows the mai
 
 | Provider | Resource ID | Credential |
 | --- | --- | --- |
-| Cloudflare | Zone ID | API token scoped to the zone, with Zone Read for hostname lookup and Cache Purge for clearing. [List Zones](https://developers.cloudflare.com/api/resources/zones/methods/list/) · [Purge cache](https://developers.cloudflare.com/api/resources/cache/methods/purge/) |
+| Cloudflare | Zone ID | Set **Cloudflare credential type** to **API Token** and use a token scoped to the zone, with Zone Read for hostname lookup and Cache Purge for clearing. An API token needs no account email. **Global API Key** is the older credential, also used by settings imported from WP Rocket, and needs the email of the Cloudflare account that owns the key. [List Zones](https://developers.cloudflare.com/api/resources/zones/methods/list/) · [Purge cache](https://developers.cloudflare.com/api/resources/cache/methods/purge/) |
 | Bunny CDN | Pull Zone ID | Account API key. Match a hostname already attached to the Pull Zone. [List Pull Zones](https://bunny.net/docs/api-reference/core/pull-zone/list-pull-zones) |
 | Gcore | CDN resource ID | Gcore customer API token with IAM/CDN role access to read the resource and clear its cache. Match its primary or secondary delivery hostname. [CDN resources](https://docs.gcore.com/api-reference/cdn/cdn-resources/get-cdn-resources-list) |
 
@@ -45,12 +45,12 @@ Under **CDN Layers → Website alias hostnames**, enter the alternate domains th
 ### Bunny CDN API key
 
 1. Sign in to the Bunny dashboard and open **Account → API Key**. Copy the account API key. Ask the primary account owner if the key is unavailable to your account.
-2. In WordPress, set the CDN layer provider to **Bunny CDN**, enter a hostname already attached to the Pull Zone, and paste the key into **API token / key**. Use **Find resource ID** to select the matching Pull Zone, then enable API purging and save. [Bunny account API keys](https://bunny.net/docs/account/api-keys)
+2. In WordPress, set the CDN layer provider to **Bunny CDN**, enter a hostname already attached to the Pull Zone, and paste the key into **Bunny account API key**. Use **Find resource ID** to select the matching Pull Zone, then enable API purging and save. [Bunny account API keys](https://bunny.net/docs/account/api-keys)
 
 ### Gcore API token
 
 1. Sign in to the Gcore Customer Portal. Open the avatar menu and select **Profile → API tokens → Create token**. Set a name and expiry, grant the CDN permissions needed to read resources and purge cache, and copy the token while it is displayed.
-2. In WordPress, select **Gcore**, enter a hostname already attached to the CDN resource, and paste the token into **API token / key**. Use **Find resource ID** to find the matching resource, then enable API purging and save. [Gcore API tokens](https://docs.gcore.com/account-settings/api-tokens)
+2. In WordPress, select **Gcore**, enter a hostname already attached to the CDN resource, and paste the token into **Gcore API token**. Use **Find resource ID** to find the matching resource, then enable API purging and save. [Gcore API tokens](https://docs.gcore.com/account-settings/api-tokens)
 3. Tokens created since 2026 look like `12345_abc…`; older tokens with `$` keep working. Both are accepted.
 
 Gcore rejects a whole purge request when any path contains `|`, a line break, a tab, or a `%` that is not followed by two hexadecimal digits. YS CACHE leaves those paths out, purges the rest, and names the count in the purge result. Gcore accepts two URL purges per resource per minute, with up to 100 URLs each. A `201` reply counts as accepted; when Gcore lists the paths it received, YS CACHE checks the list without regard to order or percent-encoding case.
@@ -270,7 +270,7 @@ OPcache 清除會重設處理該 WordPress 請求的 PHP 記憶體快取。需 P
 
 | 供應商 | 資源 ID | 憑證 |
 | --- | --- | --- |
-| Cloudflare | Zone ID | 使用限該 Zone 的 API Token。用網域查找需 Zone Read，清除需 Cache Purge。 [查詢 Zone](https://developers.cloudflare.com/api/resources/zones/methods/list/) · [清除快取](https://developers.cloudflare.com/api/resources/cache/methods/purge/) |
+| Cloudflare | Zone ID | 「Cloudflare 驗證方式」選 **API Token**，使用限該 Zone 的 Token。用網域查找需 Zone Read，清除需 Cache Purge。API Token 不需要帳號 Email。**Global API Key** 是舊式憑證（從 WP Rocket 匯入的設定也用它），需要填擁有該金鑰的 Cloudflare 帳號 Email。 [查詢 Zone](https://developers.cloudflare.com/api/resources/zones/methods/list/) · [清除快取](https://developers.cloudflare.com/api/resources/cache/methods/purge/) |
 | Bunny CDN | Pull Zone ID | 使用帳戶 API Key。網域須已綁定至 Pull Zone。 [查詢 Pull Zones](https://bunny.net/docs/api-reference/core/pull-zone/list-pull-zones) |
 | Gcore | CDN 資源 ID | 使用具備讀取與清除權限的 IAM／CDN 角色 API Token，可配對資源的主要或次要傳遞網域。 [查詢 CDN 資源](https://docs.gcore.com/api-reference/cdn/cdn-resources/get-cdn-resources-list) |
 

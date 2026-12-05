@@ -160,7 +160,9 @@ final class YSCacheProviders
             }
 
             $hostname = self::hostname($row['hostname'] ?? '');
-            $email = $name === 'cloudflare' ? sanitize_email(self::text($row['auth_email'] ?? '')) : '';
+            // An API token never uses the account email; only a Global API Key does.
+            $email = $name === 'cloudflare' && ($row['auth_type'] ?? '') !== 'token'
+                ? sanitize_email(self::text($row['auth_email'] ?? '')) : '';
             $scope = self::scope($row);
             $layer = [
                 'provider' => $name,

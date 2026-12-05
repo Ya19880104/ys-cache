@@ -96,6 +96,25 @@ check(Discovery::discover($row + ['token_constant' => 'WP_ROCKET_CF_API_KEY'])['
 check(Discovery::discover($row + ['clear_token' => true], $saved)['status'], 'error', 'Explicit clear prevents stored credential use');
 check($GLOBALS['requests'], [], 'Missing credentials never issue provider requests');
 
+// The Cloudflare credential type decides whether the account email is used at all.
+$tokenRow = ['provider' => 'cloudflare', 'auth_type' => 'token', 'zone_id' => $cloudflare_id, 'token' => 'test-cloudflare', 'auth_email' => 'stale@example.com'];
+$GLOBALS['responses'] = [reply(['success' => true, 'result' => $cloudflare_zone])];
+check(Discovery::discover($tokenRow)['status'], 'ok', 'API token lookup ignores a leftover account email');
+check($GLOBALS['requests'][0][1]['headers']['Authorization'] ?? '', 'Bearer test-cloudflare', 'API token uses the Bearer header');
+check(array_key_exists('X-Auth-Email', $GLOBALS['requests'][0][1]['headers']), false, 'API token sends no account email');
+check(Providers::sanitize(['cdn' => [$tokenRow + ['enabled' => true]]])['cdn'][0]['auth_email'], '', 'Saving an API token drops the account email');
+$GLOBALS['requests'] = [];
+$globalRow = ['provider' => 'cloudflare', 'auth_type' => 'global_key', 'zone_id' => $cloudflare_id, 'token' => 'test-global-key'];
+check(Discovery::discover($globalRow)['message'], 'Enter the email address of the Cloudflare account that owns the Global API Key.', 'Global API Key lookup needs the account email');
+check(Discovery::discover($globalRow + ['auth_email' => 'not-an-email'])['status'], 'error', 'Global API Key lookup rejects a malformed email');
+check($GLOBALS['requests'], [], 'Global API Key without a valid email issues no provider request');
+$GLOBALS['responses'] = [reply(['success' => true, 'result' => $cloudflare_zone])];
+check(Discovery::discover($globalRow + ['auth_email' => 'owner@example.com'])['status'], 'ok', 'Global API Key lookup with the account email');
+check(array_intersect_key($GLOBALS['requests'][0][1]['headers'], ['X-Auth-Key' => 1, 'X-Auth-Email' => 1, 'Authorization' => 1]),
+    ['X-Auth-Email' => 'owner@example.com', 'X-Auth-Key' => 'test-global-key'], 'Global API Key sends the key and the account email');
+check(Providers::sanitize(['cdn' => [$globalRow + ['auth_email' => 'owner@example.com', 'enabled' => true]]])['cdn'][0]['auth_email'], 'owner@example.com', 'Saving a Global API Key keeps the account email');
+$GLOBALS['requests'] = [];
+
 $bunny_zone = ['Id' => 47, 'Name' => 'Images', 'Enabled' => true, 'Hostnames' => [['Value' => 'images.example.com']]];
 $row = ['provider' => 'bunny', 'role' => 'images', 'hostname' => 'images.example.com', 'token' => 'test-bunny'];
 $GLOBALS['requests'] = [];

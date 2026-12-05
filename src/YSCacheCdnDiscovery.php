@@ -29,6 +29,10 @@ final class YSCacheCdnDiscovery
 
         // Only a previously imported, matching settings row can reference the Rocket key.
         unset($row['token_constant']);
+        // An API token never sends the account email, even when a hidden field still has one.
+        if (($row['auth_type'] ?? '') === 'token') {
+            unset($row['auth_email']);
+        }
         $row['enabled'] = true;
         $settings = YSCacheProviders::sanitize(['cdn' => [$row]], ['cdn' => [$saved]]);
         $layer = $settings['cdn'][0];
@@ -38,6 +42,9 @@ final class YSCacheCdnDiscovery
             if ((!is_string($value) || trim($value) !== '') && $layer[$field] === '') {
                 return self::error(__('Check the resource ID, CDN hostname, and Cloudflare email format.', 'ys-cache'));
             }
+        }
+        if ($provider === 'cloudflare' && ($row['auth_type'] ?? '') === 'global_key' && $layer['auth_email'] === '') {
+            return self::error(__('Enter the email address of the Cloudflare account that owns the Global API Key.', 'ys-cache'));
         }
 
         $token = $layer['token'];
