@@ -87,6 +87,42 @@ final class YSCacheIntegrations {
 	}
 
 	/**
+	 * 把多語外掛的翻譯網址換回網站預設語言的網址（預載據此判斷內容類型）：TranslatePress 以它的網址轉換器換回（SEO Pack 翻譯的
+	 * slug 也會換回原文）；Polylang 去掉語言前綴（各語言的分類彙整與預設語言共用改寫前綴，文章與頁面 url_to_postid() 本來就認得）。
+	 * 換不出來、或沒有這些外掛時回傳 null。
+	 */
+	public static function defaultLanguageUrl( string $url ): ?string {
+		if ( is_callable( [ '\TRP_Translate_Press', 'get_trp_instance' ] ) ) {
+			$converter = \TRP_Translate_Press::get_trp_instance()->get_component( 'url_converter' );
+			$settings = (array) get_option( 'trp_settings', [] );
+			$default = is_string( $settings['default-language'] ?? null ) ? $settings['default-language'] : '';
+			if ( is_object( $converter ) && is_callable( [ $converter, 'get_url_for_language' ] ) && preg_match( '/\A[a-zA-Z0-9_-]{1,32}\z/', $default ) === 1 ) {
+				try {
+					$original = self::urlForLanguage( $converter, $default, $url );
+				} catch ( \Throwable $failure ) {
+					$original = null;
+				}
+				if ( is_string( $original ) && $original !== '' && $original !== $url ) {
+					return $original;
+				}
+			}
+		}
+		if ( function_exists( 'pll_languages_list' ) ) {
+			$parts = parse_url( $url );
+			$path = is_array( $parts ) ? (string) ( $parts['path'] ?? '' ) : '';
+			$home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+			foreach ( (array) pll_languages_list( [ 'fields' => 'slug' ] ) as $slug ) {
+				$prefix = $home . '/' . ( is_string( $slug ) ? $slug : '' ) . '/';
+				if ( is_string( $slug ) && $slug !== '' && str_starts_with( $path, $prefix ) ) {
+					return ( isset( $parts['scheme'], $parts['host'] ) ? $parts['scheme'] . '://' . $parts['host'] . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) : '' )
+						. $home . '/' . substr( $path, strlen( $prefix ) );
+				}
+			}
+		}
+		return null;
+	}
+
+	/**
 	 * 多語外掛的語言網域：TranslatePress Multiple Domains 啟用的網域（小寫主機名稱）。drop-in 只服務網站本身的網域；
 	 * 關閉提前快取時這些網域的頁面由 WordPress 內的本機快取送出，清除時以路徑清除它們的本機副本（不送 CDN、不預載）。
 	 * 其他把頁面放在別的網域、而且 WordPress 以該網域為 home_url() 的外掛，可以用 ys_cache_language_hosts 篩選器加入，

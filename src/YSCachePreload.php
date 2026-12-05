@@ -683,6 +683,20 @@ final class YSCachePreload {
         if ( $query !== '' ) {
             return str_starts_with( $query, 'product=' ) ? 'ys_products' : ( str_starts_with( $query, 'ys_ec_cat=' ) ? 'ys_categories' : '' );
         }
+        $group = self::pathGroup( $path, $host );
+        // 多語外掛的翻譯網址（TranslatePress 的 /de/…、Polylang 其他語言的分類彙整）：換回預設語言的網址再判斷一次。
+        if ( $group === '' && $host !== '' && class_exists( YSCacheIntegrations::class ) ) {
+            $original = YSCacheIntegrations::defaultLanguageUrl( 'https://' . $host . $path );
+            $originalPath = is_string( $original ) ? (string) parse_url( $original, PHP_URL_PATH ) : '';
+            if ( $originalPath !== '' && $originalPath !== $path ) {
+                $group = self::pathGroup( YSCacheEarlyStore::canonicalPath( $originalPath ), $host );
+            }
+        }
+        return $group;
+    }
+
+    /** 沒有查詢字串的網址屬於哪個預載對象（itemGroup()）。 */
+    private static function pathGroup( string $path, string $host ): string {
         if ( $path === (string) ( parse_url( home_url( '/' ), PHP_URL_PATH ) ?: '/' ) ) {
             return 'home';
         }

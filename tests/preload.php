@@ -268,6 +268,10 @@ namespace {
         return $GLOBALS['pll_translations'][ $id ] ?? [];
     }
 
+    function pll_languages_list( array $args = [] ): array {
+        return $GLOBALS['pll_languages'] ?? [];
+    }
+
     function get_option( string $name, $default = false ) {
         return [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42',
             'trp_settings' => [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK' ] ][ $name ] ?? $default;
@@ -669,6 +673,12 @@ namespace {
         };
         expect_same( [ 'product_categories', 'tags' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
             [ '/' . strtolower( rawurlencode( '商品分類' ) ) . '/gift/', '/' . strtolower( rawurlencode( '標籤' ) ) . '/soap/' ] ), 'Tell term archives under a Chinese base' );
+        // Polylang 其他語言的分類彙整（/en/商品分類/…）：去掉語言前綴後依分類前綴判斷；判斷不出來的照常預載。
+        $GLOBALS['pll_languages'] = [ 'zh', 'en' ];
+        expect_same( [ 'product_categories', 'tags', '' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+            [ '/en/' . strtolower( rawurlencode( '商品分類' ) ) . '/gift/', '/en/' . strtolower( rawurlencode( '標籤' ) ) . '/soap/', '/en/unknown/x/' ] ),
+            'Tell term archives of other Polylang languages' );
+        unset( $GLOBALS['pll_languages'] );
         unset( $GLOBALS['wp_rewrite'], $GLOBALS['url_ids'], $GLOBALS['post_types'], $GLOBALS['permalinks'][13] );
         // 商店頁設定指向已刪除的頁面：同樣不經由「商店頁」把取消的首頁加回來。
         YSCache::$settings['preload_skip'] = [ 'home' ];
