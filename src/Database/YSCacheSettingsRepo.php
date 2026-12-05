@@ -37,7 +37,9 @@ final class YSCacheSettingsRepo {
             'auto_purge'      => true,
             'auto_detect'     => true,
             'early'           => true,
-            'serve_cart_visitors' => false,
+            // 購物車有商品的顧客也送快取頁面（與 WP Rocket 相同）：迷你購物車由 WooCommerce 購物車片段更新，購物車、結帳與帳戶頁
+            // 一律不快取，也不會從這些顧客的渲染寫入。已存過設定的網站保留原本的選擇。
+            'serve_cart_visitors' => true,
             'preload'         => true,
             // 預載速度：每輪（每分鐘）最多替幾個網址送出請求、每個請求之間間隔幾秒，預設與 WP Rocket 相同
             // （YSCachePreload::DEFAULT_RUN_PAGES、DEFAULT_DELAY）；不預載的分組（YSCachePreload::TARGETS），預設全部預載。

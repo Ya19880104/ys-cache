@@ -283,7 +283,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Serve cached pages to shoppers with items in the cart', 'ys-cache' ); ?>
             </label>
-            <p class="description" id="ys-cache-cart-visitors-help"><?php esc_html_e( 'WooCommerce cart fragments refresh the mini cart after the page loads. Leave this off if the theme shows cart-dependent prices or messages on catalog pages.', 'ys-cache' ); ?></p>
+            <p class="description" id="ys-cache-cart-visitors-help"><?php esc_html_e( 'On by default, as in WP Rocket. Cart, checkout and account pages are never cached, and pages rendered for these shoppers are never stored. WooCommerce cart fragments refresh the mini cart after the page loads. Turn this off only if the theme shows cart-dependent prices or messages on catalog pages.', 'ys-cache' ); ?></p>
             <label class="ys-cache-switch">
                 <input name="preload" type="checkbox" role="switch" aria-describedby="ys-cache-preload-help<?php echo $preloadStatus !== null || $earlyStats !== null ? ' ys-cache-preload-status' : ''; ?>" <?php checked( ! empty( $settings['preload'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>

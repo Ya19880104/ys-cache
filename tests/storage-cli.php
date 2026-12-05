@@ -239,14 +239,27 @@ namespace {
         expect_same( true, $storage::commandLine(), 'WP-CLI is a command-line run' );
         $sapi->setValue( null, null );
 
-        // 相對路徑的 YS_CACHE_STORAGE_ROOT 以 WordPress 目錄為基準，不依工作目錄（wp-admin 的請求在 wp-admin 執行）。
-        // 常數只能定義一次，另開一個程序檢查。
+        // 相對路徑的 YS_CACHE_STORAGE_ROOT 不依工作目錄解析（wp-admin 的請求在 wp-admin 執行）：依序以 DOCUMENT_ROOT、
+        // WordPress 目錄與它的上一層為基準，取第一個能用的位置。常數只能定義一次，每個情境另開一個程序檢查。
         $probe = $root . '/relative-probe.php';
-        file_put_contents( $probe, '<?php define( "ABSPATH", $argv[1] . "/public/" ); define( "YS_CACHE_STORAGE_ROOT", "../storage" ); require $argv[2];'
-            . ' $m = new ReflectionMethod( YangSheep\Cache\YSCacheStorage::class, "storageBase" ); chdir( $argv[1] . "/public/wp-content" );'
-            . ' echo realpath( $m->invoke( null ) );' );
-        $resolved = shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( $probe ) . ' ' . escapeshellarg( $root ) . ' ' . escapeshellarg( dirname( __DIR__ ) . '/src/YSCacheStorage.php' ) );
-        expect_same( realpath( YS_CACHE_STORAGE_ROOT ), $resolved, 'Resolve a relative storage root from the WordPress directory, not the working directory' );
+        file_put_contents( $probe, '<?php [ , $abspath, $constant, $document, $cwd, $source ] = $argv;'
+            . ' define( "ABSPATH", $abspath ); define( "WP_CONTENT_DIR", $abspath . "wp-content" ); define( "YS_CACHE_STORAGE_ROOT", $constant );'
+            . ' function wp_salt( $scope ) { return "probe"; } function get_current_blog_id() { return 1; }'
+            . ' function wp_normalize_path( $path ) { return str_replace( "\\\\", "/", $path ); }'
+            . ' if ( $document !== "-" ) { $_SERVER["DOCUMENT_ROOT"] = $document; } require $source; chdir( $cwd );'
+            . ' echo realpath( ( new ReflectionMethod( YangSheep\Cache\YSCacheStorage::class, "storageBase" ) )->invoke( null ) );' );
+        $resolve = static fn ( string $abspath, string $constant, string $document, string $cwd ): string => (string) shell_exec( implode( ' ', array_map( 'escapeshellarg',
+            [ PHP_BINARY, $probe, $abspath, $constant, $document, $cwd, dirname( __DIR__ ) . '/src/YSCacheStorage.php' ] ) ) );
+        expect_same( realpath( YS_CACHE_STORAGE_ROOT ), $resolve( $root . '/public/', '../storage', '-', $root . '/public/wp-content' ),
+            'Resolve a relative storage root from the WordPress directory, not the working directory' );
+        // WordPress 放在子目錄、index.php 在上一層（文件根目錄 site/，WordPress 在 site/wp/），常數以文件根目錄為基準寫成 ../store：
+        // 前台、wp-admin 與命令列都解析到同一個文件根目錄外的資料夾。
+        mkdir( $root . '/site/wp/wp-admin', 0700, true );
+        mkdir( $root . '/store', 0700 );
+        $subdirectory = realpath( $root . '/store' );
+        expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', $root . '/site', $root . '/site' ), 'A subdirectory install resolves from the document root on the front end' );
+        expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', $root . '/site', $root . '/site/wp/wp-admin' ), 'wp-admin resolves to the same folder' );
+        expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', '-', $root ), 'The command line finds the same folder without a document root' );
 
         echo "Storage command-line checks passed.\n";
     } finally {

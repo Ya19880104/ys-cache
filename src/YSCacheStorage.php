@@ -90,12 +90,14 @@ final class YSCacheStorage {
         $environment = self::environment();
         $origin = self::origin();
         if ( $reachable ) {
+            // 舊版記下的是 YS_CACHE_STORAGE_ROOT 的原始寫法（相對路徑沒有解析），同一個命令列也要認得。
+            $bases = array_unique( [ $origin['base'], defined( 'YS_CACHE_STORAGE_ROOT' ) ? (string) YS_CACHE_STORAGE_ROOT : $origin['base'] ] );
             foreach ( array_diff( self::NOTE_REASONS, [ 'https' ] ) as $cause ) {
                 $note = self::readNote( $cause );
                 // location 只由同一個命令列（使用者、主機名稱與儲存根目錄都相同）刪除：唯讀掛載同一個資料夾的另一台主機，
                 // 儲存根目錄識別與網頁相同，不能因為網頁主機上的命令列正常就刪掉它的提示。
                 $same = $cause === 'location'
-                    ? $note !== null && $note['user'] === $environment['user'] && $note['node'] === $origin['node'] && $note['base'] === $origin['base']
+                    ? $note !== null && $note['user'] === $environment['user'] && $note['node'] === $origin['node'] && in_array( $note['base'], $bases, true )
                     : $note !== null && $note['user'] === $environment['user'] && $note['root'] === $environment['root'];
                 if ( $same ) {
                     self::writeNote( $cause, null );
@@ -216,23 +218,53 @@ final class YSCacheStorage {
     }
 
     /**
-     * 設定的儲存根目錄：YS_CACHE_STORAGE_ROOT，沒有設定時是系統暫存目錄。相對路徑以 WordPress 目錄（ABSPATH）為基準：
-     * PHP 會切換到被執行的腳本所在的目錄，依工作目錄解析時 wp-admin 與 admin-ajax 的請求用不到前台的儲存區，
-     * 後台一存檔就卸下提前快取。
+     * 設定的儲存根目錄：YS_CACHE_STORAGE_ROOT，沒有設定時是系統暫存目錄。相對路徑不依每個請求的工作目錄解析（PHP 會切換到
+     * 被執行的腳本所在的目錄，wp-admin 與 admin-ajax 的請求就用不到前台的儲存區，後台一存檔便卸下提前快取），改依序以網站的
+     * 文件根目錄（DOCUMENT_ROOT，網頁請求才有）、WordPress 目錄（ABSPATH）與它的上一層為基準，取第一個能用的位置：WordPress
+     * 放在子目錄、index.php 在上一層的網站，前台照舊解析到同一個位置。命令列沒有 DOCUMENT_ROOT，先找網頁記下的那一個儲存根目錄
+     * （裝置:inode 相同），兩邊才會用同一份儲存區。都不能用時回傳第一個候選（命令列的提示記下它）。
      */
     private static function storageBase(): string {
         if ( ! defined( 'YS_CACHE_STORAGE_ROOT' ) ) {
             return (string) sys_get_temp_dir();
         }
         $base = (string) YS_CACHE_STORAGE_ROOT;
-        $absolute = $base === '' || str_starts_with( $base, '/' ) || str_starts_with( $base, '\\' ) || preg_match( '~\A[A-Za-z]:[\\\\/]~', $base ) === 1
-            || str_contains( $base, '://' );
-        return $absolute ? $base : rtrim( ABSPATH, '/\\' ) . '/' . $base;
+        if ( $base === '' || str_starts_with( $base, '/' ) || str_starts_with( $base, '\\' ) || preg_match( '~\A[A-Za-z]:[\\\\/]~', $base ) === 1
+            || str_contains( $base, '://' ) ) {
+            return $base;
+        }
+        $wordpress = rtrim( ABSPATH, '/\\' );
+        $document = rtrim( (string) ( $_SERVER['DOCUMENT_ROOT'] ?? '' ), '/\\' );
+        $candidates = array_values( array_unique( array_filter( [
+            $document !== '' ? $document . '/' . $base : '',
+            $wordpress . '/' . $base,
+            dirname( $wordpress ) . '/' . $base,
+        ] ) ) );
+        $web = self::commandLine() ? (string) ( self::webRecord()['root'] ?? '' ) : '';
+        if ( $web !== '' ) {
+            foreach ( $candidates as $candidate ) {
+                $own = self::identity( $candidate );
+                if ( $own !== '' && hash_equals( $web, $own ) ) {
+                    return $candidate;
+                }
+            }
+        }
+        foreach ( $candidates as $candidate ) {
+            if ( self::storeIn( $candidate ) !== '' ) {
+                return $candidate;
+            }
+        }
+        return $candidates[0];
     }
 
     /** 儲存區的位置：儲存根目錄存在、可寫，而且位置不在網站目錄裡；不建立、不檢查擁有者。不能用時回傳空字串。 */
     private static function location(): string {
-        $root = realpath( self::storageBase() );
+        return self::storeIn( self::storageBase() );
+    }
+
+    /** 以 $base 為儲存根目錄時的儲存區位置（規則見 location()）；不能用時回傳空字串。 */
+    private static function storeIn( string $base ): string {
+        $root = realpath( $base );
         // WP-CLI 等程序的 DOCUMENT_ROOT 是空字串，realpath('') 會回傳目前的工作目錄：在 / 或儲存根目錄執行時，
         // 儲存區會被誤判成在網站目錄裡（回傳空字串，清除時連 drop-in 一起卸下）。沒有 DOCUMENT_ROOT 時改用 WordPress 目錄。
         $document = (string) ( $_SERVER['DOCUMENT_ROOT'] ?? '' );
@@ -268,7 +300,11 @@ final class YSCacheStorage {
 
     /** 儲存根目錄的識別（裝置:inode），取不到時是空字串。 */
     private static function rootIdentity(): string {
-        $root = realpath( self::storageBase() );
+        return self::identity( self::storageBase() );
+    }
+
+    private static function identity( string $path ): string {
+        $root = realpath( $path );
         $stat = $root ? @stat( $root ) : false;
         return is_array( $stat ) ? $stat['dev'] . ':' . $stat['ino'] : '';
     }
