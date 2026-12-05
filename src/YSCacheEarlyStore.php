@@ -518,8 +518,9 @@ final class YSCacheEarlyStore {
      * 也沒有每次回應不同的 nonce 屬性。
      */
     private static function validFragments( string $json ): bool {
+        // TranslatePress 的翻譯標記（#!trpst#…#!trpen#）只在它自己的輸出緩衝裡拿掉：帶著標記的內容是處理前的回應，不能送給訪客。
         if ( $json === '' || strlen( $json ) > self::MAX_HTML || preg_match( '~<(?:script|style|link)\b[^>]*\snonce\s*=~i', $json ) === 1 ||
-            preg_match( '~\sdata-ys-ec-partition-(?:key|generation)\s*=~i', $json ) === 1 ) {
+            preg_match( '~\sdata-ys-ec-partition-(?:key|generation)\s*=~i', $json ) === 1 || str_contains( $json, '#!trpst#' ) || str_contains( $json, '#!trpen#' ) ) {
             return false;
         }
         $data = json_decode( $json, true, 16 );

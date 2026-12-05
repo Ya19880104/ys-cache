@@ -119,6 +119,7 @@ try {
         'no fragments' => [ $jsonHeaders, '{"cart_hash":""}' ],
         'a per-response script nonce' => [ $jsonHeaders, str_replace( '<p>', '<script nonce=\"abc\"><\/script><p>', $json ) ],
         'invalid JSON' => [ $jsonHeaders, '{"fragments":' ],
+        'TranslatePress markers' => [ $jsonHeaders, str_replace( 'No products in the cart.', '#!trpst#trp-gettext data-trpgettextoriginal=0#!trpen#No products#!trpst#\/trp-gettext#!trpen#', $json ) ],
     ] as $label => [ $fragmentHeaders, $fragmentBody ] ) {
         expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $fragmentHeaders, $fragmentBody, 600, 'm', '', null, $fq ), 'Reject fragments with ' . $label );
     }

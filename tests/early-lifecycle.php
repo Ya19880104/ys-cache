@@ -452,14 +452,15 @@ namespace {
             'The drop-in passes the language domains to the reader' );
         unset( $GLOBALS['options']['trp_settings'], $GLOBALS['option_cache']['trp_settings'] );
         expect_same( true, Early::sync( $settings ), 'Sync the reader again without the language domain' );
-        // 迷你購物車片段的首頁路徑：網站首頁加上 TranslatePress 各已發佈語言的首頁（預設語言加子目錄時連同它），寫進 drop-in。
+        // 迷你購物車片段的首頁路徑寫進 drop-in：只有網站首頁。TranslatePress 在自己的輸出緩衝裡處理語言首頁的回應（寫入端存到的是
+        // 處理前的內容），所以 /en/ 不快取；預設語言也加子目錄時連首頁都不快取。
         $GLOBALS['options']['trp_settings'] = [ 'publish-languages' => [ 'zh_TW', 'en_US' ], 'default-language' => 'zh_TW', 'url-slugs' => [ 'zh_TW' => 'zh-tw', 'en_US' => 'EN' ] ];
         unset( $GLOBALS['option_cache']['trp_settings'] );
-        expect_same( [ '/', '/en/' ], Early::config( $settings, true )['fragments_homes'], 'Serve fragments on the home page and each language home' );
+        expect_same( [ '/' ], Early::config( $settings, true )['fragments_homes'], 'Serve fragments on the home page only, not on TranslatePress language homes' );
+        expect_same( true, Early::sync( $settings ) && str_contains( (string) file_get_contents( $dropin ), "'fragments_homes' => " ), 'The drop-in passes the fragment home paths to the reader' );
         $GLOBALS['options']['trp_settings']['add-subdirectory-to-default-language'] = 'yes';
         unset( $GLOBALS['option_cache']['trp_settings'] );
-        expect_same( [ '/', '/zh-tw/', '/en/' ], Early::config( $settings, true )['fragments_homes'], 'Include the default language subdirectory' );
-        expect_same( true, Early::sync( $settings ) && str_contains( (string) file_get_contents( $dropin ), "'fragments_homes' => " ), 'The drop-in passes the fragment home paths to the reader' );
+        expect_same( [], Early::config( $settings, true )['fragments_homes'], 'No fragments when the default language also has a subdirectory' );
         unset( $GLOBALS['options']['trp_settings'], $GLOBALS['option_cache']['trp_settings'] );
         expect_same( true, Early::sync( $settings ), 'Sync the reader again without TranslatePress' );
 

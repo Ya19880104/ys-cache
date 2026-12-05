@@ -522,22 +522,17 @@ final class YSCacheEarly {
     }
 
     /**
-     * 迷你購物車片段的請求會送到的首頁路徑（WooCommerce 以 home_url() 組出 wc-ajax 網址）：網站首頁，加上 TranslatePress 各已發佈語言的
-     * 首頁（/en/；預設語言也加子目錄時連同它）。只依已存的 home 與 trp_settings 決定，drop-in 內容不隨請求改變。
+     * 迷你購物車片段的請求會送到的首頁路徑（WooCommerce 以 home_url() 組出 wc-ajax 網址），讀取器只送出這些路徑的片段：網站首頁。
+     * TranslatePress 在自己的輸出緩衝裡處理非預設語言的回應（翻譯並拿掉 #!trpst# 標記），寫入端在它之前擷取，存到的是處理前的內容，
+     * 所以語言首頁（/en/）不快取；預設語言也加子目錄時連首頁的 wc-ajax 網址都帶語言前綴，整個不快取。
+     * 只依已存的 home 與 trp_settings 決定，drop-in 內容不隨請求改變。
      */
     private static function fragmentsHomes(): array {
-        $home = rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/';
-        $paths = [ $home ];
         $trp = self::storedOption( 'trp_settings' );
-        $slugs = is_array( $trp ) && is_array( $trp['url-slugs'] ?? null ) ? $trp['url-slugs'] : [];
-        foreach ( is_array( $trp ) ? (array) ( $trp['publish-languages'] ?? [] ) : [] as $code ) {
-            $slug = is_string( $code ) && is_string( $slugs[ $code ] ?? null ) ? strtolower( trim( $slugs[ $code ], '/' ) ) : '';
-            if ( preg_match( '~\A[a-z0-9_-]{1,32}\z~', $slug ) === 1
-                && ( $code !== ( $trp['default-language'] ?? '' ) || ( $trp['add-subdirectory-to-default-language'] ?? '' ) === 'yes' ) ) {
-                $paths[] = $home . $slug . '/';
-            }
+        if ( is_array( $trp ) && ( $trp['add-subdirectory-to-default-language'] ?? '' ) === 'yes' ) {
+            return [];
         }
-        return array_values( array_unique( $paths ) );
+        return [ rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/' ];
     }
 
     /**
