@@ -73,6 +73,19 @@ namespace {
             rmdir( $store );
         }
     };
+    // 每個原因各存一個選項（ys_cache_cli_mismatch_<原因>），同時執行的命令列寫入不同原因時不會互相覆蓋。
+    $option = static fn ( string $cause ): string => $storage::COMMAND_LINE_MISMATCH_OPTION . '_' . $cause;
+    $causes = static fn (): array => array_values( array_filter( [ 'user', 'root', 'location', 'https' ],
+        static fn ( string $cause ): bool => isset( $GLOBALS['options'][ $option( $cause ) ] ) ) );
+    $setNotes = static function ( array $notes ) use ( $option ): void {
+        foreach ( [ 'user', 'root', 'location', 'https' ] as $cause ) {
+            unset( $GLOBALS['options'][ $option( $cause ) ] );
+        }
+        foreach ( $notes as $cause => $note ) {
+            $GLOBALS['options'][ $option( $cause ) ] = $note;
+        }
+    };
+    $here = [ 'node' => php_uname( 'n' ), 'base' => YS_CACHE_STORAGE_ROOT ];
 
     try {
         expect_same( true, $storage::commandLine(), 'A plain PHP script that loads WordPress is a command-line run, also without WP-CLI or DOING_CRON' );
@@ -86,7 +99,7 @@ namespace {
         expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
             'A command line run by another user does not create the store and cannot tell whether it is missing' );
         // 設定頁據此提示：命令列存取不到網頁的儲存區時，在這個原因底下記下時間與它的環境（每個程序檢查一次）。
-        $note = $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['user'] ?? [];
+        $note = $GLOBALS['options'][ $option( 'user' ) ] ?? [];
         expect_same( [ true, 4242 ], [ ( $note['time'] ?? 0 ) >= time() - 5, $note['user'] ?? null ],
             'Note that a command line run by another user cannot use the store' );
         $checked = new ReflectionProperty( $storage, 'mismatchChecked' );
@@ -126,45 +139,53 @@ namespace {
         $GLOBALS['options'][ $storage::WEB_OPTION ]['user'] = 0;
         $GLOBALS['test_euid'] = 0;
         $checked->setValue( null, false );
-        $other = $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? null;
-        expect_same( [ true, $other ], [ $storage::directory() !== '', $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? null ],
+        $other = $GLOBALS['options'][ $option( 'user' ) ] ?? null;
+        expect_same( [ true, $other ], [ $storage::directory() !== '', $GLOBALS['options'][ $option( 'user' ) ] ?? null ],
             'Keep the note another command line left' );
         $webRoot = $GLOBALS['options'][ $storage::WEB_OPTION ]['root'];
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => $webRoot ], 'user' => $other['user'] ];
+        $setNotes( [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => $webRoot ], 'user' => $other ] );
         $checked->setValue( null, false );
-        expect_same( [ true, [ 'user' ] ], [ $storage::directory() !== '', array_keys( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? [] ) ],
+        expect_same( [ true, [ 'user' ] ], [ $storage::directory() !== '', $causes() ],
             'Forget only the note the same command line left once it can reach the store' );
         // 儲存根目錄原本不存在（location 記下的識別是空的，與補上之後一定不同）：同一個使用者之後能用，代表資料夾已補上。
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => '' ], 'user' => $other['user'] ];
+        $setNotes( [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => '' ] + $here, 'user' => $other ] );
         $checked->setValue( null, false );
-        expect_same( [ true, [ 'user' ] ], [ $storage::directory() !== '', array_keys( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? [] ) ],
-            'Forget a missing storage root note once the same user can reach the store' );
+        expect_same( [ true, [ 'user' ] ], [ $storage::directory() !== '', $causes() ],
+            'Forget a missing storage root note once the same command line can reach the store' );
+        // 同一個使用者、但在另一台主機（獨立的 WP-CLI 容器）或另一個儲存根目錄寫法（另一個 TMPDIR）的命令列仍在失敗：不刪它的提醒。
+        foreach ( [ [ 'node' => 'wp-cli-container' ] + $here, [ 'base' => '/elsewhere' ] + $here ] as $elsewhere ) {
+            $setNotes( [ 'location' => [ 'time' => time() - 60, 'user' => 0, 'root' => '' ] + $elsewhere ] );
+            $checked->setValue( null, false );
+            expect_same( [ true, [ 'location' ] ], [ $storage::directory() !== '', $causes() ], 'Keep the note of another failing command line of the same user' );
+        }
+        $setNotes( [] );
         // 只存時間或只存一筆的舊格式（只有測試版寫過）：無從判斷是否仍成立，不顯示。
         $sapi->setValue( null, 'fpm-fcgi' );
-        foreach ( [ (string) ( time() - 60 ), [ 'time' => time() - 60, 'reason' => 'root', 'user' => 0, 'root' => 'another:root' ] ] as $old ) {
+        foreach ( [ (string) ( time() - 60 ), [ 'time' => time() - 60, 'reason' => 'root', 'user' => 0, 'root' => 'another:root' ],
+            [ 'root' => [ 'time' => time() - 60, 'user' => 0, 'root' => 'another:root' ] ] ] as $old ) {
             $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = $old;
-            expect_same( [], $storage::commandLineNotes(), 'Ignore a note in an old format' );
+            expect_same( [ [], false ], [ $storage::commandLineNotes(), isset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ) ], 'Ignore and remove a note in an old format' );
         }
         // 設定頁（網頁請求）：命令列記下的使用者或暫存目錄已經與網頁相同時不顯示（例如重開機後網頁請求還沒記下新的暫存目錄）。
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'root' => [ 'time' => time() - 60, 'user' => 0, 'root' => $webRoot ] ];
+        $setNotes( [ 'root' => [ 'time' => time() - 60, 'user' => 0, 'root' => $webRoot ] ] );
         expect_same( [], $storage::commandLineNotes(), 'Hide a temporary directory note when the web server sees the same one' );
         // 記下之後網頁換了儲存根目錄（例如照提示定義了 YS_CACHE_STORAGE_ROOT）：那是換之前的狀況，不顯示。
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'root' => [ 'time' => time() - 60, 'user' => 0, 'root' => 'another:root', 'web' => 'old:root' ] ];
+        $setNotes( [ 'root' => [ 'time' => time() - 60, 'user' => 0, 'root' => 'another:root', 'web' => 'old:root' ] ] );
         expect_same( [], $storage::commandLineNotes(), 'Hide a temporary directory note recorded against another web storage root' );
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['root']['web'] = $webRoot;
+        $GLOBALS['options'][ $option( 'root' ) ]['web'] = $webRoot;
         expect_same( [ 'root' ], array_keys( $storage::commandLineNotes() ), 'Show a temporary directory note recorded against the current web storage root' );
         // 網頁觸發的 WP-Cron 能預載時只刪掉 10 分鐘以上沒有再記下的 https 提示（仍在失敗的命令列每 5 分鐘更新一次時間）。
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'https' => [ 'time' => time() - 120, 'user' => 0, 'root' => $webRoot ] ];
+        $setNotes( [ 'https' => [ 'time' => time() - 120, 'user' => 0, 'root' => $webRoot ] ] );
         $storage::forgetCommandLine( 'https', 600 );
-        expect_same( [ 'https' ], array_keys( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? [] ), 'Keep an https note recorded within ten minutes' );
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['time'] = time() - 700;
+        expect_same( [ 'https' ], $causes(), 'Keep an https note recorded within ten minutes' );
+        $GLOBALS['options'][ $option( 'https' ) ]['time'] = time() - 700;
         $storage::forgetCommandLine( 'https', 600 );
-        expect_same( false, isset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ), 'Forget an https note not recorded for ten minutes' );
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] = [ 'root' => [ 'time' => time() - 3 * 86400 - 60, 'user' => 0, 'root' => 'another:root' ],
-            'https' => [ 'time' => time() - 30, 'user' => 0, 'root' => $webRoot ], 'user' => [ 'time' => time() - 90, 'user' => 4242, 'root' => $webRoot ] ];
+        expect_same( [], $causes(), 'Forget an https note not recorded for ten minutes' );
+        $setNotes( [ 'root' => [ 'time' => time() - 3 * 86400 - 60, 'user' => 0, 'root' => 'another:root' ],
+            'https' => [ 'time' => time() - 30, 'user' => 0, 'root' => $webRoot ], 'user' => [ 'time' => time() - 90, 'user' => 4242, 'root' => $webRoot ] ] );
         expect_same( [ 'https', 'user' ], array_keys( $storage::commandLineNotes() ), 'Show every recent cause, newest first, without the three-day-old one' );
         $storage::forgetCommandLine( 'https' );
-        expect_same( [ 'root', 'user' ], array_keys( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? [] ), 'Forget only the https note' );
+        expect_same( [ 'user', 'root' ], $causes(), 'Forget only the https note' );
         $sapi->setValue( null, null );
         $GLOBALS['options'][ $storage::WEB_OPTION ]['user'] = 33;
 
@@ -179,27 +200,31 @@ namespace {
         // 命令列連儲存根目錄都用不了（例如 YS_CACHE_STORAGE_ROOT 不存在），網頁記下過可用的儲存區：記下原因 location。
         $wipe();
         rmdir( YS_CACHE_STORAGE_ROOT );
-        unset( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] );
+        $setNotes( [] );
         $checked->setValue( null, false );
-        expect_same( [ '', [ 'location' ] ], [ $storage::directory(), array_keys( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? [] ) ],
+        expect_same( [ '', [ 'location' ] ], [ $storage::directory(), $causes() ],
             'Note a storage root that the command line cannot use' );
         // https 由預載另外記下（不受每個程序一次的限制），不會蓋掉其他原因的紀錄。
+        $GLOBALS['writes'] = [];
         $storage::noteCommandLine( false, 'https' );
-        expect_same( [ 'location', 'https' ], array_keys( $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ] ?? [] ), 'Keep the other causes when noting https' );
-        expect_same( 'another:root', $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['web'] ?? null, 'Record the web storage root with the note' );
+        expect_same( [ [ 'location', 'https' ], [ $option( 'https' ) ] ], [ $causes(), $GLOBALS['writes'] ],
+            'Write only the https option and keep the other causes when noting https' );
+        expect_same( [ 'another:root', $here['node'], $here['base'] ], [ $GLOBALS['options'][ $option( 'https' ) ]['web'] ?? null,
+            $GLOBALS['options'][ $option( 'https' ) ]['node'] ?? null, $GLOBALS['options'][ $option( 'https' ) ]['base'] ?? null ],
+            'Record the web storage root, host name and storage root setting with the note' );
         // 同一個環境、同一個原因最多每 5 分鐘更新一次時間（設定頁的「最近一次」最多晚 5 分鐘）。
         $recent = time() - 200;
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['time'] = $recent;
+        $GLOBALS['options'][ $option( 'https' ) ]['time'] = $recent;
         $storage::noteCommandLine( false, 'https' );
-        expect_same( $recent, $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['time'], 'Keep the time of a note refreshed within five minutes' );
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['time'] = time() - 400;
+        expect_same( $recent, $GLOBALS['options'][ $option( 'https' ) ]['time'], 'Keep the time of a note refreshed within five minutes' );
+        $GLOBALS['options'][ $option( 'https' ) ]['time'] = time() - 400;
         $storage::noteCommandLine( false, 'https' );
-        expect_same( true, $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['time'] >= time() - 5, 'Refresh the time after five minutes' );
-        $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['time'] = $recent;
+        expect_same( true, $GLOBALS['options'][ $option( 'https' ) ]['time'] >= time() - 5, 'Refresh the time after five minutes' );
+        $GLOBALS['options'][ $option( 'https' ) ]['time'] = $recent;
         $GLOBALS['options'][ $storage::WEB_OPTION ]['root'] = 'new:root';
         $storage::noteCommandLine( false, 'https' );
-        expect_same( [ true, 'new:root' ], [ $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['time'] >= time() - 5,
-            $GLOBALS['options'][ $storage::COMMAND_LINE_MISMATCH_OPTION ]['https']['web'] ], 'Refresh a note at once when the web storage root changed' );
+        expect_same( [ true, 'new:root' ], [ $GLOBALS['options'][ $option( 'https' ) ]['time'] >= time() - 5,
+            $GLOBALS['options'][ $option( 'https' ) ]['web'] ], 'Refresh a note at once when the web storage root changed' );
         $GLOBALS['options'][ $storage::WEB_OPTION ]['root'] = 'another:root';
         mkdir( YS_CACHE_STORAGE_ROOT, 0700 );
 
