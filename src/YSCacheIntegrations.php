@@ -170,13 +170,16 @@ final class YSCacheIntegrations {
 	}
 
 	/**
-	 * 各網址第 2 頁的 TranslatePress 翻譯網址路徑。SEO Pack 也會翻譯分頁前綴（/de/seite/2/），這種分頁副本的清除群組是
-	 * /de/seite，不在 /de/ 底下，清除網址時要另外清這個群組。翻譯後的路徑仍是原本的分頁前綴時不列入（它與原網址同一個群組）；
-	 * 帶查詢字串的網址也不列入。
+	 * 各網址第 2 頁以後所屬、卻不在原網址清除群組裡的群組，以群組路徑表示（…/<分頁前綴>/，清除時只清這個群組本身）：
+	 * - TranslatePress SEO Pack 也翻譯分頁前綴（/de/seite/2/）：這種分頁副本的群組是 /de/seite，不在 /de/ 底下。
+	 * - 網站把分頁前綴改成 page 以外的寫法（$wp_rewrite->pagination_base，例如 seite）：清除群組只去掉 /page/N，
+	 *   /category/x/seite/2/ 的群組是 /category/x/seite。
+	 * 分頁前綴是 page 的寫法與原網址同一個群組，不列入；帶查詢字串的網址也不列入。回傳的是群組路徑而不是 /2/ 本身：
+	 * YSCacheEarlyStore::purgeGroups() 對數字結尾的路徑會多清一個以它為名的群組，分頁路徑的這種群組不可能有頁面。
 	 *
 	 * @return string[]
 	 */
-	public static function translatedPaginationPaths( array $urls ): array {
+	public static function paginationGroupPaths( array $urls ): array {
 		global $wp_rewrite;
 		$base = is_object( $wp_rewrite ) && is_string( $wp_rewrite->pagination_base ?? null ) ? $wp_rewrite->pagination_base : '';
 		if ( $base === '' ) {
@@ -188,13 +191,19 @@ final class YSCacheIntegrations {
 				$pages[] = trailingslashit( $url ) . $base . '/2/';
 			}
 		}
-		$paths = [];
+		$candidates = strtolower( $base ) === 'page' ? [] : $pages;
 		foreach ( self::translatedUrls( $pages ) as $variants ) {
 			foreach ( $variants as $variant ) {
-				$path = (string) wp_parse_url( $variant, PHP_URL_PATH );
-				if ( $path !== '' && ! str_contains( $path, '/' . $base . '/2' ) ) {
-					$paths[] = $path;
+				if ( is_string( $variant ) ) {
+					$candidates[] = $variant;
 				}
+			}
+		}
+		$paths = [];
+		foreach ( $candidates as $page ) {
+			$path = (string) wp_parse_url( $page, PHP_URL_PATH );
+			if ( preg_match( '~\A(/(?:.*/)?)[0-9]+/?\z~', $path, $match ) === 1 && preg_match( '~/page/\z~i', $match[1] ) !== 1 ) {
+				$paths[] = $match[1];
 			}
 		}
 		return array_values( array_unique( $paths ) );

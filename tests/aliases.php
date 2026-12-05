@@ -322,6 +322,14 @@ namespace {
         '/docs/zzz/install/', $docRule, '', 'private_tax=zzz&doc=install' );
     $check( $doc, [ 'doc' => 'install', 'name' => 'install' ], true, 'any text as a dropped taxonomy and term pair',
         '/docs/zzz/install/', $docRule, '', 'taxonomy=private_tax&term=zzz&doc=install' );
+    // 兩組以上的 taxonomy／term：同名變數後面覆蓋前面，查詢變數只剩最後一組；每一組都要檢查。
+    $pairRule = 'widgets/([^/]+)/([^/]+)/([^/]+)/?$';
+    $check( $doc, [ 'taxonomy' => 'private_tax', 'term' => 'x', 'doc' => 'install', 'name' => 'install' ], false, 'two taxonomy and term pairs of its own terms',
+        '/widgets/setup/x/install/', $pairRule, '', 'taxonomy=doc_cat&term=setup&taxonomy=private_tax&term=x&doc=install' );
+    $check( $doc, [ 'taxonomy' => 'private_tax', 'term' => 'x', 'doc' => 'install', 'name' => 'install' ], true, 'any text as the first of two taxonomy and term pairs',
+        '/widgets/zzz/x/install/', $pairRule, '', 'taxonomy=doc_cat&term=zzz&taxonomy=private_tax&term=x&doc=install' );
+    $check( $doc, [ 'doc' => 'install', 'name' => 'install' ], true, 'any text as the first of two dropped taxonomy and term pairs',
+        '/widgets/zzz/x/install/', $pairRule, '', 'taxonomy=doc_cat&term=zzz&taxonomy=private_tax&term=x&doc=install' );
     $check( $product, [ 'product_cat' => '%e7%89%b9%e6%83%a0/%e4%bb%bb2%e4%bb%b6', 'product' => '%e8%96%b0%e8%a1%a3%e8%8d%89', 'name' => '%e8%96%b0%e8%a1%a3%e8%8d%89' ], false,
         'a product permalink with its Chinese category path' );
     // 日期型固定網址：年月日必須與發佈日期一致（補 0），沒補 0 的寫法清不到。只看單篇渲染。
@@ -340,6 +348,13 @@ namespace {
     $GLOBALS['permalinks'][41] = 'https://store.example.test/2026/1/event/';
     $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '01', 'product' => 'event', 'name' => 'event' ], true,
         'a custom post type date with the zero when the permalink has none', '/2026/01/event/' );
+    // 帶端點的寫法在固定網址的群組裡：有查詢變數的端點、沒有查詢變數的端點（無從確認，以網址結尾判斷）。
+    $GLOBALS['wp_rewrite']->endpoints[] = [ 1, 'share', false ];
+    $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event' ], false,
+        'an endpoint without a query variable after a custom post type date permalink', '/2026/1/event/share/' );
+    array_pop( $GLOBALS['wp_rewrite']->endpoints );
+    $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event', 'print' => '' ], false,
+        'an endpoint after a custom post type date permalink', '/2026/1/event/print/' );
     // 數字 slug 的內容：第 2 頁的群組是 /2026/1/24680，固定網址的群組是 /2026/1；去掉頁碼後就是固定網址，照常寫入。
     $GLOBALS['permalinks'][42] = 'https://store.example.test/2026/1/24680/';
     $numeric = new WP_Post( 42, '24680', 'product', 0, '2026-01-02 00:00:00' );
@@ -653,6 +668,52 @@ namespace {
     $check( $hello, [ 'name' => 'hello-world', 'page' => '' ], false, 'a post under a leftover rule with an unregistered variable', '/hello-world/', '([^/]+)(?:/([0-9]+))?/?$',
         'hello-world', 'name=hello-world&leftover=x&page=' );
     unset( $GLOBALS['public_query_vars'] );
+
+    // 規則從網址取出（樣板是 $matches[N]）、卻被 WordPress 丟掉的值：停用外掛後殘留的虛擬頁規則、不公開的分類以自訂查詢變數寫進
+    // 固定網址的規則。網址必須在內容固定網址的群組裡；樣板裡的常數與分類變數不算。
+    $plainRewrite = $GLOBALS['wp_rewrite'];
+    $GLOBALS['wp_rewrite'] = new class( $plainRewrite ) {
+        public string $pagination_base;
+        public array $endpoints;
+
+        public function __construct( object $plain ) {
+            $this->pagination_base = $plain->pagination_base;
+            $this->endpoints = $plain->endpoints;
+        }
+
+        public function wp_rewrite_rules(): array {
+            return $GLOBALS['rewrite_rules'] ?? [];
+        }
+    };
+    $GLOBALS['rewrite_rules'] = [
+        '^r13route/([^/]+)/?$' => 'index.php?pagename=parent&r13route_id=$matches[1]',
+        '^r13card/([^/]+)/([^/]+)/?$' => 'index.php?name=$matches[1]&r13card=$matches[2]',
+        '([^/]+)(?:/([0-9]+))?/?$' => 'index.php?name=$matches[1]&leftover=x&page=$matches[2]',
+        'gadgets/(.+?)/([^/]+)(?:/([0-9]+))?/?$' => 'index.php?gline=$matches[1]&doc=$matches[2]&page=$matches[3]',
+        'kits/([^/]+)/([^/]+)/?$' => 'index.php?private_tax=$matches[1]&doc=$matches[2]',
+    ];
+    $GLOBALS['public_query_vars'] = [ 'p', 'page_id', 'name', 'pagename', 'page', 'paged', 'post_type', 'doc' ];
+    $parentPage = $GLOBALS['posts'][20];
+    $check( $parentPage, [ 'pagename' => 'parent' ], true, 'a virtual page route that a deactivated plugin left', '/r13route/alice/', '^r13route/([^/]+)/?$',
+        'r13route/alice', 'pagename=parent&r13route_id=alice' );
+    $check( $hello, [ 'name' => 'hello-world' ], true, 'a sub-route of a post that a deactivated plugin left', '/r13card/hello-world/blue/', '^r13card/([^/]+)/([^/]+)/?$',
+        'r13card/hello-world/blue', 'name=hello-world&r13card=blue' );
+    $check( $hello, [ 'name' => 'hello-world', 'page' => '' ], false, 'a constant in the rule that is not in the address', '/hello-world/', '([^/]+)(?:/([0-9]+))?/?$',
+        'hello-world', 'name=hello-world&leftover=x&page=' );
+    $GLOBALS['public_query_vars'][] = 'r13route_id';
+    $check( $parentPage, [ 'pagename' => 'parent', 'r13route_id' => 'alice' ], false, 'the virtual page route of an active plugin', '/r13route/alice/', '^r13route/([^/]+)/?$',
+        'r13route/alice', 'pagename=parent&r13route_id=alice' );
+    array_pop( $GLOBALS['public_query_vars'] );
+    $GLOBALS['permalinks'][50] = 'https://store.example.test/gadgets/line-a/install/';
+    $gadget = [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc', 'page' => '' ];
+    $check( $doc, $gadget, false, 'a term segment with a custom query variable at the permalink', '/gadgets/line-a/install/', 'gadgets/(.+?)/([^/]+)(?:/([0-9]+))?/?$',
+        'gadgets/line-a/install', 'gline=line-a&doc=install&page=' );
+    $check( $doc, $gadget, true, 'any term segment with a custom query variable that WordPress drops', '/gadgets/a/b/c/install/', 'gadgets/(.+?)/([^/]+)(?:/([0-9]+))?/?$',
+        'gadgets/a/b/c/install', 'gline=a%2Fb%2Fc&doc=install&page=' );
+    $check( $doc, [ 'doc' => 'install', 'name' => 'install', 'post_type' => 'doc' ], false, 'an assigned term of a taxonomy name variable is left to the term check',
+        '/kits/x/install/', 'kits/([^/]+)/([^/]+)/?$', 'kits/x/install', 'private_tax=x&doc=install' );
+    unset( $GLOBALS['permalinks'], $GLOBALS['rewrite_rules'], $GLOBALS['public_query_vars'] );
+    $GLOBALS['wp_rewrite'] = $plainRewrite;
 
     // WooCommerce 的商店頁設為首頁：首頁顯示商品彙整（查詢物件是文章類型），WordPress 不把其他寫法轉回首頁，與其他首頁同樣判斷。
     $GLOBALS['public_query_vars'] = [ 'p', 'page_id', 'name', 'pagename', 'page', 'paged', 'post_type' ];

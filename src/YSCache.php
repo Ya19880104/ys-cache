@@ -354,10 +354,10 @@ final class YSCache {
                 $languagePaths[ $language['path'] ] = true;
             }
         }
-        // TranslatePress SEO Pack 也會翻譯分頁前綴（/de/seite/2/）：這種分頁副本的清除群組是 /de/seite，不在 /de/ 底下，
-        // 所以本機另外清除各網址翻譯後的第 2 頁所屬的群組（只清本機，不送 CDN）。這些路徑大多不存在（只有一頁的彙整、
-        // 單篇內容），不排進預載。
-        $extras = array_diff( [ ...YSCacheIntegrations::translatedPaginationPaths( $urls ), ...array_keys( $languagePaths ) ], array_keys( $paths ) );
+        // 分頁前綴不是 page（網站自訂，或 TranslatePress SEO Pack 翻譯成 /de/seite/2/）時，分頁副本的清除群組是 …/seite，
+        // 不在原網址底下，所以本機另外清除這些群組（只清本機，不送 CDN）。這些路徑大多沒有頁面（只有一頁的彙整、單篇內容），
+        // 不排進預載。
+        $extras = array_diff( [ ...YSCacheIntegrations::paginationGroupPaths( $urls ), ...array_keys( $languagePaths ) ], array_keys( $paths ) );
         if ( $paths === [] && $extras === [] ) {
             return;
         }
@@ -559,9 +559,10 @@ final class YSCache {
         // 語言網域的路徑不排進預載：預載只請求網站本身的網域，那裡沒有這個路徑。
         $cleared = ( ! $local && ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) && ! self::usesNginx( $settings ) ) ||
             YSCacheSettingsRepo::invalidatePage( $target['path'], ! $languageOnly );
-        // TranslatePress SEO Pack 翻譯了分頁前綴時（/de/seite/2/），分頁副本的群組不在這個網址底下：本機一併清除，不排入預載。
-        if ( $cleared && $local && ! $languageOnly ) {
-            foreach ( YSCacheIntegrations::translatedPaginationPaths( [ $target['url'] ] ) as $path ) {
+        // 分頁前綴不是 page 時（網站自訂，或 TranslatePress SEO Pack 翻譯成 /de/seite/2/），分頁副本的群組不在這個網址底下：
+        // 本機一併清除，不排入預載。語言網域的網址也一樣（TranslatePress 能算出它翻譯後的分頁）。
+        if ( $cleared && $local ) {
+            foreach ( YSCacheIntegrations::paginationGroupPaths( [ $target['url'] ] ) as $path ) {
                 YSCacheSettingsRepo::invalidatePage( $path, false );
             }
         }
@@ -872,7 +873,8 @@ final class YSCache {
 
     /**
      * 這次請求的網域是多語外掛設定的語言網域（YSCacheIntegrations::languageHosts()，例如 TranslatePress Multiple Domains），
-     * 而且 WordPress 以它為網站位址（home_url() 的主機與請求相同）。這種頁面的清除只送到本機快取，不以 edge HTML 交給 CDN。
+     * 而且 WordPress 以它為網站位址（home_url() 的主機與請求相同）。這種頁面的清除只送到本機快取，不以 edge HTML 交給 CDN，
+     * 也不交給 Nginx、YS CLOUD 或 LiteSpeed 的伺服器快取。
      */
     private static function languageHostRequest(): bool {
         $request = strtolower( (string) preg_replace( '~:[0-9]+\z~', '', (string) ( $_SERVER['HTTP_HOST'] ?? '' ) ) );
@@ -977,7 +979,10 @@ final class YSCache {
         }
         $delegated = self::delegatesHtml( $settings );
         $local = self::usesLocalHtml( $settings );
-        $externalLanguageSafe = ( $delegated || $this->edgeHtml || $this->liteSpeedHtml ) && YSCacheIntegrations::allowsExternalHtml();
+        // 語言網域（TranslatePress Multiple Domains）的網址清除時只清本機的路徑群組，不送 Nginx、YS CLOUD、LiteSpeed 或 CDN：
+        // 不交給這些共用快取，它們不會留著清不到的副本（獨立 Nginx 的範例快取鍵也不含主機）。
+        $externalLanguageSafe = ( $delegated || $this->edgeHtml || $this->liteSpeedHtml ) && ! self::languageHostRequest()
+            && YSCacheIntegrations::allowsExternalHtml();
         $sharedSafe = $this->externalHold && $externalLanguageSafe;
         $fastcgi = $sharedSafe && $delegated && ( self::usesNginx( $settings )
             ? ! empty( $settings['providers']['nginx']['rules_verified'] ) && YSCacheNginx::configured()

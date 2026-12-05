@@ -427,11 +427,55 @@ final class YSCacheAliases {
         $type = self::matchedQuery( $query )['post_type'] ?? '';
         // 只在 WordPress 丟掉了規則的 post_type（查詢變數裡沒有、或值不同）而查到別種內容時才算：WooCommerce 11 的商店彙整
         // 保留 post_type=product，查詢物件卻是商店頁。
-        $dropped = $type !== '' && $type !== (string) $post->post_type && (string) self::text( $vars['post_type'] ?? '' ) !== $type;
+        $dropped = ( $type !== '' && $type !== (string) $post->post_type && (string) self::text( $vars['post_type'] ?? '' ) !== $type )
+            || self::droppedCapture( $vars, $query );
         if ( (string) ( $wp->matched_rule ?? '' ) !== '' && ! self::objectVarsRewritten( $vars, $query ) && ! self::foreignTerm( $vars, $post ) && ! $dropped ) {
             return false;
         }
         return self::inPermalinkGroup( $post, $path, $vars ) === false;
+    }
+
+    /**
+     * 規則從網址取出的值（規則樣板裡是 $matches[N]）被 WordPress 丟掉了：這個變數不是公開查詢變數，request 篩選器也沒有放回，
+     * 網址的這一段不影響顯示的內容。停用外掛後殘留的虛擬頁規則（pagename=固定頁&x=$matches[1]、name=$matches[1]&x=$matches[2]），
+     * 以及不公開的分類以自訂查詢變數寫進固定網址的規則（前台的 WP_Taxonomy 把 query_var 改成 false）都是這樣。
+     * 樣板裡的常數（例如 Custom Post Type Permalinks 的 slug=events）不在網址裡，不算；分類名稱與 taxonomy／term 交給
+     * postTermsAlias()（已指派的其他分類也接受）；名稱是空的（沒有查詢變數的端點）交給 endpointAlias()。
+     */
+    private static function droppedCapture( array $vars, string $query ): bool {
+        global $wp, $wp_rewrite;
+        $rule = is_object( $wp ) ? (string) ( $wp->matched_rule ?? '' ) : '';
+        if ( $rule === '' || $query === '' || ! is_array( $wp->public_query_vars ?? null ) || ! is_object( $wp_rewrite )
+            || ! method_exists( $wp_rewrite, 'wp_rewrite_rules' ) ) {
+            return false;
+        }
+        $rules = $wp_rewrite->wp_rewrite_rules();
+        $template = is_array( $rules ) && is_string( $rules[ $rule ] ?? null ) ? (string) preg_replace( '~\A[^?]*\?~', '', $rules[ $rule ] ) : '';
+        $captured = [];
+        foreach ( explode( '&', $template ) as $pair ) {
+            [ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
+            if ( $name !== '' && str_contains( $value, '$matches[' ) ) {
+                $captured[ urldecode( $name ) ] = true;
+            }
+        }
+        if ( $captured === [] ) {
+            return false;
+        }
+        $taxonomyVars = [ 'taxonomy', 'term' ];
+        foreach ( function_exists( 'get_taxonomies' ) ? (array) get_taxonomies( [], 'objects' ) : [] as $taxonomy ) {
+            foreach ( [ $taxonomy->name ?? null, $taxonomy->query_var ?? null ] as $name ) {
+                if ( is_string( $name ) && $name !== '' ) {
+                    $taxonomyVars[] = $name;
+                }
+            }
+        }
+        foreach ( self::matchedQuery( $query ) as $name => $value ) {
+            if ( $name !== '' && $value !== '' && isset( $captured[ $name ] ) && ! array_key_exists( $name, $vars )
+                && ! in_array( $name, $wp->public_query_vars, true ) && ! in_array( $name, $taxonomyVars, true ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** 查詢結果有物件變數，卻沒有一個與規則從網址取出的值相同（兩邊都解碼後比較）。 */
@@ -487,8 +531,15 @@ final class YSCacheAliases {
         foreach ( is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [] as $endpoint ) {
             $label = is_array( $endpoint ) && is_string( $endpoint[1] ?? null ) ? $endpoint[1] : '';
             $var = is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '';
-            if ( $label !== '' && $var !== '' && array_key_exists( $var, $vars ) ) {
-                $path = (string) preg_replace( '~/' . preg_quote( strtolower( rawurlencode( $label ) ), '~' ) . '/?\z~', '/', $path );
+            // 有查詢變數的端點只在這次請求帶著它時去掉；沒有查詢變數的端點（第三個參數是 false）無從確認，網址以它結尾就去掉。
+            if ( $label === '' || ( $var !== '' && ! array_key_exists( $var, $vars ) )
+                || preg_match( '~/' . preg_quote( strtolower( rawurlencode( $label ) ), '~' ) . '(?:/([^/]+))?/?\z~', $path, $match, PREG_OFFSET_CAPTURE ) !== 1 ) {
+                continue;
+            }
+            // 端點本身，或 ys_cache_endpoint_value_allowed 放行的值（與 endpointAlias() 相同）。
+            $value = isset( $match[1] ) && $match[1][0] !== '' ? rawurldecode( $match[1][0] ) : '';
+            if ( $value === '' || apply_filters( 'ys_cache_endpoint_value_allowed', false, $var !== '' ? $var : $label, $value ) ) {
+                $path = substr( $path, 0, $match[0][1] ) . '/';
             }
         }
         return $path;
@@ -636,7 +687,9 @@ final class YSCacheAliases {
         if ( ! function_exists( 'get_object_taxonomies' ) || ! function_exists( 'get_the_terms' ) ) {
             return false;
         }
-        $matched = is_object( $wp ) ? self::matchedQuery( (string) ( $wp->matched_query ?? '' ) ) : [];
+        $query = is_object( $wp ) ? (string) ( $wp->matched_query ?? '' ) : '';
+        $matched = self::matchedQuery( $query );
+        $pairs = self::termPairs( $query );
         $taxonomies = get_object_taxonomies( (string) $post->post_type, 'objects' );
         foreach ( is_array( $taxonomies ) ? $taxonomies : [] as $taxonomy ) {
             $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
@@ -650,12 +703,14 @@ final class YSCacheAliases {
             }
             // 不公開查詢的分類（publicly_queryable 是 false）：WordPress 丟掉規則從網址取出的分類段（查詢變數，或 taxonomy／term），
             // 網址的這一段寫什麼都顯示同一篇。改從 matched_query 取值，照樣檢查。
-            if ( $values === [] && $taxonomyName !== '' ) {
-                if ( array_key_exists( $taxonomyName, $matched ) && ! array_key_exists( $taxonomyName, $vars ) ) {
-                    $values[] = $matched[ $taxonomyName ];
-                }
-                if ( ( $matched['taxonomy'] ?? '' ) === $taxonomyName && ! array_key_exists( 'term', $vars ) ) {
-                    $values[] = $matched['term'] ?? '';
+            if ( $taxonomyName !== '' && array_key_exists( $taxonomyName, $matched ) && ! array_key_exists( $taxonomyName, $vars ) ) {
+                $values[] = $matched[ $taxonomyName ];
+            }
+            // 沒有查詢變數的分類（query_var 是 false，或前台重建規則的不公開分類），規則寫成 taxonomy=X&term=$1：網址帶兩個以上
+            // 這種分類段時，同名的變數後面覆蓋前面，查詢變數只剩最後一組。依序配對 matched_query 的每一組，各自檢查。
+            foreach ( $pairs as [ $pairTaxonomy, $pairTerm ] ) {
+                if ( $pairTaxonomy === $taxonomyName ) {
+                    $values[] = $pairTerm;
                 }
             }
             foreach ( $values as $raw ) {
@@ -677,6 +732,27 @@ final class YSCacheAliases {
             }
         }
         return false;
+    }
+
+    /**
+     * matched_query 裡依序出現的 taxonomy=X、term=Y 配對（規則對沒有查詢變數的分類這樣寫，一條規則可以有好幾組）。
+     *
+     * @return array<int,array{0:string,1:string}>
+     */
+    private static function termPairs( string $query ): array {
+        $pairs = [];
+        $taxonomy = null;
+        foreach ( explode( '&', $query ) as $pair ) {
+            [ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
+            $name = urldecode( $name );
+            if ( $name === 'taxonomy' ) {
+                $taxonomy = urldecode( $value );
+            } elseif ( $name === 'term' && $taxonomy !== null ) {
+                $pairs[] = [ $taxonomy, urldecode( $value ) ];
+                $taxonomy = null;
+            }
+        }
+        return $pairs;
     }
 
     /**

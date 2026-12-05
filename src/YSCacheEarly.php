@@ -38,7 +38,7 @@ final class YSCacheEarly {
                     // Elementor 的維護模式（即將推出）：開關或換範本時，訪客看到的每一頁都換了。
                     . 'elementor_maintenance_mode_(?:mode|template_id)$|'
                     . 'trp_settings$|ys_tp_settings$)/i', $option ) ) {
-                    self::invalidate();
+                    self::invalidateSite();
                 }
             } );
         }
@@ -47,10 +47,10 @@ final class YSCacheEarly {
             $action = $_POST['action'] ?? '';
             if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' && current_user_can( 'manage_options' )
                 && ( isset( $_POST['pys'] ) || ( is_string( $action ) && str_starts_with( $action, 'pys_save_' ) ) ) ) {
-                add_action( 'shutdown', static function (): void { self::invalidate(); }, PHP_INT_MAX );
+                add_action( 'shutdown', static function (): void { self::invalidateSite(); }, PHP_INT_MAX );
             }
         } );
-        add_action( 'upgrader_process_complete', static function (): void { self::invalidate(); }, 10, 0 );
+        add_action( 'upgrader_process_complete', static function (): void { self::invalidateSite(); }, 10, 0 );
         // 啟用的外掛清單寫入之後（涵蓋靜默停用）：有外掛被移除才讓下一個請求重新判斷語言建議。逐頁停用外掛的工具不會寫入這個選項。
         add_action( 'update_option_active_plugins', [ self::class, 'activePluginsChanged' ], 10, 2 );
         // 一般內容編輯由 YSCacheInvalidation 依「自動清除」設定處理；隱藏內容（下架、設為私人、改密碼、刪除）不論設定都要清掉，
@@ -331,7 +331,7 @@ final class YSCacheEarly {
         if ( ! is_string( $url ) || $url === '' || ! class_exists( YSCacheIntegrations::class ) ) {
             return [ 'urls' => [], 'paths' => [] ];
         }
-        return [ 'urls' => YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [], 'paths' => YSCacheIntegrations::translatedPaginationPaths( [ $url ] ) ];
+        return [ 'urls' => YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [], 'paths' => YSCacheIntegrations::paginationGroupPaths( [ $url ] ) ];
     }
 
     private static function invalidateUrl( $url ): void {
@@ -923,6 +923,20 @@ final class YSCacheEarly {
             @opcache_invalidate( $file, true );
         }
         return $removed;
+    }
+
+    /**
+     * 影響全站輸出的設定或程式改變（observeChanges()）：提前快取不論設定一律清除（讀取器在 WordPress 載入前送出，不會再檢查
+     * 這些設定）。開啟「自動清除」時改清全站：WordPress 內的本機快取（關閉提前快取的網站、公開表單頁）一併清除，預載也重新排入
+     * 所有公開網址；只換提前快取的世代時，本機快取繼續送出舊頁面，預載也不會補回。
+     */
+    private static function invalidateSite(): void {
+        $settings = is_callable( [ YSCache::class, 'settings' ] ) ? YSCache::settings() : [];
+        if ( ! empty( $settings['auto_purge'] ) && class_exists( \YangSheep\Cache\Database\YSCacheSettingsRepo::class ) ) {
+            \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
+            return;
+        }
+        self::invalidate();
     }
 
     public static function invalidate( ?string $path = null ): bool {

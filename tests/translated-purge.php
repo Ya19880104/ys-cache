@@ -1,6 +1,6 @@
 <?php
 // TranslatePress SEO Pack 也會翻譯分頁前綴（/de/seite/2/）：這種分頁副本的清除群組是 /de/seite，不在 /de/ 底下，
-// 所以清除網址時要另外清掉各網址翻譯後第 2 頁的群組（YSCacheIntegrations::translatedPaginationPaths()）。
+// 所以清除網址時要另外清掉各網址翻譯後第 2 頁的群組（YSCacheIntegrations::paginationGroupPaths()）。網站自訂的分頁前綴也一樣。
 
 namespace {
     if ( PHP_SAPI !== 'cli' ) {
@@ -51,11 +51,15 @@ namespace {
     $GLOBALS['wp_rewrite'] = (object) [ 'pagination_base' => 'page' ];
     require dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
 
-    $paths = YangSheep\Cache\YSCacheIntegrations::translatedPaginationPaths( [ 'https://store.example.test/', 'https://store.example.test/category/news/', 'https://store.example.test/shop/?product=1' ] );
-    expect_same( [ '/de/seite/2/', '/de/category/news/seite/2/' ], $paths,
+    $paths = YangSheep\Cache\YSCacheIntegrations::paginationGroupPaths( [ 'https://store.example.test/', 'https://store.example.test/category/news/', 'https://store.example.test/shop/?product=1' ] );
+    expect_same( [ '/de/seite/', '/de/category/news/seite/' ], $paths,
         'Clear the groups of translated pagination; an untranslated pagination base and query addresses add nothing' );
+    // 網站自訂的分頁前綴（pagination_base 改成 seite）：清除群組只去掉 /page/N，原網址與各語言的 …/seite 群組都要清。
+    $GLOBALS['wp_rewrite'] = (object) [ 'pagination_base' => 'seite' ];
+    expect_same( [ '/category/news/seite/', '/de/category/news/seite/', '/fr/category/news/seite/' ],
+        YangSheep\Cache\YSCacheIntegrations::paginationGroupPaths( [ 'https://store.example.test/category/news/' ] ), 'Clear the groups of a custom pagination base' );
     $GLOBALS['wp_rewrite'] = null;
-    expect_same( [], YangSheep\Cache\YSCacheIntegrations::translatedPaginationPaths( [ 'https://store.example.test/' ] ), 'Without rewrite rules there is no pagination to translate' );
+    expect_same( [], YangSheep\Cache\YSCacheIntegrations::paginationGroupPaths( [ 'https://store.example.test/' ] ), 'Without rewrite rules there is no pagination to translate' );
 
     // 命令列沒有 HTTPS 時 TranslatePress 以 http:// 產生同主機的網址：沿用原網址的 scheme。
     // 別的主機（Multiple Domains 的語言網域）與帶連接埠的網址照 TranslatePress 回傳的寫法。
