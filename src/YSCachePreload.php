@@ -691,13 +691,22 @@ final class YSCachePreload {
         if ( ! is_object( $post ) || ! is_string( $post->post_type ?? null ) ) {
             return self::termGroup( $path );
         }
-        // YS CART 的友善網址（商店頁/<slug>/ 是商品、商店頁/category/<slug>/ 是分類）解析成商店頁：依商店頁底下的路徑判斷。
+        // YS CART 的友善網址（/<商品網址前綴>/<slug>/ 是商品、/<前綴>/category/<slug>/ 是分類，前綴預設 shop，可在 YS CART 改成
+        // 例如 product）改寫到商店頁：依前綴底下的路徑判斷。商店頁設成首頁時 url_to_postid() 也回傳商店頁，所以先於首頁判斷。
         $ysShop = (int) get_option( 'ys_ec_page_shop_id', 0 );
         if ( $ysShop > 0 && $id === $ysShop ) {
-            $shopPath = rtrim( (string) parse_url( (string) get_permalink( $ysShop ), PHP_URL_PATH ), '/' );
-            $rest = $shopPath !== '' && str_starts_with( $path, $shopPath . '/' ) ? trim( substr( $path, strlen( $shopPath ) ), '/' ) : '';
-            if ( $rest !== '' ) {
-                return str_starts_with( $rest, 'category/' ) ? 'ys_categories' : 'ys_products';
+            $home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+            $route = '\YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
+            $base = is_callable( [ $route, 'route_base' ] ) ? trim( (string) $route::route_base(), '/' ) : '';
+            $prefixes = array_unique( array_filter( [
+                $base !== '' ? $home . '/' . $base : '',
+                rtrim( (string) parse_url( (string) get_permalink( $ysShop ), PHP_URL_PATH ), '/' ),
+            ] ) );
+            foreach ( $prefixes as $prefix ) {
+                $rest = str_starts_with( $path, $prefix . '/' ) ? trim( substr( $path, strlen( $prefix ) ), '/' ) : '';
+                if ( $rest !== '' ) {
+                    return str_starts_with( $rest, 'category/' ) ? 'ys_categories' : 'ys_products';
+                }
             }
         }
         $pageFront = get_option( 'show_on_front' ) === 'page';
@@ -731,11 +740,13 @@ final class YSCachePreload {
         [ $hierarchical, $flat ] = self::publicTaxonomies();
         $productTaxonomies = post_type_exists( 'product' ) ? (array) get_object_taxonomies( 'product' ) : [];
         $home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+        // 佇列裡的路徑是百分比編碼（小寫），改寫前綴可能是中文（WooCommerce 的「商品分類」前綴）：兩邊都解碼後比對。
+        $decoded = strtolower( rawurldecode( $path ) );
         foreach ( [ ...$hierarchical, ...$flat ] as $taxonomy ) {
             $struct = (string) $wp_rewrite->get_extra_permastruct( $taxonomy );
             $mark = strpos( $struct, '%' );
             $prefix = trim( $mark === false ? '' : substr( $struct, 0, $mark ), '/' );
-            if ( $prefix !== '' && str_starts_with( $path, $home . '/' . $prefix . '/' ) ) {
+            if ( $prefix !== '' && str_starts_with( $decoded, strtolower( rawurldecode( $home . '/' . $prefix ) ) . '/' ) ) {
                 if ( in_array( $taxonomy, $flat, true ) ) {
                     return 'tags';
                 }
@@ -851,11 +862,15 @@ final class YSCachePreload {
                 }
             }
         }
-        // 反過來：取消「頁面」而保留首頁、商店頁或文章列表頁時，它們的各語言版本（Polylang）也照常預載。
+        // 反過來：取消「頁面」而保留首頁、商店頁或文章列表頁時，它們已發布、沒有密碼的各語言版本（Polylang）也照常預載
+        // （草稿、私人與密碼保護的翻譯不能共用快取）。
         if ( isset( $skip['pages'] ) && function_exists( 'pll_get_post_translations' ) ) {
             foreach ( array_filter( $kept, static fn ( int $id ): bool => $id > 0 ) as $id ) {
                 foreach ( (array) pll_get_post_translations( $id ) as $translation ) {
-                    if ( (int) $translation !== $id && is_string( $link = get_permalink( (int) $translation ) ) ) {
+                    $translation = (int) $translation;
+                    $post = $translation !== $id && function_exists( 'get_post' ) ? get_post( $translation ) : null;
+                    if ( is_object( $post ) && ( $post->post_status ?? '' ) === 'publish' && (string) ( $post->post_password ?? '' ) === ''
+                        && is_string( $link = get_permalink( $translation ) ) ) {
                         $urls[] = $link;
                     }
                 }

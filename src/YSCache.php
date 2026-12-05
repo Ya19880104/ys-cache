@@ -9,6 +9,8 @@ use YangSheep\Cache\Database\YSCacheSettingsRepo;
 defined( 'ABSPATH' ) || exit;
 
 final class YSCache {
+    /** 預載設定的鍵：不影響任何頁面的內容或快取規則。 */
+    public const PRELOAD_KEYS = [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip' ];
     private static ?self $instance = null;
     private bool $privateResponse = false;
     private ?string $originCacheControl = null;
@@ -157,14 +159,14 @@ final class YSCache {
             return false;
         }
         // 只改預載設定（開關、速度、對象）不會改變任何頁面的內容或快取規則：不清除 HTML 快取（主機忙時調低速度，
-        // 不該讓所有頁面同時失效），只重新排入整批預載（新鮮的頁面不會重新產生）。drop-in 照常同步：命令列的清除卸下它時，
-        // 存檔仍能接回（sync() 接回前會先換一個世代，舊副本不會復活）。
+        // 不該讓所有頁面同時失效），只重新排入整批預載（新鮮的頁面不會重新產生）。drop-in 的內容不含預載設定，不必同步，也不能
+        // 因為這個程序同步不了就卸下它；只在它不見時（例如命令列的清除卸下了它）試著接回（sync() 接回前會先換一個世代，舊副本
+        // 不會復活）。接不回時保留原本的接回紀錄，交給之後的網頁請求（YSCacheEarly::maybeReattach()）。
         if ( self::onlyPreloadChanged( $settings, $before ) ) {
-            if ( ! YSCacheEarly::sync( $settings ) && ! YSCacheEarly::remove() ) {
-                return false;
+            if ( YSCacheEarly::wanted( $settings ) && ! YSCacheEarly::owned() ) {
+                YSCacheEarly::sync( $settings );
             }
             if ( ! YSCacheSettingsRepo::save( $settings ) ) {
-                YSCacheEarly::sync( $before );
                 return false;
             }
             YSCachePreload::enqueueAll();
@@ -175,7 +177,7 @@ final class YSCache {
 
     /** 新舊設定只差在預載設定（preload、preload_pages、preload_delay、preload_skip）。 */
     public static function onlyPreloadChanged( array $settings, array $before ): bool {
-        $preload = array_flip( [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip' ] );
+        $preload = array_flip( self::PRELOAD_KEYS );
         return array_diff_key( self::sanitize( [], $settings ), $preload ) === array_diff_key( self::sanitize( [], $before ), $preload );
     }
 
@@ -1031,7 +1033,8 @@ final class YSCache {
         $this->requestPageGenerations ??= YSCacheSettingsRepo::pageGenerations( $path );
         $key = hash( 'sha256', implode( "\n", [
             YS_CACHE_VERSION, home_url(), is_ssl() ? 'https' : 'http', $path, determine_locale(), $language, $nonce,
-            implode( ':', $this->requestPageGenerations ), hash( 'sha256', serialize( $settings ) ),
+            // 預載設定不影響頁面內容：不放進鍵，只改預載設定時本機快取的頁面照常有效。
+            implode( ':', $this->requestPageGenerations ), hash( 'sha256', serialize( array_diff_key( $settings, array_flip( self::PRELOAD_KEYS ) ) ) ),
             $localContactForm ? ( ! empty( $settings['public_form_fragments'] ) ? YSCachePublicForms::fingerprint() : 'local-cf7/2:' . WPCF7_VERSION ) : '',
         ] ) );
         $remaining = null;

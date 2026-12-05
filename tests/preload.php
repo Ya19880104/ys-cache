@@ -63,6 +63,15 @@ namespace YangSheep\Ecommerce\Services\Setup {
     }
 }
 
+namespace YangSheep\Ecommerce\Bootstrap {
+    /** 測試替身：YS CART 的商品網址前綴（$GLOBALS['ys_route_base']，預設 shop）。 */
+    final class YSShopRoutingBootstrap {
+        public static function route_base(): string {
+            return $GLOBALS['ys_route_base'] ?? 'shop';
+        }
+    }
+}
+
 namespace YangSheep\Ecommerce\Models {
     final class YSCategory {
         public static function get_all( bool $active_only = true, bool $include_hidden = false ): array {
@@ -248,7 +257,11 @@ namespace {
     }
 
     function get_post( int $id ): ?object {
-        return isset( $GLOBALS['post_types'][ $id ] ) ? (object) [ 'ID' => $id, 'post_type' => $GLOBALS['post_types'][ $id ] ] : null;
+        if ( ! isset( $GLOBALS['post_types'][ $id ] ) && ! isset( $GLOBALS['permalinks'][ $id ] ) ) {
+            return null;
+        }
+        return (object) [ 'ID' => $id, 'post_type' => $GLOBALS['post_types'][ $id ] ?? 'page', 'post_status' => $GLOBALS['post_status'][ $id ] ?? 'publish',
+            'post_password' => $GLOBALS['post_password'][ $id ] ?? '' ];
     }
 
     function pll_get_post_translations( int $id ): array {
@@ -642,6 +655,20 @@ namespace {
             array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
                 [ '/category/news/', '/tag/soap/page/2/', '/product-category/gift/', '/product-tag/new/', '/category/a/b/', '/tags/x/', '/store/abc/', '/store/category/boxes/', '/store/' ] ),
             'Tell the group of term archives and YS CART friendly addresses' );
+        // YS CART 的商品網址前綴改成 product（沿用 WooCommerce 搬家前的網址）：友善網址不在商店頁底下，依前綴判斷。
+        $GLOBALS['ys_route_base'] = 'product';
+        $GLOBALS['url_ids'] = [ 'https://store.example.test/product/abc/' => 13, 'https://store.example.test/product/category/boxes/' => 13, 'https://store.example.test/store/' => 13 ];
+        expect_same( [ 'ys_products', 'ys_categories', 'shop' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+            [ '/product/abc/', '/product/category/boxes/', '/store/' ] ), 'Tell YS CART friendly addresses under another product base' );
+        unset( $GLOBALS['ys_route_base'] );
+        // 中文的分類前綴（WooCommerce 的商品分類前綴改成「商品分類」）：佇列裡的路徑是百分比編碼。
+        $GLOBALS['wp_rewrite'] = new class {
+            public function get_extra_permastruct( string $name ): string {
+                return [ 'product_cat' => '/商品分類/%product_cat%', 'post_tag' => '/標籤/%post_tag%' ][ $name ] ?? '';
+            }
+        };
+        expect_same( [ 'product_categories', 'tags' ], array_map( static fn ( string $item ): string => Preload::itemGroup( $item, 'store.example.test' ),
+            [ '/' . strtolower( rawurlencode( '商品分類' ) ) . '/gift/', '/' . strtolower( rawurlencode( '標籤' ) ) . '/soap/' ] ), 'Tell term archives under a Chinese base' );
         unset( $GLOBALS['wp_rewrite'], $GLOBALS['url_ids'], $GLOBALS['post_types'], $GLOBALS['permalinks'][13] );
         // 商店頁設定指向已刪除的頁面：同樣不經由「商店頁」把取消的首頁加回來。
         YSCache::$settings['preload_skip'] = [ 'home' ];
@@ -656,6 +683,13 @@ namespace {
         $kept = Preload::paths();
         expect_same( [ true, true ], [ in_array( '/en/blog-en/', $kept, true ), in_array( '/en/shop-en/', $kept, true ) ],
             'Keep the translations of the kept front, shop and posts pages' );
+        // 草稿、私人與密碼保護的翻譯不列入。
+        $GLOBALS['post_status'] = [ 80 => 'draft' ];
+        $GLOBALS['post_password'] = [ 90 => 'secret' ];
+        $kept = Preload::paths();
+        expect_same( [ false, false ], [ in_array( '/en/blog-en/', $kept, true ), in_array( '/en/shop-en/', $kept, true ) ],
+            'Leave out draft and password-protected translations' );
+        unset( $GLOBALS['post_status'], $GLOBALS['post_password'] );
         unset( $GLOBALS['pll_translations'], $GLOBALS['permalinks'][80], $GLOBALS['permalinks'][90], YSCache::$settings['preload_skip'] );
         expect_same( [ [ 'home', 'pages' ], [] ], [ Preload::skipped( [ 'preload_skip' => [ 'pages', 'home', 'bad' ] ] ), Preload::skipped( [ 'preload_skip' => 'home' ] ) ],
             'Keep only known groups, in a fixed order' );

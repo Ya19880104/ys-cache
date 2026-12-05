@@ -161,12 +161,15 @@ final class YSCacheAdmin {
                 }
             }
         }
+        $attachedBefore = YSCacheEarly::owned();
         if ( ! YSCache::save( $settings ) ) {
             wp_send_json_error( [ 'message' => __( 'Unable to save settings. Check database table and cache directory permissions.', 'ys-cache' ) ], 500 );
         }
         $saved = YSCache::settings();
-        // 只改預載設定時 YSCache::save() 不清除 HTML 快取，伺服器與 CDN 層也不必清除。
+        // 只改預載設定時 YSCache::save() 不清除 HTML 快取，伺服器與 CDN 層也不必清除。drop-in 不見而這次存檔把它接回時，
+        // 接回前換了一個世代，原本的頁面已經失效，訊息要照實說。
         $preloadOnly = YSCache::onlyPreloadChanged( $saved, $before );
+        $kept = $preloadOnly && ( $attachedBefore || ! YSCacheEarly::owned() );
         $autoPurge = ! empty( $saved['auto_purge'] );
         if ( ! $autoPurge && ! empty( $before['auto_purge'] ) ) {
             YSCacheEnhancePurge::cancel();
@@ -195,7 +198,7 @@ final class YSCacheAdmin {
             }
         }
         wp_send_json_success( [
-            'message' => $preloadOnly ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
+            'message' => $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
                 : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ),
             'delegated' => $delegated,
             'nginx_enabled' => $usesNginx,

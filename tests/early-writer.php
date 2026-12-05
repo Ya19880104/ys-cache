@@ -278,6 +278,16 @@ namespace {
                 'speed' => [ (int) $settings['preload_pages'], (string) $settings['preload_delay'] ] ] );
             return;
         }
+        if ( $path === '/__save-preload-unsyncable/' ) {
+            // 只改預載設定時，這個程序同步不了 drop-in（例如另一個快取外掛啟用中）：drop-in 的內容不含預載設定，不卸下它。
+            $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
+            $generation = YangSheep\Cache\Database\YSCacheSettingsRepo::generation();
+            $saved = YangSheep\Cache\YSCache::save( [ 'preload_pages' => '20', 'preload_delay' => '1' ] );
+            header( 'Content-Type: application/json' );
+            echo json_encode( [ 'saved' => $saved, 'dropin' => is_file( WP_CONTENT_DIR . '/advanced-cache.php' ),
+                'kept' => $generation === YangSheep\Cache\Database\YSCacheSettingsRepo::generation() ] );
+            return;
+        }
         if ( $path === '/__save-blocked/' ) {
             // 另一個快取外掛啟用時讀取器無法依新設定接上：卸下舊 drop-in，設定照常儲存。
             $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
@@ -1197,6 +1207,11 @@ namespace {
         $nextSecond();
         expect_same( [ 'HIT', "preload-all\n" ], [ $header( $fetch( '/clean/' ), 'x-ys-cache' ), (string) @file_get_contents( $root . '/events.log' ) ],
             'Cached pages stay after saving only the preload settings, and preload checks them again' );
+        file_put_contents( $root . '/events.log', '' );
+        expect_same( [ 'saved' => true, 'dropin' => true, 'kept' => true ], json_decode( $fetch( '/__save-preload-unsyncable/' )['body'], true ),
+            'Keep the reader when only the preload settings change and this process cannot sync it' );
+        $nextSecond();
+        expect_same( 'HIT', $header( $fetch( '/clean/' ), 'x-ys-cache' ), 'Cached pages are still served after that save' );
         file_put_contents( $root . '/events.log', '' );
 
         // 讀取器無法重新接上時，設定仍可儲存，舊的 drop-in 不會繼續以舊規則送出頁面。
