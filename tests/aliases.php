@@ -348,10 +348,17 @@ namespace {
     $GLOBALS['permalinks'][41] = 'https://store.example.test/2026/1/event/';
     $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '01', 'product' => 'event', 'name' => 'event' ], true,
         'a custom post type date with the zero when the permalink has none', '/2026/01/event/' );
-    // 帶端點的寫法在固定網址的群組裡：有查詢變數的端點、沒有查詢變數的端點（無從確認，以網址結尾判斷）。
+    // 帶端點的寫法在固定網址的群組裡：有查詢變數的端點、沒有查詢變數的端點（比對到的是它的規則時）。
     $GLOBALS['wp_rewrite']->endpoints[] = [ 1, 'share', false ];
+    $eventShareRule = '([0-9]{4})/([0-9]{1,2})/([^/]+)/share(/(.*))?/?$';
     $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event' ], false,
-        'an endpoint without a query variable after a custom post type date permalink', '/2026/1/event/share/' );
+        'an endpoint without a query variable after a custom post type date permalink', '/2026/1/event/share/', $eventShareRule );
+    $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event' ], true,
+        'any text after that endpoint', '/2026/1/event/share/x/', $eventShareRule );
+    // slug 剛好和沒有查詢變數的端點同名的內容：比對到的是它自己的規則，不是端點頁，照常寫入。
+    $GLOBALS['permalinks'][42] = 'https://store.example.test/2026/1/share/';
+    $check( new WP_Post( 42, 'share', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'share', 'name' => 'share' ], false,
+        'a custom post type whose slug is the name of an endpoint without a query variable', '/2026/1/share/', '([0-9]{4})/([0-9]{1,2})/([^/]+)/?$' );
     array_pop( $GLOBALS['wp_rewrite']->endpoints );
     $check( new WP_Post( 41, 'event', 'product', 0, '2026-01-02 00:00:00' ), [ 'year' => '2026', 'monthnum' => '1', 'product' => 'event', 'name' => 'event', 'print' => '' ], false,
         'an endpoint after a custom post type date permalink', '/2026/1/event/print/' );

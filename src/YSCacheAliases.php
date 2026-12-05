@@ -527,12 +527,14 @@ final class YSCacheAliases {
 
     /** 去掉路徑結尾的端點（查詢變數裡有這個端點、值是空的），端點本身照常快取（/自訂網址/amp/）。 */
     private static function withoutEndpoint( string $path, array $vars ): string {
-        global $wp_rewrite;
+        global $wp_rewrite, $wp;
+        $rule = is_object( $wp ) ? (string) ( $wp->matched_rule ?? '' ) : '';
         foreach ( is_object( $wp_rewrite ) && is_array( $wp_rewrite->endpoints ?? null ) ? $wp_rewrite->endpoints : [] as $endpoint ) {
             $label = is_array( $endpoint ) && is_string( $endpoint[1] ?? null ) ? $endpoint[1] : '';
             $var = is_array( $endpoint ) && is_string( $endpoint[2] ?? null ) ? $endpoint[2] : '';
-            // 有查詢變數的端點只在這次請求帶著它時去掉；沒有查詢變數的端點（第三個參數是 false）無從確認，網址以它結尾就去掉。
-            if ( $label === '' || ( $var !== '' && ! array_key_exists( $var, $vars ) )
+            // 有查詢變數的端點只在這次請求帶著它時去掉；沒有查詢變數的端點（第三個參數是 false）只在比對到的就是它的規則時去掉
+            // （slug 剛好和端點同名的內容不是端點頁）。
+            if ( $label === '' || ( $var !== '' && ! array_key_exists( $var, $vars ) ) || ( $var === '' && ! str_ends_with( $rule, $label . '(/(.*))?/?$' ) )
                 || preg_match( '~/' . preg_quote( strtolower( rawurlencode( $label ) ), '~' ) . '(?:/([^/]+))?/?\z~', $path, $match, PREG_OFFSET_CAPTURE ) !== 1 ) {
                 continue;
             }
