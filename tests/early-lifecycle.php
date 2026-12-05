@@ -439,6 +439,16 @@ namespace {
         // opcache 不重新檢查檔案時，清空或刪除 drop-in 之後仍會執行已編譯的版本：drop-in 先確認自己的檔案還有內容。
         expect_same( true, str_contains( $code, "if ( (int) @filesize( __FILE__ ) === 0 ) return;\n\$ysReader" ),
             'The drop-in stops when its own file was emptied or deleted, even from a stale opcode cache' );
+        // 轉送主機的標頭指向語言網域時讀取器交給 WordPress：language_hosts 必須寫進 drop-in 傳給讀取器的設定（只放在 config() 到不了讀取器）。
+        $GLOBALS['options']['trp_settings'] = [ 'trp-multiple-domains' => [ 'de_DE' => [ 'enabled' => true, 'domain' => 'https://DE.example.test' ] ] ];
+        unset( $GLOBALS['option_cache']['trp_settings'] );
+        expect_same( true, Early::sync( $settings ), 'Sync the reader on a site with a language domain' );
+        $languageCode = (string) file_get_contents( $dropin );
+        $readerArgs = substr( $languageCode, (int) strpos( $languageCode, '$ysRead( ' ) );
+        expect_same( [ true, true ], [ str_contains( $readerArgs, "'language_hosts' => " ), str_contains( $readerArgs, "'de.example.test'" ) ],
+            'The drop-in passes the language domains to the reader' );
+        unset( $GLOBALS['options']['trp_settings'], $GLOBALS['option_cache']['trp_settings'] );
+        expect_same( true, Early::sync( $settings ), 'Sync the reader again without the language domain' );
 
         // 審查修正：/tmp（tmpfs）清空後自動重建儲存區，清除時不再卸下 drop-in。
         $wipe = static function ( string $path ): void {

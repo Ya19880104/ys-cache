@@ -738,6 +738,8 @@ final class YSCacheEarly {
             'languages'        => $config['languages'],
             'language_slugs'   => $config['language_slugs'],
             'default_language' => $config['default_language'],
+            // 轉送主機的標頭指向語言網域時，讀取器交給 WordPress（YSCacheEarlyRequest::forwardedLanguageHost()）。
+            'language_hosts'   => $config['language_hosts'],
             'policy_file'      => self::policyFile(),
             'empty_cart_sessions' => $config['empty_cart_sessions'],
         ];
