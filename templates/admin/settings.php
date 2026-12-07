@@ -50,6 +50,10 @@ $ttlValue = $ttlNumber( $ttlSeconds / $ttlFactor );
 $ttlMax = $ttlNumber( $ttlMaxSeconds / $ttlFactor );
 $earlyActive = ! empty( $earlyActive );
 $earlyBlocked = ! empty( $settings['early'] ) && $localPurgeReady && ! $earlyActive;
+// 提前快取因為 WP_CACHE 不能運作（或剛在 wp-config.php 開啟）時，以這個原因取代一般的說明。
+$wpConfigStatus = isset( $wpConfigStatus ) && is_string( $wpConfigStatus ) ? $wpConfigStatus : null;
+$wpConfigPath = isset( $wpConfigPath ) && is_string( $wpConfigPath ) ? $wpConfigPath : null;
+$wpConfigMessage = $wpConfigStatus !== null ? \YangSheep\Cache\YSCacheWpConfig::message( $wpConfigStatus ) : '';
 $preloadStatus = isset( $preloadStatus ) && is_array( $preloadStatus ) ? $preloadStatus : null;
 $earlyStats = isset( $earlyStats ) && is_array( $earlyStats ) ? $earlyStats : null;
 $ignoreParams = is_string( $settings['ignore_params'] ?? null ) ? $settings['ignore_params'] : '';
@@ -276,7 +280,21 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     implode( esc_html( wp_get_list_item_separator() ), [ '<code>utm_*</code>', '<code>fbclid</code>', '<code>gclid</code>' ] )
                 );
             ?></p>
-            <?php if ( $earlyBlocked ) : ?>
+            <?php if ( $earlyBlocked && $wpConfigMessage !== '' ) : ?>
+                <div class="notice <?php echo $wpConfigStatus === 'written' ? 'notice-success' : 'notice-warning'; ?> inline" id="ys-cache-early-inactive" data-wp-config="<?php echo esc_attr( (string) $wpConfigStatus ); ?>">
+                    <p><?php echo esc_html( $wpConfigMessage ); ?></p>
+                    <?php if ( in_array( $wpConfigStatus, \YangSheep\Cache\YSCacheWpConfig::MANUAL, true ) ) : ?>
+                        <p><?php
+                            printf(
+                                /* translators: %s: path of the wp-config.php file. */
+                                esc_html__( 'To turn it on yourself, set WP_CACHE to true in %s, above the line that loads wp-settings.php:', 'ys-cache' ),
+                                '<code>' . esc_html( $wpConfigPath !== null ? $wpConfigPath : 'wp-config.php' ) . '</code>'
+                            );
+                        ?></p>
+                        <p><code><?php echo esc_html( \YangSheep\Cache\YSCacheWpConfig::MANUAL_LINE ); ?></code></p>
+                    <?php endif; ?>
+                </div>
+            <?php elseif ( $earlyBlocked ) : ?>
                 <p class="description" id="ys-cache-early-inactive"><?php esc_html_e( 'The early cache is not running. It requires HTTPS, WP_CACHE enabled in wp-config.php, a single-site installation, and an advanced-cache.php file that YS CACHE can manage. It also stays off while a CDN layer caches HTML or TranslatePress automatic language detection is active.', 'ys-cache' ); ?></p>
             <?php endif; ?>
             <label class="ys-cache-switch">

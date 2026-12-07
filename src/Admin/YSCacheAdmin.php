@@ -14,11 +14,13 @@ use YangSheep\Cache\YSCacheNginx;
 use YangSheep\Cache\YSCachePreload;
 use YangSheep\Cache\YSCacheProviders;
 use YangSheep\Cache\YSCacheStorage;
+use YangSheep\Cache\YSCacheWpConfig;
 
 defined( 'ABSPATH' ) || exit;
 
 final class YSCacheAdmin {
     public static function register(): void {
+        YSCacheWpConfig::register();
         add_action( 'admin_menu', [ self::class, 'menu' ], 25 );
         add_action( 'admin_enqueue_scripts', [ self::class, 'enqueue' ] );
         add_action( 'wp_ajax_ys_cache_save', [ self::class, 'save' ] );
@@ -69,6 +71,9 @@ final class YSCacheAdmin {
         $earlyStats = $earlyActive ? YSCacheEarlyStore::stats( YSCacheEarly::directory() ) : null;
         $preloadStatus = ! empty( $settings['preload'] ) && self::preloadSupports( 'status' ) ? YSCachePreload::status() : null;
         $preloadSchedule = $preloadStatus !== null && $earlyActive && self::preloadSupports( 'schedule' ) ? YSCachePreload::schedule() : null;
+        // 這個頁面載入時（admin_init）已經試過在 wp-config.php 開啟 WP_CACHE：結果與要自己修改的檔案。
+        $wpConfigStatus = YSCacheWpConfig::status();
+        $wpConfigPath = YSCacheWpConfig::located();
         require YS_CACHE_DIR . 'templates/admin/settings.php';
     }
 
@@ -212,9 +217,17 @@ final class YSCacheAdmin {
                 $results = array_merge( $results, YSCacheProviders::purge( $candidate, 'enhance' ) );
             }
         }
+        $message = $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
+            : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' );
+        // 開啟提前快取時一併在 wp-config.php 開啟 WP_CACHE（AJAX 請求不經過 YSCacheWpConfig::maintain()）。
+        $wpConfig = YSCacheWpConfig::ensure( $saved );
+        if ( $wpConfig === 'written' ) {
+            $message .= ' ' . __( 'WP_CACHE was turned on in wp-config.php, so the early cache starts with the next page load.', 'ys-cache' );
+        } elseif ( in_array( $wpConfig, YSCacheWpConfig::PROBLEMS, true ) ) {
+            $message .= ' ' . __( 'The early cache cannot run while WP_CACHE is off. Reload this page to see why and how to turn it on.', 'ys-cache' );
+        }
         wp_send_json_success( [
-            'message' => $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
-                : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ),
+            'message' => $message,
             'delegated' => $delegated,
             'nginx_enabled' => $usesNginx,
             'litespeed_enabled' => $usesLiteSpeed,

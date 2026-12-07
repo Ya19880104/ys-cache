@@ -1479,3 +1479,56 @@ msgstr "請輸入擁有此 Global API Key 的 Cloudflare 帳號 Email。"
 
 msgid "Global API Key is the older Cloudflare credential, also used by settings imported from WP Rocket. It needs the email address of the Cloudflare account that owns the key."
 msgstr "Global API Key 是 Cloudflare 的舊式憑證，從 WP Rocket 匯入的設定也使用它。它需要擁有該金鑰的 Cloudflare 帳號 Email。"
+
+#: src/YSCacheWpConfig.php
+msgid "YS CACHE turned on WP_CACHE in wp-config.php. The early cache starts with the next page load."
+msgstr "YS CACHE 已在 wp-config.php 開啟 WP_CACHE，下一次載入頁面時提前快取就會開始運作。"
+
+#: src/YSCacheWpConfig.php
+msgid "wp-config.php turns on WP_CACHE, but WordPress still sees it as off, so the early cache cannot run. The setting must come before the line that loads wp-settings.php, and nothing earlier, such as another configuration file, may set WP_CACHE to false. If the server keeps running old PHP files, clear OPcache."
+msgstr "wp-config.php 已開啟 WP_CACHE，但 WordPress 仍視為關閉，提前快取無法運作。這項設定必須位於載入 wp-settings.php 的那一行之前，而且在它之前不能有其他地方（例如另一個設定檔）把 WP_CACHE 設為 false。若伺服器仍在執行舊的 PHP 檔案，請清除 OPcache。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is off, so the early cache cannot run. YS CACHE does not turn it on while wp-content holds an advanced-cache.php file from another plugin. Delete that file if its plugin is no longer used."
+msgstr "WP_CACHE 未開啟，提前快取無法運作。wp-content 裡有其他外掛留下的 advanced-cache.php 時，YS CACHE 不會開啟 WP_CACHE。若該外掛已不再使用，請刪除這個檔案。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is off, so the early cache cannot run. YS CACHE could not find wp-config.php to turn it on."
+msgstr "WP_CACHE 未開啟，提前快取無法運作。YS CACHE 找不到 wp-config.php，無法開啟它。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is off, so the early cache cannot run. YS CACHE cannot turn it on because wp-config.php or its folder is not writable."
+msgstr "WP_CACHE 未開啟，提前快取無法運作。wp-config.php 或它所在的資料夾無法寫入，YS CACHE 無法開啟它。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is off, so the early cache cannot run. YS CACHE did not turn it on because rewriting wp-config.php would change the file’s owner or group."
+msgstr "WP_CACHE 未開啟，提前快取無法運作。改寫 wp-config.php 會改變檔案的擁有者或群組，因此 YS CACHE 沒有開啟它。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is off, so the early cache cannot run. wp-config.php sets WP_CACHE with a condition, an expression or more than once, so YS CACHE does not change it."
+msgstr "WP_CACHE 未開啟，提前快取無法運作。wp-config.php 以條件、運算式或多次定義的方式設定 WP_CACHE，YS CACHE 不會更動。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is off, so the early cache cannot run. YS CACHE did not change wp-config.php because it could not find the one line that loads wp-settings.php."
+msgstr "WP_CACHE 未開啟，提前快取無法運作。YS CACHE 在 wp-config.php 找不到唯一一行載入 wp-settings.php 的程式碼，因此沒有修改檔案。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is off, so the early cache cannot run. YS CACHE could not read or safely update wp-config.php."
+msgstr "WP_CACHE 未開啟，提前快取無法運作。YS CACHE 無法讀取或安全地更新 wp-config.php。"
+
+#: src/YSCacheWpConfig.php
+msgid "Open YS CACHE settings"
+msgstr "開啟 YS CACHE 設定"
+
+#. translators: %s: path of the wp-config.php file.
+#: templates/admin/settings.php
+msgid "To turn it on yourself, set WP_CACHE to true in %s, above the line that loads wp-settings.php:"
+msgstr "若要自行開啟，請在 %s 載入 wp-settings.php 的那一行之前，將 WP_CACHE 設為 true："
+
+#: src/Admin/YSCacheAdmin.php
+msgid "WP_CACHE was turned on in wp-config.php, so the early cache starts with the next page load."
+msgstr "已在 wp-config.php 開啟 WP_CACHE，下一次載入頁面時提前快取就會開始運作。"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "The early cache cannot run while WP_CACHE is off. Reload this page to see why and how to turn it on."
+msgstr "WP_CACHE 未開啟時提前快取無法運作。請重新載入這個頁面，查看原因與開啟方式。"

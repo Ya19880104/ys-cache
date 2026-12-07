@@ -1046,6 +1046,18 @@ final class YSCacheEarly {
      * update_option() 會以為選項還在而只做 UPDATE（影響 0 列）：先清掉選項快取，讓它從資料庫重新讀取再寫入。
      */
     private static function recordDetached(): void {
+        self::recordReattach( time() );
+    }
+
+    /**
+     * wp-config.php 剛開啟 WP_CACHE（YSCacheWpConfig）：這個請求的 WP_CACHE 仍是 false，接不上 drop-in。接回紀錄記成 0，
+     * 下一個網頁請求就由 maybeReattach() 接上（不必等 REATTACH_RETRY 秒），網站管理員不必再存一次設定。
+     */
+    public static function attachSoon(): void {
+        self::recordReattach( 0 );
+    }
+
+    private static function recordReattach( int $time ): void {
         if ( ! function_exists( 'update_option' ) ) {
             return;
         }
@@ -1054,7 +1066,7 @@ final class YSCacheEarly {
             wp_cache_delete( 'notoptions', 'options' );
             wp_cache_delete( self::REATTACH_OPTION, 'options' );
         }
-        update_option( self::REATTACH_OPTION, time(), true );
+        update_option( self::REATTACH_OPTION, $time, true );
     }
 
     private static function lines( $value ): array {

@@ -62,6 +62,7 @@ $mainFiles = @(
     'src/YSCacheProviders.php',
     'src/YSCachePublicForms.php',
     'src/YSCacheStorage.php',
+    'src/YSCacheWpConfig.php',
     'templates/admin/settings.php',
     'templates/cached-page.php',
     'templates/early-cache.php',

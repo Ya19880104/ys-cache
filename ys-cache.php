@@ -45,11 +45,15 @@ register_activation_hook( __FILE__, static function ( bool $network ): void {
         wp_die( esc_html__( 'Activate YS CACHE on each site separately.', 'ys-cache' ) );
     }
     \YangSheep\Cache\Database\YSCacheSettingsRepo::install();
+    // 重新啟用時沿用已存的設定：需要提前快取時在 wp-config.php 開啟 WP_CACHE（與 WP Rocket 相同）。
+    \YangSheep\Cache\YSCacheWpConfig::ensure( \YangSheep\Cache\YSCache::settings( true ) );
 } );
 register_deactivation_hook( __FILE__, static function (): void {
     \YangSheep\Cache\YSCache::disable();
     \YangSheep\Cache\YSCachePreload::cancel();
     \YangSheep\Cache\YSCacheEnhancePurge::cancel();
+    // 只移除 YS CACHE 自己加入 wp-config.php 的那一行。
+    \YangSheep\Cache\YSCacheWpConfig::restore();
 } );
 
 \YangSheep\Cache\Migration\YSCacheImport::register( __FILE__ );

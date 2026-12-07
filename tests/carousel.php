@@ -33,6 +33,14 @@ namespace {
     }
     require dirname( __DIR__ ) . '/src/YSCacheCarousel.php';
 
+    // WordPress 6.9 起 set_attribute() 以 wp_kses_uri_attributes()（kses.php，WordPress 一律載入）判斷網址屬性；這裡只載入
+    // HTML API，補上同一份清單（srcset 不在其中）。
+    if ( ! function_exists( 'wp_kses_uri_attributes' ) ) {
+        function wp_kses_uri_attributes(): array {
+            return [ 'action', 'archive', 'background', 'cite', 'classid', 'codebase', 'data', 'formaction', 'href', 'icon', 'longdesc', 'manifest', 'poster', 'profile', 'src', 'usemap', 'xmlns' ];
+        }
+    }
+
     function home_url(): string { return 'https://store.example.test'; }
     function wp_get_upload_dir(): array { return [ 'baseurl' => home_url() . '/uploads' ]; }
     function attachment_url_to_postid( string $url ): int { return $url === wp_get_attachment_url( 1 ) ? 1 : 0; }
