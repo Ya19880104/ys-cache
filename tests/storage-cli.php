@@ -261,6 +261,31 @@ namespace {
         expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', $root . '/site', $root . '/site/wp/wp-admin' ), 'wp-admin resolves to the same folder' );
         expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', '-', $root ), 'The command line finds the same folder without a document root' );
 
+        // 資料夾還不存在時，命令列的 location 提示記下第一個候選（WordPress 目錄底下的 ../store）；補上之後同一個命令列解析到
+        // 上一層的資料夾，仍是同一個命令列（使用者、主機名稱、常數寫法都相同），要刪掉自己留下的提示。另一台主機的提示保留。
+        $notes = $root . '/note-probe.php';
+        file_put_contents( $notes, '<?php [ , $abspath, $constant, $source, $node ] = $argv;'
+            . ' define( "ABSPATH", $abspath ); define( "WP_CONTENT_DIR", $abspath . "wp-content" ); define( "YS_CACHE_STORAGE_ROOT", $constant );'
+            . ' function wp_salt( $scope ) { return "probe"; } function get_current_blog_id() { return 1; }'
+            . ' function wp_normalize_path( $path ) { return str_replace( "\\\\", "/", $path ); }'
+            . ' $GLOBALS["options"] = []; function get_option( $name, $default = false ) { return $GLOBALS["options"][ $name ] ?? $default; }'
+            . ' function update_option( $name, $value, $autoload = null ) { $GLOBALS["options"][ $name ] = $value; return true; }'
+            . ' function delete_option( $name ) { unset( $GLOBALS["options"][ $name ] ); return true; }'
+            . ' require $source; $storage = YangSheep\Cache\YSCacheStorage::class; $name = $storage::COMMAND_LINE_MISMATCH_OPTION . "_location";'
+            . ' $GLOBALS["options"][ $name ] = [ "time" => time() - 60, "user" => null, "root" => "", "web" => "",'
+            . ' "node" => $node === "-" ? php_uname( "n" ) : $node, "base" => rtrim( $abspath, "/\\\\" ) . "/" . $constant ];'
+            . ' $storage::noteCommandLine( true ); echo isset( $GLOBALS["options"][ $name ] ) ? "kept" : "forgotten";' );
+        $note = static fn ( string $abspath, string $constant, string $node ): string => (string) shell_exec( implode( ' ', array_map( 'escapeshellarg',
+            [ PHP_BINARY, $notes, $abspath, $constant, dirname( __DIR__ ) . '/src/YSCacheStorage.php', $node ] ) ) );
+        expect_same( 'forgotten', $note( $root . '/site/wp/', '../store', '-' ),
+            'Forget a missing folder note recorded with the first candidate once the same command line uses another candidate' );
+        mkdir( $root . '/flat', 0700 );
+        mkdir( $root . '/flat-store', 0700 );
+        expect_same( 'forgotten', $note( $root . '/flat/', 'flat-store', '-' ),
+            'Also for a relative name that resolves above the WordPress directory of a standard install' );
+        expect_same( 'kept', $note( $root . '/site/wp/', '../store', 'wp-cli-container' ),
+            'Keep the note of a command line on another host' );
+
         echo "Storage command-line checks passed.\n";
     } finally {
         $files = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::CHILD_FIRST );

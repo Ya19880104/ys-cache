@@ -90,8 +90,10 @@ final class YSCacheStorage {
         $environment = self::environment();
         $origin = self::origin();
         if ( $reachable ) {
-            // 舊版記下的是 YS_CACHE_STORAGE_ROOT 的原始寫法（相對路徑沒有解析），同一個命令列也要認得。
-            $bases = array_unique( [ $origin['base'], defined( 'YS_CACHE_STORAGE_ROOT' ) ? (string) YS_CACHE_STORAGE_ROOT : $origin['base'] ] );
+            // 同一個命令列記下的儲存根目錄可能是相對路徑的任何一個候選：資料夾還不存在時記下第一個候選，補上之後卻解析到
+            // 另一個（WordPress 放在子目錄的 ../x、標準安裝的 x）。舊版記下的是 YS_CACHE_STORAGE_ROOT 的原始寫法，也要認得。
+            $bases = array_values( array_unique( array_merge( [ $origin['base'] ], self::candidates(),
+                defined( 'YS_CACHE_STORAGE_ROOT' ) ? [ (string) YS_CACHE_STORAGE_ROOT ] : [] ) ) );
             foreach ( array_diff( self::NOTE_REASONS, [ 'https' ] ) as $cause ) {
                 $note = self::readNote( $cause );
                 // location 只由同一個命令列（使用者、主機名稱與儲存根目錄都相同）刪除：唯讀掛載同一個資料夾的另一台主機，
@@ -225,21 +227,10 @@ final class YSCacheStorage {
      * （裝置:inode 相同），兩邊才會用同一份儲存區。都不能用時回傳第一個候選（命令列的提示記下它）。
      */
     private static function storageBase(): string {
-        if ( ! defined( 'YS_CACHE_STORAGE_ROOT' ) ) {
-            return (string) sys_get_temp_dir();
+        $candidates = self::candidates();
+        if ( count( $candidates ) === 1 ) {
+            return $candidates[0];
         }
-        $base = (string) YS_CACHE_STORAGE_ROOT;
-        if ( $base === '' || str_starts_with( $base, '/' ) || str_starts_with( $base, '\\' ) || preg_match( '~\A[A-Za-z]:[\\\\/]~', $base ) === 1
-            || str_contains( $base, '://' ) ) {
-            return $base;
-        }
-        $wordpress = rtrim( ABSPATH, '/\\' );
-        $document = rtrim( (string) ( $_SERVER['DOCUMENT_ROOT'] ?? '' ), '/\\' );
-        $candidates = array_values( array_unique( array_filter( [
-            $document !== '' ? $document . '/' . $base : '',
-            $wordpress . '/' . $base,
-            dirname( $wordpress ) . '/' . $base,
-        ] ) ) );
         $web = self::commandLine() ? (string) ( self::webRecord()['root'] ?? '' ) : '';
         if ( $web !== '' ) {
             foreach ( $candidates as $candidate ) {
@@ -255,6 +246,30 @@ final class YSCacheStorage {
             }
         }
         return $candidates[0];
+    }
+
+    /**
+     * 設定的儲存根目錄可能的位置（storageBase() 依序挑選）：沒有設定時是系統暫存目錄，絕對路徑就是它本身；相對路徑依序以
+     * DOCUMENT_ROOT（網頁請求才有）、WordPress 目錄與它的上一層為基準。
+     *
+     * @return string[]
+     */
+    private static function candidates(): array {
+        if ( ! defined( 'YS_CACHE_STORAGE_ROOT' ) ) {
+            return [ (string) sys_get_temp_dir() ];
+        }
+        $base = (string) YS_CACHE_STORAGE_ROOT;
+        if ( $base === '' || str_starts_with( $base, '/' ) || str_starts_with( $base, '\\' ) || preg_match( '~\A[A-Za-z]:[\\\\/]~', $base ) === 1
+            || str_contains( $base, '://' ) ) {
+            return [ $base ];
+        }
+        $wordpress = rtrim( ABSPATH, '/\\' );
+        $document = rtrim( (string) ( $_SERVER['DOCUMENT_ROOT'] ?? '' ), '/\\' );
+        return array_values( array_unique( array_filter( [
+            $document !== '' ? $document . '/' . $base : '',
+            $wordpress . '/' . $base,
+            dirname( $wordpress ) . '/' . $base,
+        ] ) ) );
     }
 
     /** 儲存區的位置：儲存根目錄存在、可寫，而且位置不在網站目錄裡；不建立、不檢查擁有者。不能用時回傳空字串。 */
