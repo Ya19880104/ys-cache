@@ -898,16 +898,31 @@ namespace {
     $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup', 'product_cat' => 'x/%e4%bb%bb2%e4%bb%b6' ], true, 'a second taxonomy value under the wrong parent',
         '/widgets/setup/x/%e4%bb%bb2%e4%bb%b6/', 'widgets/(.+?)/(.+?)/?$', '', 'doc_cat=setup&product_cat=x%2F%e4%bb%bb2%e4%bb%b6' );
     $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup', 'lang' => 'en' ], false, 'a Polylang language on a term archive' );
+    // Custom Post Type Permalinks 把 %分類% 換成「分類名稱=」：分類沒有查詢變數（query_var=false）時 WordPress 丟掉那一段，
+    // 彙整頁寫什麼都顯示同一頁。單篇內容的同一種寫法交給分類檢查（上面的 /kits/x/install/）。
+    $GLOBALS['rewrite_rules'] += [
+        'kitsets/(.+?)/(.+?)/?$' => 'index.php?doc_cat=$matches[1]&private_tax=$matches[2]',
+        'doc-archive/(.+?)/?$' => 'index.php?post_type=doc&private_tax=$matches[1]',
+    ];
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup' ], true, 'any value of a taxonomy name without a query variable after a term archive',
+        '/kitsets/setup/zzz/', 'kitsets/(.+?)/(.+?)/?$', '', 'doc_cat=setup&private_tax=zzz' );
+    $check( $GLOBALS['terms'][8], [ 'doc_cat' => 'setup' ], true, 'an existing term of a taxonomy name without a query variable after a term archive',
+        '/kitsets/setup/x/', 'kitsets/(.+?)/(.+?)/?$', '', 'doc_cat=setup&private_tax=x' );
+    $check( new WP_Post_Type( 'doc' ), [ 'post_type' => 'doc' ], true, 'any value of a taxonomy name without a query variable after a post type archive',
+        '/doc-archive/zzz/', 'doc-archive/(.+?)/?$', '', 'post_type=doc&private_tax=zzz' );
     // 日期彙整也一樣（查詢物件是 null）：殘留的路由要在日期彙整正式網址的清除群組裡，一般的日期彙整照常寫入。
     $GLOBALS['rewrite_rules'] += [
         '([0-9]{4})/([0-9]{1,2})/events/([^/]+)/?$' => 'index.php?year=$matches[1]&monthnum=$matches[2]&r15_event=$matches[3]',
         '([0-9]{4})/([0-9]{1,2})/?$' => 'index.php?year=$matches[1]&monthnum=$matches[2]',
+        'kit/(.+?)/date/([0-9]{4})/([0-9]{1,2})/?$' => 'index.php?private_tax=$matches[1]&year=$matches[2]&monthnum=$matches[3]',
     ];
     $GLOBALS['is_date'] = true;
     $check( null, [ 'year' => '2026', 'monthnum' => '09' ], true, 'any value of a date archive route that a deactivated plugin left',
         '/2026/09/events/zzz/', '([0-9]{4})/([0-9]{1,2})/events/([^/]+)/?$', '2026/09/events/zzz', 'year=2026&monthnum=09&r15_event=zzz' );
     $check( null, [ 'year' => '2026', 'monthnum' => '09' ], false, 'a month archive',
         '/2026/09/', '([0-9]{4})/([0-9]{1,2})/?$', '2026/09', 'year=2026&monthnum=09' );
+    $check( null, [ 'year' => '2026', 'monthnum' => '09' ], true, 'any value of a taxonomy name without a query variable before a date archive',
+        '/kit/zzz/date/2026/09/', 'kit/(.+?)/date/([0-9]{4})/([0-9]{1,2})/?$', 'kit/zzz/date/2026/09', 'private_tax=zzz&year=2026&monthnum=09' );
     unset( $GLOBALS['is_date'] );
     $GLOBALS['public_query_vars'][] = 'r14_filter';
     $check( new WP_Post_Type( 'product' ), [ 'post_type' => 'product', 'r14_filter' => 'red' ], false, 'the filter route of an active plugin',

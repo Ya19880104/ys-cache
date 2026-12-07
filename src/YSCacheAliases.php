@@ -474,10 +474,12 @@ final class YSCacheAliases {
      * 網址的這一段不影響顯示的內容。停用外掛後殘留的虛擬頁規則（pagename=固定頁&x=$matches[1]、name=$matches[1]&x=$matches[2]），
      * 以及不公開的分類以自訂查詢變數寫進固定網址的規則（前台的 WP_Taxonomy 把 query_var 改成 false）都是這樣。
      * 樣板裡的常數不在網址裡，不算；規則裡寫死的擷取群組也不算（Custom Post Type Permalinks 的 (events)/… => slug=$matches[1]，
-     * 值永遠是那段文字）。分類名稱與 taxonomy／term 交給 postTermsAlias()（已指派的其他分類也接受）；名稱是空的（沒有查詢變數的
-     * 端點）交給 endpointAlias()。
+     * 值永遠是那段文字）。單篇內容的分類名稱與 taxonomy／term 交給 postTermsAlias()（已指派的其他分類也接受）；名稱是空的（沒有
+     * 查詢變數的端點）交給 endpointAlias()。彙整頁（$archive）沒有那種檢查：taxonomy／term 交給 archiveRouteAlias() 的配對判斷，
+     * 分類名稱只有現在仍是某個分類的查詢變數時才放過。分類以 query_var=false 或另一個名稱註冊、或前台不公開查詢時，規則寫的
+     * 分類名稱（Custom Post Type Permalinks 把 %分類% 換成「分類名稱=」）一定被 WordPress 丟掉，那一段寫什麼都顯示同一頁。
      */
-    private static function droppedCapture( array $vars, string $query ): bool {
+    private static function droppedCapture( array $vars, string $query, bool $archive = false ): bool {
         global $wp, $wp_rewrite;
         $rule = is_object( $wp ) ? (string) ( $wp->matched_rule ?? '' ) : '';
         if ( $rule === '' || $query === '' || ! is_array( $wp->public_query_vars ?? null ) || ! is_object( $wp_rewrite )
@@ -498,7 +500,7 @@ final class YSCacheAliases {
         }
         $taxonomyVars = [ 'taxonomy', 'term' ];
         foreach ( function_exists( 'get_taxonomies' ) ? (array) get_taxonomies( [], 'objects' ) : [] as $taxonomy ) {
-            foreach ( [ $taxonomy->name ?? null, $taxonomy->query_var ?? null ] as $name ) {
+            foreach ( $archive ? [ $taxonomy->query_var ?? null ] : [ $taxonomy->name ?? null, $taxonomy->query_var ?? null ] as $name ) {
                 if ( is_string( $name ) && $name !== '' ) {
                     $taxonomyVars[] = $name;
                 }
@@ -516,7 +518,8 @@ final class YSCacheAliases {
 
     /**
      * 分類、作者、文章類型與日期彙整的規則有段落不影響顯示的內容時，網址必須在彙整正式網址的清除群組裡（比照單篇的 rewrittenAlias()）：
-     * - 規則從網址取出的值被 WordPress 丟掉（droppedCapture()）：停用外掛後殘留的彙整路由，例如 /product-category/x/filter/任意/。
+     * - 規則從網址取出的值被 WordPress 丟掉（droppedCapture()）：停用外掛後殘留的彙整路由，例如 /product-category/x/filter/任意/；
+     *   規則寫的分類名稱在前台不是查詢變數（Custom Post Type Permalinks 的目錄層或分類日期規則，分類以 query_var=false 註冊）。
      * - 規則有兩組以上 taxonomy=…&term=（自訂文章類型網址帶分類段時，WordPress 替各層目錄產生的規則）：前面幾組被最後一組覆蓋。
      * - 規則的 taxonomy=…&term= 被 WordPress 丟掉（不公開查詢的分類在前台或 WP-Cron 重建規則後只剩這種寫法，WP::parse_request()
      *   把它 unset）：那一段寫什麼都顯示同一頁。
@@ -530,7 +533,7 @@ final class YSCacheAliases {
         foreach ( $pairs as [ $pairTaxonomy, $pairTerm ] ) {
             $droppedPair = $droppedPair || ( $pairTerm !== '' && ( $vars['taxonomy'] ?? null ) !== $pairTaxonomy );
         }
-        if ( ! is_object( $wp ) || (string) ( $wp->matched_rule ?? '' ) === '' || ( count( $pairs ) < 2 && ! $droppedPair && ! self::droppedCapture( $vars, $query ) ) ) {
+        if ( ! is_object( $wp ) || (string) ( $wp->matched_rule ?? '' ) === '' || ( count( $pairs ) < 2 && ! $droppedPair && ! self::droppedCapture( $vars, $query, true ) ) ) {
             return false;
         }
         $link = '';
