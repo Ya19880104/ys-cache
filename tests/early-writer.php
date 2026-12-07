@@ -109,6 +109,13 @@ namespace {
             if ( $hook === 'ys_cache_allow_request' ) {
                 return $GLOBALS['fixture_allow_request'] ?? $value;
             }
+            // 站方的篩選器：X-Fixture-Deny-Html 否決這次回應，X-Fixture-Personal-Cookie 登記會員外掛自己的 cookie 名稱。
+            if ( $hook === 'ys_cache_allow_html' && isset( $_SERVER['HTTP_X_FIXTURE_DENY_HTML'] ) ) {
+                return false;
+            }
+            if ( $hook === 'ys_cache_personal_response_cookies' && isset( $_SERVER['HTTP_X_FIXTURE_PERSONAL_COOKIE'] ) ) {
+                return [ ...(array) $value, 'fixture_member_' ];
+            }
             return $value;
         }
         function do_action( string $hook, ...$args ) {
@@ -133,7 +140,8 @@ namespace {
         function get_site_option( string $name, $default = false ) { return $default; }
         function wp_parse_url( string $url, int $component = -1 ) { return parse_url( $url, $component ); }
         // TranslatePress Multiple Domains 在語言網域的請求把 home_url() 換成語言網域（fixture_home_host）。
-        function home_url( string $path = '' ) { return 'https://' . ( $GLOBALS['fixture_home_host'] ?? FIXTURE_HOST ) . $path; }
+        // 網站位址是 http、由代理提供 https 時，沒有 HTTPS 的命令列看到 http（fixture_home_scheme）。
+        function home_url( string $path = '' ) { return ( $GLOBALS['fixture_home_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['fixture_home_host'] ?? FIXTURE_HOST ) . $path; }
         function wp_normalize_path( string $path ) { return str_replace( '\\', '/', $path ); }
         function wp_salt( string $scheme = 'auth' ) { return 'early-writer-fixture-' . $scheme; }
         function get_current_blog_id() { return 1; }
@@ -261,6 +269,16 @@ namespace {
             echo json_encode( YangSheep\Cache\YSCache::purgeStockPages( [ home_url( '/stock-item/' ) ], [] ) );
             return;
         }
+        if ( $path === '/__purge-stock-cli/' ) {
+            // 系統排程以命令列執行 wp-cron.php：網站位址是 http、由代理提供 https，命令列看不出 HTTPS；佇列裡是網頁記下的 https 網址。
+            define( 'WP_CLI', true );
+            unset( $_SERVER['HTTPS'] );
+            $GLOBALS['fixture_options']['home'] = 'http://' . FIXTURE_HOST;
+            $GLOBALS['fixture_home_scheme'] = 'http';
+            header( 'Content-Type: application/json' );
+            echo json_encode( YangSheep\Cache\YSCache::purgeStockPages( [ 'https://' . FIXTURE_HOST . '/stock-item/' ], [] ) );
+            return;
+        }
         if ( $path === '/__save/' ) {
             $saved = YangSheep\Cache\YSCache::save( [ 'early' => '1', 'serve_cart_visitors' => '', 'preload' => 0,
                 'ignore_params' => "campaign_ref\n<b>partner</b>", 'early_paths' => '/', 'early_pixel_shell' => true, 'guest_template' => true ] );
@@ -372,6 +390,16 @@ namespace {
                 static $woocommerce;
                 return $woocommerce ??= (object) [ 'cart' => new FixtureFragmentsCart() ];
             }
+            // 與頁面相同的請求層排除：依地理定位計稅、整站「即將推出」、站方以 ys_cache_allow_request 否決。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_GEOLOCATION'] ) ) {
+                $GLOBALS['fixture_options']['woocommerce_calc_taxes'] = 'yes';
+                $GLOBALS['fixture_options']['woocommerce_default_customer_address'] = 'geolocation';
+            }
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_COMING_SOON'] ) ) {
+                $GLOBALS['fixture_options']['woocommerce_coming_soon'] = 'yes';
+                $GLOBALS['fixture_options']['woocommerce_store_pages_only'] = 'no';
+            }
+            $GLOBALS['fixture_allow_request'] = isset( $_SERVER['HTTP_X_FIXTURE_DENY_REQUEST'] ) ? false : null;
         }
         if ( str_starts_with( $path, '/pixel-' ) ) {
             define( 'PYS_VERSION', '12.6.8' );
@@ -491,16 +519,33 @@ namespace {
         $cache->reviewSharedRender();
         if ( ( $_GET['wc-ajax'] ?? '' ) === 'get_refreshed_fragments' ) {
             // WooCommerce 在 template_redirect 處理 wc-ajax：送出不快取的標頭，處理函式之前是寫入端（wc_ajax_get_refreshed_fragments 優先序 0）。
+            // WC_AJAX::wc_ajax_headers()：send_nosniff_header()、wc_nocache_headers()，wp_send_json() 再換成 JSON。
+            header( 'X-Content-Type-Options: nosniff' );
             header( 'Content-Type: application/json; charset=UTF-8' );
             header( 'Cache-Control: no-cache, must-revalidate, max-age=0, no-store, private' );
+            header( 'X-Robots-Tag: noindex' );
             header( 'X-Fixture-Rendered: fragments' );
             $cache->captureFragments();
             if ( isset( $_SERVER['HTTP_X_FIXTURE_STATE_COOKIE'] ) ) {
                 header( 'Set-Cookie: woocommerce_cart_hash=abc; path=/', false );
             }
+            // 會員外掛的 cookie（由 ys_cache_personal_response_cookies 登記）、印進片段的新訪客識別碼、與訪客無關的同意 cookie。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_PERSONAL_COOKIE'] ) ) {
+                header( 'Set-Cookie: fixture_member_level=gold; path=/', false );
+            }
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_PRINTED_COOKIE'] ) ) {
+                header( 'Set-Cookie: fixture_visitor=9f8e7d6c5b4a39281706; path=/', false );
+            }
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_CONSENT_COOKIE'] ) ) {
+                header( 'Set-Cookie: fixture_consent=1; path=/', false );
+            }
             $empty = WC()->cart->is_empty();
-            echo json_encode( [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content"><p>' . ( $empty ? 'No products in the cart.' : '2 items' ) . '</p></div>',
-                'span.count' => '<span class="count">' . ( $empty ? 0 : 2 ) . '</span>' ], 'cart_hash' => $empty ? '' : 'abc' ] );
+            $fragmentsReply = [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content"><p>' . ( $empty ? 'No products in the cart.' : '2 items' ) . '</p></div>',
+                'span.count' => '<span class="count">' . ( $empty ? 0 : 2 ) . '</span>' ], 'cart_hash' => $empty ? '' : 'abc' ];
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_PRINTED_COOKIE'] ) ) {
+                $fragmentsReply['fragments']['div.fixture-visitor'] = '<div class="fixture-visitor" data-visitor="9f8e7d6c5b4a39281706"></div>';
+            }
+            echo json_encode( $fragmentsReply );
             return;
         }
         if ( $path === '/redirect-canonical/' ) {
@@ -1105,13 +1150,14 @@ namespace {
         expect_same( [ 'miss', 'fragments', 'yes' ], [ $header( $firstFragments, 'x-ys-cache-early' ), $header( $firstFragments, 'x-fixture-rendered' ), $header( $firstFragments, 'x-fixture-pys-skip-session' ) ],
             'The first empty-cart fragments request reaches WooCommerce without a PixelYourSite session' );
         $fragmentsEntry = $stored( '/', 'd', $fragmentsQuery );
-        expect_same( [ [ 'Content-Type: application/json; charset=UTF-8' ], $firstFragments['body'] ], [ $fragmentsEntry['headers'] ?? null, $fragmentsEntry['html'] ?? null ],
-            'Store the empty-cart fragments as JSON' );
+        expect_same( [ [ 'Content-Type: application/json; charset=UTF-8', 'X-Content-Type-Options: nosniff' ], $firstFragments['body'] ],
+            [ $fragmentsEntry['headers'] ?? null, $fragmentsEntry['html'] ?? null ], 'Store the empty-cart fragments as JSON, keeping WooCommerce\'s nosniff header' );
         $cachedFragments = $post( $fragmentsUrl, [ 'Cookie: PHPSESSID=abc; _ga=GA1.1.1' ] );
         expect_same( [ 200, 'HIT', 'early', '', $firstFragments['body'] ], [ $cachedFragments['status'], $header( $cachedFragments, 'x-ys-cache' ), $header( $cachedFragments, 'x-ys-cache-engine' ),
             $header( $cachedFragments, 'x-fixture-rendered' ), $cachedFragments['body'] ], 'Serve the fragments before WordPress loads' );
-        expect_same( [ 'application/json; charset=UTF-8', true ], [ $header( $cachedFragments, 'content-type' ), str_contains( $header( $cachedFragments, 'cache-control' ), 'no-store' ) ],
-            'Replay the JSON content type and keep browsers and CDNs from storing it' );
+        expect_same( [ 'application/json; charset=UTF-8', true, 'nosniff', 'noindex' ], [ $header( $cachedFragments, 'content-type' ), str_contains( $header( $cachedFragments, 'cache-control' ), 'no-store' ),
+            $header( $cachedFragments, 'x-content-type-options' ), $header( $cachedFragments, 'x-robots-tag' ) ],
+            'Replay the JSON content type and nosniff, and keep browsers, CDNs and search engines from storing it' );
         $cartFragments = $post( $fragmentsUrl, [ 'Cookie: woocommerce_items_in_cart=1; woocommerce_cart_hash=abc' ] );
         expect_same( [ 'cookie', 'fragments' ], [ $header( $cartFragments, 'x-ys-cache-early' ), $header( $cartFragments, 'x-fixture-rendered' ) ], 'A cart with items gets live fragments' );
         // 重開瀏覽器後回訪的顧客只剩 WooCommerce 工作階段 cookie（購物車 cookie 隨瀏覽器關閉消失），購物車可能仍有商品：不送出存下的空購物車片段。
@@ -1128,10 +1174,27 @@ namespace {
         // 寫入端不存的回應：購物車其實有商品（cookie 被擋掉）、回應設定了購物車 cookie。清除首頁後，乾淨的請求又會寫入。
         expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purging the home page clears the fragments' );
         $nextSecond();
-        foreach ( [ 'X-Fixture-Cart-Items: 1' => 'A cart that still has items', 'X-Fixture-State-Cookie: 1' => 'A reply that sets a cart cookie' ] as $flag => $label ) {
+        foreach ( [ 'X-Fixture-Cart-Items: 1' => 'A cart that still has items', 'X-Fixture-State-Cookie: 1' => 'A reply that sets a cart cookie',
+            'X-Fixture-Personal-Cookie: 1' => 'A reply that sets a cookie added with ys_cache_personal_response_cookies',
+            'X-Fixture-Printed-Cookie: 1' => 'A reply that prints a new cookie value', 'X-Fixture-Deny-Html: 1' => 'A reply refused by ys_cache_allow_html' ] as $flag => $label ) {
             expect_same( 'fragments', $header( $post( $fragmentsUrl, [ $flag ] ), 'x-fixture-rendered' ), $label . ' reaches WooCommerce' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ' is not stored' );
         }
+        // 與頁面相同的請求層排除：這些請求不當成共用渲染（PixelYourSite 照常開 session），回應也不寫入。
+        foreach ( [ 'X-Fixture-Geolocation: 1' => 'A store that taxes by the visitor\'s location', 'X-Fixture-Coming-Soon: 1' => 'A store in coming-soon mode',
+            'X-Fixture-Deny-Request: 1' => 'A request refused by ys_cache_allow_request' ] as $flag => $label ) {
+            $vetoed = $post( $fragmentsUrl, [ $flag ] );
+            expect_same( [ 'miss', 'fragments', '' ], [ $header( $vetoed, 'x-ys-cache-early' ), $header( $vetoed, 'x-fixture-rendered' ), $header( $vetoed, 'x-fixture-pys-skip-session' ) ],
+                $label . ' gets live fragments rendered as that visitor' );
+            expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ': the fragments are not stored' );
+        }
+        // 與訪客無關的 cookie（同意設定）不影響寫入：觸發的訪客照常收到，共用副本不帶 cookie。
+        $consentFragments = $post( $fragmentsUrl, [ 'X-Fixture-Consent-Cookie: 1' ] );
+        $consentEntry = $stored( '/', 'd', $fragmentsQuery );
+        expect_same( [ 'fixture_consent=1; path=/', [ 'Content-Type: application/json; charset=UTF-8', 'X-Content-Type-Options: nosniff' ] ],
+            [ $header( $consentFragments, 'set-cookie' ), $consentEntry['headers'] ?? null ], 'A reply with an unrelated new cookie is stored without the cookie' );
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the home page again' );
+        $nextSecond();
         // 只帶 WooCommerce 工作階段 cookie：購物車是空的也交給 WooCommerce，回應不寫入。
         $sessionFragments = $post( $fragmentsUrl, [ $wooSessionCookie ] );
         expect_same( [ 'cookie', 'fragments', null ], [ $header( $sessionFragments, 'x-ys-cache-early' ), $header( $sessionFragments, 'x-fixture-rendered' ), $stored( '/', 'd', $fragmentsQuery ) ],
@@ -1308,6 +1371,11 @@ namespace {
         expect_same( 'ok', $worker[0]['status'] ?? null, 'The background stock job reports success' );
         expect_same( 'HIT', $header( $fetch( '/stock-item/' ), 'x-ys-cache' ), 'The background job keeps the refilled early entry' );
         expect_same( '', (string) @file_get_contents( $root . '/events.log' ), 'The background job does not purge the page twice' );
+        // 同一個背景工作改由命令列執行（網站位址是 http、由代理提供 https）：drop-in 仍屬於這個網站，同樣不再清一次。
+        $cliWorker = json_decode( $fetch( '/__purge-stock-cli/' )['body'], true );
+        expect_same( 'ok', $cliWorker[0]['status'] ?? null, 'The background stock job run from the command line reports success' );
+        expect_same( '', (string) @file_get_contents( $root . '/events.log' ), 'The command-line job does not purge the page twice' );
+        expect_same( 'HIT', $header( $fetch( '/stock-item/' ), 'x-ys-cache' ), 'The command-line job keeps the refilled early entry' );
 
         // 推測式預取只排除購物車、結帳與帳戶頁。
         expect_same( [ '/wp-admin/*', '/cart', '/cart/*', '/checkout', '/checkout/*', '/my-account', '/my-account/*' ],

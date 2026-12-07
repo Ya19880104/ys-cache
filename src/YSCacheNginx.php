@@ -16,6 +16,7 @@ final class YSCacheNginx {
         return self::hasCurl() && self::connection() !== null;
     }
 
+    /** 背景清除工作的身分：迴路連接埠與網站本身的位址（site()，不隨請求的網域或命令列改變）。 */
     public static function fingerprint(): string {
         $connection = self::connection();
         return $connection === null ? '' : hash( 'sha256', serialize( [ $connection['port'], $connection['site'] ] ) );
@@ -78,8 +79,17 @@ final class YSCacheNginx {
         return compact( 'port', 'secret' );
     }
 
+    /**
+     * 網站本身的位址：home 選項（get_option()，不經 home_url 篩選器）。語言網域的請求或它觸發的 WP-Cron 裡，home_url() 是語言網域
+     * （TranslatePress Multiple Domains）；網站位址是 http、由代理提供 https 時，網頁請求的 home_url() 是 https、命令列是 http。
+     * 以 home_url() 為準時，背景工作的身分在這些情境下不同、整筆被刪掉，迴路清除也會核對到語言網域的主機。
+     */
     private static function site(): ?array {
-        $parts = wp_parse_url( home_url( '/' ) );
+        $home = function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
+        $parts = wp_parse_url( $home !== '' ? rtrim( $home, '/' ) . '/' : home_url( '/' ) );
+        if ( ! is_array( $parts ) ) {
+            return null;
+        }
         $host = strtolower( $parts['host'] ?? '' );
         $scheme = strtolower( $parts['scheme'] ?? '' );
         $path = self::decodedPath( $parts['path'] ?? '/' );
@@ -103,9 +113,15 @@ final class YSCacheNginx {
             return null;
         }
         $parts = wp_parse_url( $url );
+        if ( ! is_array( $parts ) ) {
+            return null;
+        }
         $scheme = strtolower( $parts['scheme'] ?? '' );
-        if ( $scheme !== $site['scheme'] || strcasecmp( $parts['host'] ?? '', $site['host'] ) !== 0 ||
-            ( $parts['port'] ?? ( $scheme === 'https' ? 443 : 80 ) ) !== $site['port'] ||
+        $port = $parts['port'] ?? ( $scheme === 'https' ? 443 : 80 );
+        // 網站本身主機的 http 與 https 網址都接受（預設連接埠，或與網站位址相同的協定與連接埠）：網站位址是 http、由代理提供 https 時，
+        // 網頁記下的是 https 網址、命令列記下的是 http 網址；迴路清除只送路徑。
+        $samePort = ( $scheme === $site['scheme'] && $port === $site['port'] ) || ( $scheme === 'https' && $port === 443 ) || ( $scheme === 'http' && $port === 80 );
+        if ( ! in_array( $scheme, [ 'http', 'https' ], true ) || strcasecmp( $parts['host'] ?? '', $site['host'] ) !== 0 || ! $samePort ||
             isset( $parts['user'] ) || isset( $parts['pass'] ) || isset( $parts['query'] ) || isset( $parts['fragment'] ) ) {
             return null;
         }

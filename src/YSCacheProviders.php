@@ -74,9 +74,11 @@ final class YSCacheProviders
     public static function targetBatchLimit(array $settings): int
     {
         $limit = empty($settings['nginx']['enabled']) ? 100 : 5;
+        // 網站位址是 http 時每個 HTML 網址會清 http 與 https 兩個版本（purge()）。
+        $schemes = self::httpSite(self::siteParts()) ? 2 : 1;
         foreach ((array) ($settings['cdn'] ?? []) as $layer) {
             if (is_array($layer) && !empty($layer['enabled']) && ($layer['provider'] ?? '') === 'bunny') {
-                $fanout = max(1, count(self::htmlHostsForLayer($settings, $layer)));
+                $fanout = max(1, count(self::htmlHostsForLayer($settings, $layer))) * $schemes;
                 $limit = min($limit, max(1, intdiv(self::MAX_BUNNY_URLS, $fanout)));
             }
         }
@@ -272,12 +274,13 @@ final class YSCacheProviders
             return $results;
         }
         $targeted = $scope === 'urls' || ($scope === 'cdn' && $urls !== []);
-        // 網站位址是 http、網頁由代理提供 https 時，命令列或 WP-Cron 裡的 home_url() 是 http，背景佇列的網址卻是網頁請求記下的
-        // https（YSCache::pagePurgeTarget() 只把同主機、沒有指定連接埠的網址當成網站本身的 https 網址）：這次清除以 https 為準。
-        // 同一批裡命令列記下的 http 網址是同一個網站的頁面，訪客看到的副本也是 https，一起改以 https 清除，不會被當成外站略過。
-        if ($targeted && $site['scheme'] === 'http' && $site['port'] === 80 && self::secureSiteUrl($urls, $site)) {
-            $site = array_replace($site, ['scheme' => 'https', 'port' => 443]);
-            $urls = self::secureUrls($urls, $site['host']);
+        // 網站位址是 http、預設連接埠時（httpSite()），訪客可能經代理以 https 瀏覽：網頁請求記下 https 網址，命令列或 WP-Cron
+        // 記下 http 網址（YSCache::pagePurgeTarget() 只把同主機、沒有指定連接埠的網址當成網站本身的網址），CDN 上兩種副本都可能有。
+        // 指定網址的清除一律以網站本身的 http 位址比對，HTML 網址同時清除 http 與 https 兩個版本（layerUrls()）；
+        // 純 http 網站多清一個不存在的副本無害。
+        if ($targeted && self::httpSite($site)) {
+            $site = array_replace($site, ['scheme' => 'http', 'port' => 80, 'dual' => true]);
+            $urls = self::plainUrls($urls, $site['host']);
         }
         $sources = $targeted ? self::assetSources($site) : [];
         [$aliases, $dedicated, $conflict] = self::aliasTopology($settings, $site);
@@ -316,28 +319,24 @@ final class YSCacheProviders
         return $stored === [] || ($request !== [] && $request['host'] === $stored['host']) ? $request : $stored;
     }
 
-    /** 網址中有網站本身主機的 https 網址（預設連接埠）。 */
-    private static function secureSiteUrl(array $urls, array $site): bool
+    /** 網站位址（home 選項，不經 home_url 篩選器）是這個主機的 http、預設連接埠。 */
+    private static function httpSite(array $site): bool
     {
-        foreach ($urls as $url) {
-            $parts = is_string($url) ? self::urlParts(self::text($url), []) : [];
-            if ($parts !== [] && $parts['scheme'] === 'https' && $parts['port'] === 443 && $parts['host'] === $site['host']) {
-                return true;
-            }
-        }
-        return false;
+        $home = function_exists('get_option') ? (string) get_option('home', '') : '';
+        $stored = $home !== '' ? self::urlParts(rtrim($home, '/') . '/', []) : [];
+        return $site !== [] && $stored !== [] && $stored['scheme'] === 'http' && $stored['port'] === 80 && $stored['host'] === $site['host'];
     }
 
-    /** 把網站本身主機、預設連接埠的 http 網址換成 https；路徑與查詢字串原樣保留，其他網址不變。 */
-    private static function secureUrls(array $urls, string $host): array
+    /** 把網站本身主機、預設連接埠的 https 網址換成 http（以網站本身的 http 位址比對）；路徑與查詢字串原樣保留，其他網址不變。 */
+    private static function plainUrls(array $urls, string $host): array
     {
         return array_map(static function ($url) use ($host) {
             $text = is_string($url) ? self::text($url) : '';
             $parts = $text !== '' ? self::urlParts($text, []) : [];
-            if ($parts === [] || $parts['scheme'] !== 'http' || $parts['port'] !== 80 || $parts['host'] !== $host) {
+            if ($parts === [] || $parts['scheme'] !== 'https' || $parts['port'] !== 443 || $parts['host'] !== $host) {
                 return $url;
             }
-            return preg_replace('~\Ahttp://[^/?#]*~i', 'https://' . $host, $text) ?? $url;
+            return preg_replace('~\Ahttps://[^/?#]*~i', 'http://' . $host, $text) ?? $url;
         }, $urls);
     }
 
@@ -821,6 +820,10 @@ final class YSCacheProviders
             if ($kind === null || ($site_origin && $html_hosts !== [] && ($hostname === '' || in_array($hostname, $html_hosts, true)))) {
                 foreach ($html_hosts as $host) {
                     $files[] = self::origin(array_replace($site, ['host' => $host])) . self::pathWithQuery($parts);
+                    if (!empty($site['dual'])) {
+                        // 網站位址是 http 的網站（purge() 的 httpSite()）：訪客經代理看到的 https 副本一起清。
+                        $files[] = self::origin(array_replace($site, ['host' => $host, 'scheme' => 'https', 'port' => 443])) . self::pathWithQuery($parts);
+                    }
                 }
             } else {
                 $origin = $hostname === '' ? self::origin($parts) : 'https://' . $hostname;

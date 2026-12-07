@@ -47,7 +47,9 @@ namespace {
     require dirname( __DIR__ ) . '/src/YSCacheNginx.php';
 
     function __( string $message ): string { return $message; }
+    /** home_url() 隨請求改變（TranslatePress 語言網域、命令列看不出 HTTPS）；home 選項（$GLOBALS['home_option']）是網站本身的位址。 */
     function home_url( string $path ): string { return $GLOBALS['site'] . $path; }
+    function get_option( string $name, $default = false ) { return $name === 'home' ? ( $GLOBALS['home_option'] ?? $default ) : $default; }
     function wp_parse_url( string $url ): array|false { return parse_url( $url ); }
 
     function check( $actual, $expected, string $message ): void {
@@ -109,7 +111,8 @@ namespace {
     check( $request->options[CURLOPT_FOLLOWLOCATION], false, 'Redirects are disabled' );
     check( $request->options[CURLOPT_CONNECTTIMEOUT_MS] < $request->options[CURLOPT_TIMEOUT_MS], true, 'Connect and transfer timeouts are bounded' );
 
-    foreach ( [ 'https://other.test/wp/contact/', 'http://example.test/wp/contact/', 'https://example.test:444/wp/contact/',
+    foreach ( [ 'https://other.test/wp/contact/', 'http://example.test:8080/wp/contact/', 'https://example.test:444/wp/contact/',
+        'https://example.test:80/wp/contact/', 'http://example.test:443/wp/contact/', 'ftp://example.test/wp/contact/',
         'https://example.test/wordpress/contact/', 'https://example.test/wp/../secret', 'https://example.test/wp/%2e%2e/secret',
         'https://example.test/wp/contact/*', 'https://example.test/wp/contact/%2A', 'https://example.test/wp/%252a',
         'https://example.test/wp/%2fcontact', 'https://example.test/wp/%5ccontact', 'https://example.test/wp//contact',
@@ -131,6 +134,31 @@ namespace {
     check( $request->url, 'http://127.0.0.1:19081/_ys-cache-nginx/page', 'Exact target cannot change the transport URL' );
     check( $request->options[CURLOPT_CUSTOMREQUEST], 'PURGE', 'Clearing uses the PURGE method' );
     check( end( $request->options[CURLOPT_HTTPHEADER] ), 'X-YS-Nginx-Path: /wp/%E8%81%AF%E7%B5%A1/', 'The path header retains bytes required by the native cache key' );
+
+    // 網站本身主機的 http 與 https 網址是同一個頁面（網站位址是 http、由代理提供 https 時，網頁記下 https 網址、命令列記下 http 網址）。
+    prepare( [ response( 204 ), response( 204 ) ] );
+    check( Nginx::purge( [ 'http://example.test/wp/contact/', 'https://example.test/wp/contact/' ] )['status'], 'ok', 'Accept the site\'s page in both schemes on default ports' );
+    check( [ count( $GLOBALS['requests'] ), end( $GLOBALS['requests'][1]->options[CURLOPT_HTTPHEADER] ) ], [ 2, 'X-YS-Nginx-Path: /wp/contact/' ],
+        'Both schemes clear the same path once' );
+
+    // 網站位址取自 home 選項：網頁請求（代理提供 https）、命令列（http）與 TranslatePress 語言網域的請求，背景工作的身分相同，
+    // 也都核對網站本身的主機。
+    $GLOBALS['home_option'] = 'http://example.test/wp';
+    $GLOBALS['site'] = 'https://example.test/wp';
+    $webTarget = Nginx::fingerprint();
+    $GLOBALS['site'] = 'http://example.test/wp';
+    check( Nginx::fingerprint(), $webTarget, 'WP-CLI on an http site behind an HTTPS proxy has the same queue target as web requests' );
+    $GLOBALS['site'] = 'https://de.example.test/wp';
+    check( Nginx::fingerprint(), $webTarget, 'A request on a language domain has the same queue target' );
+    prepare( [ response( 204 ), response( 204 ) ] );
+    check( Nginx::purge( [ 'https://example.test/wp/contact/' ] )['status'], 'ok', 'A language-domain request clears the site\'s own page and verifies the site\'s own host' );
+    prepare( [] );
+    check( Nginx::purge( [ 'https://de.example.test/wp/contact/' ] )['status'], 'error', 'A language-domain URL is not one of the site\'s Nginx pages' );
+    check( $GLOBALS['requests'], [], 'A rejected language-domain URL never connects' );
+    $GLOBALS['home_option'] = 'https://example.test/wp';
+    check( Nginx::fingerprint() === $webTarget, false, 'Moving the site to HTTPS identifies a different queue target' );
+    unset( $GLOBALS['home_option'] );
+    $GLOBALS['site'] = 'https://Example.Test/wp';
 
     prepare( [ response( 204, 'oss' ), response( 200, 'oss' ) ] );
     check( Nginx::purge()['status'], 'ok', 'OSS synchronous site-wide sweep confirms success' );

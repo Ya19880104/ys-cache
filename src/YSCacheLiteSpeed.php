@@ -90,7 +90,7 @@ final class YSCacheLiteSpeed {
         if ( ! self::sameSite( $site, wp_parse_url( $endpoint ) ) ) {
             return self::result( 'error', __( 'LiteSpeed purge requires a same-origin WordPress admin loopback.', 'ys-cache' ) );
         }
-        $tags = self::requestedTags( $urls, $site );
+        $tags = self::requestedTags( $urls, self::pageSite( $site ) );
         if ( $tags === [] ) {
             return self::result( 'error', __( 'Use a valid same-site page URL to clear LiteSpeed Cache.', 'ys-cache' ) );
         }
@@ -195,7 +195,7 @@ final class YSCacheLiteSpeed {
                 return [];
             }
             $parts = wp_parse_url( $url );
-            if ( ! self::sameSite( $site, $parts ) ) {
+            if ( ! self::samePageSite( $site, $parts ) ) {
                 return [];
             }
             $path = $parts['path'] ?? '/';
@@ -210,6 +210,34 @@ final class YSCacheLiteSpeed {
             $tags[] = $prefix . $tag;
         }
         return array_unique( $tags );
+    }
+
+    /**
+     * 頁面網址比對用的網站本身位址：home 選項（get_option()，不經 home_url 篩選器）。語言網域的請求或它觸發的 WP-Cron 裡
+     * home_url() 是語言網域（TranslatePress Multiple Domains），網站本身的頁面網址不能因此被當成外站。admin-ajax 迴路的
+     * 同源檢查仍用這次請求的位址（迴路送到這次請求的主機）。
+     */
+    private static function pageSite( $request ) {
+        $home = function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
+        $stored = $home !== '' ? wp_parse_url( rtrim( $home, '/' ) . '/' ) : null;
+        return is_array( $stored ) && isset( $stored['host'], $stored['scheme'] ) ? $stored : $request;
+    }
+
+    /**
+     * 頁面網址屬於網站本身：主機相同，而且協定與連接埠與網站位址相同，或是預設連接埠的 http／https
+     * （網站位址是 http、由代理提供 https 時，網頁記下 https 網址、命令列記下 http 網址；LiteSpeed 的標籤只由路徑算出）。
+     */
+    private static function samePageSite( $site, $target ): bool {
+        if ( self::sameSite( $site, $target ) ) {
+            return true;
+        }
+        if ( ! is_array( $site ) || ! is_array( $target ) || ! isset( $site['host'], $target['host'], $target['scheme'] ) ||
+            isset( $target['user'] ) || isset( $target['pass'] ) || isset( $target['query'] ) || isset( $target['fragment'] ) ||
+            0 !== strcasecmp( $target['host'], $site['host'] ) ) {
+            return false;
+        }
+        $scheme = strtolower( $target['scheme'] );
+        return ( $scheme === 'https' && ( $target['port'] ?? 443 ) === 443 ) || ( $scheme === 'http' && ( $target['port'] ?? 80 ) === 80 );
     }
 
     private static function sameSite( $site, $target ): bool {

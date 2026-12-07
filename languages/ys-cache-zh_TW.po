@@ -1229,8 +1229,8 @@ msgid "Serve cached pages before WordPress loads"
 msgstr "在 WordPress 載入前送出快取頁面"
 
 #, php-format
-msgid "Covers all public pages. Logged-in users and visitors with a cart, wishlist, currency selection, or saved comment details still go to WordPress. Tracking parameters such as %s are ignored. Desktop and phone versions are cached separately."
-msgstr "適用所有公開頁面。已登入的使用者，以及有購物車、願望清單、幣別選擇或已儲存留言者資料的訪客，仍由 WordPress 處理。會忽略 %s 等追蹤參數。桌機與手機版本分開快取。"
+msgid "Covers all public pages. Logged-in users and visitors with a YS CART cart, wishlist, currency selection, or saved comment details still go to WordPress. WooCommerce shoppers with items in the cart follow the option below. Tracking parameters such as %s are ignored. Desktop and phone versions are cached separately."
+msgstr "適用所有公開頁面。已登入的使用者，以及有 YS CART 購物車、願望清單、幣別選擇或已儲存留言者資料的訪客，仍由 WordPress 處理；WooCommerce 購物車內有商品的顧客依下方選項。會忽略 %s 等追蹤參數。桌機與手機版本分開快取。"
 
 msgid "The early cache is not running. It requires HTTPS, WP_CACHE enabled in wp-config.php, a single-site installation, and an advanced-cache.php file that YS CACHE can manage. It also stays off while a CDN layer caches HTML or TranslatePress automatic language detection is active."
 msgstr "提前快取目前未運作。需使用 HTTPS、在 wp-config.php 啟用 WP_CACHE、單站 WordPress，以及可由 YS CACHE 管理的 advanced-cache.php。CDN 層快取 HTML 或啟用 TranslatePress 自動語言偵測時，也會維持停用。"

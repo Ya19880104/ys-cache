@@ -271,7 +271,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <p class="description" id="ys-cache-early-help"><?php
                 printf(
                     /* translators: %s: examples of ignored tracking parameters. */
-                    esc_html__( 'Covers all public pages. Logged-in users and visitors with a cart, wishlist, currency selection, or saved comment details still go to WordPress. Tracking parameters such as %s are ignored. Desktop and phone versions are cached separately.', 'ys-cache' ),
+                    esc_html__( 'Covers all public pages. Logged-in users and visitors with a YS CART cart, wishlist, currency selection, or saved comment details still go to WordPress. WooCommerce shoppers with items in the cart follow the option below. Tracking parameters such as %s are ignored. Desktop and phone versions are cached separately.', 'ys-cache' ),
                     implode( esc_html( wp_get_list_item_separator() ), [ '<code>utm_*</code>', '<code>fbclid</code>', '<code>gclid</code>' ] )
                 );
             ?></p>

@@ -369,33 +369,36 @@ check(json_decode($GLOBALS['http'][0][1]['body'], true), ['hosts' => ['dev.examp
 $GLOBALS['http'] = [];
 check(array_column(Providers::purge($siteOnly, 'urls', ['https://dev.example.com/zh/product/']), 'status'), ['ok'], 'A language-domain targeted purge keeps the site URL');
 check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/zh/product/']], 'The site URL is purged on the stored site host');
-// home_url() 是網站本身的主機時照舊沿用它的 scheme（home 選項存成 http、這次是 HTTPS 請求）。
+// 網站位址（home 選項）是 http、預設連接埠時，訪客可能經代理以 https 瀏覽：網頁請求（home_url() 是 https）與命令列或 WP-Cron
+// （home_url() 是 http）記下的網址都是同一個網站的頁面，指定網址的清除同時送出 http 與 https 兩個版本。
 unset($GLOBALS['home_url']);
 $GLOBALS['home_option'] = 'http://dev.example.com';
 $GLOBALS['http'] = [];
 Providers::purge($siteOnly, 'urls', ['/zh/product/']);
-check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/zh/product/']], 'The request scheme is kept when home_url() is on the site host');
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/product/', 'https://dev.example.com/zh/product/']],
+    'An http site address purges both copies on an HTTPS request');
 
-// 網站位址是 http、網頁由代理提供 https 時，命令列或 WP-Cron 的 home_url() 是 http，背景佇列卻有網頁請求記下的 https 網址：
-// 有網站本身主機、預設連接埠的 https 網址時，這次清除整批以 https 為準（相對網址也一樣）。只有 http 網址，或 https 網址在
-// 別的主機、別的連接埠時照舊以 http 清除。
 $GLOBALS['home_url'] = $GLOBALS['home_option'] = 'http://dev.example.com';
 $GLOBALS['http'] = [];
 check(array_column(Providers::purge($siteOnly, 'urls', ['https://dev.example.com/zh/product/']), 'status'), ['ok'], 'An https site URL is purged when the site address is http');
-$GLOBALS['http'] = [];
-Providers::purge($siteOnly, 'urls', ['/zh/shop/', 'https://dev.example.com/zh/product/']);
-check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/zh/shop/', 'https://dev.example.com/zh/product/']], 'One https site URL moves the whole targeted purge to https');
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/product/', 'https://dev.example.com/zh/product/']],
+    'An https site URL recorded by a web request is purged in both schemes from the command line');
 $GLOBALS['http'] = [];
 Providers::purge($siteOnly, 'urls', ['/zh/shop/', 'http://dev.example.com/zh/product/']);
-check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/shop/', 'http://dev.example.com/zh/product/']], 'Only http URLs keep the http site address');
-// 同一批裡命令列記下的 http 網址（網站本身主機、預設連接埠）也改以 https 清除，不會被當成外站略過。
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/shop/', 'https://dev.example.com/zh/shop/', 'http://dev.example.com/zh/product/', 'https://dev.example.com/zh/product/']],
+    'http URLs recorded on the command line also clear the https copies visitors see');
 $GLOBALS['http'] = [];
 Providers::purge($siteOnly, 'urls', ['https://dev.example.com/a/', 'http://dev.example.com/b/', 'http://DEV.example.com:80/c/?x=1', 'http://dev.example.com:8080/d/']);
-check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/a/', 'https://dev.example.com/b/', 'https://dev.example.com/c/?x=1']],
-    'A batch with an https site URL purges its http site URLs over https too');
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/a/', 'https://dev.example.com/a/', 'http://dev.example.com/b/', 'https://dev.example.com/b/',
+    'http://dev.example.com/c/?x=1', 'https://dev.example.com/c/?x=1']], 'A mixed batch purges each site URL in both schemes and skips another port');
 $GLOBALS['http'] = [];
 Providers::purge($siteOnly, 'urls', ['/zh/shop/', 'https://other.example.org/zh/product/', 'https://dev.example.com:8443/zh/product/']);
-check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/shop/']], 'An https URL on another host or port keeps the http site address');
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/shop/', 'https://dev.example.com/zh/shop/']], 'An https URL on another host or port is not the site');
+// https 網站不受影響：只清 https。
+$GLOBALS['home_url'] = $GLOBALS['home_option'] = 'https://dev.example.com';
+$GLOBALS['http'] = [];
+Providers::purge($siteOnly, 'urls', ['/zh/shop/']);
+check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['https://dev.example.com/zh/shop/']], 'An https site address purges only https');
 unset($GLOBALS['home_url'], $GLOBALS['home_option']);
 
 $crossZone = Providers::sanitize([
@@ -457,6 +460,16 @@ $GLOBALS['http'] = [];
 check(Providers::purge($bunnyAliases, 'urls', ['/hello/'])[0]['status'], 'ok', 'Three verified Bunny targets accepted');
 check(count($GLOBALS['http']), 4, 'Bunny GET plus one synchronous purge per hostname');
 $secondBunnyPurge = $GLOBALS['http'][2][0];
+// 網站位址是 http 時每個網址清 http 與 https 兩個版本：背景批次跟著減半，每批送出的 Bunny 網址數不變。
+$GLOBALS['home_option'] = 'http://dev.example.com';
+check(Providers::targetBatchLimit($bunnyAliases), 3, 'An http site address halves the Bunny worker batch for the two schemes');
+$GLOBALS['http'] = [];
+check(Providers::purge($bunnyAliases, 'urls', ['/hello/'])[0]['status'], 'ok', 'Three Bunny hosts are purged in both schemes');
+check(array_slice(array_column($GLOBALS['http'], 0), 1), array_map(static fn (string $url): string => 'https://api.bunny.net/purge?url=' . rawurlencode($url) . '&exactPath=true&async=false', [
+    'http://dev.example.com/hello/', 'https://dev.example.com/hello/', 'http://www.example.com/hello/', 'https://www.example.com/hello/',
+    'http://shop.example.com/hello/', 'https://shop.example.com/hello/']), 'Bunny GET, then one purge per hostname and scheme');
+unset($GLOBALS['home_option']);
+check(Providers::targetBatchLimit($bunnyAliases), 6, 'An https site address keeps the full Bunny worker batch');
 $bunnyAliases['cdn'][] = $cf;
 $GLOBALS['http_status'][$secondBunnyPurge] = 503;
 $GLOBALS['http'] = [];

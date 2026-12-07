@@ -470,6 +470,33 @@ namespace {
         expect_same( [], Early::config( $settings, true )['fragments_homes'], 'No fragments when the default language also has a subdirectory' );
         unset( $GLOBALS['options']['trp_settings'], $GLOBALS['option_cache']['trp_settings'] );
         expect_same( true, Early::sync( $settings ), 'Sync the reader again without TranslatePress' );
+        // Polylang 的每個語言都把片段送到沒有語言前綴的 /?wc-ajax=…：語言由網址目錄決定、預設語言不帶前綴時這個網址一律是預設語言；
+        // 語言由內容決定，或預設語言也帶前綴時，Polylang 依訪客的 cookie 或瀏覽器語言決定，不快取。子網域與多網域以主機區分語言。
+        foreach ( [ 'polylang/polylang.php', 'polylang-pro/polylang.php' ] as $plugin ) {
+            $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ $plugin, 'woocommerce/woocommerce.php' ] ) ];
+            foreach ( [ [ [ 'force_lang' => 1, 'hide_default' => 1 ], [ '/' ], 'a directory per language without one for the default language' ],
+                [ [ 'force_lang' => 1, 'hide_default' => 0 ], [], 'a directory for the default language too' ],
+                [ [ 'force_lang' => 0, 'hide_default' => 1 ], [], 'the language set from the content' ],
+                [ [ 'force_lang' => 2, 'hide_default' => 0 ], [ '/' ], 'a subdomain per language' ],
+                [ [ 'force_lang' => 3, 'hide_default' => 0 ], [ '/' ], 'a domain per language' ],
+                [ [ 'hide_default' => 1 ], [], 'settings without a URL mode' ] ] as [ $polylang, $homes, $label ] ) {
+                $GLOBALS['options']['polylang'] = $polylang;
+                unset( $GLOBALS['option_cache']['polylang'] );
+                expect_same( $homes, Early::config( $settings, true )['fragments_homes'], $plugin . ' with ' . $label );
+            }
+        }
+        // 設定還在，但 Polylang 已停用。
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php' ] ) ];
+        $GLOBALS['options']['polylang'] = [ 'force_lang' => 0, 'hide_default' => 1 ];
+        unset( $GLOBALS['option_cache']['polylang'] );
+        expect_same( [ '/' ], Early::config( $settings, true )['fragments_homes'], 'Leftover settings of a deactivated Polylang do not matter' );
+        // 外掛清單無從判斷時，只有存在 Polylang 設定才受限制。
+        unset( $GLOBALS['alloptions'], $GLOBALS['options']['polylang'], $GLOBALS['option_cache']['polylang'] );
+        expect_same( [ '/' ], Early::config( $settings, true )['fragments_homes'], 'Without a plugin list or Polylang settings the home page keeps its fragments' );
+        $GLOBALS['options']['polylang'] = [ 'force_lang' => 0, 'hide_default' => 1 ];
+        expect_same( [], Early::config( $settings, true )['fragments_homes'], 'Without a plugin list, Polylang settings that pick the language per visitor turn fragments off' );
+        unset( $GLOBALS['options']['polylang'], $GLOBALS['option_cache']['polylang'] );
+        expect_same( true, Early::sync( $settings ), 'Sync the reader again without Polylang' );
 
         // 審查修正：/tmp（tmpfs）清空後自動重建儲存區，清除時不再卸下 drop-in。
         $wipe = static function ( string $path ): void {

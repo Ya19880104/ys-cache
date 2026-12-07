@@ -79,11 +79,14 @@ namespace {
     define( 'LITESPEED_ON', true );
 
     function __( $message, $domain ) { return $message; }
-    function get_option( $name, $default ) { return $name === 'active_plugins' ? $GLOBALS['fixture']['plugins'] : $default; }
+    function get_option( $name, $default ) {
+        return $name === 'active_plugins' ? $GLOBALS['fixture']['plugins'] : ( $name === 'home' ? ( $GLOBALS['fixture']['home'] ?? $default ) : $default );
+    }
     function has_action( $hook, $callback = null ) { return $GLOBALS['fixture']['hooks'] ? 10 : false; }
     function is_multisite() { return $GLOBALS['fixture']['multisite']; }
     function admin_url( $path ) { return $GLOBALS['fixture']['ajax']; }
-    function home_url( $path ) { return 'https://shop.example.com/store/'; }
+    /** home_url() 隨請求改變（TranslatePress 語言網域、代理提供 https）；home 選項（fixture home）是網站本身的位址。 */
+    function home_url( $path ) { return $GLOBALS['fixture']['home_url'] ?? 'https://shop.example.com/store/'; }
     function wp_parse_url( $url ) { return parse_url( $url ); }
     function wp_remote_retrieve_response_code( $response ) { return $response['code']; }
     function wp_remote_retrieve_body( $response ) { return $response['body']; }
@@ -232,6 +235,31 @@ namespace {
     }
     reset_fixture( [ 'ajax' => 'https://other.example.com/wp-admin/admin-ajax.php' ] );
     verify( YSCacheLiteSpeed::purge()['status'] === 'error' && ! $events, 'no external loopback' );
+
+    // 網站位址是 http、由代理提供 https：網頁記下 https 網址、命令列記下 http 網址，兩者都是網站本身的頁面（標籤只由路徑算出）。
+    foreach ( [ 'https://shop.example.com/store/en/page/', 'http://shop.example.com/store/en/page/' ] as $url ) {
+        reset_fixture( [ 'home' => 'http://shop.example.com/store' ] );
+        $_SERVER['SERVER_SOFTWARE'] = 'OpenLiteSpeed';
+        verify( YSCacheLiteSpeed::purge( [ $url ] )['status'] === 'ok' && $events === [ [ 'litespeed_purge_url', $url ] ], 'an http site behind an HTTPS proxy clears ' . $url );
+    }
+    foreach ( [ 'http://shop.example.com:8080/store/en/page/', 'https://shop.example.com:80/store/en/page/', 'ftp://shop.example.com/store/en/page/',
+        'https://shop.example.com/store/en/page/?x=1', 'https://user@shop.example.com/store/en/page/' ] as $url ) {
+        reset_fixture( [ 'home' => 'http://shop.example.com/store' ] );
+        $_SERVER['SERVER_SOFTWARE'] = 'OpenLiteSpeed';
+        verify( YSCacheLiteSpeed::purge( [ $url ] )['status'] === 'error' && ! $events, 'reject another port, scheme, query or user: ' . $url );
+    }
+    // TranslatePress 語言網域的請求（或它觸發的 WP-Cron）：home_url() 與 admin-ajax 迴路都在語言網域，清除的仍是網站本身的頁面。
+    $languageDomain = [ 'home' => 'https://shop.example.com/store', 'home_url' => 'https://de.example.com/store/', 'ajax' => 'https://de.example.com/wp/admin-ajax.php' ];
+    reset_fixture( $languageDomain );
+    $_SERVER['SERVER_SOFTWARE'] = 'OpenLiteSpeed';
+    $url = 'https://shop.example.com/store/en/page/';
+    verify( YSCacheLiteSpeed::purge( [ $url ] )['status'] === 'ok' && $events === [ [ 'litespeed_purge_url', $url ] ], 'a language-domain request clears the site\'s own page' );
+    reset_fixture( $languageDomain );
+    $_SERVER['SERVER_SOFTWARE'] = 'OpenLiteSpeed';
+    verify( YSCacheLiteSpeed::purge( [ 'https://de.example.com/store/page/' ] )['status'] === 'error' && ! $events, 'a language-domain page is cleared only in the local cache' );
+    $languageDomain['ajax'] = 'https://shop.example.com/wp/admin-ajax.php';
+    reset_fixture( $languageDomain );
+    verify( YSCacheLiteSpeed::purge()['status'] === 'error' && ! $events, 'the admin-ajax loopback must still match this request\'s own host' );
 
     reset_fixture();
     YSCacheLiteSpeed::noCache();
