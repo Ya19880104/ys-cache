@@ -290,6 +290,25 @@ final class YSCache {
         return implode( "\n", array_keys( $names ) );
     }
 
+    /**
+     * 設定頁送出的規則欄位有沒有超過 12000 位元組（lines() 與 YSCacheAssetOptimization 只留這麼多）。設定頁的 maxlength 以字元計，
+     * 中文規則約 4000 字就超過，存檔時尾端的規則會被丟掉、對應的頁面變成可以快取，所以設定頁存檔前先檢查，超過就不存。
+     */
+    public static function oversizedRules( array $input ): bool {
+        $assets = is_array( $input['assets'] ?? null ) ? $input['assets'] : [];
+        foreach ( [
+            $input['ignore_params'] ?? '', $input['cache_query_params'] ?? '', $input['exclude_paths'] ?? '', $input['exclude_cookies'] ?? '',
+            $input['exclude_agents'] ?? '', $input['ttl_paths'] ?? '', $input['public_cf7_paths'] ?? '',
+            $assets['css_excludes'] ?? '', $assets['js_excludes'] ?? '', $assets['js_defer_include'] ?? '',
+        ] as $value ) {
+            $text = is_array( $value ) ? implode( "\n", array_filter( $value, 'is_string' ) ) : $value;
+            if ( is_string( $text ) && strlen( $text ) > 12000 ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static function lines( $value ): string {
         if ( is_array( $value ) ) {
             $value = implode( "\n", array_filter( $value, 'is_string' ) );
@@ -298,7 +317,8 @@ final class YSCache {
             return '';
         }
         // 超過 12000 位元組時只留完整的規則行：中文一個字三個位元組，直接截斷可能切在字中間，wp_check_invalid_utf8() 會把
-        // 整個欄位換成空字串，所有規則（包括英文規則）都消失。單一行就超過上限時才截在字元邊界。
+        // 整個欄位換成空字串，所有規則（包括英文規則）都消失。單一行就超過上限時才截在字元邊界。設定頁存檔時超過上限
+        // 會先被 oversizedRules() 擋下，這裡處理匯入與程式呼叫。
         if ( strlen( $value ) > 12000 ) {
             // 多看一個位元組：第 12000 個位元組之後剛好是換行時，最後一行也是完整的。
             $cut = substr( $value, 0, 12001 );

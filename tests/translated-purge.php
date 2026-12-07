@@ -171,5 +171,33 @@ namespace {
     $exact = str_repeat( 'a', 100 ) . "\n/" . str_repeat( 'b', 11898 );
     expect_same( $exact, $lines->invoke( null, $exact . "\n/tail/" ), 'Keep a rule line that ends exactly at the limit' );
 
+    // 設定頁存檔時規則欄位超過 12000 位元組就不存：maxlength 以字元計，中文規則約 4000 字就超過，lines() 會丟掉尾端的規則。
+    $oversized = [ YangSheep\Cache\YSCache::class, 'oversizedRules' ];
+    expect_same( false, $oversized( [ 'exclude_paths' => str_repeat( '頁', 4000 ), 'assets' => [ 'js_excludes' => str_repeat( 'a', 12000 ) ] ] ),
+        'Accept rule lists of up to 12000 bytes' );
+    foreach ( [ 'ignore_params', 'cache_query_params', 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'ttl_paths', 'public_cf7_paths' ] as $key ) {
+        expect_same( true, $oversized( [ $key => '/' . str_repeat( '頁', 4000 ) ] ), 'Refuse a ' . $key . ' list over 12000 bytes that maxlength lets through' );
+    }
+    foreach ( [ 'css_excludes', 'js_excludes', 'js_defer_include' ] as $key ) {
+        expect_same( true, $oversized( [ 'assets' => [ $key => str_repeat( 'a', 12001 ) ] ] ), 'Refuse a ' . $key . ' list over 12000 bytes' );
+    }
+    expect_same( true, $oversized( [ 'ttl_paths' => [ str_repeat( 'b', 6000 ), str_repeat( 'c', 6000 ) ] ] ), 'Count a rule list sent as lines' );
+    expect_same( false, $oversized( [ 'exclude_paths' => 123456, 'assets' => 'x' ] ), 'Ignore values that are not rule lists' );
+
+    // 設定頁顯示預載存下的網址：例子截在 300 位元組，可能切在百分比編碼或中文字的位元組中間，去掉殘缺的部分再解碼顯示；
+    // 中間有無效的位元組時顯示原本的編碼。結果一定是有效的 UTF-8，整段說明才不會被 esc_html() 換成空白。
+    require_once dirname( __DIR__ ) . '/src/Admin/YSCacheAdmin.php';
+    $display = [ YangSheep\Cache\Admin\YSCacheAdmin::class, 'displayPath' ];
+    $example = '/?portfolio=' . strtolower( rawurlencode( '手工冷製皂禮盒' ) );
+    expect_same( '/?portfolio=手工冷製皂禮盒', $display( $example ), 'Show a stored example decoded' );
+    foreach ( [ 1, 2, 3, 4, 5, 6 ] as $cut ) {
+        expect_same( '/?portfolio=手工冷製皂禮', $display( substr( $example, 0, -$cut ) ), 'Drop the incomplete last character of an example cut ' . $cut . ' bytes short' );
+    }
+    expect_same( '/?portfolio=手工冷製皂禮', $display( substr( $example, 0, -7 ) ), 'Keep the last complete character of an example cut 7 bytes short' );
+    expect_same( '/x/😀', $display( '/x/%F0%9F%98%80' ), 'Keep a complete four-byte character' );
+    expect_same( '/x/', $display( '/x/%F0%9F%98' ), 'Drop an incomplete four-byte character' );
+    expect_same( '/a%ffb/', $display( '/a%ffb/' ), 'Show the encoded address when an invalid byte sits in the middle' );
+    expect_same( '/ab/', $display( "/a\xffb/" ), 'Keep only visible ASCII of a raw address with an invalid byte' );
+
     echo "Translated purge checks passed.\n";
 }

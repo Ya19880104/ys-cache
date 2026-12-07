@@ -97,6 +97,18 @@ final class YSCacheAdmin {
         return sprintf( __( 'answered HTTP %d', 'ys-cache' ), $status );
     }
 
+    /**
+     * 設定頁顯示的網址路徑：解碼成看得懂的文字。存下的網址可能截在 300 位元組，切在百分比編碼或中文字中間：去掉結尾殘缺的
+     * 部分；解碼後中間仍有無效的位元組時改顯示原本的編碼（只留可見的 ASCII），整段說明才不會因為無效的 UTF-8 變成空白。
+     * 不用 wp_check_invalid_utf8( $text, true )：WordPress 6.9 以前它以 iconv() 去除，遇到殘缺的位元組回傳 false 並發出 notice。
+     */
+    public static function displayPath( string $path ): string {
+        $decoded = rawurldecode( (string) preg_replace( '/%[0-9A-Fa-f]?\z/', '', $path ) );
+        // 結尾不完整的 UTF-8 字元：首位元組後面的延續位元組不夠。
+        $decoded = (string) preg_replace( '/(?:[\xC2-\xDF]|[\xE0-\xEF][\x80-\xBF]?|[\xF0-\xF4][\x80-\xBF]{0,2})\z/', '', $decoded );
+        return preg_match( '//u', $decoded ) === 1 ? $decoded : (string) preg_replace( '/[^\x20-\x7E]/', '', $path );
+    }
+
     /** 預載類別可能尚未載入或版本不同，呼叫前先確認方法存在。 */
     private static function preloadSupports( string $method ): bool {
         return class_exists( YSCachePreload::class ) && method_exists( YSCachePreload::class, $method );
@@ -112,6 +124,9 @@ final class YSCacheAdmin {
     public static function save(): void {
         self::authorize();
         $settings = self::postedObject( 'settings', 80000 );
+        if ( YSCache::oversizedRules( $settings ) ) {
+            wp_send_json_error( [ 'message' => __( 'A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again.', 'ys-cache' ) ], 400 );
+        }
         $before = YSCache::settings();
         $candidate = YSCacheProviders::sanitize( (array) ( $settings['providers'] ?? $before['providers'] ), $before['providers'] );
         $candidateSettings = [ 'providers' => $candidate ];

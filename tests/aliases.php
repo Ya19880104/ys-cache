@@ -472,7 +472,7 @@ namespace {
     $GLOBALS['options']['trp_advanced_settings'] = [ 'load_legacy_seo_pack' => 'yes' ];
     $GLOBALS['TRP_LANGUAGE'] = 'de_DE';
     $GLOBALS['term_meta'] = [ 1 => [ '_trp_translated_slug_de_DE' => 'unkategorisiert' ], 2 => [ '_trp_automatically_translated_slug_de_DE' => 'eltern' ],
-        3 => [ '_trp_translated_slug_de_DE' => 'kind' ], 4 => [ '_trp_translated_slug_de_DE' => 'nachrichten' ] ];
+        3 => [ '_trp_translated_slug_de_DE' => 'kind' ], 4 => [ '_trp_translated_slug_de_DE' => 'nachrichten' ], 5 => [ '_trp_translated_slug_de_DE' => 'ix' ] ];
     $check( $category, [ 'category_name' => 'uncategorized' ], true, 'a category slug that the legacy SEO Pack translated',
         '/de/category/unkategorisiert/', 'category/(.+?)/?$', 'category/unkategorisiert', 'category_name=unkategorisiert' );
     $check( $childCategory, [ 'category_name' => 'parent/child' ], true, 'a category path that the legacy SEO Pack translated',
@@ -480,6 +480,11 @@ namespace {
     $check( $childCategory, [ 'category_name' => 'parent/child' ], true, 'a category path that mixes original and translated segments',
         '/de/category/parent/kind/', 'category/(.+?)/?$', 'category/parent/kind', 'category_name=parent%2Fkind' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news' ], true, 'a tag slug that the legacy SEO Pack translated', '/de/tag/nachrichten/', 'tag/([^/]+)/?$', 'tag/nachrichten', 'tag=nachrichten' );
+    // 沒有查詢變數的分類（query_var 是 false）：規則寫成 taxonomy=X&term=$1，舊版 SEO Pack 一樣換回 term 的原文。
+    $check( $GLOBALS['terms'][5], [ 'taxonomy' => 'private_tax', 'term' => 'x' ], true, 'a term of a taxonomy without a query variable that the legacy SEO Pack translated',
+        '/de/private/ix/', 'private/([^/]+)/?$', 'private/ix', 'taxonomy=private_tax&term=ix' );
+    $check( $GLOBALS['terms'][5], [ 'taxonomy' => 'private_tax', 'term' => 'x' ], false, 'the original term of a taxonomy without a query variable while the legacy SEO Pack is on',
+        '/de/private/x/', 'private/([^/]+)/?$', 'private/x', 'taxonomy=private_tax&term=x' );
     // 不是舊版 SEO Pack 存的譯名就照常判斷：其他 request 篩選器改的值、Permalink Manager 的自訂網址（段數不同）、別的語言的譯名，
     // 以及 TranslatePress 沒有設定語言的請求。
     $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a category value that another request filter renamed while the legacy SEO Pack is on',
@@ -510,6 +515,20 @@ namespace {
     $GLOBALS['options']['trp_advanced_settings'] = [ 'load_legacy_seo_pack' => 'no' ];
     $check( $category, [ 'category_name' => 'uncategorized' ], false, 'a translated category slug while the legacy SEO Pack is off',
         '/de/category/unkategorisiert/', 'category/(.+?)/?$', 'category/unkategorisiert', 'category_name=unkategorisiert' );
+    // TP Developer 1.4.1 以前還沒有這個設定，載入的就是舊版 SEO Pack：舊版的 TRP_IN_SP_Slug_Manager 有 change_term_slug_var_in_request()。
+    // 類別宣告在條件裡，執行到這裡才存在，前面的測試看不到它。
+    if ( ! class_exists( 'TRP_IN_SP_Slug_Manager', false ) ) {
+        class TRP_IN_SP_Slug_Manager {
+            public function change_term_slug_var_in_request( $query_vars ) {
+                return $query_vars;
+            }
+        }
+    }
+    unset( $GLOBALS['options']['trp_advanced_settings'] );
+    $check( $category, [ 'category_name' => 'uncategorized' ], true, 'a translated category slug from a legacy SEO Pack that predates the setting',
+        '/de/category/unkategorisiert/', 'category/(.+?)/?$', 'category/unkategorisiert', 'category_name=unkategorisiert' );
+    $check( $category, [ 'category_name' => 'uncategorized' ], false, 'the original category slug from a legacy SEO Pack that predates the setting',
+        '/de/category/uncategorized/', 'category/(.+?)/?$', 'category/uncategorized', 'category_name=uncategorized' );
     unset( $GLOBALS['options']['trp_advanced_settings'], $GLOBALS['TRP_LANGUAGE'], $GLOBALS['term_meta'] );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news' ], false, 'a tag archive' );
     $check( $GLOBALS['terms'][4], [ 'tag' => 'news,sports' ], true, 'several tags in one address' );

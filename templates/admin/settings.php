@@ -165,6 +165,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
 <div class="wrap ys-cache-admin" id="ys-cache-admin"
     data-nonce="<?php echo esc_attr( wp_create_nonce( 'ys_cache_admin' ) ); ?>"
     data-error="<?php esc_attr_e( 'The request failed. Try again.', 'ys-cache' ); ?>"
+    data-rules-too-long="<?php esc_attr_e( 'A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again.', 'ys-cache' ); ?>"
     data-confirm-cdn-removal="<?php esc_attr_e( 'Remove this CDN layer? The change will apply when you save your settings.', 'ys-cache' ); ?>"
     data-credential-missing="<?php echo esc_attr( $credentialMissing ); ?>"
     data-credential-saved="<?php echo esc_attr( $credentialSaved ); ?>"
@@ -415,7 +416,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                                     _n( '%1$s public address has a query string that is not cached separately, for example %2$s, so WordPress renders it on every visit and preload skips it.', '%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them.', $preloadQueryCount, 'ys-cache' ),
                                     number_format_i18n( $preloadQueryCount ),
                                     // 例子截在 300 位元組，可能切在百分比編碼的中文字中間：解碼後去掉殘缺的位元組，不讓整段說明變成空白。
-                                    wp_check_invalid_utf8( rawurldecode( $preloadQueryExample ), true )
+                                    YangSheep\Cache\Admin\YSCacheAdmin::displayPath( $preloadQueryExample )
                                 ) );
                             ?></p>
                         <?php endif; ?>
@@ -430,7 +431,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                             <?php if ( $preloadNotes ) : ?>
                                 <ul class="ys-cache-preload-notes">
                                     <?php foreach ( $preloadNotes as $notePath => $note ) : ?>
-                                        <li><code><?php echo esc_html( wp_check_invalid_utf8( rawurldecode( (string) $notePath ), true ) ); ?></code> <?php echo esc_html( is_array( $note ) ? YangSheep\Cache\Admin\YSCacheAdmin::preloadNote( $note ) : '' ); ?></li>
+                                        <li><code><?php echo esc_html( YangSheep\Cache\Admin\YSCacheAdmin::displayPath( (string) $notePath ) ); ?></code> <?php echo esc_html( is_array( $note ) ? YangSheep\Cache\Admin\YSCacheAdmin::preloadNote( $note ) : '' ); ?></li>
                                     <?php endforeach; ?>
                                 </ul>
                             <?php endif; ?>

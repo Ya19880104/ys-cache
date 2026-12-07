@@ -950,7 +950,9 @@ final class YSCacheAliases {
         }
         $taxonomy = function_exists( 'get_taxonomy' ) ? get_taxonomy( (string) $term->taxonomy ) : null;
         $name = is_object( $taxonomy ) && is_string( $taxonomy->query_var ?? null ) ? $taxonomy->query_var : '';
-        if ( self::legacyTranslatedTerm( $name, (string) $term->taxonomy ) ) {
+        // 沒有查詢變數的分類（query_var 是 false）以 taxonomy=X&term=$1 查詢，舊版 SEO Pack 一樣把 term 的譯名換回原文。
+        $legacyName = $name !== '' ? $name : ( ( $vars['taxonomy'] ?? '' ) === $term->taxonomy ? 'term' : '' );
+        if ( self::legacyTranslatedTerm( $legacyName, (string) $term->taxonomy ) ) {
             return true;
         }
         $value = $name !== '' ? self::text( $vars[ $name ] ?? '' ) : '';
@@ -983,8 +985,7 @@ final class YSCacheAliases {
             || ! function_exists( 'get_option' ) || ! function_exists( 'get_term_by' ) || ! function_exists( 'get_term_meta' ) ) {
             return false;
         }
-        $advanced = get_option( 'trp_advanced_settings' );
-        if ( ! is_array( $advanced ) || ( $advanced['load_legacy_seo_pack'] ?? '' ) !== 'yes' ) {
+        if ( ! self::legacySeoPack() ) {
             return false;
         }
         parse_str( stripslashes( (string) ( $wp->matched_query ?? '' ) ), $matched );
@@ -1022,6 +1023,19 @@ final class YSCacheAliases {
             }
         }
         return false;
+    }
+
+    /**
+     * 舊版 SEO Pack 是否載入：TranslatePress 進階設定「Load legacy SEO Pack」，或還沒有這個設定的 TP Developer 1.4.1 以前
+     * （載入的就是舊版程式碼，TranslatePress 搭配 1.4.6 以前的 SEO Pack 時也走舊版網址邏輯）。舊版的 TRP_IN_SP_Slug_Manager
+     * 在 request 篩選器以 change_term_slug_var_in_request() 把分類譯名換回原文，新版的同名類別沒有這個方法。
+     */
+    private static function legacySeoPack(): bool {
+        $advanced = get_option( 'trp_advanced_settings' );
+        if ( is_array( $advanced ) && ( $advanced['load_legacy_seo_pack'] ?? '' ) === 'yes' ) {
+            return true;
+        }
+        return class_exists( 'TRP_IN_SP_Slug_Manager', false ) && method_exists( 'TRP_IN_SP_Slug_Manager', 'change_term_slug_var_in_request' );
     }
 
     /**

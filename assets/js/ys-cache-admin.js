@@ -266,6 +266,17 @@
             return;
         }
         run(event.submitter || form.querySelector('[type="submit"]'), async () => {
+            // 規則欄位的上限是 12000 位元組（YSCache::oversizedRules()），maxlength 卻以字元計：中文規則約 4000 字就超過。
+            // 先在這裡找出是哪一欄，切到它的分頁；伺服器也會拒絕存檔。
+            const encoder = new TextEncoder();
+            const oversized = Array.from(form.querySelectorAll('textarea[maxlength]'))
+                .find((textarea) => encoder.encode(textarea.value).length > textarea.maxLength);
+            if (oversized) {
+                const panel = oversized.closest('[data-tab-panel]');
+                if (panel) selectTab(panel.dataset.tabPanel);
+                oversized.focus();
+                throw new Error(admin.dataset.rulesTooLong);
+            }
             const cdn = Array.from(list.querySelectorAll('[data-cdn-row]'), rowData);
             const settings = {
                 enabled: field('enabled'),

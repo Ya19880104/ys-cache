@@ -650,6 +650,10 @@ msgstr "清除快取請求無法連線至供應商。"
 msgid "The request failed. Try again."
 msgstr "操作失敗，請重試。"
 
+#: src/Admin/YSCacheAdmin.php:128 templates/admin/settings.php:168
+msgid "A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again."
+msgstr "規則欄位超過 12000 位元組（中文約 4000 字），設定沒有儲存。請縮短後再存檔。"
+
 #: templates/admin/settings.php:353
 msgid "The server cache is disabled."
 msgstr "伺服器快取已停用。"
