@@ -184,6 +184,31 @@ namespace {
     expect_same( true, $oversized( [ 'ttl_paths' => [ str_repeat( 'b', 6000 ), str_repeat( 'c', 6000 ) ] ] ), 'Count a rule list sent as lines' );
     expect_same( false, $oversized( [ 'exclude_paths' => 123456, 'assets' => 'x' ] ), 'Ignore values that are not rule lists' );
 
+    // 「不預載這些頁面」（preloadRuleList()）：完整網址只去掉協定與網域、錨點去掉；含查詢字串的規則略過（截成路徑會變成更大的
+    // 範圍：/?s=* 變成首頁、(.*)?add-to-cart= 變成全站）；WP Rocket 的 (.*) 照 WP Rocket 先補結尾斜線再換成 *（/author/(.*) 不含
+    // /author/ 本身）；正規式的 ^、$ 與結尾的 /? 去掉；其他正規式語法照存並列出來提醒。
+    if ( ! function_exists( 'user_trailingslashit' ) ) {
+        function user_trailingslashit( $url ) {
+            return ( $GLOBALS['trailing_slashes'] ?? true ) ? rtrim( (string) $url, '/\\' ) . '/' : rtrim( (string) $url, '/\\' );
+        }
+    }
+    $preloadRules = [ YangSheep\Cache\YSCache::class, 'preloadRuleList' ];
+    expect_same( [
+        'rules' => [ '/author/*/', '*/feed/', '/shop/*/', '/', '/sample-page/', '/category/*/', '/tag/(one|two)/', '/blog/.+', '/landing', '/about/*', '/file*/' ],
+        'query' => [ '/?s=*', '/(.*)?add-to-cart=(.*)', '*?orderby=*', 'https://store.example.test/shop/?orderby=price' ],
+        'syntax' => [ '/tag/(one|two)/', '/blog/.+' ],
+    ], $preloadRules( implode( "\r\n", [ '/author/(.*)', '(.*)/feed/', 'https://store.example.test/shop/(.*)', 'https://store.example.test', '/sample-page/#top',
+        '^/category/(.*)$', '/?s=*', '/(.*)?add-to-cart=(.*)', '*?orderby=*', 'https://store.example.test/shop/?orderby=price', '/tag/(one|two)/', '/blog/.+',
+        'landing', '/about/*', '/author/(.*)', '/category/(.*)/?$', '/file.(.*)' ] ) ), 'Convert preload exclusions, skip query rules and list unsupported syntax' );
+    // 存下的規則再存一次不變（設定頁沒有送出這個欄位時，存檔會再整理一次原本的值）。
+    $stored = implode( "\n", $preloadRules( "/author/(.*)\n/file.(.*)\n^/category/(.*)$\n/blog/.+" )['rules'] );
+    expect_same( $stored, implode( "\n", $preloadRules( $stored )['rules'] ), 'Converting stored preload exclusions again changes nothing' );
+    // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，/shop/(.*) 照舊是 /shop/*。
+    $GLOBALS['trailing_slashes'] = false;
+    expect_same( [ '/shop/*', '*/feed' ], $preloadRules( "/shop/(.*)\n(.*)/feed/" )['rules'], 'Without trailing slashes WP Rocket rules keep no trailing slash' );
+    unset( $GLOBALS['trailing_slashes'] );
+    expect_same( [ 'rules' => [], 'query' => [], 'syntax' => [] ], $preloadRules( null ), 'No preload exclusions' );
+
     // 設定頁的規則欄位不用 maxlength：它以字元計，瀏覽器會把超過的貼上內容默默截掉（純英數時看不出超過，還可能留下半條規則）。
     // 上限以位元組放在 data-max-bytes，由設定頁的 JS 驗證並在欄位旁提示。
     $template = (string) file_get_contents( dirname( __DIR__ ) . '/templates/admin/settings.php' );

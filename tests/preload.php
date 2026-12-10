@@ -836,6 +836,10 @@ namespace {
             'Leave out the paths not to preload' );
         expect_same( "/members/*\n/about\n/product_cat/*\n*/gift/", Preload::excludeRules( YSCache::$settings ), 'Combine the never-cache paths with the paths not to preload' );
         unset( YSCache::$settings['preload_exclude'] );
+        // WP Rocket 的 /author/(.*) 存成 /author/*/（YSCache::preloadRuleList()）：與 WP Rocket 相同，不含 /author/ 本身。
+        expect_same( [ false, false, true, true ], [ Preload::excluded( '/author/*/', '/author/' ), Preload::excluded( '/author/*/', '/author' ),
+            Preload::excluded( '/author/*/', '/author/admin/' ), Preload::excluded( '/author/*/', '/author/admin/page/2/' ) ],
+            'A rule copied from WP Rocket leaves the directory itself preloaded' );
 
         // sitemap 裡其他分組沒有涵蓋的網址（作者頁、外掛的頁面）排在最後。只在 WP-Cron 與 WP-CLI 讀取：robots.txt 的 Sitemap: 行，
         // 索引逐層展開，檔名看得出是其他分組列舉的內容（文章、頁面、商品分類）時不下載；別的主機、帶其他參數的網址不列入。
@@ -945,6 +949,40 @@ namespace {
         $GLOBALS['sitemap_requests'] = [];
         Preload::paths();
         expect_same( 50, count( $GLOBALS['sitemap_requests'] ), 'Download at most 50 files' );
+        // sitemap 列出的非網頁檔案（Local SEO 外掛的 /locations.kml、根目錄的 PDF）寫入端不會存，不列入；.html 的網頁照常列入。
+        YSCacheSitemaps::forget();
+        $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = "Sitemap: https://store.example.test/local-sitemap.xml\n";
+        $GLOBALS['sitemap_files']['https://store.example.test/local-sitemap.xml'] = '<urlset><url><loc>https://store.example.test/locations.kml</loc></url>'
+            . '<url><loc>https://store.example.test/menu.PDF</loc></url><url><loc>https://store.example.test/events/x.html</loc></url></urlset>';
+        expect_same( [ '/events/x.html' ], array_slice( Preload::paths(), count( $sitePaths ) ), 'Leave out sitemap addresses that are not web pages' );
+        expect_same( [ [ '/events/x.html' ], '' ], [ YSCacheSitemaps::status()['pages'], YSCacheSitemaps::status()['error'] ], 'Store only the web pages' );
+        // RSS、Atom 與純文字的 sitemap（AIOSEO 會在 robots.txt 列出 sitemap.rss）：讀到、不算錯誤，結果照常保留 12 小時；
+        // RSS、Atom 不列網址，純文字檔每行一個網址。HTML 頁面仍是錯誤（上面的 page.xml）。
+        YSCacheSitemaps::forget();
+        $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = "Sitemap: https://store.example.test/sitemap.rss\nSitemap: https://store.example.test/atom.xml\n"
+            . "Sitemap: https://store.example.test/sitemap.txt\n";
+        $GLOBALS['sitemap_files']['https://store.example.test/sitemap.rss'] = "\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<?xml-stylesheet type=\"text/xsl\" href=\"/sitemap.xsl\"?>\n"
+            . "<!-- generated -->\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\"><channel><item><link>https://store.example.test/events/rss/</link></item></channel></rss>";
+        $GLOBALS['sitemap_files']['https://store.example.test/atom.xml'] = "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><link href=\"https://store.example.test/events/atom/\"/></entry></feed>";
+        $GLOBALS['sitemap_files']['https://store.example.test/sitemap.txt'] = "\xEF\xBB\xBF\r\nhttps://store.example.test/events/text/\r\nhttp://store.example.test/events/plain/ \nnot an address\n"
+            . "https://store.example.test/locations.kml\n";
+        $GLOBALS['transient_ttl'] = [];
+        expect_same( [ '/events/text/', '/events/plain/' ], array_slice( Preload::paths(), count( $sitePaths ) ), 'Read a plain-text sitemap and list nothing from feeds' );
+        expect_same( [ [ 'https://store.example.test/sitemap.rss', 'https://store.example.test/atom.xml', 'https://store.example.test/sitemap.txt' ], '', 43200 ],
+            [ YSCacheSitemaps::status()['sitemaps'], YSCacheSitemaps::status()['error'], $GLOBALS['transient_ttl'][ YSCacheSitemaps::TRANSIENT ] ?? null ],
+            'Feeds and text files are sitemaps, not errors' );
+        expect_same( [ null, null, null ], [ YSCacheSitemaps::parse( "<!DOCTYPE html>\n<html><body><a href=\"/feed/\">rss</a></body></html>" ),
+            YSCacheSitemaps::parse( "Not Found\nhttps://store.example.test/" ), YSCacheSitemaps::parse( '<?xml version="1.0"?><feedback>' ) ], 'Pages that only mention feeds are not sitemaps' );
+        expect_same( [ 'index' => false, 'locs' => [] ], YSCacheSitemaps::parse( "<?xml version=\"1.0\"?>\n<!DOCTYPE rss PUBLIC \"-//Netscape Communications//DTD RSS 0.91//EN\" \"x.dtd\">\n<rss version=\"0.91\"></rss>" ),
+            'Read an RSS file with a DOCTYPE' );
+        // 設定頁的頁數以目前的排除路徑與「不預載這些頁面」計數，與實際排入的頁面相同；舊版存下的非網頁檔案也不算。
+        $sitemapPagesStored = [ '/author/alice/', '/author/bob/', '/events/fair/', '/members/x/', '/events/caf%c3%a9/', '/locations.kml' ];
+        expect_same( [ 5, 2, 3 ], [ YSCacheSitemaps::listedCount( $sitemapPagesStored, [] ),
+            YSCacheSitemaps::listedCount( $sitemapPagesStored, [ 'exclude_paths' => '/members/*', 'preload_exclude' => '/author/*' ] ),
+            YSCacheSitemaps::listedCount( $sitemapPagesStored, [ 'exclude_paths' => '', 'preload_exclude' => "/author/alice/\n/events/caf%c3%a9/" ] ) ],
+            'Count the sitemap pages with the current rules' );
+        expect_same( 1, substr_count( (string) file_get_contents( dirname( __DIR__ ) . '/templates/admin/settings.php' ),
+            "YSCacheSitemaps::listedCount( \$sitemapStatus['pages'], \$settings )" ), 'The settings page counts the sitemap pages with the current rules' );
         YSCacheSitemaps::forget();
         unset( $GLOBALS['sitemap_files'], $GLOBALS['sitemap_requests'], $GLOBALS['sitemap_args'] );
         $GLOBALS['doing_cron'] = false;
@@ -1328,26 +1366,38 @@ namespace {
             'On an http language domain, render only the stale queued page on the site host and keep the full preload, the command-line note and the schedule' );
         unset( $GLOBALS['home_host'] );
         // 網站位址是 http、網頁由代理提供 https（drop-in 是我們的），主機排程卻以 http:// 呼叫 wp-cron.php（wp-cron.php 已把
-        // 這個週期事件排到一分鐘後）：不預載、不取消排程，改成立即到期，並記下「沒有 HTTPS」的提示。偶爾以 http 進來的請求以
-        // spawn_cron() 觸發的 WP-Cron（帶 doing_wp_cron）不記；網站本身只有 HTTP 時（drop-in 不在）照舊取消排程。
+        // 這個週期事件排到一分鐘後）：不預載、不取消排程，改成立即到期，並記下「沒有 HTTPS」的提示。
         $GLOBALS['owned'] = true;
         $GLOBALS['remote'] = [];
         $GLOBALS['http_cron_notes'] = 0;
         $GLOBALS['scheduled']['ys_cache_preload'] = time() + 60;
+        $_SERVER['REQUEST_URI'] = '/wp-cron.php';
         Preload::run();
         expect_same( [ [], 1, true, true, 3, [] ], [ $GLOBALS['remote'], $GLOBALS['http_cron_notes'], ( $GLOBALS['scheduled']['ys_cache_preload'] ?? PHP_INT_MAX ) <= time(),
             Preload::readState( $directory )['full'], Preload::readState( $directory )['total'], $GLOBALS['forgotten'] ],
             'A server cron job calling wp-cron.php over http on a proxied https site keeps the schedule due, records the HTTPS note and leaves the queue alone' );
-        $_GET['doing_wp_cron'] = '1765400000.1234567890123456789012';
+        // 純 http 的訪客請求觸發的 WP-Cron 不記提示、清掉排程（下一個 https 請求由 maintainSchedule() 重新排入）：立即到期會讓
+        // 每個純 http 請求都再觸發一次 WP-Cron。spawn_cron() 的回呼帶 doing_wp_cron；ALTERNATE_WP_CRON 在訪客請求裡直接執行，
+        // 請求的不是 wp-cron.php。
+        foreach ( [ '/wp-cron.php?doing_wp_cron=1765400000.1234567890123456789012' => 'WP-Cron spawned by a plain http request',
+            '/sample-page/' => 'WP-Cron run inside a plain http visit (ALTERNATE_WP_CRON)' ] as $uri => $label ) {
+            $_SERVER['REQUEST_URI'] = $uri;
+            if ( str_contains( $uri, 'doing_wp_cron' ) ) {
+                $_GET['doing_wp_cron'] = '1765400000.1234567890123456789012';
+            }
+            $GLOBALS['scheduled']['ys_cache_preload'] = time() + 60;
+            Preload::run();
+            expect_same( [ [], 1, false ], [ $GLOBALS['remote'], $GLOBALS['http_cron_notes'], isset( $GLOBALS['scheduled']['ys_cache_preload'] ) ],
+                $label . ' clears the schedule without a note' );
+            unset( $_GET['doing_wp_cron'] );
+        }
+        $_SERVER['REQUEST_URI'] = '/wp-cron.php';
         $GLOBALS['scheduled']['ys_cache_preload'] = time() + 60;
-        Preload::run();
-        expect_same( [ [], 1, true ], [ $GLOBALS['remote'], $GLOBALS['http_cron_notes'], ( $GLOBALS['scheduled']['ys_cache_preload'] ?? PHP_INT_MAX ) <= time() ],
-            'WP-Cron spawned by an occasional http request keeps the schedule without a note' );
-        unset( $_GET['doing_wp_cron'] );
         $GLOBALS['owned'] = false;
         Preload::run();
         expect_same( [ 1, false ], [ $GLOBALS['http_cron_notes'], isset( $GLOBALS['scheduled']['ys_cache_preload'] ) ], 'An http-only site without the drop-in clears the schedule' );
         unset( $GLOBALS['home_scheme'], $GLOBALS['owned'] );
+        $_SERVER['REQUEST_URI'] = '/shop/';
         $GLOBALS['scheduled']['ys_cache_preload'] = time();
         $GLOBALS['remote'] = [];
         Preload::run();
@@ -1450,11 +1500,13 @@ namespace {
         $GLOBALS['owned'] = true;
         $GLOBALS['http_cron_notes'] = 0;
         $_GET['doing_wp_cron'] = '1765400000';
+        $_SERVER['REQUEST_URI'] = '/wp-cron.php?doing_wp_cron=1765400000';
         $GLOBALS['scheduled']['ys_cache_preload'] = time() + 60;
         Preload::run();
         expect_same( [ 1, true ], [ $GLOBALS['http_cron_notes'], ( $GLOBALS['scheduled']['ys_cache_preload'] ?? PHP_INT_MAX ) <= time() ],
             'With WP-Cron disabled, an http call to wp-cron.php is the server cron job even with doing_wp_cron' );
         unset( $GLOBALS['home_scheme'], $GLOBALS['owned'], $_GET['doing_wp_cron'] );
+        $_SERVER['REQUEST_URI'] = '/shop/';
 
         echo "Preload checks passed.\n";
     } finally {

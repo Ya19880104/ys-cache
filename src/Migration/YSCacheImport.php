@@ -231,25 +231,34 @@ final class YSCacheImport
                 $messages[] = sprintf(
                     /* translators: %s is a list of WP Rocket field names. */
                     __('Some exclusion rules could not be converted (%s). Use literal values, URL paths, or the (.*) wildcard format and try again.', 'ys-cache'),
-                    implode(', ', array_map(static fn (string $field): string => $names[$field][0] ?? $field, $migration['unsupported']))
+                    implode(wp_get_list_item_separator(), array_map(static fn (string $field): string => $names[$field][0] ?? $field, $migration['unsupported']))
                 );
+                // WP Rocket 的 User-Agent 規則接受 (.*)（它的範例是 (.*)Mobile(.*)Safari(.*)），YS CACHE 以一段連續文字比對：中間的
+                // (.*) 無法等價轉換，縮成較短的文字會排除更多訪客，所以不轉換，只說明限制。
+                if (in_array('cache_reject_ua', $migration['unsupported'], true)) {
+                    $messages[] = __('YS CACHE User-Agent rules match one continuous piece of text, so (.*) can only appear at the start or end.', 'ys-cache');
+                }
             }
             if ($migration['oversized']) {
                 // 以兩邊介面上的欄位名稱說明，並分開 YS CACHE 原有與 WP Rocket 加入的大小：該縮短的可能是 YS CACHE 自己的清單。
+                // 上限與大小都以 number_format_i18n() 顯示，同一句的數字格式一致。
                 foreach ($migration['oversized'] as $field => $size) {
                     $messages[] = sprintf(
-                        /* translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket. */
-                        __('WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the 12,000-byte limit (about 4,000 Chinese characters).', 'ys-cache'),
+                        /* translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket, 6: the limit in bytes, 7: the limit in Chinese characters. */
+                        __('WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the %6$s-byte limit (about %7$s Chinese characters).', 'ys-cache'),
                         $names[$field][0] ?? $field,
                         $names[$field][1] ?? $field,
                         number_format_i18n($size['bytes']),
                         number_format_i18n($size['existing']),
-                        number_format_i18n(max(0, $size['bytes'] - $size['existing']))
+                        number_format_i18n(max(0, $size['bytes'] - $size['existing'])),
+                        number_format_i18n(12000),
+                        number_format_i18n(4000)
                     );
                 }
                 $messages[] = __('Nothing was imported. Shorten the longer list, then try again.', 'ys-cache');
-                // 兩邊的寫法不同：WP Rocket 的路徑用 (.*)，YS CACHE 的路徑用 *（YS CACHE 把 (.*) 當成文字，規則會比對不到）；
-                // Cookie 與 User-Agent 兩邊都不接受萬用字元，YS CACHE 以前綴與部分文字比對。
+                // 兩邊的寫法不同：WP Rocket 的路徑用 (.*)，YS CACHE 的路徑用 *（YS CACHE 把 (.*) 當成文字，規則會比對不到）。
+                // WP Rocket 的 Cookie 規則不接受萬用字元，User-Agent 規則接受 (.*)；YS CACHE 的 Cookie 規則比對名稱開頭，User-Agent
+                // 規則比對一段文字，只能轉換開頭或結尾的 (.*)。
                 if (isset($migration['oversized']['cache_reject_uri'])) {
                     $messages[] = __('In WP Rocket, (.*) combines path rules. YS CACHE path rules use * instead.', 'ys-cache');
                 }
@@ -257,7 +266,7 @@ final class YSCacheImport
                     $messages[] = __('YS CACHE cookie rules match name prefixes and User-Agent rules match part of the text, so one shorter rule can replace several.', 'ys-cache');
                 }
             }
-            return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', implode(' ', $messages));
+            return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', self::sentences($messages));
         }
 
         $record = [
@@ -322,6 +331,17 @@ final class YSCacheImport
             'cache_reject_cookies' => [__('Never Cache Cookies', 'ys-cache'), $exclusions . ' → Cookie'],
             'cache_reject_ua' => [__('Never Cache User Agent(s)', 'ys-cache'), $exclusions . ' → User-Agent'],
         ];
+    }
+
+    /** 把幾句話接成一段：句子之間的分隔可翻譯（英文是空白，中文的句號後面不加空白）。 */
+    private static function sentences(array $sentences): string
+    {
+        $text = (string) array_shift($sentences);
+        foreach ($sentences as $sentence) {
+            /* translators: 1: a sentence, 2: the sentence that follows it. */
+            $text = sprintf(_x('%1$s %2$s', 'join two sentences', 'ys-cache'), $text, $sentence);
+        }
+        return $text;
     }
 
     private static function clearRecovery(): void

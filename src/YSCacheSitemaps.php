@@ -11,7 +11,8 @@ defined( 'ABSPATH' ) || exit;
  * - 偵測：robots.txt 的 Sitemap: 行與 WordPress 內建 sitemap（開啟時），再經 ys_cache_preload_sitemaps 篩選器；都沒有時依序試
  *   網站位址底下的 sitemap_index.xml、sitemap.xml、sitemaps.xml、wp-sitemap.xml，用第一個讀得到的。只讀網站本身主機的網址。
  * - 讀取：和預載一樣以本機回送的 HTTP 請求取得，不帶 cookie。sitemap 索引逐層展開；檔名看得出是文章、頁面、商品、分類等其他
- *   預載對象已經列舉的內容時不下載。網址以 YSCachePreload::itemGroup() 分類，只留下判斷不出分組的網址。
+ *   預載對象已經列舉的內容時不下載。網址以 YSCachePreload::itemGroup() 分類，只留下判斷不出分組的網址；.kml、.pdf 等不是
+ *   網頁的檔案不列入。
  * - 結果存成暫存資料 12 小時（讀取失敗時 1 小時），只在 WP-Cron 或 WP-CLI 的整批預載時重新讀取；儲存設定時清掉，下一次整批
  *   預載重新讀取。下載的檔案數、大小與時間都有上限，不拖住預載。
  */
@@ -28,6 +29,11 @@ final class YSCacheSitemaps {
     private const MAX_ERROR_LENGTH = 300;
     /** 沒有其他線索時試探的位置（Yoast、Rank Math；AIOSEO、The SEO Framework、Jetpack；SEOPress；WordPress 內建）。 */
     private const PROBES = [ 'sitemap_index.xml', 'sitemap.xml', 'sitemaps.xml', 'wp-sitemap.xml' ];
+    /**
+     * sitemap 列出、但不是網頁的檔案（例如 Local SEO 外掛的 /locations.kml）：寫入端只存 HTML，預載它們一定失敗。WP Rocket
+     * 預載同樣拒絕 php、xml、xsl、kml。WordPress 的 slug 不含「.」；.html 結尾的網頁不在此列。
+     */
+    private const NOT_PAGE = '~\.(?:xml|xsl|kml|kmz|rss|atom|rdf|txt|json|csv|pdf|zip|gz|jpe?g|png|gif|webp|avif|svg|ico|mp[34]|webm|mov)\z~i';
 
     /** 這次請求已讀到的結果：整批預載一次執行會計算好幾次清單，只讀一次。 */
     private static ?array $memo = null;
@@ -48,11 +54,29 @@ final class YSCacheSitemaps {
             if ( count( $pages ) >= $limit ) {
                 break;
             }
-            if ( ! isset( $known[ $page ] ) && ( $exclude === '' || ! YSCachePreload::excluded( $exclude, YSCachePreload::split( $page )[0] ) ) ) {
+            if ( ! isset( $known[ $page ] ) && self::kept( $page, $exclude ) ) {
                 $pages[] = $page;
             }
         }
         return $pages;
+    }
+
+    /**
+     * 設定頁顯示的頁數：上次讀到的頁面（status() 的 pages）中，目前的排除路徑與「不預載這些頁面」沒有排除的數量，判斷與
+     * pages() 相同。存下的頁面沒有套用規則（規則在使用時才套用），所以儲存設定或匯入規則後不必等重新讀取，數字就對得上。
+     *
+     * @param string[]            $pages
+     * @param array<string,mixed> $settings
+     */
+    public static function listedCount( array $pages, array $settings ): int {
+        $exclude = YSCachePreload::excludeRules( $settings );
+        return count( array_filter( $pages, static fn ( $page ): bool => is_string( $page ) && self::kept( $page, $exclude ) ) );
+    }
+
+    /** 存下的頁面是否仍會預載：不符合 $exclude 規則（YSCachePreload::excluded() 的寫法），也不是非網頁的檔案。 */
+    private static function kept( string $page, string $exclude ): bool {
+        $path = YSCachePreload::split( $page )[0];
+        return ! preg_match( self::NOT_PAGE, $path ) && ( $exclude === '' || ! YSCachePreload::excluded( $exclude, $path ) );
     }
 
     /**
@@ -73,13 +97,28 @@ final class YSCacheSitemaps {
     }
 
     /**
-     * sitemap 的內容：索引（sitemapindex）或網址清單（urlset）裡的 <loc>。不是 sitemap 時回傳 null。圖片、影片等擴充標籤
-     * （例如 <image:loc>）不是頁面網址，不列入。
+     * sitemap 的內容：索引（sitemapindex）或網址清單（urlset）裡的 <loc>。圖片、影片等擴充標籤（例如 <image:loc>）不是頁面網址，
+     * 不列入。sitemap 協定也接受 RSS、Atom 與純文字檔（AIOSEO 會在 robots.txt 列出 sitemap.rss）：RSS、Atom 只列最近更新的
+     * 內容，其他預載對象已經列舉，當成讀到、沒有網址；純文字檔每行一個網址。都不是（例如 HTML 的找不到頁面）時回傳 null。
      *
      * @return array{index:bool,locs:string[]}|null
      */
     public static function parse( string $xml ): ?array {
         if ( ! preg_match( '~<(urlset|sitemapindex)[\s>]~i', $xml, $root ) ) {
+            // 根元素是 rss、feed 或 rdf:RDF（前面只有 BOM、XML 宣告、樣式表、註解與 DOCTYPE）。
+            if ( preg_match( '~\A(?:\xEF\xBB\xBF)?+\s*+(?:(?:<\?.*?\?>|<!--.*?-->|<!DOCTYPE[^>]*+>)\s*+)*+<(?:rss|feed|rdf:RDF)[\s>]~is', $xml ) ) {
+                return [ 'index' => false, 'locs' => [] ];
+            }
+            if ( preg_match( '~\A(?:\xEF\xBB\xBF)?+\s*+https?://~i', $xml ) ) {
+                $locs = [];
+                foreach ( preg_split( '~\R~', (string) preg_replace( '~\A\xEF\xBB\xBF~', '', $xml ) ) ?: [] as $line ) {
+                    $line = trim( $line );
+                    if ( preg_match( '~\Ahttps?://\S+\z~i', $line ) ) {
+                        $locs[] = $line;
+                    }
+                }
+                return [ 'index' => false, 'locs' => $locs ];
+            }
             return null;
         }
         $locs = [];
@@ -262,7 +301,9 @@ final class YSCacheSitemaps {
             $locs += count( $parsed['locs'] );
             $secure = array_map( static fn ( string $loc ): string => (string) preg_replace( '~\Ahttp://~i', 'https://', $loc ), $parsed['locs'] );
             foreach ( YSCachePreload::sitePaths( $secure, $host, '', PHP_INT_MAX, $config ) as $item ) {
-                if ( isset( $examined[ $item ] ) || isset( $known[ $item ] ) || ! ( str_starts_with( $item, $home ) || $item === rtrim( $home, '/' ) ) ) {
+                // 非網頁的檔案（.kml、.pdf 等）不占名額；排除規則在使用時才套用（pages()、listedCount()）。
+                if ( isset( $examined[ $item ] ) || isset( $known[ $item ] ) || ! ( str_starts_with( $item, $home ) || $item === rtrim( $home, '/' ) )
+                    || preg_match( self::NOT_PAGE, YSCachePreload::split( $item )[0] ) ) {
                     continue;
                 }
                 $examined[ $item ] = true;

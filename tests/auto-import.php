@@ -81,8 +81,12 @@ namespace {
     }
 
     function __($text, $domain) { return $text; }
+    function _x($text, $context, $domain) { return $text; }
     function _n($single, $plural, $number, $domain) { return $number === 1 ? $single : $plural; }
     function number_format_i18n($number, $decimals = 0) { return number_format($number, $decimals); }
+    function wp_get_list_item_separator() { return $GLOBALS['list_separator'] ?? ', '; }
+    // WordPress 的 user_trailingslashit()：固定網址結尾有斜線時補上斜線（$GLOBALS['trailing_slashes'] 為 false 時去掉）。
+    function user_trailingslashit($url) { return ($GLOBALS['trailing_slashes'] ?? true) ? rtrim($url, '/\\') . '/' : rtrim($url, '/\\'); }
     function sanitize_email($email) { return filter_var($email, FILTER_VALIDATE_EMAIL) ?: ''; }
     function wp_parse_url($url, $part) { return parse_url($url, $part); }
     function wp_json_encode($data) { return json_encode($data); }
@@ -425,23 +429,51 @@ namespace {
     verify($result['settings']['ttl_seconds'] === 2220 && !isset($result['settings']['ttl']), 'legacy lifetime survives an indefinite source value');
 
     // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與排除路徑相同的轉換，另外接受 * 開頭；重複的略過，轉不了的
-    // （正規式群組、查詢字串）與放不進 12000 位元組的只提醒，不擋下匯入。
+    // （正規式群組、查詢字串、錨點，包括帶查詢字串的完整網址）與放不進 12000 位元組的只分別提醒，不擋下匯入。
+    // WP Rocket 比對前以 user_trailingslashit() 處理規則：/author/(.*) 是 /author/(.*)/，不含 /author/ 本身，轉成 /author/*/。
+    $skipped = static fn (int $count): string => $count === 1
+        ? '1 preload exclusion could not be converted and was skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there.'
+        : $count . ' preload exclusions could not be converted and were skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there.';
+    $overflowed = static fn (int $count): string => $count === 1
+        ? '1 preload exclusion did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *.'
+        : $count . ' preload exclusions did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *.';
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/author/(.*)', '(.*)/feed/', 'https://sample.test/%E6%B4%BB%E5%8B%95/', '/existing/',
-        '/tag/(one|two)/', '/search?s=(.*)', '/author/(.*)', '//cdn.example/x/']], ['preload_exclude' => '/existing/']);
-    verify($result['settings']['preload_exclude'] === "/existing/\n/author/*\n*/feed/\n/活動/"
-        && $result['warnings'] === ['3 preload exclusions could not be converted and were skipped. If you still need them, add them again under “Do not preload these pages”.']
-        && $result['unsupported'] === [] && $result['oversized'] === [], 'preload exclusions convert, skip duplicates and warn about the rest');
+        '/tag/(one|two)/', '/search?s=(.*)', '/author/(.*)', '//cdn.example/x/', 'https://sample.test/?s=(.*)', 'https://sample.test/(.*)?add-to-cart=(.*)',
+        'https://sample.test/shop/(.*)', '/about/#team']], ['preload_exclude' => '/existing/']);
+    verify($result['settings']['preload_exclude'] === "/existing/\n/author/*/\n*/feed/\n/活動/\n/shop/*/"
+        && $result['warnings'] === [$skipped(6)]
+        && $result['unsupported'] === [] && $result['oversized'] === [], 'preload exclusions convert like WP Rocket, skip duplicates and warn about the rest');
+    // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，規則照舊是 /shop/*。
+    $GLOBALS['trailing_slashes'] = false;
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/shop/(.*)', '(.*)/feed/']], []);
+    unset($GLOBALS['trailing_slashes']);
+    verify($result['settings']['preload_exclude'] === "/shop/*\n*/feed", 'without trailing slashes the WP Rocket rules keep no trailing slash');
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/one-more/', '/two-more/']], ['preload_exclude' => '/' . str_repeat('a', 11985)]);
     verify(str_ends_with($result['settings']['preload_exclude'], "\n/one-more/") && strlen($result['settings']['preload_exclude']) <= 12000
-        && $result['warnings'] === ['1 preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”.'], 'preload exclusions stop at 12000 bytes');
+        && $result['warnings'] === [$overflowed(1)], 'preload exclusions stop at 12000 bytes with a length message');
+    // 兩種原因同時出現時分開提醒：格式要改寫，長度要先縮短清單。
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/tag/(one|two)/', '/one-more/', '/two-more/', '/three-more/']], ['preload_exclude' => '/' . str_repeat('a', 11985)]);
+    verify($result['warnings'] === [$skipped(1), $overflowed(2)], 'unconvertible and oversized preload exclusions are reported separately');
     $result = YSCacheImportSettings::convert([], []);
     verify($result['settings']['preload_exclude'] === '' && $result['warnings'] === [], 'no preload exclusions to import');
     fixture(false);
     $options['wp_rocket_settings']['preload_excluded_uri'] = ['/tag/(one|two)/', '/author/(.*)'];
     activate_plugin(CORE_FILE);
     $result = YSCacheImport::lastResult();
-    verify($result['state'] === 'success' && $cache_settings['preload_exclude'] === '/author/*'
-        && $result['warnings'] === ['1 preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”.'], 'an unconvertible preload exclusion only warns');
+    verify($result['state'] === 'success' && $cache_settings['preload_exclude'] === '/author/*/'
+        && $result['warnings'] === [$skipped(1)], 'an unconvertible preload exclusion only warns');
+
+    // 匯入錯誤訊息：欄位名稱以 WordPress 的清單分隔符號接起來（中文是「、」），句子之間的分隔可翻譯；WP Rocket 範例的
+    // User-Agent 規則（中間有 (.*)）說明 YS CACHE 只接受開頭或結尾的 (.*)。
+    fixture();
+    $GLOBALS['list_separator'] = '、';
+    $options['wp_rocket_settings']['cache_reject_uri'] = ['/anything/(one|two)/'];
+    $options['wp_rocket_settings']['cache_reject_ua'] = ['(.*)Mobile(.*)Safari(.*)'];
+    $result = YSCacheImport::migrate();
+    unset($GLOBALS['list_separator']);
+    verify(is_wp_error($result) && $result->code === 'unsupported'
+        && $result->message === 'Some exclusion rules could not be converted (Never Cache URL(s)、Never Cache User Agent(s)). Use literal values, URL paths, or the (.*) wildcard format and try again. '
+            . 'YS CACHE User-Agent rules match one continuous piece of text, so (.*) can only appear at the start or end.' && !$events, 'unsupported fields use the list separator and explain the User-Agent limit');
 
     echo "Automatic import regression checks passed.\n";
 }

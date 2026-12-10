@@ -398,14 +398,12 @@ namespace {
             echo json_encode( [
                 'guest' => $cache->speculationConfiguration( [ 'mode' => 'auto', 'eagerness' => 'auto' ] ),
                 'disabled' => $cache->speculationConfiguration( null ),
+                // 其他外掛明確選定的模式與積極程度優先，只補上仍是預設（auto、沒有設定或無效）的值。
+                'prerender' => $cache->speculationConfiguration( [ 'mode' => 'prerender', 'eagerness' => 'auto' ] ),
+                'conservative' => $cache->speculationConfiguration( [ 'mode' => 'auto', 'eagerness' => 'conservative' ] ),
+                'explicit' => $cache->speculationConfiguration( [ 'mode' => 'prefetch', 'eagerness' => 'eager' ] ),
+                'missing' => $cache->speculationConfiguration( [ 'mode' => 'bogus' ] ),
             ] );
-            return;
-        }
-        if ( $path === '/__speculation/' ) {
-            function wc_get_page_id( string $page ) { return [ 'shop' => 5, 'cart' => 6, 'checkout' => 7, 'myaccount' => 8 ][ $page ] ?? -1; }
-            function get_permalink( int $id ) { return home_url( [ 5 => '/shop/', 6 => '/cart/', 7 => '/checkout/', 8 => '/my-account/' ][ $id ] ); }
-            header( 'Content-Type: application/json' );
-            echo json_encode( YangSheep\Cache\YSCache::instance()->excludeTrackedNavigations( [ '/wp-admin/*' ] ) );
             return;
         }
 
@@ -1539,13 +1537,15 @@ namespace {
         expect_same( "purged /stock-item/\n", (string) @file_get_contents( $root . '/events.log' ), 'Without our drop-in the plain-http job purges the page' );
         @unlink( $root . '/events.log' );
 
-        // 推測式預取只排除購物車、結帳與帳戶頁。
-        expect_same( [ '/wp-admin/*', '/cart', '/cart/*', '/checkout', '/checkout/*', '/my-account', '/my-account/*' ],
-            json_decode( $fetch( '/__speculation/' )['body'], true ), 'Catalog pages stay prefetchable' );
-        expect_same( [ 'guest' => [ 'mode' => 'prefetch', 'eagerness' => 'moderate' ], 'disabled' => null ],
-            json_decode( $fetch( '/__speculation-config/' )['body'], true ), 'Prefetch on hover while the early cache runs; keep WordPress disabling it for logged-in users' );
+        // 推測式預取的排除（購物車、結帳、帳戶頁等）由 YSCachePrefetch::excludeUncached() 負責，見 tests/prefetch.php。
+        expect_same( [ 'guest' => [ 'mode' => 'prefetch', 'eagerness' => 'moderate' ], 'disabled' => null,
+            'prerender' => [ 'mode' => 'prerender', 'eagerness' => 'moderate' ], 'conservative' => [ 'mode' => 'prefetch', 'eagerness' => 'conservative' ],
+            'explicit' => [ 'mode' => 'prefetch', 'eagerness' => 'eager' ], 'missing' => [ 'mode' => 'prefetch', 'eagerness' => 'moderate' ] ],
+            json_decode( $fetch( '/__speculation-config/' )['body'], true ), 'Prefetch on hover while the early cache runs; keep explicit choices and WordPress disabling it for logged-in users' );
         // 語言網域的頁面一律由 WordPress 產生：請求的主機是網站本身、home_url() 卻是語言網域（代理轉送）時也維持 WordPress 的預設。
-        expect_same( [ 'guest' => [ 'mode' => 'auto', 'eagerness' => 'auto' ], 'disabled' => null ],
+        expect_same( [ 'guest' => [ 'mode' => 'auto', 'eagerness' => 'auto' ], 'disabled' => null,
+            'prerender' => [ 'mode' => 'prerender', 'eagerness' => 'auto' ], 'conservative' => [ 'mode' => 'auto', 'eagerness' => 'conservative' ],
+            'explicit' => [ 'mode' => 'prefetch', 'eagerness' => 'eager' ], 'missing' => [ 'mode' => 'bogus' ] ],
             json_decode( $fetch( '/__speculation-config/', [ 'X-Forwarded-Host: de.example.test' ] )['body'], true ), 'Keep the WordPress default when a proxy forwards a language domain under the site host' );
 
         // 設定：新欄位、停用的舊欄位，以及儲存後同步讀取器設定。

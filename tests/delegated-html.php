@@ -220,6 +220,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     if ( $path === '/late-cookie/' ) {
         header( 'Set-Cookie: fixture=private; HttpOnly' );
     }
+    if ( $path === '/local-late-guest-nonce/' ) {
+        // 外掛在樣板輸出期間才讓每位訪客有自己的 nonce 身分：頁面裡是這位訪客的 nonce，本機寫入端在輸出時再查一次。
+        $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
+    }
     if ( $native ) {
         header( 'X-LiteSpeed-Cache-Control: public,max-age=300,esi=on', true );
         header( 'X-LiteSpeed-Tag: native-fixture', true );
@@ -389,6 +393,12 @@ try {
             'Leave the page headers to the other page cache in local mode, request ' . $attempt );
     }
     check( count( glob( $root . '/ys-cache-*/*/*.html' ) ), $stored, 'Store nothing while another page cache runs' );
+    // 外掛在樣板輸出期間才登記訪客各自的 nonce 身分：本機快取不寫入，下一位訪客不會拿到這位訪客的 nonce。
+    foreach ( [ 1, 2 ] as $attempt ) {
+        [ , $headers ] = request( $address, '/local-late-guest-nonce/' );
+        check( $headers['x-ys-cache'] ?? '', 'BYPASS', 'A page whose guest nonce identity appeared during rendering is not stored, request ' . $attempt );
+    }
+    check( count( glob( $root . '/ys-cache-*/*/*.html' ) ), $stored, 'Store nothing for a late guest nonce identity' );
     [ , $headers ] = request( $address, '/edge-blocked/' );
     check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'Keep HTML private for the CDN while another page cache runs' );
     [ , $headers ] = request( $address, '/edge-short/' );

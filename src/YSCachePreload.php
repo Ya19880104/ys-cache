@@ -170,9 +170,10 @@ final class YSCachePreload {
         if ( $paths === [] && ! $full ) {
             return;
         }
-        // 先看設定：沒有預載、或這個網站用不了提前快取（只有 HTTP、多站台、WP_CACHE 關閉）時不碰儲存區
-        // （命令列不會因此記下存取不到儲存區的提示）。語言網域存成 http:// 的請求（前台工具列「清除此頁」、語言網域觸發的
-        // WP-Cron）裡 possible() 是 false，網站本身的提前快取卻照常運作，清掉的網站本身頁面照樣排入預載。
+        // 先看設定：沒有預載、或這個網站用不了提前快取（設定關閉、多站台、WP_CACHE 關閉，或網站位址是 http 而且 drop-in 不是我們的）時
+        // 不碰儲存區（命令列不會因此記下存取不到儲存區的提示）。網站位址是 http、網頁由代理提供 https 時，drop-in 是我們的就算
+        // possible()（純 http 的請求也是），清掉的頁面照樣排入。語言網域存成 http:// 的請求（前台工具列「清除此頁」、語言網域
+        // 觸發的 WP-Cron）裡 possible() 是 false，網站本身的提前快取卻照常運作，清掉的網站本身頁面照樣排入預載。
         $settings = YSCache::settings();
         if ( empty( $settings['preload'] ) || ( ! YSCacheEarly::possible( $settings ) && ! YSCacheEarly::activeOnSite( $settings ) ) ) {
             return;
@@ -354,15 +355,17 @@ final class YSCachePreload {
             }
             $languageDomain = ! empty( $settings['preload'] ) && YSCacheEarly::activeOnSite( $settings );
             if ( ! $languageDomain ) {
-                // 網站位址是 http、網頁由代理提供 https，WP-Cron 卻由純 http 的請求執行（主機排程以 http:// 呼叫 wp-cron.php）：
-                // 這次請求看不出 HTTPS，drop-in 卻是我們的（possible()），提前快取正為 https 的訪客運作。比照命令列，不在這裡預載
-                // （這次請求算不出 https 的預載清單，整批預載會記成 0 頁完成），也不取消排程，改成立即到期，留給 https 請求觸發的
-                // WP-Cron。主機排程（DISABLE_WP_CRON，或不帶 doing_wp_cron 的外部呼叫，與 wp-cron.php 的判斷相同）另外記下
-                // 「沒有 HTTPS」的提示；偶爾以 http 進來的請求以 spawn_cron() 觸發的 WP-Cron 不記，網站照常運作時不會誤報。
-                if ( ! empty( $settings['preload'] ) && YSCacheEarly::host() === '' && YSCacheEarly::possible( $settings ) ) {
-                    if ( ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) || empty( $_GET['doing_wp_cron'] ) ) {
-                        YSCacheStorage::noteHttpCron();
-                    }
+                // 網站位址是 http、網頁由代理提供 https，主機排程卻以 http:// 呼叫 wp-cron.php（DISABLE_WP_CRON，或直接請求
+                // wp-cron.php 而不帶 doing_wp_cron，與 WordPress 核心 _wp_cron() 與 wp-cron.php 的判斷相同）：這次請求看不出 HTTPS，
+                // drop-in 卻是我們的（possible()），提前快取正為 https 的訪客運作。比照命令列，不在這裡預載（這次請求算不出 https 的
+                // 預載清單，整批預載會記成 0 頁完成），也不取消排程，改成立即到期留給 https 的執行，並記下「沒有 HTTPS」的提示。
+                // 純 http 的訪客請求觸發的 WP-Cron（spawn_cron() 帶 doing_wp_cron 的回呼，或 ALTERNATE_WP_CRON 在訪客請求裡直接
+                // 執行，請求的不是 wp-cron.php）不記提示，照下面清掉排程：立即到期會讓之後每個純 http 請求都再觸發一次 WP-Cron
+                // （wp-cron.php 跑完就刪掉鎖；ALTERNATE_WP_CRON 還會把每位訪客轉址）。下一個 https 請求由 maintainSchedule() 重新排入。
+                $hostCron = str_contains( (string) ( $_SERVER['REQUEST_URI'] ?? '' ), '/wp-cron.php' )
+                    && ( ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) || empty( $_GET['doing_wp_cron'] ) );
+                if ( $hostCron && ! empty( $settings['preload'] ) && YSCacheEarly::host() === '' && YSCacheEarly::possible( $settings ) ) {
+                    YSCacheStorage::noteHttpCron();
                     self::dueNow();
                     return;
                 }
@@ -372,7 +375,8 @@ final class YSCachePreload {
             }
         }
         // 命令列能以 HTTPS 預載了：刪掉先前「沒有 HTTPS」的提示。網頁觸發的 WP-Cron 能預載時，也刪掉 10 分鐘以上沒有再記下的
-        // 提示：照提示改以 HTTPS 呼叫 wp-cron.php 之後就不會再有命令列執行，仍在失敗的命令列則每 5 分鐘更新一次時間。
+        // 提示：照提示改以 HTTPS 呼叫 wp-cron.php 之後就不會再記下；仍在失敗的命令列或以 http:// 呼叫 wp-cron.php 的主機排程，
+        // 每 5 分鐘更新一次時間，提示就一直保留。
         if ( class_exists( YSCacheStorage::class ) && ! $languageDomain ) {
             YSCacheStorage::forgetCommandLine( 'https', YSCacheStorage::commandLine() ? 0 : 600 );
         }

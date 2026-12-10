@@ -1243,10 +1243,6 @@ msgid "Prefetch links on hover"
 msgstr "滑鼠停留時預先抓取連結"
 
 #: templates/admin/settings.php
-msgid "While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading. Other browsers that support <link rel=\"prefetch\">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, pages excluded from the cache, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected."
-msgstr "提前快取運作時，訪客的滑鼠停在連結上或按下連結，瀏覽器就會先抓取該頁，點擊時快取頁面幾乎立即顯示。Chrome 與 Edge 使用 WordPress 的推測載入（speculative loading）；其他支援 <link rel=\"prefetch\"> 的瀏覽器（例如 Firefox），以及 WordPress 6.8 以前的版本，改用一小段腳本。購物車、結帳與帳戶頁、排除快取的頁面、/go/ 與 /refer/ 等聯盟行銷轉址，以及帶查詢字串的連結都不會預先抓取。登入的使用者不受影響。"
-
-#: templates/admin/settings.php
 msgid "Preload public pages (desktop and phone)"
 msgstr "預載公開頁面（桌機與手機）"
 
@@ -1345,7 +1341,6 @@ msgstr "WP-Cron 只在請求進入 WordPress 時執行，快取命中的頁面�
 msgid "%1$s public address has a query string that is not cached separately, for example %2$s, so WordPress renders it on every visit and preload skips it."
 msgid_plural "%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them."
 msgstr[0] "%1$s 個公開網址帶有未另外快取的查詢字串（例如 %2$s），每次造訪都由 WordPress 渲染，預載也會略過。"
-
 
 msgid "WP-CLI or a server cron job runs as another user than the web server, so it cannot use the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user."
 msgstr "WP-CLI 或主機排程以不同於網頁伺服器的使用者執行，用不了快取資料夾：它的清除會讓提前快取暫停幾分鐘，也無法預載。請改以網頁伺服器的使用者執行。"
@@ -1573,17 +1568,6 @@ msgstr "不是網站地圖"
 msgid "Do not preload these pages"
 msgstr "不預載這些頁面"
 
-#: templates/admin/settings.php
-msgid "One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket with (.*) work too. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded."
-msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* 也包括 /path 本身。從 WP Rocket 複製、含 (.*) 的規則也能直接使用。訪客開啟這些頁面時仍會照常快取，只是不會提前產生。排除快取的頁面一律不預載。"
-
-#. translators: %d is the number of preload exclusion rules that were not imported.
-#: src/Migration/YSCacheImportSettings.php
-#, php-format
-msgid "%d preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”."
-msgid_plural "%d preload exclusions could not be converted and were skipped. If you still need them, add them again under “Do not preload these pages”."
-msgstr[0] "有 %d 條不預載規則無法轉換，已略過。若仍需要，請在「不預載這些頁面」重新加入。"
-
 #: src/YSCache.php
 msgid "File-Based Caching in SiteGround Speed Optimizer is on, so it caches the pages. YS CACHE does not serve or store pages while it is on."
 msgstr "SiteGround Speed Optimizer 的檔案快取（File-Based Caching）已開啟，由它快取頁面。開啟期間 YS CACHE 不送出也不儲存頁面。"
@@ -1628,12 +1612,6 @@ msgstr "不快取的 Cookies"
 msgid "Never Cache User Agent(s)"
 msgstr "不快取的裝置"
 
-#. translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket.
-#: src/Migration/YSCacheImport.php
-#, php-format
-msgid "WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the 12,000-byte limit (about 4,000 Chinese characters)."
-msgstr "WP Rocket「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組（YS CACHE 已有 %4$s 位元組，WP Rocket 加入 %5$s 位元組），超過 12000 位元組的上限（中文約 4000 字）。"
-
 #: src/Migration/YSCacheImport.php
 msgid "Nothing was imported. Shorten the longer list, then try again."
 msgstr "沒有匯入任何設定。請縮短較長的那一份清單後重試。"
@@ -1645,3 +1623,53 @@ msgstr "WP Rocket 以 (.*) 合併路徑規則；YS CACHE 的路徑規則改用 *
 #: src/Migration/YSCacheImport.php
 msgid "YS CACHE cookie rules match name prefixes and User-Agent rules match part of the text, so one shorter rule can replace several."
 msgstr "YS CACHE 的 Cookie 規則比對名稱前綴、User-Agent 規則比對部分文字，一條較短的規則就能涵蓋好幾條。"
+
+#. translators: %s: list of the removed rules.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Rules in “Do not preload these pages” that contain a query string (?) were removed, because preload never requests addresses with a query string: %s."
+msgstr "「不預載這些頁面」裡含查詢字串（?）的規則已移除，因為預載不會請求帶查詢字串的網址：%s。"
+
+#. translators: %s: list of the rules.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "These rules in “Do not preload these pages” use regular expression syntax that is not supported, so they match no page. Rewrite them with *, for example /blog/* instead of /blog/.+: %s."
+msgstr "「不預載這些頁面」的這些規則使用了不支援的正規表示式語法，不會符合任何頁面。請改用 * 重寫，例如以 /blog/* 取代 /blog/.+：%s。"
+
+#. translators: 1: a sentence, 2: the sentence that follows it.
+#: src/Admin/YSCacheAdmin.php
+msgctxt "join two sentences"
+msgid "%1$s %2$s"
+msgstr "%1$s%2$s"
+
+#: src/Migration/YSCacheImport.php
+msgid "YS CACHE User-Agent rules match one continuous piece of text, so (.*) can only appear at the start or end."
+msgstr "YS CACHE 的 User-Agent 規則比對一段連續的文字，所以 (.*) 只能出現在開頭或結尾。"
+
+#. translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket, 6: size limit in bytes, 7: about how many Chinese characters fit.
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the %6$s-byte limit (about %7$s Chinese characters)."
+msgstr "WP Rocket「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組（YS CACHE 已有 %4$s 位元組，WP Rocket 加入 %5$s 位元組），超過 %6$s 位元組的上限（中文約 %7$s 字）。"
+
+#. translators: %d is the number of preload exclusion rules that could not be converted.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%d preload exclusion could not be converted and was skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there."
+msgid_plural "%d preload exclusions could not be converted and were skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there."
+msgstr[0] "有 %d 條不預載規則無法轉換，已略過。「不預載這些頁面」只比對路徑，以 * 為萬用字元（不支援查詢字串與其他正規表示式）。若仍需要，請照這個寫法改寫後加入該欄位。"
+
+#. translators: %d is the number of preload exclusion rules that did not fit.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%d preload exclusion did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *."
+msgid_plural "%d preload exclusions did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *."
+msgstr[0] "有 %d 條不預載規則放不進「不預載這些頁面」的 12,000 位元組上限（中文約 4,000 字），沒有匯入。若仍需要，請先縮短該清單（例如用 * 合併路徑）再加入。"
+
+#: templates/admin/settings.php
+msgid "One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded."
+msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* 也包括 /path 本身。從 WP Rocket 複製的規則在儲存時轉換：/path/(.*) 存成 /path/*/，與 WP Rocket 一樣，/path 本身仍會預載。不支援查詢字串與其他正規表示式。訪客開啟這些頁面時仍會照常快取，只是不會提前產生。排除快取的頁面一律不預載。"
+
+#: templates/admin/settings.php
+msgid "While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading; a mode or eagerness that another plugin or custom code sets for it is kept. Other browsers that support <link rel=\"prefetch\">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, the login page, the first 30 path rules under Exclusions, feeds, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected."
+msgstr "提前快取運作時，訪客的滑鼠停在連結上或按下連結，瀏覽器就會先抓取該頁，點擊時快取頁面幾乎立即顯示。Chrome 與 Edge 使用 WordPress 的推測載入（speculative loading），其他外掛或自訂程式碼替它設定的模式或積極程度會保留；其他支援 <link rel=\"prefetch\"> 的瀏覽器（例如 Firefox），以及 WordPress 6.8 以前的版本，改用一小段腳本。購物車、結帳與帳戶頁、登入頁、「排除」分頁裡前 30 條路徑規則、feed、/go/ 與 /refer/ 等聯盟行銷轉址，以及帶查詢字串的連結都不會預先抓取。登入的使用者不受影響。"

@@ -83,7 +83,7 @@ final class YSCache {
         add_action( 'wp', [ $this, 'protectCartHeaders' ], PHP_INT_MAX );
         add_action( 'template_redirect', [ $this, 'protectPrivateResponse' ], PHP_INT_MAX );
         add_filter( 'template_include', [ $this, 'serveOrCapture' ], PHP_INT_MAX );
-        add_filter( 'wp_speculation_rules_href_exclude_paths', [ $this, 'excludeTrackedNavigations' ] );
+        // 購物車、結帳、帳戶頁與其他不快取的網址：預取可能建立 WooCommerce session 或多一次未快取的渲染（見 YSCachePrefetch）。
         add_filter( 'wp_speculation_rules_href_exclude_paths', [ YSCachePrefetch::class, 'excludeUncached' ] );
         add_filter( 'wp_speculation_rules_configuration', [ $this, 'speculationConfiguration' ] );
         // 不支援 Speculation Rules 的瀏覽器（例如 Firefox）與 WordPress 6.8 以前：頁尾的小腳本改用 <link rel="prefetch">。
@@ -119,36 +119,21 @@ final class YSCache {
     }
 
     /**
-     * 預取購物車、結帳或帳戶頁可能建立 WooCommerce session，之後的瀏覽都會略過快取。
-     * 其他公開頁面（首頁、商品、分類、標籤、商店）都可以預取，命中快取時也不會啟動 WordPress。
-     */
-    public function excludeTrackedNavigations( array $paths ): array {
-        if ( ! self::usesLocalHtml( self::settings() ) || ! function_exists( 'wc_get_page_id' ) ) {
-            return $paths;
-        }
-        $homePath = rtrim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' ) . '/';
-        foreach ( [ 'cart', 'checkout', 'myaccount' ] as $page ) {
-            $id = wc_get_page_id( $page );
-            $path = $id > 0 ? wp_parse_url( get_permalink( $id ), PHP_URL_PATH ) : null;
-            if ( is_string( $path ) && $path !== $homePath && str_starts_with( $path, $homePath ) ) {
-                $relative = '/' . rtrim( substr( $path, strlen( $homePath ) ), '/' );
-                $paths[] = $relative;
-                $paths[] = $relative . '/*';
-            }
-        }
-        return array_values( array_unique( $paths ) );
-    }
-
-    /**
-     * 早期快取運作時，把 WordPress 推測載入改為滑鼠停留約 0.2 秒就預先抓取（moderate）。
+     * 早期快取運作時，把 WordPress 推測載入的預設（auto）改為滑鼠停留約 0.2 秒就預先抓取（prefetch、moderate）。
      * 快取頁面幾十毫秒就能送出，點擊時頁面已在瀏覽器裡；登入者由 WordPress 本身排除（設定為 null）。
+     * 其他外掛或程式碼明確選定的模式（prefetch、prerender）與積極程度（conservative、moderate、eager）優先，只補上仍是預設的值，
+     * 與 WordPress 核心的約定相同（auto 交給預設決定）。
      */
     public function speculationConfiguration( $config ) {
         if ( ! is_array( $config ) || ! self::prefetchWanted( self::settings() ) ) {
             return $config;
         }
-        $config['mode'] = 'prefetch';
-        $config['eagerness'] = 'moderate';
+        if ( ! in_array( $config['mode'] ?? 'auto', [ 'prefetch', 'prerender' ], true ) ) {
+            $config['mode'] = 'prefetch';
+        }
+        if ( ! in_array( $config['eagerness'] ?? 'auto', [ 'conservative', 'moderate', 'eager' ], true ) ) {
+            $config['eagerness'] = 'moderate';
+        }
         return $config;
     }
 
@@ -263,7 +248,7 @@ final class YSCache {
             'preload_pages'   => YSCachePreload::speed( $settings )[0],
             'preload_delay'   => YSCachePreload::speed( $settings )[1],
             'preload_skip'    => self::preloadSkip( $input, $settings ),
-            'preload_exclude' => self::preloadRules( $settings['preload_exclude'] ?? '' ),
+            'preload_exclude' => implode( "\n", self::preloadRuleList( $settings['preload_exclude'] ?? '' )['rules'] ),
             'prefetch'        => ! empty( $settings['prefetch'] ),
             'ignore_params'   => self::lines( $settings['ignore_params'] ?? '' ),
             'cache_query_params' => self::queryNames( $settings['cache_query_params'] ?? '' ),
@@ -303,24 +288,51 @@ final class YSCache {
     }
 
     /**
-     * 不預載的路徑（「不預載這些頁面」）：每行一條，* 為萬用字元，與排除路徑的寫法相同。從 WP Rocket 複製的 (.*) 轉成 *；
-     * 完整網址只留路徑，查詢字串與錨點不參與比對；沒有開頭斜線時補上。去除重複。
+     * 不預載的路徑（「不預載這些頁面」）：每行一條，* 為萬用字元，與排除路徑的寫法相同；沒有開頭斜線時補上，去除重複。
+     * - 完整網址只去掉協定與網域。錨點（#）不會送到伺服器，去掉。
+     * - 含查詢字串（?）的規則略過（query）：預載不產生帶查詢字串的網址（另外快取的參數也只比對路徑），WP Rocket 比對前同樣先去掉
+     *   網址的查詢字串，這類規則在兩邊都比對不到頁面。截成路徑反而範圍更大：/?s=* 會變成首頁，(.*)?add-to-cart=(.*) 會變成全站。
+     * - 從 WP Rocket 複製的 (.*) 規則照 WP Rocket 的比對方式，先以 user_trailingslashit() 處理再換成 *：/shop/(.*) 成為 /shop/*
+     *   再加上結尾斜線，和 WP Rocket 一樣不含 /shop/ 本身（YS CACHE 自己的 /path/* 則包括 /path）。正規式開頭的 ^、結尾的 $
+     *   與結尾斜線後的 ? 在這裡多餘，去掉。
+     * - 其他正規式語法（\ [ ] { } ( ) | ^ $ + < >）照存，但只當成文字比對、不會比對到頁面，存檔時列出來提醒（syntax）。
+     *
+     * @return array{rules:string[],query:string[],syntax:string[]}
      */
-    private static function preloadRules( $value ): string {
+    public static function preloadRuleList( $value ): array {
         $rules = [];
-        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value ) ) ?: [] as $rule ) {
-            $rule = str_replace( [ '(.*)', '(.+)', '(*)', '.*' ], '*', trim( $rule ) );
-            if ( preg_match( '~\Ahttps?://~i', $rule ) ) {
-                $path = wp_parse_url( $rule, PHP_URL_PATH );
-                $rule = is_string( $path ) && $path !== '' ? $path : '/';
+        $query = [];
+        $syntax = [];
+        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value ) ) ?: [] as $line ) {
+            $line = trim( $line );
+            $rule = (string) preg_replace( '~#.*\z~s', '', $line );
+            if ( preg_match( '~\Ahttps?://[^/?#]*~i', $rule, $authority ) ) {
+                $rule = substr( $rule, strlen( $authority[0] ) );
+                $rule = $rule === '' ? '/' : $rule;
             }
-            $rule = trim( (string) preg_replace( '~[?#].*\z~s', '', $rule ) );
+            $rule = trim( (string) preg_replace( [ '~\A\^~', '~\$\z~', '~/\?\z~' ], [ '', '', '/' ], $rule ) );
             if ( $rule === '' ) {
                 continue;
             }
-            $rules[ $rule[0] === '/' || $rule[0] === '*' ? $rule : '/' . $rule ] = true;
+            if ( str_contains( $rule, '?' ) ) {
+                $query[ $line ] = true;
+                continue;
+            }
+            if ( preg_match( '~\(\.\*\)|\(\.\+\)|\(\*\)|\.\*~', $rule ) ) {
+                $rule = user_trailingslashit( $rule );
+            }
+            $rule = str_replace( [ '(.*)', '(.+)', '(*)', '.*' ], '*', $rule );
+            $rule = $rule[0] === '/' || $rule[0] === '*' ? $rule : '/' . $rule;
+            if ( preg_match( '~[\\\\\[\]{}()|^$+<>]~', $rule ) ) {
+                $syntax[ $rule ] = true;
+            }
+            $rules[ $rule ] = true;
         }
-        return implode( "\n", array_map( 'strval', array_keys( $rules ) ) );
+        return [
+            'rules' => array_map( 'strval', array_keys( $rules ) ),
+            'query' => array_map( 'strval', array_keys( $query ) ),
+            'syntax' => array_map( 'strval', array_keys( $syntax ) ),
+        ];
     }
 
     /** 另外快取的參數名稱：每行一個，只接受小寫英數、底線與連字號（與 $_GET 的名稱完全相同才算），去除重複。 */
@@ -1657,7 +1669,7 @@ final class YSCache {
         }
         $shared = $fastcgi || $this->edgeHtml ? $this->sharedHtmlState( $nonce, $settings['ttl_seconds'], $fastcgi ) : null;
         $complete = true;
-        ob_start( function ( string $html, int $phase ) use ( &$complete, $baseline, $directory, $key, $settings, $shared, $localContactForm, $fragments ): string {
+        ob_start( function ( string $html, int $phase ) use ( &$complete, $baseline, $directory, $key, $settings, $shared, $localContactForm, $fragments, $nonce ): string {
             if ( !( $phase & PHP_OUTPUT_HANDLER_FINAL ) || ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
                 $complete = false;
                 return $html;
@@ -1672,7 +1684,9 @@ final class YSCache {
                 }
             }
             $status = http_response_code();
-            if ( ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) ||
+            // 外掛在樣板輸出期間才登記訪客各自的 nonce 身分（nonce_user_logged_out）或改了 nonce 有效期時，頁面裡是這位訪客自己的
+            // nonce：與提前快取、LiteSpeed、共用 HTML 的寫入端相同，輸出時再查一次，不寫入。
+            if ( ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) || YSCacheIntegrations::nonceVariant() !== $nonce ||
                 $this->htmlResponseHeaders() !== $baseline || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ||
                 ! self::isCompleteHtml( $html ) ||
                 preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) ||

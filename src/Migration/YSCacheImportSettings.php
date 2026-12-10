@@ -43,32 +43,49 @@ final class YSCacheImportSettings
         }
 
         // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與排除路徑相同的轉換，另外接受 * 開頭（例如 (.*)/feed/）。轉不了的規則
-        // （含查詢字串或其他正規式語法）與放不進 12000 位元組的規則只略過並提醒：少一條只是多預載一個本來就會快取的公開頁面，
-        // 不值得擋下整個匯入。
+        // （含查詢字串、錨點或其他正規式語法）與放不進 12000 位元組的規則只略過並分別提醒：少一條只是多預載一個本來就會快取的
+        // 公開頁面，不值得擋下整個匯入。兩種原因的處理方式不同（改寫規則，或先縮短清單），訊息要分開。
         $preload = self::lines($current['preload_exclude'] ?? '');
-        $dropped = 0;
+        $unconvertible = 0;
+        $overflow = 0;
         foreach (self::lines($source['preload_excluded_uri'] ?? []) as $line) {
             $converted = self::rule($line, 'preload_exclude');
-            if ($converted !== null && in_array($converted, $preload, true)) {
+            if ($converted === null) {
+                $unconvertible++;
                 continue;
             }
-            if ($converted === null || strlen(implode("\n", [...$preload, $converted])) > 12000) {
-                $dropped++;
+            if (in_array($converted, $preload, true)) {
+                continue;
+            }
+            if (strlen(implode("\n", [...$preload, $converted])) > 12000) {
+                $overflow++;
                 continue;
             }
             $preload[] = $converted;
         }
         $current['preload_exclude'] = implode("\n", $preload);
-        if ($dropped > 0) {
+        if ($unconvertible > 0) {
             $warnings[] = sprintf(
                 /* translators: %d is the number of preload exclusion rules that were not imported. */
                 _n(
-                    '%d preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”.',
-                    '%d preload exclusions could not be converted and were skipped. If you still need them, add them again under “Do not preload these pages”.',
-                    $dropped,
+                    '%d preload exclusion could not be converted and was skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there.',
+                    '%d preload exclusions could not be converted and were skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there.',
+                    $unconvertible,
                     'ys-cache'
                 ),
-                $dropped
+                $unconvertible
+            );
+        }
+        if ($overflow > 0) {
+            $warnings[] = sprintf(
+                /* translators: %d is the number of preload exclusion rules that did not fit within the size limit. */
+                _n(
+                    '%d preload exclusion did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *.',
+                    '%d preload exclusions did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *.',
+                    $overflow,
+                    'ys-cache'
+                ),
+                $overflow
             );
         }
 
@@ -118,6 +135,18 @@ final class YSCacheImportSettings
             return preg_match('/^[a-zA-Z0-9_-]+$/D', $line) ? $line : null;
         }
 
+        if ($target === 'preload_exclude') {
+            // WP Rocket 比對前先去掉網址的查詢字串，含 ? 或 # 的規則（包括帶查詢字串的完整網址）在它那裡比對不到任何頁面；
+            // 只取路徑會變成範圍更大的規則（https://網站/?s=(.*) 變成首頁），所以不轉換、改為提醒。
+            if (strpbrk($line, '?#') !== false) {
+                return null;
+            }
+            // WP Rocket 比對前也以 user_trailingslashit() 處理規則：/shop/(.*) 是 /shop/(.*)/，不含 /shop/ 本身。照做之後轉成
+            // /shop/*/（YS CACHE 的 /path/* 包括 /path）。
+            if (preg_match('~\(\.\*\)|\(\.\+\)|\(\*\)|\.\*~', $line)) {
+                $line = user_trailingslashit($line);
+            }
+        }
         $line = str_replace(['(.*)', '(.+)', '(*)', '.*'], '*', $line);
         if ($target === 'exclude_paths' || $target === 'preload_exclude') {
             if (preg_match('#^https?://#i', $line)) {

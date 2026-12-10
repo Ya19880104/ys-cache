@@ -350,6 +350,8 @@
             const savedCdn = data.cdn || [];
             admin.dataset.cdnPurgeReady = savedCdn.some((row) => row.purge_ready) ? '1' : '0';
             if (Array.isArray(data.alias_hosts)) form.elements.alias_hosts.value = data.alias_hosts.join('\n');
+            // 「不預載這些頁面」改顯示存下的規則：完整網址只留路徑、WP Rocket 的 (.*) 轉成 *、含查詢字串的規則已拿掉。
+            if (typeof data.preload_exclude === 'string') form.elements.preload_exclude.value = data.preload_exclude;
             list.querySelectorAll('[data-cdn-row]').forEach((row) => {
                 const identity = credentialIdentity(rowData(row));
                 const index = savedCdn.findIndex((saved) => credentialIdentity(saved) === identity);

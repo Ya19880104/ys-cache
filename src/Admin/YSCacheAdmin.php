@@ -223,17 +223,34 @@ final class YSCacheAdmin {
                 $results = array_merge( $results, YSCacheProviders::purge( $candidate, 'enhance' ) );
             }
         }
-        $message = $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
-            : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' );
+        $messages = [ $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
+            : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ) ];
         // 開啟提前快取時一併在 wp-config.php 開啟 WP_CACHE（AJAX 請求不經過 YSCacheWpConfig::maintain()）。
         $wpConfig = YSCacheWpConfig::ensure( $saved );
         if ( $wpConfig === 'written' ) {
-            $message .= ' ' . __( 'WP_CACHE was turned on in wp-config.php, so the early cache starts with the next page load.', 'ys-cache' );
+            $messages[] = __( 'WP_CACHE was turned on in wp-config.php, so the early cache starts with the next page load.', 'ys-cache' );
         } elseif ( in_array( $wpConfig, YSCacheWpConfig::PROBLEMS, true ) ) {
-            $message .= ' ' . __( 'The early cache cannot run while WP_CACHE is off. Reload this page to see why and how to turn it on.', 'ys-cache' );
+            $messages[] = __( 'The early cache cannot run while WP_CACHE is off. Reload this page to see why and how to turn it on.', 'ys-cache' );
+        }
+        // 「不預載這些頁面」存檔時拿掉或比對不到頁面的規則（YSCache::preloadRuleList()）：照常儲存，只說明原因，欄位改顯示存下的規則。
+        $preloadRules = YSCache::preloadRuleList( $settings['preload_exclude'] ?? '' );
+        if ( $preloadRules['query'] ) {
+            $messages[] = sprintf(
+                /* translators: %s is a list of rules. */
+                __( 'Rules in “Do not preload these pages” that contain a query string (?) were removed, because preload never requests addresses with a query string: %s.', 'ys-cache' ),
+                self::ruleList( $preloadRules['query'] )
+            );
+        }
+        if ( $preloadRules['syntax'] ) {
+            $messages[] = sprintf(
+                /* translators: %s is a list of rules. */
+                __( 'These rules in “Do not preload these pages” use regular expression syntax that is not supported, so they match no page. Rewrite them with *, for example /blog/* instead of /blog/.+: %s.', 'ys-cache' ),
+                self::ruleList( $preloadRules['syntax'] )
+            );
         }
         wp_send_json_success( [
-            'message' => $message,
+            'message' => self::sentences( $messages ),
+            'preload_exclude' => (string) ( $saved['preload_exclude'] ?? '' ),
             'delegated' => $delegated,
             'nginx_enabled' => $usesNginx,
             'litespeed_enabled' => $usesLiteSpeed,
@@ -248,6 +265,21 @@ final class YSCacheAdmin {
                 'purge_ready' => YSCacheProviders::cdnPurgeReady( $row ),
             ], $candidate['cdn'] ),
         ] );
+    }
+
+    /** 把幾句話接成一段：句子之間的分隔可翻譯（英文是空白，中文的句號後面不加空白）。 */
+    private static function sentences( array $sentences ): string {
+        $text = (string) array_shift( $sentences );
+        foreach ( $sentences as $sentence ) {
+            /* translators: 1: a sentence, 2: the sentence that follows it. */
+            $text = sprintf( _x( '%1$s %2$s', 'join two sentences', 'ys-cache' ), $text, $sentence );
+        }
+        return $text;
+    }
+
+    /** 訊息裡列出的規則：最多五條，以 WordPress 的清單分隔符號接起來，更多時以 … 結尾。 */
+    private static function ruleList( array $rules ): string {
+        return implode( wp_get_list_item_separator(), array_slice( $rules, 0, 5 ) ) . ( count( $rules ) > 5 ? '…' : '' );
     }
 
     private static function postedObject( string $name, int $limit ): array {

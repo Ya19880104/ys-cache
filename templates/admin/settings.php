@@ -378,7 +378,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     <?php if ( $sitemapStatus !== null && $sitemapStatus['at'] > 0 ) : ?>
                         <p class="description" data-preload-sitemaps><?php
                             if ( $sitemapStatus['sitemaps'] !== [] ) {
-                                $sitemapPages = count( $sitemapStatus['pages'] );
+                                // 以目前的排除路徑與「不預載這些頁面」計數，與實際排入預載的頁面相同。
+                                $sitemapPages = YangSheep\Cache\YSCacheSitemaps::listedCount( $sitemapStatus['pages'], $settings );
                                 echo esc_html( sprintf(
                                     /* translators: 1: date and time, 2: number of pages. */
                                     _n( 'Sitemaps read %1$s: %2$s page is not in the groups above and is preloaded last.', 'Sitemaps read %1$s: %2$s pages are not in the groups above and are preloaded last.', $sitemapPages, 'ys-cache' ),
@@ -404,14 +405,14 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     <span class="ys-cache-preload-heading"><?php esc_html_e( 'Do not preload these pages', 'ys-cache' ); ?></span>
                     <textarea id="ys-cache-preload-exclude" name="preload_exclude" rows="3" data-max-bytes="12000" placeholder="/author/*" aria-describedby="ys-cache-preload-exclude-help"><?php echo esc_textarea( (string) ( $settings['preload_exclude'] ?? '' ) ); ?></textarea>
                 </label>
-                <p class="description" id="ys-cache-preload-exclude-help"><?php esc_html_e( 'One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket with (.*) work too. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded.', 'ys-cache' ); ?></p>
+                <p class="description" id="ys-cache-preload-exclude-help"><?php esc_html_e( 'One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded.', 'ys-cache' ); ?></p>
             </div>
             <label class="ys-cache-switch">
                 <input name="prefetch" type="checkbox" role="switch" aria-describedby="ys-cache-prefetch-help" <?php checked( ! empty( $settings['prefetch'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Prefetch links on hover', 'ys-cache' ); ?>
             </label>
-            <p class="description" id="ys-cache-prefetch-help"><?php esc_html_e( 'While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading. Other browsers that support <link rel="prefetch">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, pages excluded from the cache, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected.', 'ys-cache' ); ?></p>
+            <p class="description" id="ys-cache-prefetch-help"><?php esc_html_e( 'While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading; a mode or eagerness that another plugin or custom code sets for it is kept. Other browsers that support <link rel="prefetch">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, the login page, the first 30 path rules under Exclusions, feeds, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected.', 'ys-cache' ); ?></p>
             <?php if ( $preloadStatus !== null || $earlyStats !== null ) : ?>
                 <div id="ys-cache-preload-status" data-preload-status>
                     <?php if ( $preloadStatus !== null ) : ?>

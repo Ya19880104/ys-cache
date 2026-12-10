@@ -114,14 +114,20 @@ namespace {
         return (object) [ 'query_var' => in_array( $type, [ 'product', 'guide', 'doc' ], true ) ? $type : false ];
     }
 
+    /** genre 以另一個查詢變數（genre_q）註冊，private_tax 沒有查詢變數。 */
     function get_taxonomy( string $taxonomy ) {
-        $var = [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat', 'post_format' => 'post_format' ][ $taxonomy ] ?? false;
+        $var = [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat', 'post_format' => 'post_format', 'genre' => 'genre_q' ][ $taxonomy ] ?? false;
         return (object) [ 'name' => $taxonomy, 'query_var' => $var, 'rewrite' => $var === false ? false : [ 'slug' => $taxonomy ] ];
+    }
+
+    /** 前台可查詢的分類：private_tax 不公開。 */
+    function is_taxonomy_viewable( $taxonomy ): bool {
+        return ( is_object( $taxonomy ) ? $taxonomy->name : $taxonomy ) !== 'private_tax';
     }
 
     /** 已註冊的分類（含 Polylang 那種以分類記錄語言、查詢變數是 lang 的外掛）。 */
     function get_taxonomies( array $args = [], string $output = 'names' ): array {
-        return array_map( 'get_taxonomy', [ 'category', 'post_tag', 'product_cat', 'doc_cat', 'private_tax' ] )
+        return array_map( 'get_taxonomy', [ 'category', 'post_tag', 'product_cat', 'doc_cat', 'private_tax', 'genre' ] )
             + [ 'language' => (object) [ 'name' => 'language', 'query_var' => 'lang', 'rewrite' => false ],
                 'post_format' => (object) [ 'name' => 'post_format', 'query_var' => 'post_format', 'rewrite' => [ 'slug' => 'type' ] ] ];
     }
@@ -187,9 +193,12 @@ namespace {
         return parse_url( $url, $component );
     }
 
-    /** 彙整的正式網址：分類是 /<分類法>/<slug>/，作者是 /author/<nicename>/，商品彙整是 /shop/。 */
+    /**
+     * 彙整的正式網址：分類是 /<分類法>/<slug>/，作者是 /author/<nicename>/，商品彙整是 /shop/。$GLOBALS['term_links'] 模擬外掛改過的
+     * 分類連結（Custom Post Type Permalinks 的 /novels/<分類>/<上層>/<項目>/）。
+     */
     function get_term_link( $term ) {
-        return 'https://store.example.test/' . $term->taxonomy . '/' . $term->slug . '/';
+        return $GLOBALS['term_links'][ $term->term_id ] ?? 'https://store.example.test/' . $term->taxonomy . '/' . $term->slug . '/';
     }
 
     function get_author_posts_url( int $id, string $nicename = '' ): string {
@@ -287,6 +296,8 @@ namespace {
         6 => new WP_Term( 6, '%e7%89%b9%e6%83%a0', 'product_cat' ),
         7 => new WP_Term( 7, '%e4%bb%bb2%e4%bb%b6', 'product_cat', 6 ),
         8 => new WP_Term( 8, 'setup', 'doc_cat' ),
+        91 => new WP_Term( 91, 'romance', 'genre' ),
+        92 => new WP_Term( 92, 'slow-burn', 'genre', 91 ),
     ];
     $GLOBALS['post_terms'] = [ 10 => [ 1, 3 ], 40 => [ 7 ], 50 => [ 8, 5 ] ];
     $GLOBALS['options'] = [ 'comments_per_page' => 2 ];
@@ -915,21 +926,43 @@ namespace {
     // 分類在文章類型之前註冊時，Custom Post Type Permalinks 的分類連結規則不在已存的規則裡：找不到內容時 resolve_term_link() 以
     // option_rewrite_rules 篩選器暫時放進規則、重新解析，解析完就拿掉。以 parse_request 時記下的樣板判斷。
     $termLinkRule = 'novels/bgenre/(.+?)/?$';
-    $reparsed = static function ( bool $recorded, string $path, string $query ) use ( $termLinkRule ): bool {
+    $reparsed = static function ( bool $recorded, string $path, string $query, string $taxonomy = 'private_tax', string $rule = '', array $vars = [ 'post_type' => 'doc' ] ) use ( $termLinkRule ): bool {
+        $rule = $rule === '' ? $termLinkRule : $rule;
         $GLOBALS['queried'] = new WP_Post_Type( 'doc' );
-        $GLOBALS['wp'] = (object) [ 'query_vars' => [ 'post_type' => 'doc' ], 'matched_rule' => $termLinkRule, 'request' => trim( $path, '/' ),
+        $GLOBALS['wp'] = (object) [ 'query_vars' => $vars, 'matched_rule' => $rule, 'request' => trim( $path, '/' ),
             'matched_query' => $query, 'public_query_vars' => $GLOBALS['public_query_vars'] ];
-        $GLOBALS['wp_rewrite']->rules = [ $termLinkRule => 'index.php?private_tax=$matches[1]&post_type=doc' ] + $GLOBALS['rewrite_rules'];
-        Aliases::recordRequest( $recorded ? $GLOBALS['wp'] : (object) [ 'query_vars' => [ 'post_type' => 'doc' ] ] );
+        $GLOBALS['wp_rewrite']->rules = [ $rule => 'index.php?' . $taxonomy . '=$matches[1]' . ( isset( $vars['paged'] ) ? '&paged=$matches[2]' : '' ) . '&post_type=doc' ]
+            + $GLOBALS['rewrite_rules'];
+        Aliases::recordRequest( $recorded ? $GLOBALS['wp'] : (object) [ 'query_vars' => $vars ] );
         $GLOBALS['wp_rewrite']->rules = $GLOBALS['rewrite_rules'];
         return Aliases::isAlias( $path );
     };
+    // 分類連結（get_term_link()）本身是網站自己的網址，照常寫入（先快取原則）；任意上層、找不到的項目、逗號或加號的多個項目照舊拒絕。
+    $GLOBALS['term_links'] = [ 5 => 'https://store.example.test/novels/bgenre/x/', 91 => 'https://store.example.test/novels/bgenre/romance/',
+        92 => 'https://store.example.test/novels/bgenre/romance/slow-burn/' ];
     expect_same( true, $reparsed( true, '/novels/bgenre/zzz/x/', 'private_tax=zzz%2Fx&post_type=doc' ),
         'Refuse the alias: any parent under a term link rule that CPTP adds only while it parses the request again' );
     expect_same( true, $reparsed( true, '/novels/bgenre/x/', 'private_tax=x&post_type=doc' ),
-        'Refuse the alias: the CPTP term link itself, which shows the whole post type archive' );
+        'Refuse the alias: the CPTP term link of a taxonomy that is not publicly queryable, which a content change never purges' );
     expect_same( false, $reparsed( false, '/novels/bgenre/zzz/x/', 'private_tax=zzz%2Fx&post_type=doc' ),
         'Store the address: a rule that neither the recorded request nor the stored rules know' );
+    expect_same( [ false, false, false ], [ $reparsed( true, '/novels/bgenre/romance/', 'genre=romance&post_type=doc', 'genre' ),
+        $reparsed( true, '/novels/bgenre/romance/slow-burn/', 'genre=romance%2Fslow-burn&post_type=doc', 'genre' ),
+        $reparsed( true, '/novels/bgenre/romance/slow-burn/page/2/', 'genre=romance%2Fslow-burn&paged=2&post_type=doc', 'genre', 'novels/bgenre/(.+?)/page/?([0-9]{1,})/?$',
+            [ 'post_type' => 'doc', 'paged' => '2' ] ) ],
+        'Store the address: the CPTP term links of a taxonomy with another query variable, and their pages' );
+    expect_same( [ true, true, true, true, true ], [ $reparsed( true, '/novels/bgenre/zzz/slow-burn/', 'genre=zzz%2Fslow-burn&post_type=doc', 'genre' ),
+        $reparsed( true, '/novels/bgenre/slow-burn/', 'genre=slow-burn&post_type=doc', 'genre' ),
+        $reparsed( true, '/novels/bgenre/nope/', 'genre=nope&post_type=doc', 'genre' ),
+        $reparsed( true, '/novels/bgenre/romance,slow-burn/', 'genre=romance%2Cslow-burn&post_type=doc', 'genre' ),
+        $reparsed( true, '/novels/bgenre/romance+slow-burn/', 'genre=romance+slow-burn&post_type=doc', 'genre' ) ],
+        'Refuse the alias: a wrong or missing parent, a missing term, or several terms under a CPTP term link rule' );
+    // 分類在文章類型之後註冊時，分類連結的規則在已存的規則裡：同樣只放行分類連結本身。
+    $GLOBALS['rewrite_rules'][ $termLinkRule ] = 'index.php?genre=$matches[1]&post_type=doc';
+    expect_same( [ false, true ], [ $reparsed( false, '/novels/bgenre/romance/slow-burn/', 'genre=romance%2Fslow-burn&post_type=doc', 'genre' ),
+        $reparsed( false, '/novels/bgenre/zzz/slow-burn/', 'genre=zzz%2Fslow-burn&post_type=doc', 'genre' ) ],
+        'A stored CPTP term link rule stores only the term link itself' );
+    unset( $GLOBALS['rewrite_rules'][ $termLinkRule ], $GLOBALS['term_links'] );
     $GLOBALS['wp_rewrite']->rules = null;
     Aliases::recordRequest();
     // 日期彙整也一樣（查詢物件是 null）：殘留的路由要在日期彙整正式網址的清除群組裡，一般的日期彙整照常寫入。

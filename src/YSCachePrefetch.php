@@ -13,9 +13,10 @@ defined( 'ABSPATH' ) || exit;
  *   0.1 秒、按下滑鼠或手指觸碰連結時加入 <link rel="prefetch">。停留觸發的抓取每秒最多 3 個；開啟省流量模式或 2G 連線時不抓取。
  *   兩種方式都不支援的瀏覽器照常開啟連結。
  * - 兩種方式排除相同的網址：WordPress 內建的排除（wp-admin、wp-*.php、wp-content 底下的檔案）、rel="nofollow" 與 .no-prefetch
- *   的連結、wp_speculation_rules_href_exclude_paths 篩選器，以及這裡以同一個篩選器加上的：帶查詢字串的網址、永不快取的路徑、
- *   WooCommerce 與 YS CART 的購物車、結帳、帳戶等私人頁、登入頁，和聯盟行銷轉址（/go/、/refer/、/recommend/、/recommends/）。
- *   排除的項目比照 WP Rocket 的預載連結。
+ *   的連結、wp_speculation_rules_href_exclude_paths 篩選器，以及這裡以同一個篩選器加上的：帶查詢字串的網址、永不快取的路徑
+ *   （前 30 條）、WooCommerce 與 YS CART 的購物車、結帳、帳戶等私人頁、登入頁、feed，和聯盟行銷轉址（/go/、/refer/、/recommend/、
+ *   /recommends/）。排除的項目比照 WP Rocket 的預載連結。
+ * - 其他外掛或程式碼明確選定的推測載入模式與積極程度優先（見 YSCache::speculationConfiguration()）。
  */
 final class YSCachePrefetch {
     /** 滑鼠停留多久才抓取（毫秒），以及每秒最多替幾個停留的連結抓取（與 WP Rocket 相同）。 */
@@ -101,18 +102,24 @@ JS;
      * wp_speculation_rules_href_exclude_paths 篩選器：WordPress 推測載入與頁尾腳本都不抓取的路徑（相對於網站位址，* 為萬用字元）。
      * 只在本機提供 HTML 時加上，這些網址每次都由 WordPress 產生或有副作用：
      * - 帶查詢字串的網址（與 WordPress 在沒有固定網址時加的樣式相同）：排序、篩選與加入購物車的連結大多不快取。
+     * - 聯盟行銷轉址：抓取會被算成一次點擊。
+     * - feed（YS CACHE 不快取 feed）：與 WP Rocket 的預載連結相同。embed 不加：頁面上的連結幾乎不會指向它，slug 剛好是 embed
+     *   的快取頁面反而會被排除。
      * - 永不快取的路徑（設定的前 30 條；每個頁面都帶著這份清單）。
      * - WooCommerce 的購物車、結帳、我的帳戶，YS CART 啟用時的購物車、結帳、會員等頁面，含底下的端點；以及登入頁。
-     * - 聯盟行銷轉址：抓取會被算成一次點擊。
+     * 前面的篩選器回傳單一字串時與 WordPress 核心相同（(array) 轉型），當成一條路徑保留。
      */
     public static function excludeUncached( $paths ): array {
-        $paths = is_array( $paths ) ? $paths : [];
+        $paths = is_array( $paths ) ? $paths : ( is_string( $paths ) ? [ $paths ] : [] );
         $settings = YSCache::settings();
         if ( ! YSCache::usesLocalHtml( $settings ) ) {
             return $paths;
         }
         $paths[] = '/*\\?(.+)';
         array_push( $paths, ...self::AFFILIATE_PATHS );
+        $feed = is_object( $GLOBALS['wp_rewrite'] ?? null ) && is_string( $GLOBALS['wp_rewrite']->feed_base ?? null ) && $GLOBALS['wp_rewrite']->feed_base !== ''
+            ? trim( $GLOBALS['wp_rewrite']->feed_base, '/' ) : 'feed';
+        array_push( $paths, ...self::rulePatterns( '/' . $feed . '/*' ), ...self::rulePatterns( '/*/' . $feed . '/*' ) );
         $rules = preg_split( '/\r\n?|\n/', (string) ( $settings['exclude_paths'] ?? '' ), -1, PREG_SPLIT_NO_EMPTY ) ?: [];
         foreach ( array_slice( array_values( array_filter( array_map( 'trim', $rules ), 'strlen' ) ), 0, self::MAX_EXCLUDE_RULES ) as $rule ) {
             array_push( $paths, ...self::rulePatterns( $rule ) );
@@ -138,8 +145,12 @@ JS;
         foreach ( $links as $link ) {
             $path = is_string( $link ) && wp_parse_url( $link, PHP_URL_QUERY ) === null ? wp_parse_url( $link, PHP_URL_PATH ) : null;
             if ( is_string( $path ) && $path !== $homePath && str_starts_with( $path, $homePath ) ) {
-                $relative = '/' . self::escapePattern( rtrim( substr( $path, strlen( $homePath ) ), '/' ) );
-                array_push( $paths, $relative, $relative . '/*' );
+                // 固定網址是小寫編碼；原文或大寫編碼的連結（例如選單裡手打的中文網址）由瀏覽器編成大寫跳脫字元。
+                $plain = rtrim( substr( $path, strlen( $homePath ) ), '/' );
+                foreach ( array_unique( [ $plain, self::upperEscapes( $plain ) ] ) as $variant ) {
+                    $relative = '/' . self::escapePattern( $variant );
+                    array_push( $paths, $relative, $relative . '/*' );
+                }
             }
         }
         return array_values( array_unique( array_filter( $paths, 'is_string' ) ) );
@@ -148,7 +159,8 @@ JS;
     /**
      * 一條排除路徑（YS CACHE 的寫法：* 為萬用字元，/path/* 也包括 /path，結尾斜線可有可無）轉成推測規則的路徑樣式。
      * 樣式語法的特殊字元加上反斜線。YS CACHE 比對路徑不分大小寫，推測規則的樣式分大小寫：另加全部小寫、非 ASCII 字元以
-     * 百分比編碼的寫法（WordPress 的 slug 與固定網址都是小寫、小寫編碼）。
+     * 百分比編碼的寫法（WordPress 的 slug 與固定網址都是小寫、小寫編碼），以及大寫跳脫字元的寫法（瀏覽器把原文與大寫編碼的
+     * 連結一律編成大寫跳脫字元）。ASCII 大小寫不同或跳脫字元大小寫混用的連結仍可能被抓取。
      *
      * @return string[]
      */
@@ -173,13 +185,23 @@ JS;
             $encoded = (string) preg_replace_callback( '~[\x80-\xff]~', static fn ( array $byte ): string => sprintf( '%%%02x', ord( $byte[0] ) ), $form );
             $patterns[] = self::escapePattern( $form );
             $patterns[] = self::escapePattern( strtolower( $encoded ) );
+            $patterns[] = self::escapePattern( self::upperEscapes( $encoded ) );
+            $patterns[] = self::escapePattern( self::upperEscapes( strtolower( $encoded ) ) );
         }
         return array_values( array_unique( $patterns ) );
     }
 
-    /** 路徑樣式（URL Pattern）裡有特殊意義的字元加上反斜線，只保留 * 萬用字元。 */
+    /** 百分比跳脫字元改成大寫（不解碼：解碼後的 /、?、# 或殘缺的 UTF-8 會改變路徑的意思）。 */
+    private static function upperEscapes( string $path ): string {
+        return (string) preg_replace_callback( '~%[0-9a-f]{2}~i', static fn ( array $escape ): string => strtoupper( $escape[0] ), $path );
+    }
+
+    /**
+     * 路徑樣式（URL Pattern）裡有特殊意義的字元加上反斜線，只保留 * 萬用字元。冒號即使加了反斜線，在群組外仍會被當成協定的
+     * 結尾，整個樣式無效（Chrome 會丟掉 WordPress 的整條推測規則）：與 WordPress 的 WP_URL_Pattern_Prefixer 相同，以 {} 包住。
+     */
     private static function escapePattern( string $text ): string {
-        return (string) preg_replace( '~([\\\\:(){}+?])~', '\\\\$1', $text );
+        return (string) preg_replace_callback( '~[\\\\:(){}+?]~', static fn ( array $char ): string => $char[0] === ':' ? '{\\:}' : '\\' . $char[0], $text );
     }
 
     /**
@@ -246,10 +268,12 @@ JS;
     }
 
     /**
-     * 路徑樣式轉成比對整個路徑的 JavaScript 正規式：* 是任意字元，反斜線後的字元照字面比對。遇到其他樣式語法（具名群組 :name、
-     * 正規式群組、{}、+、?）時改成比對到那裡為止的前綴：寧可多排除幾個網址，也不抓取網站想排除的頁面。
+     * 路徑樣式轉成比對整個路徑的 JavaScript 正規式：* 是任意字元，反斜線後的字元照字面比對（escapePattern() 包住的 {\:} 也是）。
+     * 遇到其他樣式語法（具名群組 :name、正規式群組、{}、+、?）時改成比對到那裡為止的前綴：寧可多排除幾個網址，也不抓取網站
+     * 想排除的頁面。
      */
     public static function regex( string $pattern ): string {
+        $pattern = str_replace( '{\\:}', '\\:', $pattern );
         $regex = '';
         $length = strlen( $pattern );
         for ( $index = 0; $index < $length; $index++ ) {

@@ -69,7 +69,8 @@ namespace {
     require dirname( __DIR__ ) . '/src/YSCachePrefetch.php';
 
     // 永不快取的路徑轉成推測規則的路徑樣式：/path/* 也包括 /path，結尾斜線可有可無；樣式語法的特殊字元加上反斜線。
-    // 推測規則分大小寫：另加全部小寫、非 ASCII 以小寫百分比編碼的寫法（WordPress 的 slug 與固定網址）。
+    // 推測規則分大小寫：另加全部小寫、非 ASCII 以小寫百分比編碼的寫法（WordPress 的 slug 與固定網址），以及大寫跳脫字元的寫法
+    // （瀏覽器把原文與大寫編碼的連結一律編成大寫跳脫字元）。
     expect_same( [ '/members/*', '/members' ], YSCachePrefetch::rulePatterns( '/members/*' ), 'A directory rule also covers the directory itself' );
     expect_same( [ '/account/', '/account' ], YSCachePrefetch::rulePatterns( ' /account/ ' ), 'A trailing slash is optional' );
     expect_same( [ '/login', '/login/' ], YSCachePrefetch::rulePatterns( '/login' ), 'A path without a trailing slash also covers the slash form' );
@@ -77,14 +78,20 @@ namespace {
     expect_same( [ '/' ], YSCachePrefetch::rulePatterns( '/' ), 'The home page rule is not doubled' );
     expect_same( [], YSCachePrefetch::rulePatterns( '   ' ), 'An empty rule adds nothing' );
     expect_same( [ '/Members/*', '/members/*', '/Members', '/members' ], YSCachePrefetch::rulePatterns( '/Members/*' ), 'Uppercase rules also match lowercase slugs' );
-    expect_same( [ '/商品/*', '/%e5%95%86%e5%93%81/*', '/商品', '/%e5%95%86%e5%93%81' ], YSCachePrefetch::rulePatterns( '/商品/*' ),
-        'A non-ASCII rule adds the lowercase percent-encoded form of WordPress permalinks' );
+    expect_same( [ '/商品/*', '/%e5%95%86%e5%93%81/*', '/%E5%95%86%E5%93%81/*', '/商品', '/%e5%95%86%e5%93%81', '/%E5%95%86%E5%93%81' ], YSCachePrefetch::rulePatterns( '/商品/*' ),
+        'A non-ASCII rule adds the lowercase percent-encoded form of WordPress permalinks and the uppercase form browsers send' );
     expect_same( [ '/%E5%95%86/', '/%e5%95%86/', '/%E5%95%86', '/%e5%95%86' ], YSCachePrefetch::rulePatterns( '/%E5%95%86/' ), 'Uppercase escapes add the lowercase form' );
-    expect_same( [ '/a\\(b\\)\\?c\\:d\\+\\{e\\}', '/a\\(b\\)\\?c\\:d\\+\\{e\\}/' ], YSCachePrefetch::rulePatterns( '/a(b)?c:d+{e}' ), 'Pattern syntax is escaped' );
+    expect_same( [ '/%e5%95%86/', '/%E5%95%86/', '/%e5%95%86', '/%E5%95%86' ], YSCachePrefetch::rulePatterns( '/%e5%95%86/' ), 'Lowercase escapes add the uppercase form' );
+    // 大寫 ASCII 加上小寫跳脫字元：瀏覽器把原文連結編成大寫跳脫字元，ASCII 照原樣（/Shop/禮/）或是小寫 slug（/shop/禮/）都要排除。
+    expect_same( [ '/Shop/%e7%a6%ae/', '/shop/%e7%a6%ae/', '/Shop/%E7%A6%AE/', '/shop/%E7%A6%AE/', '/Shop/%e7%a6%ae', '/shop/%e7%a6%ae', '/Shop/%E7%A6%AE', '/shop/%E7%A6%AE' ],
+        YSCachePrefetch::rulePatterns( '/Shop/%e7%a6%ae/' ), 'Mixed-case rules add every escape and letter case form' );
+    expect_same( [ '/a\\(b\\)\\?c{\\:}d\\+\\{e\\}', '/a\\(b\\)\\?c{\\:}d\\+\\{e\\}/' ], YSCachePrefetch::rulePatterns( '/a(b)?c:d+{e}' ),
+        'Pattern syntax is escaped; a colon is wrapped in a group so it does not end the protocol' );
 
     // 路徑樣式轉成比對整個路徑的 JavaScript 正規式；遇到其他樣式語法時改成比對前綴（寧可多排除）。
     expect_same( '^\\/site\\/wp-.*\\.php$', YSCachePrefetch::regex( '/site/wp-*.php' ), 'A wildcard matches any characters' );
     expect_same( '^\\/site\\/a:b$', YSCachePrefetch::regex( '/site/a\\:b' ), 'An escaped character matches literally' );
+    expect_same( '^\\/site\\/a:b\\/.*$', YSCachePrefetch::regex( '/site/a{\\:}b/*' ), 'A wrapped colon matches literally instead of falling back to a prefix' );
     expect_same( '^\\/site\\/product\\/', YSCachePrefetch::regex( '/site/product/:slug' ), 'A named group falls back to a prefix' );
     expect_same( '^\\/site\\/.*\\?', YSCachePrefetch::regex( '/site/*\\?(.+)' ), 'A query pattern falls back to a prefix (the script checks queries itself)' );
     expect_same( '^\\/site\\/a\\.b\\|c\\[d\\]$', YSCachePrefetch::regex( '/site/a.b|c[d]' ), 'Regular expression characters are literal' );
@@ -105,20 +112,28 @@ namespace {
         35 => 'https://example.test/site/member/register/',
     ];
     $GLOBALS['ys_cart_active'] = true;
-    $local = [ '/core/*', '/*\\?(.+)', '/refer/*', '/go/*', '/recommend/*', '/recommends/*',
+    $feeds = [ '/feed/*', '/feed', '/*/feed/*', '/*/feed' ];
+    $local = [ '/core/*', '/*\\?(.+)', '/refer/*', '/go/*', '/recommend/*', '/recommends/*', ...$feeds,
         '/members/*', '/members', '/secret', '/secret/',
-        '/cart', '/cart/*', '/%e7%b5%90%e5%b8%b3', '/%e7%b5%90%e5%b8%b3/*', '/my-account', '/my-account/*',
+        '/cart', '/cart/*', '/%e7%b5%90%e5%b8%b3', '/%e7%b5%90%e5%b8%b3/*', '/%E7%B5%90%E5%B8%B3', '/%E7%B5%90%E5%B8%B3/*', '/my-account', '/my-account/*',
         '/ys-cart', '/ys-cart/*', '/member/register', '/member/register/*', '/wp/wp-login.php', '/wp/wp-login.php/*' ];
     expect_same( $local, YSCachePrefetch::excludeUncached( [ '/core/*' ] ),
-        'Query strings, affiliate redirects, never-cached paths, shop private pages and the login page are excluded' );
+        'Query strings, affiliate redirects, feeds, never-cached paths, shop private pages and the login page are excluded' );
     $GLOBALS['ys_cart_active'] = false;
     $GLOBALS['login_url'] = 'https://example.test/site/login/?redirect_to=x';
     expect_same( array_values( array_diff( $local, [ '/ys-cart', '/ys-cart/*', '/member/register', '/member/register/*', '/wp/wp-login.php', '/wp/wp-login.php/*' ] ) ),
         YSCachePrefetch::excludeUncached( [ '/core/*' ] ), 'YS CART pages only while YS CART is active, and no login page with a query' );
     $GLOBALS['login_url'] = 'https://example.test/site/secure-login/';
     $GLOBALS['wc_pages'] = [];
-    expect_same( [ '/*\\?(.+)', '/refer/*', '/go/*', '/recommend/*', '/recommends/*', '/members/*', '/members', '/secret', '/secret/', '/secure-login', '/secure-login/*' ],
-        YSCachePrefetch::excludeUncached( 'not an array' ), 'A custom login page is excluded and a bad filter value is replaced' );
+    $custom = [ '/*\\?(.+)', '/refer/*', '/go/*', '/recommend/*', '/recommends/*', ...$feeds, '/members/*', '/members', '/secret', '/secret/', '/secure-login', '/secure-login/*' ];
+    // 前面的篩選器回傳單一字串：與 WordPress 核心的 (array) 轉型相同，當成一條路徑保留；其他型別的值換成空清單。
+    expect_same( [ '/legacy/*', ...$custom ], YSCachePrefetch::excludeUncached( '/legacy/*' ), 'A custom login page is excluded and a single path from a filter is kept' );
+    expect_same( $custom, YSCachePrefetch::excludeUncached( 42 ), 'A bad filter value is replaced' );
+    // 網站自訂的 feed 前綴（$wp_rewrite->feed_base）。
+    $GLOBALS['wp_rewrite'] = (object) [ 'feed_base' => 'rss' ];
+    expect_same( [ '/rss/*', '/rss', '/*/rss/*', '/*/rss' ], array_values( array_intersect( YSCachePrefetch::excludeUncached( [] ), [ '/rss/*', '/rss', '/*/rss/*', '/*/rss', '/feed/*' ] ) ),
+        'Feeds follow the feed base of the site' );
+    unset( $GLOBALS['wp_rewrite'] );
     $GLOBALS['settings']['exclude_paths'] = implode( "\n", array_map( static fn ( int $n ): string => '/r' . $n . '/*', range( 1, 31 ) ) );
     $many = YSCachePrefetch::excludeUncached( [] );
     expect_same( [ true, false ], [ in_array( '/r30', $many, true ), in_array( '/r31', $many, true ) ], 'Only the first 30 never-cached rules travel with every page' );
@@ -142,7 +157,8 @@ namespace {
         '^\\/site\\/wp\\/wp-.*\\.php$', '^\\/site\\/wp\\/wp-admin\\/.*$', '^\\/site\\/wp-content\\/uploads\\/.*$', '^\\/site\\/wp-content\\/.*$',
         '^\\/site\\/wp-content\\/plugins\\/.*$', '^\\/site\\/wp-content\\/themes\\/parent\\/.*$', '^\\/site\\/wp-content\\/themes\\/child\\/.*$',
         '^\\/site\\/already-prefixed\\/.*$', '^\\/site\\/no-slash$', '^\\/site\\/.*\\?', '^\\/site\\/refer\\/.*$', '^\\/site\\/go\\/.*$', '^\\/site\\/recommend\\/.*$',
-        '^\\/site\\/recommends\\/.*$', '^\\/site\\/members\\/.*$', '^\\/site\\/members$', '^\\/site\\/cart$', '^\\/site\\/cart\\/.*$',
+        '^\\/site\\/recommends\\/.*$', '^\\/site\\/feed\\/.*$', '^\\/site\\/feed$', '^\\/site\\/.*\\/feed\\/.*$', '^\\/site\\/.*\\/feed$',
+        '^\\/site\\/members\\/.*$', '^\\/site\\/members$', '^\\/site\\/cart$', '^\\/site\\/cart\\/.*$',
         '^\\/site\\/wp\\/wp-login\\.php$', '^\\/site\\/wp\\/wp-login\\.php\\/.*$',
     ], $config['exclude'], 'The script excludes what WordPress speculative loading excludes' );
 
@@ -338,12 +354,55 @@ console.log('Prefetch script checks passed.');
 JS );
     $output = [];
     exec( escapeshellarg( $node ) . ' ' . escapeshellarg( $workspace . '/harness.js' ) . ' ' . escapeshellarg( $workspace . '/script.js' ) . ' 2>&1', $output, $code );
-    @unlink( $workspace . '/script.js' );
-    @unlink( $workspace . '/harness.js' );
+
+    // 推測規則的路徑樣式由瀏覽器以 URLPattern 解析：一條無效，Chrome 就丟掉 WordPress 的整條推測規則。Node.js 有 URLPattern 時
+    // （24 起），照 WordPress 的寫法（WP_URL_Pattern_Prefixer）接上網站位址後逐條解析，並確認原文、大寫與小寫編碼的連結都被排除。
+    $GLOBALS['settings'] = [ 'enabled' => true, 'prefetch' => true, 'exclude_paths' => "/wiki/Special:Random\n/%e5%95%86/*\n/商品/*\n/a(b)?c+d{e}/\n/Gift/%e7%a6%ae/*" ];
+    $GLOBALS['wc_pages'] = [ 'cart' => 21, 'checkout' => 22 ];
+    file_put_contents( $workspace . '/patterns.json', (string) json_encode( [
+        'patterns' => YSCachePrefetch::excludeUncached( [] ),
+        'excluded' => [ '/site/wiki/Special:Random', '/site/wiki/Special:Random/', '/site/%e5%95%86/x/', '/site/%E5%95%86/x/', '/site/商/x/', '/site/商品/',
+            '/site/%e5%95%86%e5%93%81/y/', '/site/結帳/', '/site/%e7%b5%90%e5%b8%b3/', '/site/%E7%B5%90%E5%B8%B3/step/', '/site/cart/', '/site/feed/', '/site/feed/atom/',
+            '/site/category/news/feed/', '/site/comments/feed/', '/site/refer/x/', '/site/shop/?orderby=price', '/site/wp/wp-login.php',
+            '/site/Gift/禮/x/', '/site/gift/禮/', '/site/gift/%e7%a6%ae/x/' ],
+        'allowed' => [ '/site/', '/site/shop/', '/site/wiki/', '/site/feed-guide/', '/site/商店/', '/site/cartoon/', '/site/gift/' ],
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) );
+    file_put_contents( $workspace . '/urlpattern.js', <<<'JS'
+'use strict';
+const data = JSON.parse(require('fs').readFileSync(process.argv[2], 'utf8'));
+if (typeof URLPattern !== 'function') {
+	console.log('URLPattern unavailable');
+	process.exit(0);
+}
+let failures = 0;
+const patterns = [];
+for (const pattern of data.patterns) {
+	try {
+		patterns.push(new URLPattern('/site/' + pattern.replace(/^\/+/, ''), 'https://example.test/'));
+	} catch (e) {
+		failures++;
+		console.error('FAIL invalid pattern ' + pattern);
+	}
+}
+const excluded = (path) => patterns.some((pattern) => pattern.test('https://example.test' + path));
+for (const path of data.excluded) if (!excluded(path)) { failures++; console.error('FAIL not excluded ' + path); }
+for (const path of data.allowed) if (excluded(path)) { failures++; console.error('FAIL excluded ' + path); }
+if (failures) process.exit(1);
+console.log('URLPattern checks passed.');
+JS );
+    $patternOutput = [];
+    exec( escapeshellarg( $node ) . ' ' . escapeshellarg( $workspace . '/urlpattern.js' ) . ' ' . escapeshellarg( $workspace . '/patterns.json' ) . ' 2>&1', $patternOutput, $patternCode );
+    foreach ( [ 'script.js', 'harness.js', 'patterns.json', 'urlpattern.js' ] as $file ) {
+        @unlink( $workspace . '/' . $file );
+    }
     @rmdir( $workspace );
     if ( $code !== 0 ) {
         fwrite( STDERR, implode( "\n", $output ) . "\n" );
         throw new RuntimeException( 'The prefetch script failed in Node.js.' );
     }
-    echo "Prefetch checks passed.\n";
+    if ( $patternCode !== 0 ) {
+        fwrite( STDERR, implode( "\n", $patternOutput ) . "\n" );
+        throw new RuntimeException( 'The speculation rule patterns failed in URLPattern.' );
+    }
+    echo 'Prefetch checks passed' . ( str_contains( implode( "\n", $patternOutput ), 'unavailable' ) ? ' (URLPattern skipped: needs Node.js 24)' : '' ) . ".\n";
 }

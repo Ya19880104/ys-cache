@@ -537,6 +537,7 @@ final class YSCacheAliases {
      * 分類、作者、文章類型與日期彙整的規則有段落不影響顯示的內容時，網址必須在彙整正式網址的清除群組裡（比照單篇的 rewrittenAlias()）：
      * - 規則從網址取出的值被 WordPress 丟掉（droppedCapture()）：停用外掛後殘留的彙整路由，例如 /product-category/x/filter/任意/；
      *   規則寫的分類名稱在前台不是查詢變數（Custom Post Type Permalinks 的目錄層或分類日期規則，分類以 query_var=false 註冊）。
+     *   文章類型彙整時，Custom Post Type Permalinks 的分類連結本身（前台可查詢的分類）也算正式網址（droppedTermLinks()）。
      * - 規則有兩組以上 taxonomy=…&term=（自訂文章類型網址帶分類段時，WordPress 替各層目錄產生的規則）：前面幾組被最後一組覆蓋。
      * - 規則的 taxonomy=…&term= 被 WordPress 丟掉（不公開查詢的分類在前台或 WP-Cron 重建規則後只剩這種寫法，WP::parse_request()
      *   把它 unset）：那一段寫什麼都顯示同一頁。
@@ -567,19 +568,27 @@ final class YSCacheAliases {
                 return false;
             }
         }
-        $linkPath = is_string( $link ) && $link !== '' ? (string) wp_parse_url( $link, PHP_URL_PATH ) : '';
-        if ( $linkPath === '' ) {
+        // 文章類型彙整：Custom Post Type Permalinks 的分類連結（droppedTermLinks()）也是網站自己的網址。
+        $links = [ $link, ...( $object instanceof \WP_Post_Type ? self::droppedTermLinks( $query ) : [] ) ];
+        $variants = [];
+        foreach ( $links as $one ) {
+            $linkPath = is_string( $one ) && $one !== '' ? (string) wp_parse_url( $one, PHP_URL_PATH ) : '';
+            if ( $linkPath === '' ) {
+                continue;
+            }
+            $variants[] = $linkPath;
+            if ( class_exists( YSCacheIntegrations::class ) ) {
+                foreach ( YSCacheIntegrations::translatedUrls( [ $one ] )[ $one ] ?? [] as $variant ) {
+                    $variants[] = (string) wp_parse_url( (string) $variant, PHP_URL_PATH );
+                }
+            }
+        }
+        if ( $variants === [] ) {
             return true;
         }
         $groups = [];
         foreach ( array_filter( [ $path, self::parsedPath() ] ) as $candidate ) {
             $groups[] = YSCacheEarlyStore::groupPath( self::withoutPagination( self::withoutEndpoint( $candidate, $vars ), $vars ) );
-        }
-        $variants = [ $linkPath ];
-        if ( class_exists( YSCacheIntegrations::class ) ) {
-            foreach ( YSCacheIntegrations::translatedUrls( [ $link ] )[ $link ] ?? [] as $variant ) {
-                $variants[] = (string) wp_parse_url( (string) $variant, PHP_URL_PATH );
-            }
         }
         foreach ( array_filter( $variants ) as $variant ) {
             if ( in_array( YSCacheEarlyStore::groupPath( YSCacheEarlyStore::canonicalPath( $variant ) ), $groups, true ) ) {
@@ -587,6 +596,42 @@ final class YSCacheAliases {
             }
         }
         return true;
+    }
+
+    /**
+     * Custom Post Type Permalinks 的分類連結（get_term_link()，例如 /novels/<分類>/<上層>/<項目>/）：分類以另一個查詢變數註冊時，
+     * 規則寫的分類名稱被 WordPress 丟掉，頁面顯示整個文章類型彙整。這是網站自己連到的網址，每個分類項目一個，照常寫入
+     * （先快取原則）；清除時跟著該項目的文章，其他文章變更時依效期更新。
+     * 只認前台可查詢的分類（is_taxonomy_viewable()：不公開的分類連結不會因內容變更而清除）、單一項目（值不含逗號、加號或空白），
+     * 階層式取最後一段找項目。找不到的值沒有連結；任意上層的寫法不在連結的清除群組裡，照舊不寫入。
+     *
+     * @return string[]
+     */
+    private static function droppedTermLinks( string $query ): array {
+        if ( ! function_exists( 'get_taxonomies' ) || ! function_exists( 'get_term_by' ) || ! function_exists( 'get_term_link' ) ) {
+            return [];
+        }
+        $taxonomies = [];
+        foreach ( (array) get_taxonomies( [], 'objects' ) as $taxonomy ) {
+            if ( is_object( $taxonomy ) && is_string( $taxonomy->name ?? null ) ) {
+                $taxonomies[ $taxonomy->name ] = $taxonomy;
+            }
+        }
+        $links = [];
+        foreach ( self::matchedQuery( $query ) as $name => $value ) {
+            $taxonomy = $taxonomies[ $name ] ?? null;
+            if ( $taxonomy === null || ( $taxonomy->query_var ?? null ) === $name || trim( $value, '/' ) === '' || strpbrk( $value, ', +' ) !== false
+                || ! ( function_exists( 'is_taxonomy_viewable' ) ? is_taxonomy_viewable( $name ) : ! empty( $taxonomy->publicly_queryable ) ) ) {
+                continue;
+            }
+            $parts = explode( '/', trim( $value, '/' ) );
+            $term = get_term_by( 'slug', (string) end( $parts ), $name );
+            $link = is_object( $term ) ? get_term_link( $term ) : null;
+            if ( is_string( $link ) && $link !== '' ) {
+                $links[] = $link;
+            }
+        }
+        return $links;
     }
 
     /** 日期彙整的正式網址（get_day_link()、get_month_link()、get_year_link()）；沒有年份時回傳空字串。 */
