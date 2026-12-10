@@ -217,10 +217,6 @@ msgstr "每行輸入一個已在 WordPress 註冊的完整指令碼識別代碼�
 msgid "Enter one rule per line. Path rules support * wildcards. Cookie rules match name prefixes, and User-Agent rules match substrings."
 msgstr "每行一條規則。路徑可使用 *，Cookie 比對名稱前綴，User-Agent 比對片段。"
 
-#: src/Admin/YSCacheAdminBar.php:58
-msgid "Enter the URL of the page you want to purge."
-msgstr "請輸入要清除快取的頁面網址。"
-
 #: src/YSCacheCdnDiscovery.php:46 src/YSCacheCdnDiscovery.php:52
 msgid "Enter the provider API credential to look up this resource."
 msgstr "請輸入供應商的 API 憑證以查詢資源。"

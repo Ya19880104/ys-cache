@@ -3,7 +3,6 @@
 namespace YangSheep\Cache\Admin;
 
 use YangSheep\Cache\YSCache;
-use YangSheep\Cache\YSCacheIntegrations;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -31,12 +30,16 @@ final class YSCacheAdminBar {
             'title' => esc_html__( 'Purge cache', 'ys-cache' ),
             'meta'  => [ 'tabindex' => 0 ],
         ] );
-        $bar->add_node( [
-            'id'     => 'ys-cache-purge-page',
-            'parent' => 'ys-cache-purge',
-            'title'  => esc_html__( 'Purge this page', 'ys-cache' ),
-            'href'   => '#',
-        ] );
+        // 「清除此頁」只在算得出這一頁的公開網址時出現：前台的公開頁面，以及後台編輯已發布的內容。點了直接清除那個網址，
+        // 不會要求輸入網址；後台其他畫面沒有「這一頁」，只提供清除全站。
+        if ( self::currentPage() !== '' ) {
+            $bar->add_node( [
+                'id'     => 'ys-cache-purge-page',
+                'parent' => 'ys-cache-purge',
+                'title'  => esc_html__( 'Purge this page', 'ys-cache' ),
+                'href'   => '#',
+            ] );
+        }
         $bar->add_node( [
             'id'     => 'ys-cache-purge-site',
             'parent' => 'ys-cache-purge',
@@ -55,12 +58,6 @@ final class YSCacheAdminBar {
             'action'   => self::ACTION,
             'nonce'    => wp_create_nonce( self::ACTION ),
             'page'     => self::currentPage(),
-            'home'     => home_url( '/' ),
-            'aliases'  => YSCache::settings()['providers']['alias_hosts'] ?? [],
-            // 多語外掛的語言網域（TranslatePress Multiple Domains）：「清除此頁」在後台也接受它們的網址（只清 WordPress 內的快取）。
-            'languages' => class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::languageHosts() : [],
-            'prompt'   => __( 'Enter the URL of the page you want to purge.', 'ys-cache' ),
-            'invalid'  => __( 'Enter a valid URL on this site.', 'ys-cache' ),
             'pending'  => __( 'Purging cache…', 'ys-cache' ),
             'complete' => __( 'Cache purge finished.', 'ys-cache' ),
             'failed'   => __( 'Cache purge failed. Reload the page and try again.', 'ys-cache' ),
@@ -70,7 +67,7 @@ final class YSCacheAdminBar {
 
     private static function currentPage(): string {
         if ( is_admin() ) {
-            $screen = get_current_screen();
+            $screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
             if ( ! $screen || $screen->base !== 'post' || $screen->action === 'add' ) {
                 return '';
             }

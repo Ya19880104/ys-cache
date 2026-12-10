@@ -9,7 +9,7 @@ YS CACHE is a WordPress plugin for guest HTML caching, targeted cache clearing, 
 1. Download the YS CACHE ZIP from YANGSHEEP CLOUD. In WordPress, open **Plugins → Add New Plugin → Upload Plugin**, select the ZIP, and activate it.
 2. Activation detects a supported active cache plugin and imports compatible settings before YS CACHE turns on HTML caching. Check **Tools → YS CACHE Auto Import** for the result or to retry. Existing users can update YS CACHE in place. If the old import add-on is active, an administrator's next visit retires it after any pending recovery finishes.
 3. For a new cache configuration, open **Cache Management**, directly below **Dashboard**. Turn on guest HTML caching and save. The default lifetime is 28,800 seconds and the maximum is 12 hours. Choose seconds, minutes, hours, or days to display and edit the same lifetime.
-4. On a public page, use **Purge cache** in the WordPress toolbar to clear that page or the entire site. On an admin screen without a current page, enter the public page URL for a targeted purge.
+4. On a public page, use **Purge cache** in the WordPress toolbar to clear that page or the entire site. **Purge this page** also appears while you edit a published post or page in the admin and clears its public page. Other admin screens offer only **Purge entire site**.
 
 ## Set up and verify integrations
 

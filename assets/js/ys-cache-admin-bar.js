@@ -1,9 +1,6 @@
 (() => {
     if (typeof ysCacheToolbar === 'undefined') return;
 
-    const toolbar = document.getElementById('wp-admin-bar-ys-cache-purge');
-    if (!toolbar) return;
-
     const config = ysCacheToolbar;
     const actions = {
         'wp-admin-bar-ys-cache-purge-page': 'page',
@@ -11,66 +8,47 @@
     };
     let busy = false;
 
-    const promptForPage = () => {
-        const input = window.prompt(config.prompt, config.home);
-        if (input === null) return null;
-        const page = input.trim();
-        if (!page.startsWith('/') && !/^https?:\/\//i.test(page)) throw new Error(config.invalid);
-
-        const home = new URL(config.home);
-        const target = new URL(page, home);
-        // 語言網域（TranslatePress Multiple Domains）可以設成別的協定或連接埠：由伺服器檢查。
-        const language = (config.languages || []).includes(target.hostname);
-        const allowedHost = target.hostname === home.hostname || (config.aliases || []).includes(target.hostname) || language;
-        if (!allowedHost || (!language && (target.protocol !== home.protocol || target.port !== home.port))
-            || target.username || target.password || target.search) {
-            throw new Error(config.invalid);
-        }
-        target.hash = '';
-        return target.href;
+    const summary = (payload, response) => {
+        if (!response.ok || !payload?.success) return payload?.data?.message || config.failed;
+        const results = payload.data.results || [];
+        const heading = results.some((result) => result.status === 'error') ? config.failed : config.complete;
+        const detail = results.map((result) => [result.layer, result.message].filter(Boolean).join(' — '));
+        return [heading, ...detail].join('\n');
     };
 
-    toolbar.addEventListener('click', async (event) => {
-        const anchor = event.target.closest('a');
+    // 在 window 的捕獲階段處理點擊，不綁在載入時找到的工具列上：主題沒有呼叫 wp_body_open() 時，WordPress 在頁尾腳本
+    // 之後才輸出工具列；其他腳本也可能重繪工具列，或在 href="#" 的連結上停止事件傳遞（例如平滑捲動）。
+    window.addEventListener('click', async (event) => {
+        const anchor = event.target instanceof Element ? event.target.closest('a') : null;
         const scope = actions[anchor?.closest('li')?.id];
         if (!scope) return;
         event.preventDefault();
-        if (busy) return;
-
-        let page = '';
-        if (scope === 'page') {
-            try {
-                page = config.page || promptForPage();
-                if (page === null) return;
-            } catch {
-                window.alert(config.invalid);
-                return;
-            }
-        }
+        event.stopPropagation();
+        // 「清除此頁」只在伺服器算得出這一頁的公開網址時出現（前台頁面、後台編輯已發布的內容），點了直接清除那個網址。
+        if (busy || (scope === 'page' && !config.page)) return;
 
         busy = true;
-        toolbar.setAttribute('aria-busy', 'true');
+        const toolbar = anchor.closest('#wp-admin-bar-ys-cache-purge');
+        const label = anchor.textContent;
+        // 清除可能要等伺服器與 CDN 回應好幾秒：先在選單上顯示進度，看得出已經開始。
+        anchor.textContent = config.pending;
+        toolbar?.setAttribute('aria-busy', 'true');
         window.wp?.a11y?.speak?.(config.pending);
+        let message = config.failed;
         try {
             const response = await fetch(config.endpoint, {
                 method: 'POST',
                 credentials: 'same-origin',
-                body: new URLSearchParams({ action: config.action, nonce: config.nonce, scope, url: page }),
+                body: new URLSearchParams({ action: config.action, nonce: config.nonce, scope, url: scope === 'page' ? config.page : '' }),
             });
-            const payload = await response.json();
-            if (!response.ok || !payload?.success) {
-                window.alert(payload?.data?.message || config.failed);
-                return;
-            }
-            const results = payload.data.results || [];
-            const heading = results.some((result) => result.status === 'error') ? config.failed : config.complete;
-            const detail = results.map((result) => [result.layer, result.message].filter(Boolean).join(' — '));
-            window.alert([heading, ...detail].join('\n'));
+            message = summary(await response.json(), response);
         } catch {
-            window.alert(config.failed);
+            message = config.failed;
         } finally {
             busy = false;
-            toolbar.removeAttribute('aria-busy');
+            anchor.textContent = label;
+            toolbar?.removeAttribute('aria-busy');
         }
-    });
+        window.alert(message);
+    }, true);
 })();

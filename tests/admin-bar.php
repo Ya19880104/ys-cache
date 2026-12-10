@@ -99,30 +99,54 @@ namespace {
     expect( $bar->nodes === [] && ! isset( $GLOBALS['enqueued'] ), 'Non-admins see no purge links or assets.' );
     expect( submit( 'site', 'toolbar-test-nonce' ) === 403, 'Non-admins cannot purge.' );
 
+    // 依目前畫面重新產生工具列：回傳「清除此頁」是否出現（與全站清除同在「清除快取」底下）。
+    function toolbar_offers_page(): bool {
+        $bar = new WP_Admin_Bar();
+        YSCacheAdminBar::menu( $bar );
+        YSCacheAdminBar::enqueue();
+        expect( $bar->nodes['ys-cache-purge-site']['parent'] === 'ys-cache-purge', 'The site purge is always offered.' );
+        $page = isset( $bar->nodes['ys-cache-purge-page'] );
+        expect( ! $page || $bar->nodes['ys-cache-purge-page']['parent'] === 'ys-cache-purge', 'The page and site actions share a toolbar menu.' );
+        // 出現「清除此頁」時一定帶著要清除的網址；不出現時腳本也沒有網址可用（不會改成要求輸入網址）。
+        expect( $page === ( $GLOBALS['localization']['page'] !== '' ), 'The page purge is offered exactly when its URL is known.' );
+        return $page;
+    }
+
     $GLOBALS['can_manage'] = true;
     $GLOBALS['admin'] = false;
     $_GET = [ 'utm_source' => 'test' ];
     $_SERVER['REQUEST_URI'] = '/site/example-page/?utm_source=test';
     YSCacheAdminBar::menu( $bar );
-    YSCacheAdminBar::enqueue();
-    expect( $bar->nodes['ys-cache-purge-page']['parent'] === 'ys-cache-purge' &&
-        $bar->nodes['ys-cache-purge-site']['parent'] === 'ys-cache-purge', 'The page and site actions share a toolbar menu.' );
     expect( $bar->nodes['ys-cache-purge']['meta']['tabindex'] === 0, 'The menu without a destination is keyboard reachable.' );
+    expect( toolbar_offers_page(), 'A public page offers its own purge.' );
     expect( $GLOBALS['localization']['page'] === 'https://example.test/site/example-page/', 'Frontend uses the public URL without tracking parameters.' );
-    expect( $GLOBALS['localization']['aliases'] === [ 'www.example.test' ], 'Toolbar prompts accept saved site aliases.' );
+    expect( array_diff( array_keys( $GLOBALS['localization'] ), [ 'endpoint', 'action', 'nonce', 'page', 'pending', 'complete', 'failed' ] ) === [],
+        'The toolbar never asks for a URL, so it carries no prompt text or host lists.' );
     $_GET = [ 'p' => '123' ];
     $_SERVER['REQUEST_URI'] = '/site/?p=123';
-    YSCacheAdminBar::enqueue();
-    expect( $GLOBALS['localization']['page'] === '', 'Query-based routes do not silently select the homepage.' );
+    expect( ! toolbar_offers_page(), 'Query-based routes do not silently select the homepage.' );
 
     $GLOBALS['admin'] = true;
     $GLOBALS['public_post'] = true;
     $GLOBALS['screen'] = (object) [ 'base' => 'post', 'action' => '' ];
-    YSCacheAdminBar::enqueue();
+    expect( toolbar_offers_page(), 'Editing published content offers its page purge.' );
     expect( $GLOBALS['localization']['page'] === 'https://example.test/site/example-post/', 'The editor uses the published canonical permalink.' );
+    $GLOBALS['public_post'] = false;
+    expect( ! toolbar_offers_page(), 'Editing a draft or private post offers no page purge.' );
+    $GLOBALS['public_post'] = true;
+    $GLOBALS['screen'] = (object) [ 'base' => 'post', 'action' => 'add' ];
+    expect( ! toolbar_offers_page(), 'A new post has no page to purge.' );
     $GLOBALS['screen'] = (object) [ 'base' => 'dashboard', 'action' => '' ];
-    YSCacheAdminBar::enqueue();
-    expect( $GLOBALS['localization']['page'] === '', 'Dashboard requires explicit page selection.' );
+    expect( ! toolbar_offers_page(), 'Admin screens without a page offer only the site purge, with no URL prompt.' );
+
+    // 前台腳本：點擊在 window 的捕獲階段處理（工具列在腳本之後才輸出、被重繪，或連結上的其他處理器停止傳遞時都照常運作），
+    // 送出伺服器算好的網址，不要求輸入網址；送出後立刻在選單上顯示進度。
+    $script = (string) file_get_contents( dirname( __DIR__ ) . '/assets/js/ys-cache-admin-bar.js' );
+    expect( preg_match( '/window\.addEventListener\(\s*\'click\',\s*async\s*\(event\)\s*=>\s*\{.*\},\s*true\);\s*\}\)\(\);\s*$/s', $script ) === 1,
+        'The toolbar script handles clicks on window in the capture phase.' );
+    expect( ! str_contains( $script, 'getElementById' ) && ! str_contains( $script, 'prompt(' ), 'The toolbar script neither looks up the toolbar at load time nor asks for a URL.' );
+    expect( str_contains( $script, "url: scope === 'page' ? config.page : ''" ), 'The page purge sends the URL the server computed.' );
+    expect( strpos( $script, 'anchor.textContent = config.pending' ) < strpos( $script, 'await fetch(' ), 'Progress shows before the purge request starts.' );
 
     expect( submit( 'site', 'toolbar-test-nonce', 'GET' ) === 403, 'GET must never purge.' );
     expect( submit( 'site', 'invalid' ) === 403, 'Ajax requires a valid nonce.' );
