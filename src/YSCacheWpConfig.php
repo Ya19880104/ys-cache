@@ -11,8 +11,8 @@ defined( 'ABSPATH' ) || exit;
  * 不會重複定義：
  * - 這個請求的 WP_CACHE 已經是 true 就不碰檔案。
  * - 以 PHP 語法分析（token_get_all）找出檔案裡所有有效的 define( 'WP_CACHE', … )，註解與字串裡的不算。已經有定義時不再加入；
- *   唯一的定義是明確的 false（例如 WP Rocket 停用時改寫成的那一行）時，只把 false 換成 true，並移除 YS CACHE 先前加入的那一行，
- *   檔案裡只留一個定義。
+ *   唯一的定義是明確的 false（例如 WP Rocket 停用時改寫成的那一行）時，只把這個值就地換成等長的 true（false 換成 'true '、
+ *   0 換成 1），並移除 YS CACHE 先前加入的那一行，檔案裡只留一個定義。
  * - 加入的那一行放在載入 wp-settings.php 的那一行之前，並以 defined() 保護：前面引入的設定檔（例如 Bedrock 的
  *   config/application.php）已經定義時不會再定義一次，也不會出現「Constant WP_CACHE already defined」警告。
  *   放在同一行的大括號裡：其他快取外掛以正規表示式刪掉 define( 'WP_CACHE', … ); 時，剩下的 if (…) { } 仍是完整的敘述。
@@ -185,9 +185,11 @@ final class YSCacheWpConfig {
             // YS CACHE 先前加入的那一行一併移除：WP Rocket、Breeze 只認得行首的 define，看不到它才另外寫了這一行；兩個定義都留著的話，
             // 之後以正規表示式改寫每一個 define( 'WP_CACHE' … 的外掛（例如 SiteGround Speed Optimizer）會把兩行都換成沒有保護的定義，
             // 每個請求都出現「already defined」警告。
+            // 換成等長的值（false 換成 'true '、\false 換成 'true  '、0 換成 1）：其他請求隨時可能正在讀，值後面的內容不錯開，
+            // 就地改寫（overwrite()）時同時讀取的請求不會在 4 KB 頁的交界讀到新舊混合、錯開一個位元組的內容。
             $kind = 'change';
             [ $at, $text ] = $relevant[0]['value'];
-            $edits = [ [ $at, $at + strlen( $text ), 'true' ] ];
+            $edits = [ [ $at, $at + strlen( $text ), $text === '0' ? '1' : str_pad( 'true', strlen( $text ) ) ] ];
             foreach ( $found['defines'] as $define ) {
                 if ( $define['ours'] ) {
                     [ $start, $end ] = self::lineRange( $code, $define['offset'] );
@@ -228,9 +230,9 @@ final class YSCacheWpConfig {
      * 以及載入 wp-settings.php 的 require／include。語法錯誤時回傳 null。
      *
      * simple 表示頂層、單獨一個完整的敘述：不在任何區塊或條件裡（沒有大括號，也沒有 if (): … endif; 這種寫法），
-     * 前面是另一個敘述的結尾或 <?php。
+     * 前面是另一個敘述的結尾或 <?php。included 是第一個 require／include（任何檔案）的位置，沒有時是 null。
      *
-     * @return array{defines: list<array{offset:int, value:?array{0:int, 1:string}, literal:?bool, simple:bool, ours:bool}>, const: bool, anchors: list<array{offset:int, simple:bool}>}|null
+     * @return array{defines: list<array{offset:int, value:?array{0:int, 1:string}, literal:?bool, simple:bool, ours:bool}>, const: bool, anchors: list<array{offset:int, simple:bool}>, included: ?int}|null
      */
     public static function analyze( string $code ): ?array {
         try {
@@ -255,7 +257,7 @@ final class YSCacheWpConfig {
         foreach ( $tokens as [ $id ] ) {
             $alternative = $alternative || in_array( $id, [ T_ENDIF, T_ENDWHILE, T_ENDFOR, T_ENDFOREACH, T_ENDSWITCH, T_ENDDECLARE ], true );
         }
-        $result = [ 'defines' => [], 'const' => false, 'anchors' => [] ];
+        $result = [ 'defines' => [], 'const' => false, 'anchors' => [], 'included' => null ];
         $depth = 0;
         $count = count( $tokens );
         for ( $i = 0; $i < $count; $i++ ) {
@@ -292,8 +294,11 @@ final class YSCacheWpConfig {
                         $result['const'] = true;
                     }
                 }
-            } elseif ( in_array( $id, [ T_REQUIRE, T_REQUIRE_ONCE, T_INCLUDE, T_INCLUDE_ONCE ], true ) && self::loadsSettings( $tokens, $i ) ) {
-                $result['anchors'][] = [ 'offset' => $at, 'simple' => $statement ];
+            } elseif ( in_array( $id, [ T_REQUIRE, T_REQUIRE_ONCE, T_INCLUDE, T_INCLUDE_ONCE ], true ) ) {
+                $result['included'] ??= $at;
+                if ( self::loadsSettings( $tokens, $i ) ) {
+                    $result['anchors'][] = [ 'offset' => $at, 'simple' => $statement ];
+                }
             }
         }
         return $result;
@@ -386,9 +391,9 @@ final class YSCacheWpConfig {
 
     /**
      * 停用外掛時移除 YS CACHE 加入的那一行（只移除與 LINE 完全相同、而且是有效程式碼的行）。從 false 改成 true 的別人的定義
-     * 維持原狀。wp-content 裡還有別的外掛的 advanced-cache.php 時保留這一行：例如先啟用另一個快取外掛、再停用 YS CACHE，
+     * 維持原狀。wp-content 裡還有別的外掛的 advanced-cache.php 時保留 WP_CACHE：例如先啟用另一個快取外掛、再停用 YS CACHE，
      * 那個外掛看到 WP_CACHE 已經是 true 就不自己定義，移除這一行它的頁面快取就停了（停用時 YS CACHE 自己的 drop-in
-     * 已經先移除，還留著的非空檔案屬於別的外掛）。篩選器關閉自動修改時也不移除。
+     * 已經先移除，還留著的非空檔案屬於別的外掛）；可以的話把這一行換成行首的定義（見 unwrap()）。篩選器關閉自動修改時也不移除。
      */
     public static function restore(): string {
         try {
@@ -396,6 +401,7 @@ final class YSCacheWpConfig {
                 return 'skipped';
             }
             if ( self::foreignDropin() ) {
+                self::unwrap();
                 return 'dropin';
             }
             $located = self::located();
@@ -437,6 +443,47 @@ final class YSCacheWpConfig {
             return $result;
         } catch ( \Throwable $error ) {
             return 'error';
+        }
+    }
+
+    /**
+     * 停用時保留給別的外掛的那一行，就地換成行首的 MANUAL_LINE（沿用縮排與換行字元）。WP Rocket、Breeze 只認得行首的 define：
+     * 看不到包在 if 裡的這一行，停用時會另外寫一個 false，檔案從此有兩個定義；之後以正規表示式改寫每一個 define( 'WP_CACHE' …
+     * 的外掛（SiteGround Speed Optimizer，連停用它都會）把兩行都換成沒有保護的定義，每個請求都出現「already defined」警告。
+     * 換成行首的定義後，它們就地改這一行，不另外加。
+     * 拿掉 defined() 保護只在確定不會重複定義時進行：這個請求的 WP_CACHE 是 true、檔案裡唯一的定義就是 YS CACHE 那一行，
+     * 而且它前面沒有引入任何檔案（例如 Bedrock 的 config/application.php 可能已經定義）。其他情況或寫入失敗時維持原狀。
+     */
+    private static function unwrap(): void {
+        if ( ! defined( 'WP_CACHE' ) || ! WP_CACHE ) {
+            return;
+        }
+        $located = self::located();
+        $path = $located === null ? false : realpath( $located );
+        if ( ! is_string( $path ) || ! is_file( $path ) ) {
+            return;
+        }
+        $code = @file_get_contents( $path );
+        if ( ! is_string( $code ) || $code === '' || strlen( $code ) > self::MAX_BYTES ) {
+            return;
+        }
+        $found = self::analyze( $code );
+        if ( $found === null || $found['const'] || count( $found['defines'] ) !== 1 || ! $found['defines'][0]['ours']
+            || ( $found['included'] !== null && $found['included'] < $found['defines'][0]['offset'] ) ) {
+            return;
+        }
+        [ $start, $end ] = self::lineRange( $code, $found['defines'][0]['offset'] );
+        $at = $start + strspn( $code, " \t", $start, $end - $start );
+        if ( substr( $code, $at, strlen( self::LINE ) ) !== self::LINE ) {
+            return;
+        }
+        $updated = substr_replace( $code, self::MANUAL_LINE, $at, strlen( self::LINE ) );
+        if ( self::plan( $updated, false )['status'] !== 'present' ) {
+            return;
+        }
+        clearstatcache( true, $path );
+        if ( is_writable( $path ) && self::write( $path, $code, $updated ) === 'written' && $located !== $path && function_exists( 'opcache_invalidate' ) ) {
+            @opcache_invalidate( $located, true );
         }
     }
 
@@ -515,8 +562,8 @@ final class YSCacheWpConfig {
      * Windows：就地改寫。rename() 換上的是暫存檔這個新的檔案物件，原檔的 ACL、擁有者與隱藏等屬性都會不見（暫存檔只有資料夾
      * 繼承的 ACL，裡面卻有資料庫密碼）；PHP 在 Windows 回報不出擁有者與群組，replace() 的檢查擋不下來；別的程序開著原檔時
      * rename() 也會失敗。不用 flock()：Windows 的檔案鎖是強制鎖，鎖住期間其他請求載入 wp-config.php 會讀到空內容。
-     * 其他請求隨時可能正在讀，每一步之後的內容都要是完整、行為不變的 PHP（見下面的步驟與 filler()）；Windows 上以三個讀取程序
-     * 對上 800 次來回改寫實測，沒有讀到寫到一半的內容。沒有完整寫進去時寫回原本的內容。
+     * 其他請求隨時可能正在讀，每一步之後的內容都要是完整、行為不變的 PHP（見下面的步驟與 filler()），而且每一步錯開的內容要短：
+     * 一次寫入超過一個 4 KB 頁時，同時讀取的請求可能讀到新舊混合的內容。沒有完整寫進去時寫回原本的內容。
      */
     private static function overwrite( string $path, string $original, string $updated ): string {
         $handle = @fopen( $path, 'r+b' );
@@ -531,8 +578,11 @@ final class YSCacheWpConfig {
                 return 'error';
             }
             // 每一步之後檔案都是完整、行為不變的 PHP：先在結尾補到新的長度（內容仍是原本的程式碼，見 filler()），再只改寫從第一個
-            // 不同的位元組開始的部分（通常只有最後幾行，長度不變），最後截掉多出的部分。其他請求載入 wp-config.php 時先看檔案大小、
-            // 再讀那麼多位元組：變長時兩步之間隔一下，看大小與讀內容就不會一個在補之前、一個在寫入新內容之後（讀到新內容被截斷的前半段）。
+            // 不同的位元組開始的部分（長度不變），最後截掉多出的部分。其他請求載入 wp-config.php 時先看檔案大小、再讀那麼多位元組：
+            // 變長時兩步之間隔一下，看大小與讀內容就不會一個在補之前、一個在寫入新內容之後（讀到新內容被截斷的前半段）。
+            // 改寫的那一段一次寫入，對同時讀取的請求不是原子的（超過一個 4 KB 頁時可能讀到新舊混合的內容），所以會錯開的部分要短：
+            // 加入或移除的那一行就在載入 wp-settings.php 的那一行上面，通常是檔案最後幾行；false 改成 true 是等長替換（見 plan()），
+            // 後面的內容不錯開。
             $length = max( strlen( $original ), strlen( $updated ) );
             $grow = self::filler( $original, $length - strlen( $original ) );
             $shrink = self::filler( $updated, $length - strlen( $updated ) );
@@ -545,7 +595,6 @@ final class YSCacheWpConfig {
             $from = strspn( $original ^ $updated, "\0" );
             $padded = self::put( $handle, $original . $grow, strlen( $original ) );
             if ( $padded && $length > strlen( $original ) ) {
-                fflush( $handle );
                 usleep( 50000 );
             }
             if ( $padded && self::put( $handle, $updated . $shrink, $from ) && ftruncate( $handle, strlen( $updated ) )
@@ -581,10 +630,14 @@ final class YSCacheWpConfig {
         return $bytes >= 8 ? '<?php ' . str_repeat( ' ', $bytes - 8 ) . '?>' : null;
     }
 
-    /** 寫入內容從 $from 開始的部分（檔案裡的同一個位置）。 */
+    /**
+     * 寫入內容從 $from 開始的部分（檔案裡的同一個位置），並立刻交給作業系統。fsync() 會把串流轉成 C 執行階段的 stdio 緩衝
+     * （php_stdiop_sync()）：它失敗後還原時寫入的資料會留在緩衝裡，接著的 ftruncate() 直接對作業系統截斷，緩衝晚一步寫出又把
+     * 檔案撐長，跨過 4 KB 時中間留下 NUL 位元組，wp-config.php 無法解析。fsync() 之前沒有這個緩衝，fflush() 不做任何事。
+     */
     private static function put( $handle, string $content, int $from ): bool {
         $part = (string) substr( $content, $from );
-        return fseek( $handle, $from ) === 0 && @fwrite( $handle, $part ) === strlen( $part );
+        return fseek( $handle, $from ) === 0 && @fwrite( $handle, $part ) === strlen( $part ) && fflush( $handle );
     }
 
     /** 說明 ensure() 結果的一句話；不需要說明的結果是空字串。 */

@@ -11,6 +11,21 @@ defined( 'ABSPATH' ) || exit;
 final class YSCache {
     /** 預載設定的鍵：不影響任何頁面的內容或快取規則。 */
     public const PRELOAD_KEYS = [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip', 'preload_exclude' ];
+    /** 啟用時 YS CACHE 讓開的頁面快取外掛（外掛資料夾 => 名稱，設定頁的說明指名用）。 */
+    private const CACHE_PLUGINS = [
+        'wp-rocket'              => 'WP Rocket',
+        'wp-super-cache'         => 'WP Super Cache',
+        'w3-total-cache'         => 'W3 Total Cache',
+        'litespeed-cache'        => 'LiteSpeed Cache',
+        'cache-enabler'          => 'Cache Enabler',
+        'wp-fastest-cache'       => 'WP Fastest Cache',
+        'breeze'                 => 'Breeze',
+        'flying-press'           => 'FlyingPress',
+        'swift-performance'      => 'Swift Performance',
+        'swift-performance-lite' => 'Swift Performance Lite',
+        'comet-cache'            => 'Comet Cache',
+    ];
+    private static ?bool $siteGround = null;
     private static ?self $instance = null;
     private bool $privateResponse = false;
     private ?string $originCacheControl = null;
@@ -365,21 +380,25 @@ final class YSCache {
 
     public static function blockingCache( ?array $settings = null ): string {
         $settings ??= self::settings();
-        $active = array_merge( (array) get_option( 'active_plugins', [] ), array_keys( (array) get_site_option( 'active_sitewide_plugins', [] ) ) );
+        // 單站沒有網路啟用的外掛：不查詢這個不存在的選項（沒有持續性物件快取時每個請求都會多一次資料庫查詢）。
+        $active = array_merge( (array) get_option( 'active_plugins', [] ), is_multisite() ? array_keys( (array) get_site_option( 'active_sitewide_plugins', [] ) ) : [] );
         foreach ( $active as $plugin ) {
             $slug = explode( '/', $plugin, 2 )[0];
             if ( $slug === 'litespeed-cache' && self::usesLiteSpeed( $settings ) ) {
                 continue;
             }
-            // SiteGround Speed Optimizer（資料夾 sg-cachepress）在 SiteGround 主機上預先安裝、一直啟用：只在它的動態快取或檔案快取
-            // 開啟時讓開，兩種都關閉時照常快取（與 SG 自己的 Options::is_enabled() 判斷相同）。
+            // SiteGround Speed Optimizer（資料夾 sg-cachepress）在 SiteGround 主機上預先安裝、一直啟用：只在它的快取真的在運作時讓開。
+            // - 檔案快取（File-Based Caching）寫入自己的 advanced-cache.php，在任何主機都會運作。
+            // - 動態快取（Dynamic Caching）是 SiteGround 主機的 NGINX 快取，只在 SiteGround 上有作用。網站搬到別的主機後選項仍是 1
+            //   （SG 不會改回 0，別的主機上它的開關也關不掉），SG 自己也不再理會它（不清除、不送快取標頭）：這時照常快取。
             if ( $slug === 'sg-cachepress' ) {
-                if ( (int) get_option( 'siteground_optimizer_enable_cache', 0 ) === 1 || (int) get_option( 'siteground_optimizer_file_caching', 0 ) === 1 ) {
+                if ( (int) get_option( 'siteground_optimizer_file_caching', 0 ) === 1
+                    || ( (int) get_option( 'siteground_optimizer_enable_cache', 0 ) === 1 && self::onSiteGround() ) ) {
                     return $slug;
                 }
                 continue;
             }
-            if ( in_array( $slug, [ 'wp-rocket', 'wp-super-cache', 'w3-total-cache', 'litespeed-cache', 'cache-enabler', 'wp-fastest-cache', 'breeze', 'flying-press', 'swift-performance', 'swift-performance-lite', 'comet-cache' ], true ) ) {
+            if ( array_key_exists( $slug, self::CACHE_PLUGINS ) ) {
                 return $slug;
             }
         }
@@ -388,6 +407,39 @@ final class YSCache {
             return 'advanced-cache.php';
         }
         return '';
+    }
+
+    /**
+     * 網站在 SiteGround 主機上：與 SG Speed Optimizer 自己的判斷相同（SiteGround_Helper\Helper_Service::is_siteground()，
+     * 有 open_basedir 限制時無法檢查，視為不是）。每個程序只檢查一次。
+     */
+    private static function onSiteGround(): bool {
+        if ( self::$siteGround === null ) {
+            self::$siteGround = is_callable( [ 'SiteGround_Helper\Helper_Service', 'is_siteground' ] )
+                ? (bool) \SiteGround_Helper\Helper_Service::is_siteground()
+                : (string) ini_get( 'open_basedir' ) === '' && ( @file_exists( '/etc/yum.repos.d/baseos.repo' ) || @file_exists( '/Z' ) );
+        }
+        return self::$siteGround;
+    }
+
+    /**
+     * 另一個頁面快取讓 YS CACHE 讓開時的說明（blockingCache() 的結果）：設定頁頂端、HTML 快取與提前快取區塊，以及開啟快取被擋下時
+     * 的訊息。指名是哪一個、說明由它快取，YS CACHE 不送出也不寫入頁面；不叫網站管理員停用它（客戶網站的外掛由網站管理員決定）。
+     */
+    public static function blockingNotice( string $blocking ): string {
+        if ( $blocking === 'sg-cachepress' ) {
+            return (int) get_option( 'siteground_optimizer_file_caching', 0 ) === 1
+                ? __( 'File-Based Caching in SiteGround Speed Optimizer is on, so it caches the pages. YS CACHE does not serve or store pages while it is on.', 'ys-cache' )
+                : __( 'Dynamic Caching in SiteGround Speed Optimizer is on, so the SiteGround server caches the pages. YS CACHE does not serve or store pages while it is on.', 'ys-cache' );
+        }
+        if ( $blocking === 'advanced-cache.php' ) {
+            return __( 'wp-content/advanced-cache.php belongs to another plugin, and WordPress runs it before every page. YS CACHE does not serve or store pages while it is there. Delete the file if its plugin is no longer used.', 'ys-cache' );
+        }
+        return sprintf(
+            /* translators: %s: name of another page cache plugin, such as WP Rocket. */
+            __( '%s is active and has its own page cache. YS CACHE does not serve or store pages while it is active.', 'ys-cache' ),
+            self::CACHE_PLUGINS[ $blocking ] ?? $blocking
+        );
     }
 
     public function invalidateOnChange(): void {

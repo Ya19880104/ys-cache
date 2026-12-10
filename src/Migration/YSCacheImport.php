@@ -289,7 +289,12 @@ final class YSCacheImport
         } catch (Throwable $error) {
             // The recorded recovery runs in a new request.
         }
-        return new WP_Error('restore', __('Could not enable YS CACHE HTML caching. Restoring the previous plugin state.', 'ys-cache'));
+        // Name the page cache that keeps YS CACHE off, for example SiteGround dynamic caching on a SiteGround host.
+        $blocking = YSCache::blockingCache();
+        return new WP_Error('restore', $blocking !== ''
+            /* translators: %s: why YS CACHE does not cache pages, for example that another page cache plugin is active. */
+            ? sprintf(__('%s Restoring the previous plugin state.', 'ys-cache'), YSCache::blockingNotice($blocking))
+            : __('Could not enable YS CACHE HTML caching. Restoring the previous plugin state.', 'ys-cache'));
     }
 
     private static function clearRecovery(): void

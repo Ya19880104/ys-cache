@@ -31,9 +31,13 @@ namespace YangSheep\Cache {
         }
     }
 
-    /** 測試替身：$GLOBALS['fsync_fails'] 模擬網路儲存在寫回時才回報的錯誤（例如 NFS 配額已滿）：資料沒有留下，回傳 false。 */
+    /**
+     * 測試替身：$GLOBALS['fsync_fails'] 模擬網路儲存在寫回時才回報的錯誤（例如 NFS 配額已滿）：資料沒有留下，回傳 false。
+     * 先呼叫真正的 fsync()：它會把串流轉成 stdio 緩衝，之後的還原才會經過與實際失敗時相同的緩衝。
+     */
     function fsync( $stream ): bool {
         if ( ! empty( $GLOBALS['fsync_fails'] ) ) {
+            \fsync( $stream );
             ftruncate( $stream, 0 );
             return false;
         }
@@ -151,6 +155,30 @@ namespace {
             file_put_contents( ABSPATH . 'wp-config.php', "<?php\nrequire_once ABSPATH . 'wp-settings.php';\n" );
             expect_same( 'on', Config::ensure( [] ), 'WP_CACHE already on leaves wp-config.php alone' );
             expect_same( "<?php\nrequire_once ABSPATH . 'wp-settings.php';\n", file_get_contents( ABSPATH . 'wp-config.php' ), 'Nothing is written while WP_CACHE is on' );
+
+            // 停用 YS CACHE 時 wp-content 裡是別的外掛的 advanced-cache.php：WP_CACHE 保留給它，YS CACHE 那一行換成行首的定義，
+            // WP Rocket、Breeze 停用時才找得到它、就地改成 false，不會另外加一個定義（之後 SiteGround Speed Optimizer 改寫時
+            // 也就不會變成兩個沒有保護的定義）。沿用縮排與換行字元。
+            $require = "require_once ABSPATH . 'wp-settings.php';";
+            $kept = "<?php\n\$table_prefix = 'wp_';\n\t" . Config::LINE . "\r\n" . $require . "\n";
+            file_put_contents( ABSPATH . 'wp-config.php', $kept );
+            file_put_contents( WP_CONTENT_DIR . '/advanced-cache.php', "<?php // another cache plugin\n" );
+            expect_same( 'dropin', Config::restore(), 'Another plugin\'s drop-in keeps WP_CACHE on' );
+            expect_same( str_replace( Config::LINE, Config::MANUAL_LINE, $kept ), file_get_contents( ABSPATH . 'wp-config.php' ),
+                'The kept line becomes a plain definition that other plugins find' );
+            expect_same( 'present', Config::plan( (string) file_get_contents( ABSPATH . 'wp-config.php' ) )['status'], 'The plain definition needs nothing more' );
+            // 拿掉 defined() 保護可能重複定義時維持原狀：前面引入了別的檔案（例如 Bedrock 的 config/application.php）、
+            // 還有另一個定義，或 WordPress 不認得的寫法。
+            foreach ( [
+                'a file loaded first' => "<?php\nrequire_once __DIR__ . '/application.php';\n" . Config::LINE . "\n" . $require . "\n",
+                'another definition' => "<?php\ndefine( 'WP_CACHE', false );\n" . Config::LINE . "\n" . $require . "\n",
+                'two YS CACHE lines' => "<?php\n" . Config::LINE . "\n" . Config::LINE . "\n" . $require . "\n",
+            ] as $label => $guarded ) {
+                file_put_contents( ABSPATH . 'wp-config.php', $guarded );
+                expect_same( 'dropin', Config::restore(), 'The other plugin keeps WP_CACHE with ' . $label );
+                expect_same( $guarded, file_get_contents( ABSPATH . 'wp-config.php' ), 'The guarded line stays with ' . $label );
+            }
+            unlink( WP_CONTENT_DIR . '/advanced-cache.php' );
             echo "wp-cache-on ok\n";
             return;
         }
@@ -199,33 +227,36 @@ namespace {
             expect_same( 'present', $status( $plan( $code )['code'] ), 'One line is added: ' . trim( $unrelated ) );
         }
 
-        // 唯一的定義是頂層的 false（例如 WP Rocket 停用時寫的那一行）：只把 false 換成 true。
+        // 唯一的定義是頂層的 false（例如 WP Rocket 停用時寫的那一行）：只把這個值換成等長的 true（後面的內容不錯開，就地改寫時
+        // 同時讀取的請求不會讀到錯開一個位元組的混合內容）。
         foreach ( [
-            [ "define( 'WP_CACHE', false ); // Added by WP Rocket", "define( 'WP_CACHE', true ); // Added by WP Rocket" ],
-            [ "define('WP_CACHE', FALSE);", "define('WP_CACHE', true);" ],
-            [ "define(\"WP_CACHE\", false);", "define(\"WP_CACHE\", true);" ],
-            [ "\\define( 'WP_CACHE', \\false );", "\\define( 'WP_CACHE', true );" ],
-            [ "define( 'WP_CACHE', 0 );", "define( 'WP_CACHE', true );" ],
-            [ "define('WP_CACHE',false);//x", "define('WP_CACHE',true);//x" ],
-            [ "define( 'WP_CACHE', false, true );", "define( 'WP_CACHE', true, true );" ],
-            [ "define( /* cache */ 'WP_CACHE', /* off */ false );", "define( /* cache */ 'WP_CACHE', /* off */ true );" ],
+            [ "define( 'WP_CACHE', false ); // Added by WP Rocket", "define( 'WP_CACHE', true  ); // Added by WP Rocket" ],
+            [ "define('WP_CACHE', FALSE);", "define('WP_CACHE', true );" ],
+            [ "define(\"WP_CACHE\", false);", "define(\"WP_CACHE\", true );" ],
+            [ "\\define( 'WP_CACHE', \\false );", "\\define( 'WP_CACHE', true   );" ],
+            [ "define( 'WP_CACHE', 0 );", "define( 'WP_CACHE', 1 );" ],
+            [ "define('WP_CACHE',false);//x", "define('WP_CACHE',true );//x" ],
+            [ "define( 'WP_CACHE', false, true );", "define( 'WP_CACHE', true , true );" ],
+            [ "define( /* cache */ 'WP_CACHE', /* off */ false );", "define( /* cache */ 'WP_CACHE', /* off */ true  );" ],
         ] as [ $before, $after ] ) {
             $code = "<?php\n" . $before . "\n" . substr( $sample, 6 );
-            expect_same( "<?php\n" . $after . "\n" . substr( $sample, 6 ), $plan( $code )['code'] ?? null, 'Only the false value changes: ' . $before );
+            $changed = $plan( $code )['code'] ?? null;
+            expect_same( "<?php\n" . $after . "\n" . substr( $sample, 6 ), $changed, 'Only the false value changes: ' . $before );
+            expect_same( [ strlen( $code ), 'present' ], [ strlen( (string) $changed ), $status( (string) $changed ) ], 'The value keeps its length and turns WP_CACHE on: ' . $before );
         }
         $top = "<?php define( 'WP_CACHE', false ); ?>\n<?php\n" . substr( $sample, 6 );
-        expect_same( str_replace( 'false', 'true', $top ), $plan( $top )['code'] ?? null, 'A definition closed by ?> is changed in place' );
+        expect_same( str_replace( 'false', 'true ', $top ), $plan( $top )['code'] ?? null, 'A definition closed by ?> is changed in place' );
 
         // YS CACHE 的那一行已在，WP Rocket 停用時又在最上面寫了 false（它看不到包在 if 裡的那一行）：把那個 false 改成 true，
         // 並移除 YS CACHE 的那一行，檔案裡只留一個定義（之後改寫每個 define 的外掛不會把它變成兩個沒有保護的定義）。
         $rocketAgain = "<?php\ndefine( 'WP_CACHE', false ); // Added by WP Rocket\n" . substr( $inserted, 6 );
-        $rocketOn = "<?php\ndefine( 'WP_CACHE', true ); // Added by WP Rocket\n" . substr( $sample, 6 );
+        $rocketOn = "<?php\ndefine( 'WP_CACHE', true  ); // Added by WP Rocket\n" . substr( $sample, 6 );
         expect_same( [ 'status' => 'change', 'kind' => 'change', 'code' => $rocketOn ], $plan( $rocketAgain ), 'An earlier false is changed and the YS CACHE line goes' );
         expect_same( 1, substr_count( $plan( $rocketAgain )['code'], "define( 'WP_CACHE'" ), 'One definition is left' );
         expect_same( $rocketOn, $plan( str_replace( $line, $line . "\n" . $line, $rocketAgain ) )['code'] ?? null, 'Every copy of the YS CACHE line goes' );
-        expect_same( str_replace( "/* That's all", "define( 'WP_CACHE', true );\n/* That's all", $sample ),
+        expect_same( str_replace( "/* That's all", "define( 'WP_CACHE', true  );\n/* That's all", $sample ),
             $plan( str_replace( "/* That's all", "define( 'WP_CACHE', false );\n/* That's all", $inserted ) )['code'] ?? null, 'A false in the middle of the file' );
-        expect_same( str_replace( $require, "define( 'WP_CACHE', true );\n" . $require, $sample ),
+        expect_same( str_replace( $require, "define( 'WP_CACHE', true  );\n" . $require, $sample ),
             $plan( str_replace( $line . "\n", $line . "\ndefine( 'WP_CACHE', false );\n", $inserted ) )['code'] ?? null, 'A false right below the YS CACHE line' );
         $rocketCrlf = str_replace( "\n", "\r\n", $rocketAgain );
         expect_same( str_replace( "\n", "\r\n", $rocketOn ), $plan( $rocketCrlf )['code'] ?? null, 'The YS CACHE line goes with its CRLF line end' );
@@ -387,7 +418,7 @@ namespace {
         // WP Rocket 停用後留下 false：ensure() 改成 true。
         file_put_contents( $configFile, "<?php\ndefine( 'WP_CACHE', false ); // Added by WP Rocket\n" . substr( $sample, 6 ) );
         expect_same( 'written', Config::ensure( [] ), 'A leftover false is turned on' );
-        expect_same( "<?php\ndefine( 'WP_CACHE', true ); // Added by WP Rocket\n" . substr( $sample, 6 ), file_get_contents( $configFile ), 'Only the value changed' );
+        expect_same( "<?php\ndefine( 'WP_CACHE', true  ); // Added by WP Rocket\n" . substr( $sample, 6 ), file_get_contents( $configFile ), 'Only the value changed' );
         expect_same( 'skipped', Config::restore(), 'Deactivation does not touch a line YS CACHE did not add' );
 
         // 檔案裡同時有 YS CACHE 的那一行與 WP Rocket 停用時寫的 false：改成 true 並移除那一行，只留一個定義。
@@ -531,6 +562,25 @@ namespace {
         expect_same( 'error', $overwrite->invoke( null, $configFile, $closedFalse, $closedTrue ), 'overwrite: a failed fsync() after ?> is an error' );
         unset( $GLOBALS['fsync_fails'] );
         expect_same( $closedFalse, file_get_contents( $configFile ), 'overwrite: the file after ?> is intact after a failed fsync()' );
+        // fsync() 失敗後還原的內容補過長度、跨過 4 KB：還原寫入的資料若留在 stdio 緩衝，截斷之後才寫出，中間會留下 NUL 位元組。
+        $sized = static function ( string $head, string $tail, int $bytes ) use ( $sample ): string {
+            $body = $head . substr( $sample, 6 );
+            return str_replace( "/* That's all", '// ' . str_repeat( 'x', $bytes - strlen( $body . $tail ) - 4 ) . "\n/* That's all", $body ) . $tail;
+        };
+        $near = $sized( "<?php\n", '', 4050 );
+        $closedNear = $sized( "<?php\ndefine( 'WP_CACHE', false );\n", "?>\n", 4090 );
+        foreach ( [
+            'a line added to 4050 bytes' => [ $near, str_replace( $require, $line . "\n" . $require, $near ) ],
+            'one byte shorter after ?> at 4090 bytes' => [ $closedNear, str_replace( "'WP_CACHE', false", "'WP_CACHE', true", $closedNear ) ],
+        ] as $label => [ $before, $after ] ) {
+            expect_same( [ 4050, 4090 ], [ strlen( $near ), strlen( $closedNear ) ], 'Fixture: file sizes right below a 4 KB boundary' );
+            file_put_contents( $configFile, $before );
+            $GLOBALS['fsync_fails'] = true;
+            expect_same( 'error', $overwrite->invoke( null, $configFile, $before, $after ), 'overwrite: a failed fsync() is an error for ' . $label );
+            unset( $GLOBALS['fsync_fails'] );
+            $left = (string) file_get_contents( $configFile );
+            expect_same( [ true, false ], [ $left === $before, str_contains( $left, "\0" ) ], 'overwrite: the file is restored exactly, without NUL bytes, for ' . $label );
+        }
 
         // 檔案與資料夾都能寫、卻無法取代（例如以單一檔案掛載進容器）：不是權限問題，回報 error，不叫人去改權限。
         file_put_contents( $configFile, $sample );

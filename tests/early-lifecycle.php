@@ -10,8 +10,9 @@ namespace YangSheep\Cache {
             return false;
         }
 
+        /** 測試替身：另一個頁面快取（$GLOBALS['blocking']）。 */
         public static function blockingCache( array $settings ): string {
-            return '';
+            return $GLOBALS['blocking'] ?? '';
         }
 
         public static function pathLifetime( int $lifetime, string $rules, string $path ): int {
@@ -613,6 +614,24 @@ namespace {
         update_option( Early::REATTACH_OPTION, time() - 301, true );
         Early::maybeUpgrade( $settings );
         expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Reattach once the purges stopped' );
+
+        // 另一個頁面快取開始運作（例如在 SiteGround 開啟動態快取：只改選項，不動 advanced-cache.php）：目前版本的 drop-in 也卸下，
+        // 讀取器不再送出舊頁面、預載停止。阻擋期間不改寫接回紀錄；關閉後等待時間過了，下一個網頁請求接回並清除全站。
+        expect_same( $code, file_get_contents( $dropin ), 'Fixture: the current drop-in is attached' );
+        $GLOBALS['blocking'] = 'sg-cachepress';
+        Early::maybeUpgrade( $settings );
+        $blockedAt = $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null;
+        expect_same( [ false, false, true ], [ Early::owned(), Early::active( $settings ), is_int( $blockedAt ) && $blockedAt >= time() - 5 ],
+            'Another page cache detaches the current drop-in and records when' );
+        $waited = time() - 301;
+        update_option( Early::REATTACH_OPTION, $waited, true );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ false, $waited ], [ Early::owned(), $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ], 'While it runs the record is left alone' );
+        unset( $GLOBALS['blocking'] );
+        $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false, $purges + 1 ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ), \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges ],
+            'Once it is off the next web request reattaches the reader and purges the whole site' );
 
         // 網頁請求接回之後、刪除紀錄之前，命令列剛好又卸下了 drop-in 並在同一秒寫入紀錄：補寫紀錄，之後的網頁請求才會再接回。
         expect_same( true, Early::remove(), 'Detach before the race' );

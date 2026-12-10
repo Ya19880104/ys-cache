@@ -343,10 +343,29 @@ namespace {
             return;
         }
         if ( $path === '/__blocking/' ) {
-            // 其他頁面快取外掛（YSCache::blockingCache()）：外掛清單與選項由查詢字串指定。
+            // 其他頁面快取外掛（YSCache::blockingCache()）：外掛清單與選項由查詢字串指定。siteground=1／0 時模擬 SG Speed Optimizer
+            // 自己的主機判斷（SiteGround_Helper\Helper_Service::is_siteground()）；沒有時以檔案檢查（這台測試機不是 SiteGround）。
             $GLOBALS['fixture_options'] = [ 'active_plugins' => explode( ',', (string) $_GET['plugins'] ) ]
                 + (array) json_decode( (string) ( $_GET['options'] ?? '{}' ), true );
-            echo YangSheep\Cache\YSCache::blockingCache();
+            if ( isset( $_GET['siteground'] ) ) {
+                eval( 'namespace SiteGround_Helper; final class Helper_Service { public static function is_siteground() { return ' . (int) $_GET['siteground'] . '; } }' );
+            }
+            $blocking = YangSheep\Cache\YSCache::blockingCache();
+            echo $blocking, $blocking !== '' && isset( $_GET['notice'] ) ? "\n" . YangSheep\Cache\YSCache::blockingNotice( $blocking ) : '';
+            return;
+        }
+        if ( $path === '/__admin-save/' ) {
+            // 設定頁的儲存（YSCacheAdmin::save()）在另一個快取外掛啟用時：只擋下這次要開啟的快取，已經開著時照常儲存其他設定。
+            function current_user_can( ...$args ) { return true; }
+            function check_ajax_referer( ...$args ) { return true; }
+            function wp_send_json_error( $data, $status = null ) { http_response_code( (int) $status ); echo json_encode( [ 'success' => false, 'data' => $data ] ); exit; }
+            function wp_send_json_success( $data ) { echo json_encode( [ 'success' => true, 'data' => $data ] ); exit; }
+            $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
+            $current = YangSheep\Cache\YSCache::settings();
+            YangSheep\Cache\Database\YSCacheSettingsRepo::save( array_replace( $current, [ 'enabled' => ( $_GET['before'] ?? '' ) === '1' ] ) );
+            $_SERVER['REQUEST_METHOD'] = 'POST';
+            $_POST['settings'] = json_encode( array_replace( $current, [ 'enabled' => true, 'exclude_paths' => (string) ( $_GET['exclude'] ?? '' ) ] ) );
+            YangSheep\Cache\Admin\YSCacheAdmin::save();
             return;
         }
         if ( $path === '/__save-blocked/' ) {
@@ -1545,17 +1564,32 @@ namespace {
         expect_same( 'HIT', $header( $fetch( '/clean/' ), 'x-ys-cache' ), 'Cached pages are still served after that save' );
         file_put_contents( $root . '/events.log', '' );
 
-        // SiteGround Speed Optimizer（資料夾 sg-cachepress，SiteGround 主機預先安裝）：只在它的動態快取或檔案快取開啟時讓開。
+        // SiteGround Speed Optimizer（資料夾 sg-cachepress，SiteGround 主機預先安裝）：只在它的快取真的在運作時讓開。檔案快取在任何主機
+        // 都會運作；動態快取是 SiteGround 主機的 NGINX 快取，網站搬到別的主機後選項仍是 1，SG 自己也不再理會，這時照常快取。
+        $dynamic = [ 'siteground_optimizer_enable_cache' => 1 ];
         foreach ( [
-            [ 'sg-cachepress/sg-cachepress.php', [], '' ],
-            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_enable_cache' => 0, 'siteground_optimizer_file_caching' => '0' ], '' ],
-            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_enable_cache' => 1 ], 'sg-cachepress' ],
-            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_file_caching' => '1' ], 'sg-cachepress' ],
-            [ 'wp-rocket/wp-rocket.php', [], 'wp-rocket' ],
-            [ 'woocommerce/woocommerce.php', [ 'siteground_optimizer_enable_cache' => 1 ], '' ],
-        ] as [ $plugin, $options, $expected ] ) {
-            expect_same( $expected, $fetch( '/__blocking/?' . http_build_query( [ 'plugins' => $plugin, 'options' => json_encode( (object) $options ) ] ) )['body'],
-                'Another page cache: ' . $plugin . ' ' . json_encode( (object) $options ) );
+            [ 'sg-cachepress/sg-cachepress.php', [], null, '' ],
+            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_enable_cache' => 0, 'siteground_optimizer_file_caching' => '0' ], 1, '' ],
+            [ 'sg-cachepress/sg-cachepress.php', $dynamic, 1, 'sg-cachepress' ],
+            [ 'sg-cachepress/sg-cachepress.php', $dynamic, 0, '' ],
+            [ 'sg-cachepress/sg-cachepress.php', $dynamic, null, '' ],
+            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_file_caching' => '1' ], 0, 'sg-cachepress' ],
+            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_file_caching' => '1' ], null, 'sg-cachepress' ],
+            [ 'wp-rocket/wp-rocket.php', [], null, 'wp-rocket' ],
+            [ 'woocommerce/woocommerce.php', $dynamic, 1, '' ],
+        ] as [ $plugin, $options, $siteGround, $expected ] ) {
+            $query = [ 'plugins' => $plugin, 'options' => json_encode( (object) $options ) ] + ( $siteGround === null ? [] : [ 'siteground' => $siteGround ] );
+            expect_same( $expected, $fetch( '/__blocking/?' . http_build_query( $query ) )['body'],
+                'Another page cache: ' . $plugin . ' ' . json_encode( (object) $options ) . ' on SiteGround: ' . var_export( $siteGround, true ) );
+        }
+        // 設定頁的說明指名是哪一個快取、由誰快取，不叫網站管理員停用它。
+        foreach ( [
+            [ [ 'plugins' => 'sg-cachepress/sg-cachepress.php', 'options' => json_encode( $dynamic ), 'siteground' => 1 ], 'Dynamic Caching in SiteGround Speed Optimizer is on, so the SiteGround server caches the pages.' ],
+            [ [ 'plugins' => 'sg-cachepress/sg-cachepress.php', 'options' => json_encode( [ 'siteground_optimizer_file_caching' => '1' ] ) ], 'File-Based Caching in SiteGround Speed Optimizer is on, so it caches the pages.' ],
+            [ [ 'plugins' => 'wp-rocket/wp-rocket.php' ], 'WP Rocket is active and has its own page cache.' ],
+        ] as [ $query, $start ] ) {
+            $body = explode( "\n", $fetch( '/__blocking/?' . http_build_query( $query + [ 'notice' => 1 ] ) )['body'], 2 )[1] ?? '';
+            expect_same( [ true, false ], [ str_starts_with( $body, $start ), stripos( $body, 'disable' ) !== false ], 'The notice names the other page cache: ' . $query['plugins'] );
         }
 
         // 讀取器無法重新接上時，設定仍可儲存，舊的 drop-in 不會繼續以舊規則送出頁面。
@@ -1564,6 +1598,17 @@ namespace {
         $detached = $fetch( '/clean/' );
         expect_same( '', $header( $detached, 'x-ys-cache-early' ) . $header( $detached, 'x-ys-cache-engine' ), 'No early reader runs after detaching' );
         expect_same( 'MISS', $header( $detached, 'x-ys-cache' ), 'The site falls back to the in-WordPress local cache' );
+
+        // 設定頁儲存時另一個快取外掛啟用中：這次存檔要開啟快取才擋下（409，訊息指名它）；已經開著時照常儲存其他設定。
+        $blockedSave = $fetch( '/__admin-save/?' . http_build_query( [ 'before' => 0, 'exclude' => '/admin-save-blocked/' ] ) );
+        expect_same( [ 409, false, 'WP Rocket is active and has its own page cache. YS CACHE does not serve or store pages while it is active.' ],
+            [ $blockedSave['status'], json_decode( $blockedSave['body'], true )['success'] ?? null, json_decode( $blockedSave['body'], true )['data']['message'] ?? null ],
+            'Turning the cache on while another page cache is active is refused with its name' );
+        $keptSave = $fetch( '/__admin-save/?' . http_build_query( [ 'before' => 1, 'exclude' => '/admin-save-kept/' ] ) );
+        expect_same( [ 200, true, false ], [ $keptSave['status'], json_decode( $keptSave['body'], true )['success'] ?? null, is_file( $root . '/public/wp-content/advanced-cache.php' ) ],
+            'Other settings are saved while the cache stays on, without a reader' );
+        $storedSettings = json_decode( (string) ( json_decode( (string) file_get_contents( $root . '/db.json' ), true )['settings'] ?? '' ), true );
+        expect_same( [ true, '/admin-save-kept/' ], [ $storedSettings['enabled'] ?? null, $storedSettings['exclude_paths'] ?? null ], 'The saved exclusion is stored and the cache stays on' );
 
         // 最後切換成 YS CLOUD 管理 HTML（之後的請求都會是這個設定）。
         @unlink( $root . '/events.log' );

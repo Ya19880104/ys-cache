@@ -40,6 +40,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             ? [ 'publish-languages' => [ 'en_US', 'zh_TW' ] ] : $default;
     }
     function get_site_option( $name, $default = false ) { return $default; }
+    function is_multisite() { return false; }
     function wp_parse_url( $url ) { return parse_url( $url ); }
     function wp_normalize_path( $path ) { return str_replace( '\\', '/', $path ); }
     function wp_salt( $scope ) { return 'local-test'; }

@@ -146,9 +146,13 @@ final class YSCacheAdmin {
         $enablingLiteSpeed = $usesLiteSpeed && ! YSCache::usesLiteSpeed( $before );
         $beforeEnhance = $before['providers']['enhance'] ?? [];
         $enhanceChanged = $candidate['enhance'] !== array_diff_key( $beforeEnhance, [ 'auto_purge' => true ] );
+        // 另一個頁面快取在運作時，只擋下這次存檔要開啟的快取（與 YSCache::save() 相同）：已經開著時照常儲存其他設定（例如排除規則），
+        // drop-in 由 YSCache::save() 卸下。例如 SiteGround 網站在主機開啟動態快取後，不必先關掉 YS CACHE 才能改設定。
         $blocking = YSCache::blockingCache( $candidateSettings );
-        if ( ( ! empty( $settings['enabled'] ) || $delegated || $usesLiteSpeed || $usesNginx ) && $blocking !== '' ) {
-            wp_send_json_error( [ 'message' => __( 'Another page cache is active. Disable it before enabling YS CACHE.', 'ys-cache' ) ], 409 );
+        $enablingLocal = YSCache::usesLocalHtml( [ 'enabled' => ! empty( $settings['enabled'] ), 'providers' => $candidate ] ) && ! YSCache::usesLocalHtml( $before );
+        $enabling = ( ! empty( $settings['enabled'] ) && empty( $before['enabled'] ) ) || $enablingLocal || ( $delegated && ! $wasDelegated ) || $enablingLiteSpeed || $enablingNginx;
+        if ( $enabling && $blocking !== '' ) {
+            wp_send_json_error( [ 'message' => YSCache::blockingNotice( $blocking ) ], 409 );
         }
         if ( ( $delegated && $usesLiteSpeed ) || ( $usesNginx && ( $usesLiteSpeed || ! empty( $candidate['enhance']['enabled'] ) ) ) ) {
             wp_send_json_error( [ 'message' => __( 'Choose one server integration to manage HTML caching.', 'ys-cache' ) ], 409 );

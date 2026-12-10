@@ -21,6 +21,17 @@ namespace YangSheep\Cache {
             ]);
             return true;
         }
+
+        /** 測試替身：另一個頁面快取（$GLOBALS['blocking']）。 */
+        public static function blockingCache(?array $settings = null): string
+        {
+            return $GLOBALS['blocking'] ?? '';
+        }
+
+        public static function blockingNotice(string $blocking): string
+        {
+            return 'Dynamic Caching in SiteGround Speed Optimizer is on (' . $blocking . ').';
+        }
     }
 }
 
@@ -351,6 +362,7 @@ namespace {
     $can_enable = false;
     $result = YSCacheImport::migrate();
     verify(is_wp_error($result) && $result->code === 'restore' && YSCacheImport::pending(), 'a failed switch leaves a recovery record');
+    verify($result->message === 'Could not enable YS CACHE HTML caching. Restoring the previous plugin state.', 'without another page cache the failure keeps the general message');
     fresh_request();
     file_put_contents(ABSPATH . 'advanced-cache.php', '<?php // another owner appeared before recovery');
     do_action(RECOVERY_EVENT);
@@ -362,6 +374,18 @@ namespace {
     file_put_contents(ABSPATH . 'advanced-cache.php', '');
     $result = YSCacheImport::restore();
     verify(is_array($result) && is_plugin_active(SOURCE_PLUGIN_FILE) && !YSCacheImport::pending(), 'authorized manual restore finishes when conflict clears');
+
+    // 另一個頁面快取讓 YS CACHE 無法開啟（例如 SiteGround 主機的動態快取）：訊息指名它，網站管理員知道為什麼還原。
+    fixture();
+    $can_enable = false;
+    $GLOBALS['blocking'] = 'sg-cachepress';
+    $result = YSCacheImport::migrate();
+    unset($GLOBALS['blocking']);
+    verify(is_wp_error($result) && $result->code === 'restore'
+        && $result->message === 'Dynamic Caching in SiteGround Speed Optimizer is on (sg-cachepress). Restoring the previous plugin state.', 'a blocked switch names the other page cache');
+    fresh_request();
+    do_action(RECOVERY_EVENT);
+    verify(!YSCacheImport::pending() && is_plugin_active(SOURCE_PLUGIN_FILE), 'the blocked switch is rolled back');
 
     fixture();
     $can_enable = false;

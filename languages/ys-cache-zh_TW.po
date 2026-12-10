@@ -36,10 +36,6 @@ msgstr "新增 CDN 層"
 msgid "Added"
 msgstr "已新增"
 
-#: src/Admin/YSCacheAdmin.php:87 templates/admin/settings.php:134
-msgid "Another page cache is active. Disable it before enabling YS CACHE."
-msgstr "偵測到其他頁面快取。啟用 YS CACHE 前請先停用。"
-
 #: templates/admin/settings.php:26
 msgid "Asset optimization"
 msgstr "資源最佳化"
@@ -1595,3 +1591,27 @@ msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* �
 msgid "%d preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”."
 msgid_plural "%d preload exclusions could not be converted and were skipped. If you still need them, add them again under “Do not preload these pages”."
 msgstr[0] "有 %d 條不預載規則無法轉換，已略過。若仍需要，請在「不預載這些頁面」重新加入。"
+
+#: src/YSCache.php
+msgid "File-Based Caching in SiteGround Speed Optimizer is on, so it caches the pages. YS CACHE does not serve or store pages while it is on."
+msgstr "SiteGround Speed Optimizer 的檔案快取（File-Based Caching）已開啟，由它快取頁面。開啟期間 YS CACHE 不送出也不儲存頁面。"
+
+#: src/YSCache.php
+msgid "Dynamic Caching in SiteGround Speed Optimizer is on, so the SiteGround server caches the pages. YS CACHE does not serve or store pages while it is on."
+msgstr "SiteGround Speed Optimizer 的動態快取（Dynamic Caching）已開啟，由 SiteGround 主機快取頁面。開啟期間 YS CACHE 不送出也不儲存頁面。"
+
+#: src/YSCache.php
+msgid "wp-content/advanced-cache.php belongs to another plugin, and WordPress runs it before every page. YS CACHE does not serve or store pages while it is there. Delete the file if its plugin is no longer used."
+msgstr "wp-content/advanced-cache.php 屬於另一個外掛，WordPress 每次載入頁面前都會執行它。這個檔案存在期間，YS CACHE 不送出也不儲存頁面。若那個外掛已不再使用，請刪除這個檔案。"
+
+#. translators: %s: name of another page cache plugin, such as WP Rocket.
+#: src/YSCache.php
+#, php-format
+msgid "%s is active and has its own page cache. YS CACHE does not serve or store pages while it is active."
+msgstr "%s 已啟用，它有自己的頁面快取。它啟用期間，YS CACHE 不送出也不儲存頁面。"
+
+#. translators: %s: why YS CACHE does not cache pages, for example that another page cache plugin is active.
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "%s Restoring the previous plugin state."
+msgstr "%s 正在還原先前的外掛狀態。"

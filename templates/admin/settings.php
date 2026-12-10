@@ -214,7 +214,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
     <div class="ys-cache-main">
     <div class="ys-cache-status" data-settings-status role="status" aria-live="polite"></div>
     <?php if ( '' !== $blocking ) : ?>
-        <p class="notice notice-warning"><?php esc_html_e( 'Another page cache is active. Disable it before enabling YS CACHE.', 'ys-cache' ); ?></p>
+        <p class="notice notice-warning" data-blocking="<?php echo esc_attr( $blocking ); ?>"><?php echo esc_html( \YangSheep\Cache\YSCache::blockingNotice( $blocking ) ); ?></p>
     <?php endif; ?>
     <?php if ( ! $storageReady ) : ?>
         <p class="notice notice-error"><?php esc_html_e( 'The HTML cache directory is not writable. Set YS_CACHE_STORAGE_ROOT to a directory outside the site root.', 'ys-cache' ); ?></p>
@@ -245,7 +245,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 'external' => __( 'YS CLOUD manages the HTML cache.', 'ys-cache' ),
                 'nginx' => __( 'Nginx manages the HTML cache.', 'ys-cache' ),
                 'litespeed' => __( 'LiteSpeed Cache manages the HTML cache.', 'ys-cache' ),
-                'local' => __( 'YS CACHE manages the HTML cache.', 'ys-cache' ),
+                // 另一個頁面快取在運作時，YS CACHE 的本機快取不送出也不寫入頁面：說明由誰快取，不說 YS CACHE 在管理。
+                'local' => '' !== $blocking ? \YangSheep\Cache\YSCache::blockingNotice( $blocking ) : __( 'YS CACHE manages the HTML cache.', 'ys-cache' ),
                 'disabled' => __( 'HTML caching is disabled.', 'ys-cache' ),
             ];
             ?>
@@ -295,6 +296,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                         <p><code><?php echo esc_html( \YangSheep\Cache\YSCacheWpConfig::MANUAL_LINE ); ?></code></p>
                     <?php endif; ?>
                 </div>
+            <?php elseif ( $earlyBlocked && '' !== $blocking ) : ?>
+                <p class="description" id="ys-cache-early-inactive"><?php echo esc_html( \YangSheep\Cache\YSCache::blockingNotice( $blocking ) ); ?></p>
             <?php elseif ( $earlyBlocked ) : ?>
                 <p class="description" id="ys-cache-early-inactive"><?php esc_html_e( 'The early cache is not running. It requires HTTPS, WP_CACHE enabled in wp-config.php, a single-site installation, and an advanced-cache.php file that YS CACHE can manage. It also stays off while a CDN layer caches HTML or TranslatePress automatic language detection is active.', 'ys-cache' ); ?></p>
             <?php endif; ?>
