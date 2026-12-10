@@ -16,6 +16,7 @@ final class YSCacheImportSettings
     {
         $warnings = [];
         $unsupported = [];
+        $oversized = [];
         $rules = [
             'cache_reject_uri' => 'exclude_paths',
             'cache_reject_cookies' => 'exclude_cookies',
@@ -33,8 +34,10 @@ final class YSCacheImportSettings
                 $lines[] = $converted;
             }
             $current[$target] = implode("\n", array_unique($lines));
+            // 合併後超過 12000 位元組時整個匯入停下（存檔時 YSCache::lines() 會丟掉尾端的排除規則）。與格式不支援分開回報，
+            // 使用者才知道要縮短清單，而不是去找不存在的格式問題。
             if (strlen($current[$target]) > 12000) {
-                $unsupported[$field] = true;
+                $oversized[$field] = strlen($current[$target]);
             }
         }
 
@@ -70,7 +73,7 @@ final class YSCacheImportSettings
             $warnings[] = __('YS CACHE applies its public-page rules to requests with query parameters and signed-in visitors.', 'ys-cache');
         }
 
-        return ['settings' => $current, 'warnings' => $warnings, 'unsupported' => array_keys($unsupported)];
+        return ['settings' => $current, 'warnings' => $warnings, 'unsupported' => array_keys($unsupported), 'oversized' => $oversized];
     }
 
     private static function lifetime(float $seconds): int

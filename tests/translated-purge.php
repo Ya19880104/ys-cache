@@ -171,18 +171,48 @@ namespace {
     $exact = str_repeat( 'a', 100 ) . "\n/" . str_repeat( 'b', 11898 );
     expect_same( $exact, $lines->invoke( null, $exact . "\n/tail/" ), 'Keep a rule line that ends exactly at the limit' );
 
-    // 設定頁存檔時規則欄位超過 12000 位元組就不存：maxlength 以字元計，中文規則約 4000 字就超過，lines() 會丟掉尾端的規則。
+    // 設定頁存檔時規則欄位超過 12000 位元組就不存：中文規則約 4000 字就超過，lines() 會丟掉尾端的規則。
     $oversized = [ YangSheep\Cache\YSCache::class, 'oversizedRules' ];
     expect_same( false, $oversized( [ 'exclude_paths' => str_repeat( '頁', 4000 ), 'assets' => [ 'js_excludes' => str_repeat( 'a', 12000 ) ] ] ),
         'Accept rule lists of up to 12000 bytes' );
     foreach ( [ 'ignore_params', 'cache_query_params', 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'ttl_paths', 'public_cf7_paths' ] as $key ) {
-        expect_same( true, $oversized( [ $key => '/' . str_repeat( '頁', 4000 ) ] ), 'Refuse a ' . $key . ' list over 12000 bytes that maxlength lets through' );
+        expect_same( true, $oversized( [ $key => '/' . str_repeat( '頁', 4000 ) ] ), 'Refuse a ' . $key . ' list over 12000 bytes' );
     }
     foreach ( [ 'css_excludes', 'js_excludes', 'js_defer_include' ] as $key ) {
         expect_same( true, $oversized( [ 'assets' => [ $key => str_repeat( 'a', 12001 ) ] ] ), 'Refuse a ' . $key . ' list over 12000 bytes' );
     }
     expect_same( true, $oversized( [ 'ttl_paths' => [ str_repeat( 'b', 6000 ), str_repeat( 'c', 6000 ) ] ] ), 'Count a rule list sent as lines' );
     expect_same( false, $oversized( [ 'exclude_paths' => 123456, 'assets' => 'x' ] ), 'Ignore values that are not rule lists' );
+
+    // 設定頁的規則欄位不用 maxlength：它以字元計，瀏覽器會把超過的貼上內容默默截掉（純英數時看不出超過，還可能留下半條規則）。
+    // 上限以位元組放在 data-max-bytes，由設定頁的 JS 驗證並在欄位旁提示。
+    $template = (string) file_get_contents( dirname( __DIR__ ) . '/templates/admin/settings.php' );
+    $script = (string) file_get_contents( dirname( __DIR__ ) . '/assets/js/ys-cache-admin.js' );
+    expect_same( 0, substr_count( $template, 'maxlength' ), 'Rule fields have no maxlength that silently cuts a long paste' );
+    // 比對整個元素：屬性裡的 PHP 結束標記也有 >。
+    preg_match_all( '~<textarea\b.*?</textarea>~s', $template, $areas );
+    expect_same( 9, count( $areas[0] ), 'Find every textarea on the settings page' );
+    $unlimited = array_values( array_filter( $areas[0], static fn ( string $tag ): bool => ! str_contains( $tag, 'data-max-bytes="12000"' ) ) );
+    expect_same( 1, count( $unlimited ), 'Every rule field carries the 12000-byte limit' );
+    expect_same( true, str_contains( $unlimited[0] ?? '', 'name="alias_hosts"' ), 'Only the alias host list has no byte limit' );
+    expect_same( true, str_contains( $script, "querySelectorAll('textarea[data-max-bytes]')" ) && str_contains( $script, 'oversized.reportValidity()' )
+        && str_contains( $script, 'setCustomValidity(valid' ), 'The settings page checks the byte limit and reports it next to the field' );
+    // 兩個分頁的欄位同時超過時，只切到第一個欄位的分頁：再切到後面的分頁會把第一個欄位藏起來，瀏覽器無法聚焦提示。
+    expect_same( true, (bool) preg_match( "~addEventListener\('invalid', \(event\) => \{\s*if \(invalidHandled\) return;\s*invalidHandled = true;~", $script ),
+        'An invalid event switches tabs only for the first invalid field' );
+    // 整份設定的上限大於所有規則欄位都填到上限的大小（瀏覽器的 JSON.stringify 不跳脫中文與 /，wp_magic_quotes() 再加反斜線）：
+    // 每個欄位都合法時，整份設定不會被當成格式錯誤。
+    $admin = (string) file_get_contents( dirname( __DIR__ ) . '/src/Admin/YSCacheAdmin.php' );
+    $limit = preg_match( "~postedObject\( 'settings', ([0-9]+) \)~", $admin, $found ) ? (int) $found[1] : 0;
+    $fullRules = '';
+    while ( strlen( $fullRules ) < 11990 ) {
+        $fullRules .= '/商品/"引號"\\反斜線/' . "\n";
+    }
+    $fullRules = substr( $fullRules, 0, 11990 );
+    $posted = addslashes( (string) json_encode( array_fill_keys( [ 'ignore_params', 'cache_query_params', 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'ttl_paths',
+        'public_cf7_paths' ], $fullRules ) + [ 'assets' => array_fill_keys( [ 'css_excludes', 'js_excludes', 'js_defer_include' ], $fullRules ) ],
+        JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) );
+    expect_same( true, strlen( $posted ) + 50000 < $limit && 10 * 12000 * 4 < $limit, 'The settings request limit fits every rule field at its byte limit' );
 
     // 設定頁顯示預載存下的網址：例子截在 300 位元組，可能切在百分比編碼或中文字的位元組中間，去掉殘缺的部分再解碼顯示；
     // 中間有無效的位元組時顯示原本的編碼。結果一定是有效的 UTF-8，整段說明才不會被 esc_html() 換成空白。

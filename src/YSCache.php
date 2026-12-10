@@ -291,8 +291,9 @@ final class YSCache {
     }
 
     /**
-     * 設定頁送出的規則欄位有沒有超過 12000 位元組（lines() 與 YSCacheAssetOptimization 只留這麼多）。設定頁的 maxlength 以字元計，
-     * 中文規則約 4000 字就超過，存檔時尾端的規則會被丟掉、對應的頁面變成可以快取，所以設定頁存檔前先檢查，超過就不存。
+     * 設定頁送出的規則欄位有沒有超過 12000 位元組（lines() 與 YSCacheAssetOptimization 只留這麼多；中文規則約 4000 字就達到）。
+     * 超過時尾端的規則會被丟掉、對應的頁面變成可以快取，所以存檔前先檢查，超過就不存。設定頁在瀏覽器端也以位元組檢查
+     * （data-max-bytes），這裡是伺服器端的最後一道檢查。
      */
     public static function oversizedRules( array $input ): bool {
         $assets = is_array( $input['assets'] ?? null ) ? $input['assets'] : [];
@@ -498,10 +499,12 @@ final class YSCache {
             $fragments = $request === null && ! $forged && ! is_user_logged_in()
                 ? YSCacheEarlyRequest::fragmentsWriterPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), wp_unslash( $_COOKIE ), YSCacheEarly::config( $settings ) )
                 : null;
-            // 與頁面相同的請求層排除（earlyEligible()）：依訪客所在地計價或換幣別的商店、站方以 ys_cache_allow_request 否決的
-            // 請求、WooCommerce「即將推出」模式。片段的小計與幣別跟頁面一樣會因訪客而不同。
-            if ( $fragments !== null && ( self::variesByLocation() || ! apply_filters( 'ys_cache_allow_request', true, (string) $fragments['path'] ) ||
-                self::comingSoon() ) ) {
+            // 與頁面相同的請求層排除（earlyEligible()）：首頁列在排除路徑、依訪客所在地計價或換幣別的商店、站方以
+            // ys_cache_allow_request 否決的請求、WooCommerce「即將推出」模式、外掛讓未登入訪客各有自己的 nonce、另一個快取外掛仍在作用。
+            // 片段的小計、幣別與 nonce 跟頁面一樣會因訪客而不同。請求內容不是 cart-fragments.js 的形狀時也不寫入（fragmentsBodyAllowed()）。
+            if ( $fragments !== null && ( ! self::fragmentsBodyAllowed() || self::excludedPath( $settings, (string) $fragments['path'] ) ||
+                self::variesByLocation() || ! apply_filters( 'ys_cache_allow_request', true, (string) $fragments['path'] ) || self::comingSoon() ||
+                YSCacheIntegrations::nonceVariant() === null || self::blockingCache( $settings ) !== '' ) ) {
                 $fragments = null;
             }
             $fragmentsSnapshot = $fragments === null ? null : YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $fragments['path'] );
@@ -509,6 +512,9 @@ final class YSCache {
                 $this->fragmentsRequest = $fragments;
                 $this->fragmentsSnapshot = $fragmentsSnapshot;
                 $this->earlyPolicy = YSCacheEarly::policyDigest();
+                // 與頁面寫入端相同（captureEarly()）：共用的回應不帶觸發者的 Referer。wp_get_referer() 先讀 _wp_http_referer，
+                // 外掛可能把它印成片段裡的「繼續購物」連結。WooCommerce 在 template_redirect 才處理 wc-ajax，這裡拿掉來得及。
+                unset( $_SERVER['HTTP_REFERER'], $_REQUEST['_wp_http_referer'], $_POST['_wp_http_referer'], $_GET['_wp_http_referer'] );
                 add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
                 add_action( 'wc_ajax_get_refreshed_fragments', [ $this, 'captureFragments' ], 0, 0 );
             }
@@ -545,9 +551,11 @@ final class YSCache {
 
     /**
      * wc_ajax_get_refreshed_fragments 動作（WooCommerce 的處理函式之前）：購物車是空的時，把 WooCommerce 送出的 JSON 存成共用的
-     * 迷你購物車片段（讀取器之後在 WordPress 載入前送出）。購物車有商品、渲染讀了這位訪客的 PHP session、回應設定了狀態 cookie
-     * （購物車、WooCommerce 工作階段、排除清單或 ys_cache_personal_response_cookies 登記的名稱）、回應新發的 cookie 值印在片段裡、
-     * 印出這次請求帶來的訪客身分，或站方以 ys_cache_allow_html 否決時不寫入（與頁面寫入端的規則相同）。
+     * 迷你購物車片段（讀取器之後在 WordPress 載入前送出）。規則與頁面寫入端相同，而且對片段解碼後的 HTML 檢查（JSON 跳脫會把 HTML
+     * 裡的值變成另一種寫法）：購物車有商品、渲染讀了這位訪客的 PHP session、回應設定了狀態 cookie（購物車、WooCommerce 工作階段、
+     * 排除清單或 ys_cache_personal_response_cookies 登記的名稱）、回應新發的 cookie 值印在片段裡、印出這次請求帶來的訪客身分、
+     * 片段帶著訪客資料（shareableHtml()）、回應的 Vary 表示依請求而變，或站方以 ys_cache_allow_html 否決時不寫入。
+     * 壽命與首頁相同：套用壽命的路徑規則與 nonce 有效期的上限（YSCacheEarly::ttl()）。
      */
     public function captureFragments(): void {
         $cart = $this->fragmentsRequest !== null && function_exists( 'WC' ) ? ( WC()->cart ?? null ) : null;
@@ -559,10 +567,15 @@ final class YSCache {
             if ( ! ( $phase & PHP_OUTPUT_HANDLER_FINAL ) || ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
                 return $json;
             }
+            $html = self::fragmentsHtml( $json );
+            // 原始 JSON 與解碼後的 HTML 一起比對：值可能以任一種寫法出現。
+            $content = $json . "\n" . $html;
+            $ttl = YSCacheEarly::ttl( $settings, (string) $this->fragmentsRequest['path'] );
             $status = http_response_code();
-            if ( headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() || self::fragmentsStateCookie( $settings, $json ) ||
-                YSCacheIntegrations::printsRequestIdentity( $json, $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
-                ! apply_filters( 'ys_cache_allow_html', true, $json ) ) {
+            if ( $html === null || $ttl <= 0 || headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() ||
+                ! self::fragmentsVaryAllowed( headers_list() ) || self::fragmentsStateCookie( $settings, $content ) ||
+                YSCacheIntegrations::printsRequestIdentity( $content, $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
+                ! YSCacheIntegrations::shareableHtml( $html ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
                 return $json;
             }
             // 共用副本只存內容類型（WooCommerce 送出 nosniff 時一併保留）；其他標頭由讀取器自己加上。
@@ -574,10 +587,74 @@ final class YSCache {
                 }
             }
             YSCacheEarlyStore::write( YSCacheEarly::directory(), YSCacheEarly::host(), (string) $this->fragmentsRequest['path'], (array) $this->fragmentsSnapshot,
-                $headers, $json, (int) $settings['ttl_seconds'], (string) $this->fragmentsRequest['variant'],
+                $headers, $json, $ttl, (string) $this->fragmentsRequest['variant'],
                 $this->earlyPolicy, isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, YSCacheEarlyStore::FRAGMENTS_QUERY );
             return $json;
         } );
+    }
+
+    /**
+     * 迷你購物車片段 JSON 裡的文字（各片段的 HTML、cart_hash 與鍵名）串成一段，給頁面的 HTML 檢查使用。
+     * 不是 WooCommerce 的片段回應（不是 JSON，例如 PHP 警告印在前面，或沒有 fragments 物件）時回傳 null，不寫入。
+     */
+    private static function fragmentsHtml( string $json ): ?string {
+        $data = json_decode( $json, true );
+        if ( ! is_array( $data ) || ! is_array( $data['fragments'] ?? null ) ) {
+            return null;
+        }
+        $parts = [];
+        $collect = static function ( array $items ) use ( &$collect, &$parts ): void {
+            foreach ( $items as $key => $value ) {
+                if ( is_string( $key ) ) {
+                    $parts[] = $key;
+                }
+                if ( is_array( $value ) ) {
+                    $collect( $value );
+                } elseif ( is_scalar( $value ) && ! is_bool( $value ) ) {
+                    $parts[] = (string) $value;
+                }
+            }
+        };
+        $collect( $data );
+        return implode( "\n", $parts );
+    }
+
+    /**
+     * 片段回應的 Vary 只能是 accept-encoding 或 origin（讀取器只送給同網站或不帶 Origin 的請求，兩者回應相同）。
+     * 其他值表示外掛依請求改變了回應（例如 Vary: Accept-Language），與頁面寫入端（headersAllowCache()）一樣不寫入。
+     */
+    private static function fragmentsVaryAllowed( array $headers ): bool {
+        foreach ( $headers as $header ) {
+            [ $name, $value ] = array_pad( explode( ':', (string) $header, 2 ), 2, '' );
+            if ( strtolower( trim( $name ) ) === 'vary' &&
+                array_diff( preg_split( '/\s*,\s*/', strtolower( trim( $value ) ) ), [ 'accept-encoding', 'origin' ] ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 迷你購物車片段的請求內容是 cart-fragments.js 送出的形狀：沒有內容，或只有 time=<數字>。其他參數（例如 _wp_http_referer）
+     * 可能被外掛印進片段：這樣的請求照常由 WordPress 即時回應（讀取器有快取時照常送出快取），只是不寫入共用快取。
+     */
+    private static function fragmentsBodyAllowed(): bool {
+        if ( ! empty( $_FILES ) ) {
+            return false;
+        }
+        $post = $_POST;
+        if ( $post !== [] && ( array_keys( $post ) !== [ 'time' ] || ! is_string( $post['time'] ) || preg_match( '~\A[0-9]{1,20}\z~', $post['time'] ) !== 1 ) ) {
+            return false;
+        }
+        // 表單編碼以外的內容（例如 JSON）不會進 $_POST，直接看原始內容（讀取器已限制在 256 位元組內）。
+        $body = (string) file_get_contents( 'php://input', false, null, 0, 300 );
+        return $body === '' || preg_match( '~\Atime=[0-9]{1,20}\z~', $body ) === 1;
+    }
+
+    /** 路徑列在排除路徑：原始與解碼後都比對（提前快取的頁面與迷你購物車片段共用）。 */
+    private static function excludedPath( array $settings, string $path ): bool {
+        $excluded = (string) ( $settings['exclude_paths'] ?? '' );
+        return $excluded !== '' && ( self::match( $excluded, $path, 'path' ) || self::match( $excluded, rawurldecode( $path ), 'path' ) );
     }
 
     /**
@@ -1226,10 +1303,9 @@ final class YSCache {
         if ( preg_match( '~[A-Z]~', $decoded ) || ( ! $this->sharedRenderReviewed && ! $this->sharedRenderAllowed() ) ) {
             return false;
         }
-        $excluded = (string) $settings['exclude_paths'];
         $forms = (string) $settings['public_cf7_paths'];
         // 公開表單頁需要每位訪客各自的表單權杖，不放進早期快取。
-        if ( self::match( $excluded, $path, 'path' ) || self::match( $excluded, $decoded, 'path' ) ||
+        if ( self::excludedPath( $settings, $path ) ||
             ( $forms !== '' && ( self::match( $forms, $path, 'path' ) || self::match( $forms, $decoded, 'path' ) ) ) ||
             YSCacheIntegrations::bypass( false, false, true ) || ! apply_filters( 'ys_cache_allow_request', true, $path ) || self::comingSoon() ||
             self::variesByLocation() ) {

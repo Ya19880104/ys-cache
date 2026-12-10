@@ -109,8 +109,12 @@ namespace {
             if ( $hook === 'ys_cache_allow_request' ) {
                 return $GLOBALS['fixture_allow_request'] ?? $value;
             }
-            // 站方的篩選器：X-Fixture-Deny-Html 否決這次回應，X-Fixture-Personal-Cookie 登記會員外掛自己的 cookie 名稱。
+            // 站方的篩選器：X-Fixture-Deny-Html 否決這次回應，X-Fixture-Deny-Marker 否決帶有會員標記的 HTML，
+            // X-Fixture-Personal-Cookie 登記會員外掛自己的 cookie 名稱。
             if ( $hook === 'ys_cache_allow_html' && isset( $_SERVER['HTTP_X_FIXTURE_DENY_HTML'] ) ) {
+                return false;
+            }
+            if ( $hook === 'ys_cache_allow_html' && isset( $_SERVER['HTTP_X_FIXTURE_DENY_MARKER'] ) && str_contains( (string) ( $args[0] ?? '' ), '<span class="fixture-private">' ) ) {
                 return false;
             }
             if ( $hook === 'ys_cache_personal_response_cookies' && isset( $_SERVER['HTTP_X_FIXTURE_PERSONAL_COOKIE'] ) ) {
@@ -174,7 +178,16 @@ namespace {
             }
             public function prepare( string $query, ...$values ): string { return vsprintf( str_replace( '%s', "'%s'", $query ), $values ); }
             public function get_var( string $query ) {
-                return preg_match( "/setting_name = '([^']+)'/", $query, $match ) ? ( $this->rows()[ $match[1] ] ?? null ) : null;
+                if ( ! preg_match( "/setting_name = '([^']+)'/", $query, $match ) ) {
+                    return null;
+                }
+                $value = $this->rows()[ $match[1] ] ?? null;
+                // X-Fixture-Settings：這次請求暫時改用的設定（JSON，例如把首頁加入排除）。標頭可能已加上魔術引號。
+                if ( $match[1] === 'settings' && is_string( $value ) && isset( $_SERVER['HTTP_X_FIXTURE_SETTINGS'] ) ) {
+                    $value = (string) json_encode( array_merge( (array) json_decode( $value, true ),
+                        (array) json_decode( stripslashes( (string) $_SERVER['HTTP_X_FIXTURE_SETTINGS'] ), true ) ) );
+                }
+                return $value;
             }
             public function get_results( string $query ): array {
                 preg_match_all( "/'(generation|page:[0-9a-f]+)'/", $query, $matches );
@@ -400,6 +413,17 @@ namespace {
                 $GLOBALS['fixture_options']['woocommerce_store_pages_only'] = 'no';
             }
             $GLOBALS['fixture_allow_request'] = isset( $_SERVER['HTTP_X_FIXTURE_DENY_REQUEST'] ) ? false : null;
+            // 外掛讓每位未登入訪客有自己的 nonce 身分（nonce_user_logged_out 上有 WooCommerce 以外的回呼），或縮短 nonce 有效期。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_GUEST_NONCE'] ) ) {
+                $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
+            }
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_NONCE_LIFE'] ) ) {
+                $GLOBALS['fixture_nonce_life'] = (int) $_SERVER['HTTP_X_FIXTURE_NONCE_LIFE'];
+            }
+            // 另一個快取外掛仍在作用（例如匯入後沒有停用）。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_OTHER_CACHE'] ) ) {
+                $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
+            }
         }
         if ( str_starts_with( $path, '/pixel-' ) ) {
             define( 'PYS_VERSION', '12.6.8' );
@@ -539,11 +563,39 @@ namespace {
             if ( isset( $_SERVER['HTTP_X_FIXTURE_CONSENT_COOKIE'] ) ) {
                 header( 'Set-Cookie: fixture_consent=1; path=/', false );
             }
+            // 依瀏覽器語言輸出文字的外掛照規範送出 Vary（值取自 X-Fixture-Vary）。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_VARY'] ) ) {
+                header( 'Vary: ' . $_SERVER['HTTP_X_FIXTURE_VARY'] );
+            }
+            // 新發的 cookie 值經 esc_attr() 印進片段：JSON 再跳脫一次後，與 cookie 原值和只跳脫一次的寫法都不同
+            // （amp：權杖含 / 與 &；city：依 CDN 位置記下的城市含 ' 與 é）。
+            $escaped = [ 'amp' => [ 'fixture_token', 'v1/69a7d4a135&k=8e1263ebe0' ], 'city' => [ 'fixture_city', "Saint-Jean-d'Angély" ] ][ $_SERVER['HTTP_X_FIXTURE_ESCAPED_COOKIE'] ?? '' ] ?? null;
+            if ( $escaped !== null ) {
+                header( 'Set-Cookie: ' . $escaped[0] . '=' . rawurlencode( $escaped[1] ) . '; path=/', false );
+            }
             $empty = WC()->cart->is_empty();
             $fragmentsReply = [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content"><p>' . ( $empty ? 'No products in the cart.' : '2 items' ) . '</p></div>',
                 'span.count' => '<span class="count">' . ( $empty ? 0 : 2 ) . '</span>' ], 'cart_hash' => $empty ? '' : 'abc' ];
             if ( isset( $_SERVER['HTTP_X_FIXTURE_PRINTED_COOKIE'] ) ) {
                 $fragmentsReply['fragments']['div.fixture-visitor'] = '<div class="fixture-visitor" data-visitor="9f8e7d6c5b4a39281706"></div>';
+            }
+            if ( $escaped !== null ) {
+                $fragmentsReply['fragments']['span.fixture-escaped'] = '<span class="fixture-escaped" data-ref="' . htmlspecialchars( $escaped[1], ENT_QUOTES, 'UTF-8' ) . '"></span>';
+            }
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_DENY_MARKER'] ) ) {
+                $fragmentsReply['fragments']['span.fixture-private'] = '<span class="fixture-private">Gold member</span>';
+            }
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_GUEST_TOKEN'] ) ) {
+                $fragmentsReply['fragments']['script.fixture-cart'] = '<script class="fixture-cart">var fixtureCart = {"guestToken":"g-7c1e2a9b4d"};</script>';
+            }
+            // 外掛以 wp_get_referer() 印出「繼續購物」連結：先讀 _wp_http_referer，再讀 Referer，都沒有時連到商店頁。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_BACK_LINK'] ) ) {
+                $referer = stripslashes( (string) ( $_REQUEST['_wp_http_referer'] ?? $_SERVER['HTTP_REFERER'] ?? '' ) );
+                $fragmentsReply['fragments']['a.fixture-back'] = '<a class="fixture-back" href="' . htmlspecialchars( $referer !== '' ? $referer : '/shop/', ENT_QUOTES, 'UTF-8' ) . '">Continue shopping</a>';
+            }
+            // 開著 display_errors 的網站：外掛的 PHP 警告印在 JSON 前面，瀏覽器解析失敗。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_NOTICE'] ) ) {
+                echo "<br />\n<b>Warning</b>:  Undefined array key \"fixture\" in <b>/fixture.php</b> on line <b>12</b><br />\n";
             }
             echo json_encode( $fragmentsReply );
             return;
@@ -1126,10 +1178,10 @@ namespace {
         expect_same( 'HIT', $header( $fetch( '/session-visitor/', [ 'Cookie: PHPSESSID=abc' ] ), 'x-ys-cache' ), 'A session cookie receives the shared page' );
         // WooCommerce 迷你購物車片段：cart-fragments.js 以 POST 送到首頁的 ?wc-ajax=get_refreshed_fragments。購物車是空的訪客由讀取器
         // 在 WordPress 載入前送出存下的 JSON（比照 WP Rocket）；購物車有商品時一律交給 WooCommerce。
-        $post = static function ( string $path, array $extra = [] ) use ( $address ): array {
+        $post = static function ( string $path, array $extra = [], string $body = 'time=1796400000000' ) use ( $address ): array {
             $curl = curl_init( 'http://' . $address . $path );
             curl_setopt_array( $curl, [
-                CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_POST => true, CURLOPT_POSTFIELDS => 'time=1796400000000', CURLOPT_TIMEOUT => 20,
+                CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_POST => true, CURLOPT_POSTFIELDS => $body, CURLOPT_TIMEOUT => 20,
                 CURLOPT_HTTPHEADER => array_merge( [ 'Host: ' . FIXTURE_HOST, 'User-Agent: ' . FIXTURE_DESKTOP, 'Accept: */*', 'X-Requested-With: XMLHttpRequest',
                     'Origin: https://' . FIXTURE_HOST ], $extra ),
             ] );
@@ -1174,20 +1226,44 @@ namespace {
         // 寫入端不存的回應：購物車其實有商品（cookie 被擋掉）、回應設定了購物車 cookie。清除首頁後，乾淨的請求又會寫入。
         expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purging the home page clears the fragments' );
         $nextSecond();
+        // 片段的檢查與頁面相同，而且對解碼後的 HTML 做：值經 HTML 與 JSON 兩層跳脫、篩選器比對帶雙引號的標記、HTML 裡的 guestToken 都抓得到。
         foreach ( [ 'X-Fixture-Cart-Items: 1' => 'A cart that still has items', 'X-Fixture-State-Cookie: 1' => 'A reply that sets a cart cookie',
             'X-Fixture-Personal-Cookie: 1' => 'A reply that sets a cookie added with ys_cache_personal_response_cookies',
-            'X-Fixture-Printed-Cookie: 1' => 'A reply that prints a new cookie value', 'X-Fixture-Deny-Html: 1' => 'A reply refused by ys_cache_allow_html' ] as $flag => $label ) {
+            'X-Fixture-Printed-Cookie: 1' => 'A reply that prints a new cookie value', 'X-Fixture-Deny-Html: 1' => 'A reply refused by ys_cache_allow_html',
+            'X-Fixture-Escaped-Cookie: amp' => 'A reply that prints a new token with / and & through esc_attr()',
+            'X-Fixture-Escaped-Cookie: city' => 'A reply that prints a new city cookie with \' and an accent through esc_attr()',
+            'X-Fixture-Deny-Marker: 1' => 'A reply whose fragment HTML a ys_cache_allow_html filter matches by its quoted markup',
+            'X-Fixture-Guest-Token: 1' => 'A reply whose fragment carries a guest token',
+            'X-Fixture-Vary: Accept-Language' => 'A reply that varies by the browser language',
+            'X-Fixture-Notice: 1' => 'A reply with a PHP warning printed before the JSON' ] as $flag => $label ) {
             expect_same( 'fragments', $header( $post( $fragmentsUrl, [ $flag ] ), 'x-fixture-rendered' ), $label . ' reaches WooCommerce' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ' is not stored' );
         }
         // 與頁面相同的請求層排除：這些請求不當成共用渲染（PixelYourSite 照常開 session），回應也不寫入。
         foreach ( [ 'X-Fixture-Geolocation: 1' => 'A store that taxes by the visitor\'s location', 'X-Fixture-Coming-Soon: 1' => 'A store in coming-soon mode',
-            'X-Fixture-Deny-Request: 1' => 'A request refused by ys_cache_allow_request' ] as $flag => $label ) {
+            'X-Fixture-Deny-Request: 1' => 'A request refused by ys_cache_allow_request',
+            'X-Fixture-Guest-Nonce: 1' => 'A site that gives each guest their own nonce',
+            'X-Fixture-Settings: {"exclude_paths":"/"}' => 'A home page listed in the exclusions',
+            'X-Fixture-Other-Cache: 1' => 'A site where another cache plugin is still active' ] as $flag => $label ) {
             $vetoed = $post( $fragmentsUrl, [ $flag ] );
             expect_same( [ 'miss', 'fragments', '' ], [ $header( $vetoed, 'x-ys-cache-early' ), $header( $vetoed, 'x-fixture-rendered' ), $header( $vetoed, 'x-fixture-pys-skip-session' ) ],
                 $label . ' gets live fragments rendered as that visitor' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ': the fragments are not stored' );
         }
+        // 寫入者只接受 cart-fragments.js 送出的內容（空白或 time=<數字>）：其他參數（例如自訂的 _wp_http_referer）可能被外掛印進片段，
+        // 這樣的請求照常即時回應，但不寫入。
+        foreach ( [ [ '_wp_http_referer=%2F%3Fs%3Dcall-0912-000-000', [], 'call-0912-000-000' ], [ '{"time":1796400000000}', [ 'Content-Type: application/json' ], 'Continue shopping' ],
+            [ 'time=1796400000000&coupon=fixture', [], 'Continue shopping' ] ] as [ $body, $extra, $printed ] ) {
+            $odd = $post( $fragmentsUrl, [ 'X-Fixture-Back-Link: 1', ...$extra ], $body );
+            expect_same( [ 'miss', 'fragments', '', true ], [ $header( $odd, 'x-ys-cache-early' ), $header( $odd, 'x-fixture-rendered' ), $header( $odd, 'x-fixture-pys-skip-session' ),
+                str_contains( $odd['body'], $printed ) ], 'A fragments request with the body ' . $body . ' gets its own live fragments' );
+            expect_same( null, $stored( '/', 'd', $fragmentsQuery ), 'A fragments request with the body ' . $body . ' is not stored' );
+        }
+        // Vary 只有 accept-encoding 或 origin 時照常寫入（讀取器只送給同網站或不帶 Origin 的請求）。
+        $post( $fragmentsUrl, [ 'X-Fixture-Vary: Accept-Encoding, Origin' ] );
+        expect_same( true, is_array( $stored( '/', 'd', $fragmentsQuery ) ), 'A reply that varies only by encoding and origin is stored' );
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the home page after the Vary check' );
+        $nextSecond();
         // 與訪客無關的 cookie（同意設定）不影響寫入：觸發的訪客照常收到，共用副本不帶 cookie。
         $consentFragments = $post( $fragmentsUrl, [ 'X-Fixture-Consent-Cookie: 1' ] );
         $consentEntry = $stored( '/', 'd', $fragmentsQuery );
@@ -1201,6 +1277,23 @@ namespace {
             'An empty cart behind a WooCommerce session cookie reaches WooCommerce and is not stored' );
         $post( $fragmentsUrl );
         expect_same( true, is_array( $stored( '/', 'd', $fragmentsQuery ) ), 'A clean empty-cart request stores the fragments again' );
+        // 片段的壽命與首頁相同：設定的壽命、首頁的壽命路徑規則，也不超過 nonce 有效期的一半（減去安全邊際）。
+        expect_same( 36000, $stored( '/', 'd', $fragmentsQuery )['ttl'] ?? null, 'The fragments keep the configured lifetime' );
+        foreach ( [ [ [ 'X-Fixture-Settings: {"ttl_paths":"/ 120"}' ], 120, 'A lifetime rule for the home page' ],
+            [ [ 'X-Fixture-Nonce-Life: 14400' ], 6900, 'A four-hour nonce lifetime' ] ] as [ $extra, $ttl, $label ] ) {
+            expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], $label . ': purge the home page' );
+            $nextSecond();
+            $post( $fragmentsUrl, $extra );
+            expect_same( $ttl, $stored( '/', 'd', $fragmentsQuery )['ttl'] ?? null, $label . ' also limits the lifetime of the fragments' );
+        }
+        // 要寫入的渲染不帶觸發者的 Referer（與頁面寫入端相同）：外掛以 wp_get_referer() 印出的「繼續購物」連結，在共用片段裡是預設的商店頁。
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the home page before the Referer check' );
+        $nextSecond();
+        $refererFragments = $post( $fragmentsUrl, [ 'X-Fixture-Back-Link: 1', 'Referer: https://' . FIXTURE_HOST . '/?s=private-search-term&fbclid=IwAR0visitor1' ] );
+        $refererEntry = $stored( '/', 'd', $fragmentsQuery );
+        expect_same( [ 'miss', true, false, false ], [ $header( $refererFragments, 'x-ys-cache-early' ), str_contains( (string) ( $refererEntry['html'] ?? '' ), 'Continue shopping' ),
+            str_contains( (string) ( $refererEntry['html'] ?? '' ), 'private-search-term' ), str_contains( $refererFragments['body'], 'private-search-term' ) ],
+            'The shared fragments carry no Referer from the visitor who triggered them' );
 
         // 渲染時有外掛開啟這位訪客的 session（包括 read_and_close：狀態回到 NONE，$_SESSION 已讀進來）：頁面可能印出 session 裡的短值，不寫入。
         foreach ( [ '/session-read/' => 'A plugin that opens the visitor\'s PHP session', '/session-read-close/' => 'A plugin that reads the visitor\'s PHP session and closes it' ] as $path => $label ) {

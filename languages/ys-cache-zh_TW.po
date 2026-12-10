@@ -1532,3 +1532,13 @@ msgstr "已在 wp-config.php 開啟 WP_CACHE，下一次載入頁面時提前快
 #: src/Admin/YSCacheAdmin.php
 msgid "The early cache cannot run while WP_CACHE is off. Reload this page to see why and how to turn it on."
 msgstr "WP_CACHE 未開啟時提前快取無法運作。請重新載入這個頁面，查看原因與開啟方式。"
+
+#. translators: 1: settings field key, 2: size in bytes.
+#: src/Migration/YSCacheImport.php
+msgid "%1$s (%2$s bytes)"
+msgstr "%1$s（%2$s 位元組）"
+
+#. translators: %s is a list of settings field keys with their sizes.
+#: src/Migration/YSCacheImport.php
+msgid "After merging with the existing YS CACHE rules, some exclusion lists would exceed the 12,000-byte limit (about 4,000 Chinese characters): %s. Nothing was imported. Combine rules with the (.*) wildcard or remove rules you no longer need, then try again."
+msgstr "與 YS CACHE 現有的規則合併後，部分排除清單會超過 12000 位元組的上限（中文約 4000 字）：%s。沒有匯入任何設定。請用 (.*) 萬用字元合併規則，或刪除不再需要的規則後重試。"

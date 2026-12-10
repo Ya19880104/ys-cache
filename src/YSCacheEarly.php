@@ -526,8 +526,10 @@ final class YSCacheEarly {
      * 迷你購物車片段的請求會送到的首頁路徑（WooCommerce 以 home_url() 組出 wc-ajax 網址），讀取器只送出這些路徑的片段：網站首頁。
      * TranslatePress 在自己的輸出緩衝裡處理非預設語言的回應（翻譯並拿掉 #!trpst# 標記），寫入端在它之前擷取，存到的是處理前的內容，
      * 所以語言首頁（/en/）不快取；預設語言也加子目錄時連首頁的 wc-ajax 網址都帶語言前綴，整個不快取。
-     * Polylang 的每個語言都把片段送到沒有語言前綴的 /?wc-ajax=…：語言由網址目錄決定、而且預設語言不帶前綴時，這個網址一律是預設語言，
-     * 可以共用；語言由內容決定，或預設語言也帶前綴時，Polylang 依訪客的 pll_language cookie 或瀏覽器語言決定，整個不快取。
+     * Polylang：語言由網址目錄或子網域決定、而且預設語言不帶前綴也不放在子網域時，網站網域上沒有語言前綴的 /?wc-ajax=… 一律是預設語言，
+     * 可以共用；每個語言一個網域時，網站網域就是預設語言的網域，也一樣。語言由內容決定，或預設語言也帶前綴、也放在子網域時，
+     * 網站網域上的這個網址不屬於任何語言，Polylang 依訪客的 pll_language cookie 或瀏覽器語言決定，整個不快取。
+     * 其他語言的子網域或網域不是網站主機，讀取器本來就交給 WordPress。
      * 只依已存的 home、trp_settings、polylang 選項與外掛清單決定，drop-in 內容不隨請求改變。
      */
     private static function fragmentsHomes(): array {
@@ -539,7 +541,7 @@ final class YSCacheEarly {
         $polylang = self::pluginListed( '~(?:\A|/)polylang\.php\z~' ) ? self::storedOption( 'polylang' ) : null;
         if ( is_array( $polylang ) ) {
             $mode = is_numeric( $polylang['force_lang'] ?? null ) ? (int) $polylang['force_lang'] : 0;
-            if ( $mode === 0 || ( $mode === 1 && empty( $polylang['hide_default'] ) ) ) {
+            if ( $mode === 0 || ( in_array( $mode, [ 1, 2 ], true ) && empty( $polylang['hide_default'] ) ) ) {
                 return [];
             }
         }

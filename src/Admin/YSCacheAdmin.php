@@ -128,7 +128,9 @@ final class YSCacheAdmin {
 
     public static function save(): void {
         self::authorize();
-        $settings = self::postedObject( 'settings', 80000 );
+        // 整份設定的上限要大於各欄位上限的總和：10 個規則欄位各 12000 位元組，經 JSON 與 wp_magic_quotes() 跳脫後最多約四倍，
+        // 再加上其他設定。上限太小時，每個欄位都合法的設定會被當成格式錯誤而整份存不進去。
+        $settings = self::postedObject( 'settings', 600000 );
         if ( YSCache::oversizedRules( $settings ) ) {
             wp_send_json_error( [ 'message' => __( 'A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again.', 'ys-cache' ) ], 400 );
         }

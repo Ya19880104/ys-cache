@@ -70,6 +70,7 @@ namespace {
     }
 
     function __($text, $domain) { return $text; }
+    function number_format_i18n($number, $decimals = 0) { return number_format($number, $decimals); }
     function sanitize_email($email) { return filter_var($email, FILTER_VALIDATE_EMAIL) ?: ''; }
     function wp_parse_url($url, $part) { return parse_url($url, $part); }
     function wp_json_encode($data) { return json_encode($data); }
@@ -299,6 +300,24 @@ namespace {
     $options['wp_rocket_settings']['cache_reject_uri'] = ['/anything/(one|two)/'];
     $result = YSCacheImport::migrate();
     verify(is_wp_error($result) && $result->code === 'unsupported' && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'unsupported exclusions prevent deactivation');
+
+    // 每一條都能轉換、合併後卻超過 12000 位元組：照樣不匯入（存檔時尾端的排除規則會被丟掉），但訊息說的是長度，不是格式。
+    fixture();
+    $options['wp_rocket_settings']['cache_reject_uri'] = array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/(.*)', $n), range(1, 450));
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'oversized' && str_contains($result->message, 'cache_reject_uri (13,049 bytes)')
+        && !str_contains($result->message, 'could not be converted') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'a merged rule list over 12000 bytes is refused with a length message');
+    $converted = YSCacheImportSettings::convert($options['wp_rocket_settings'], []);
+    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_reject_uri' => 13049], 'convertible rules over the limit are reported as oversized, not unsupported');
+    // 現有清單已接近上限，WP Rocket 只多一條合法規則。
+    $converted = YSCacheImportSettings::convert(['cache_reject_uri' => ['/members/extra/(.*)']], ['exclude_paths' => '/' . str_repeat('a', 11990)]);
+    verify($converted['unsupported'] === [] && array_keys($converted['oversized']) === ['cache_reject_uri'], 'an existing list near the limit is reported as oversized');
+    // 兩種問題同時出現時兩個都說。
+    fixture();
+    $options['wp_rocket_settings']['cache_reject_uri'] = array_merge(['/anything/(one|two)/'], array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/(.*)', $n), range(1, 450)));
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'unsupported' && str_contains($result->message, 'could not be converted (cache_reject_uri)')
+        && str_contains($result->message, 'cache_reject_uri (13,049 bytes)') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'unsupported and oversized rules are both reported');
 
     fixture();
     $authorized = false;

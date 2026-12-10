@@ -470,14 +470,17 @@ namespace {
         expect_same( [], Early::config( $settings, true )['fragments_homes'], 'No fragments when the default language also has a subdirectory' );
         unset( $GLOBALS['options']['trp_settings'], $GLOBALS['option_cache']['trp_settings'] );
         expect_same( true, Early::sync( $settings ), 'Sync the reader again without TranslatePress' );
-        // Polylang 的每個語言都把片段送到沒有語言前綴的 /?wc-ajax=…：語言由網址目錄決定、預設語言不帶前綴時這個網址一律是預設語言；
-        // 語言由內容決定，或預設語言也帶前綴時，Polylang 依訪客的 cookie 或瀏覽器語言決定，不快取。子網域與多網域以主機區分語言。
+        // Polylang：語言由網址目錄或子網域決定、預設語言不帶前綴也不放在子網域時，網站網域上的 /?wc-ajax=… 一律是預設語言；
+        // 每個語言一個網域時網站網域就是預設語言。語言由內容決定，或預設語言也帶前綴、也放在子網域時，網站網域上的網址不屬於
+        // 任何語言，Polylang 依訪客的 cookie 或瀏覽器語言決定，不快取。
         foreach ( [ 'polylang/polylang.php', 'polylang-pro/polylang.php' ] as $plugin ) {
             $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ $plugin, 'woocommerce/woocommerce.php' ] ) ];
             foreach ( [ [ [ 'force_lang' => 1, 'hide_default' => 1 ], [ '/' ], 'a directory per language without one for the default language' ],
                 [ [ 'force_lang' => 1, 'hide_default' => 0 ], [], 'a directory for the default language too' ],
                 [ [ 'force_lang' => 0, 'hide_default' => 1 ], [], 'the language set from the content' ],
-                [ [ 'force_lang' => 2, 'hide_default' => 0 ], [ '/' ], 'a subdomain per language' ],
+                [ [ 'force_lang' => 2, 'hide_default' => 1 ], [ '/' ], 'a subdomain per language without one for the default language' ],
+                [ [ 'force_lang' => 2, 'hide_default' => 0 ], [], 'a subdomain for the default language too' ],
+                [ [ 'force_lang' => 2 ], [], 'a subdomain per language without the default-language setting' ],
                 [ [ 'force_lang' => 3, 'hide_default' => 0 ], [ '/' ], 'a domain per language' ],
                 [ [ 'hide_default' => 1 ], [], 'settings without a URL mode' ] ] as [ $polylang, $homes, $label ] ) {
                 $GLOBALS['options']['polylang'] = $polylang;

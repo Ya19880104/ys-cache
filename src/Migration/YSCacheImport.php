@@ -224,12 +224,28 @@ final class YSCacheImport
             return new WP_Error('settings', __('No compatible cache settings were found to import.', 'ys-cache'));
         }
         $migration = YSCacheImportSettings::convert($source, YSCache::settings(true));
-        if ($migration['unsupported']) {
-            return new WP_Error('unsupported', sprintf(
-                /* translators: %s is a list of settings field keys. */
-                __('Some exclusion rules could not be converted (%s). Use literal values, URL paths, or the (.*) wildcard format and try again.', 'ys-cache'),
-                implode(', ', $migration['unsupported'])
-            ));
+        if ($migration['unsupported'] || $migration['oversized']) {
+            $messages = [];
+            if ($migration['unsupported']) {
+                $messages[] = sprintf(
+                    /* translators: %s is a list of settings field keys. */
+                    __('Some exclusion rules could not be converted (%s). Use literal values, URL paths, or the (.*) wildcard format and try again.', 'ys-cache'),
+                    implode(', ', $migration['unsupported'])
+                );
+            }
+            if ($migration['oversized']) {
+                $fields = [];
+                foreach ($migration['oversized'] as $field => $bytes) {
+                    /* translators: 1: settings field key, 2: size in bytes. */
+                    $fields[] = sprintf(__('%1$s (%2$s bytes)', 'ys-cache'), $field, number_format_i18n($bytes));
+                }
+                $messages[] = sprintf(
+                    /* translators: %s is a list of settings field keys with their sizes. */
+                    __('After merging with the existing YS CACHE rules, some exclusion lists would exceed the 12,000-byte limit (about 4,000 Chinese characters): %s. Nothing was imported. Combine rules with the (.*) wildcard or remove rules you no longer need, then try again.', 'ys-cache'),
+                    implode(', ', $fields)
+                );
+            }
+            return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', implode(' ', $messages));
         }
 
         $record = [

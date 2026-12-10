@@ -486,7 +486,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <?php endif; ?>
             <div class="ys-cache-grid ys-cache-asset-exclusions">
                 <label for="ys-cache-ignore-params"><?php esc_html_e( 'Additional ignored query parameters', 'ys-cache' ); ?>
-                    <textarea id="ys-cache-ignore-params" name="ignore_params" rows="3" maxlength="12000" placeholder="example_campaign" aria-describedby="ys-cache-ignore-params-help"><?php echo esc_textarea( $ignoreParams ); ?></textarea>
+                    <textarea id="ys-cache-ignore-params" name="ignore_params" rows="3" data-max-bytes="12000" placeholder="example_campaign" aria-describedby="ys-cache-ignore-params-help"><?php echo esc_textarea( $ignoreParams ); ?></textarea>
                 </label>
             </div>
             <p class="description" id="ys-cache-ignore-params-help"><?php
@@ -501,7 +501,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             ?></p>
             <div class="ys-cache-grid ys-cache-asset-exclusions">
                 <label for="ys-cache-cache-query-params"><?php esc_html_e( 'Query parameters cached separately', 'ys-cache' ); ?>
-                    <textarea id="ys-cache-cache-query-params" name="cache_query_params" rows="3" maxlength="12000" placeholder="color" aria-describedby="ys-cache-cache-query-params-help"><?php echo esc_textarea( $cacheQueryParams ); ?></textarea>
+                    <textarea id="ys-cache-cache-query-params" name="cache_query_params" rows="3" data-max-bytes="12000" placeholder="color" aria-describedby="ys-cache-cache-query-params-help"><?php echo esc_textarea( $cacheQueryParams ); ?></textarea>
                 </label>
             </div>
             <p class="description" id="ys-cache-cache-query-params-help"><?php
@@ -577,18 +577,18 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <div class="ys-cache-grid">
                 <?php foreach ( [ 'exclude_paths' => [ __( 'Paths', 'ys-cache' ), '/members/*' ], 'exclude_cookies' => [ 'Cookie', 'private_session_' ], 'exclude_agents' => [ 'User-Agent', 'ExampleBot' ] ] as $key => [ $label, $example ] ) : ?>
                     <label><?php echo esc_html( $label ); ?>
-                        <textarea name="<?php echo esc_attr( $key ); ?>" rows="5" maxlength="12000" placeholder="<?php echo esc_attr( $example ); ?>"><?php echo esc_textarea( $settings[ $key ] ); ?></textarea>
+                        <textarea name="<?php echo esc_attr( $key ); ?>" rows="5" data-max-bytes="12000" placeholder="<?php echo esc_attr( $example ); ?>"><?php echo esc_textarea( $settings[ $key ] ); ?></textarea>
                     </label>
                 <?php endforeach; ?>
             </div>
             <h3><?php esc_html_e( 'Path lifetime and form caching', 'ys-cache' ); ?></h3>
             <div class="ys-cache-grid">
                 <label><?php esc_html_e( 'Shorter HTML lifetime by path', 'ys-cache' ); ?>
-                    <textarea name="ttl_paths" rows="4" maxlength="12000" placeholder="/news/* 300" aria-describedby="ys-cache-ttl-paths-help"><?php echo esc_textarea( $settings['ttl_paths'] ); ?></textarea>
+                    <textarea name="ttl_paths" rows="4" data-max-bytes="12000" placeholder="/news/* 300" aria-describedby="ys-cache-ttl-paths-help"><?php echo esc_textarea( $settings['ttl_paths'] ); ?></textarea>
                     <span class="description" id="ys-cache-ttl-paths-help"><?php esc_html_e( 'Enter a path and seconds per line. The shortest matching lifetime applies to eligible HTML.', 'ys-cache' ); ?></span>
                 </label>
                 <label><?php esc_html_e( 'Public form paths (Beta)', 'ys-cache' ); ?>
-                    <textarea name="public_cf7_paths" rows="4" maxlength="12000" placeholder="/en/contact/" aria-describedby="ys-cache-cf7-help"><?php echo esc_textarea( $settings['public_cf7_paths'] ); ?></textarea>
+                    <textarea name="public_cf7_paths" rows="4" data-max-bytes="12000" placeholder="/en/contact/" aria-describedby="ys-cache-cf7-help"><?php echo esc_textarea( $settings['public_cf7_paths'] ); ?></textarea>
                     <span class="description" id="ys-cache-cf7-help"><?php esc_html_e( 'Enter one public path per line, including each translation. Eligible pages use local HTML for up to five minutes.', 'ys-cache' ); ?></span>
                 </label>
             </div>
@@ -618,7 +618,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <p class="description"><?php esc_html_e( 'Reduce the size of eligible local stylesheets.', 'ys-cache' ); ?></p>
             <div class="ys-cache-grid ys-cache-asset-exclusions">
                 <label><?php esc_html_e( 'CSS exclusions', 'ys-cache' ); ?>
-                    <textarea name="css_excludes" rows="5" maxlength="12000" aria-describedby="ys-cache-css-exclusions-help"><?php echo esc_textarea( $assetSettings['css_excludes'] ?? '' ); ?></textarea>
+                    <textarea name="css_excludes" rows="5" data-max-bytes="12000" aria-describedby="ys-cache-css-exclusions-help"><?php echo esc_textarea( $assetSettings['css_excludes'] ?? '' ); ?></textarea>
                 </label>
             </div>
             <p class="description" id="ys-cache-css-exclusions-help"><?php esc_html_e( 'Enter one asset handle or path per line. Use * as a wildcard in paths.', 'ys-cache' ); ?></p>
@@ -640,14 +640,14 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <p class="description"><?php esc_html_e( 'Minify reduces eligible local script size. Defer lets compatible scripts run after the browser parses the page.', 'ys-cache' ); ?></p>
             <div class="ys-cache-grid ys-cache-asset-exclusions">
                 <label><?php esc_html_e( 'Script handles to defer', 'ys-cache' ); ?>
-                    <textarea name="js_defer_include" rows="4" maxlength="12000" aria-describedby="ys-cache-js-defer-help"><?php echo esc_textarea( $assetSettings['js_defer_include'] ?? '' ); ?></textarea>
+                    <textarea name="js_defer_include" rows="4" data-max-bytes="12000" aria-describedby="ys-cache-js-defer-help"><?php echo esc_textarea( $assetSettings['js_defer_include'] ?? '' ); ?></textarea>
                 </label>
             </div>
             <p class="description" id="ys-cache-js-defer-help"><?php esc_html_e( 'Enter one exact, registered WordPress script handle per line. Defer applies only to listed handles. Exclusions take precedence.', 'ys-cache' ); ?></p>
             <p class="description"><?php esc_html_e( 'Test affected interactions after enabling defer. Keep scripts that rely on inline initialization or strict execution order in the exclusions.', 'ys-cache' ); ?></p>
             <div class="ys-cache-grid ys-cache-asset-exclusions">
                 <label><?php esc_html_e( 'JavaScript exclusions', 'ys-cache' ); ?>
-                    <textarea name="js_excludes" rows="5" maxlength="12000" aria-describedby="ys-cache-js-exclusions-help"><?php echo esc_textarea( $assetSettings['js_excludes'] ?? '' ); ?></textarea>
+                    <textarea name="js_excludes" rows="5" data-max-bytes="12000" aria-describedby="ys-cache-js-exclusions-help"><?php echo esc_textarea( $assetSettings['js_excludes'] ?? '' ); ?></textarea>
                 </label>
             </div>
             <p class="description" id="ys-cache-js-exclusions-help"><?php esc_html_e( 'These exclusions apply to both options. Enter one asset handle or path per line. Use * as a wildcard in paths.', 'ys-cache' ); ?></p>

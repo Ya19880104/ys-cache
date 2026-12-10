@@ -106,6 +106,19 @@
     };
 
     lifetime.addEventListener('input', validateLifetime);
+
+    // 規則欄位的上限是 12000 位元組（YSCache::oversizedRules()）。不用 maxlength：它以字元計，瀏覽器會把超過的貼上內容默默截在
+    // 12000 字（純英數時看不出超過，尾端規則直接消失，還可能留下半條規則），中文規則則約 4000 字就超過位元組上限。
+    // 改依位元組驗證：超過時欄位無效，存檔時瀏覽器在欄位旁提示（與期限欄位相同），伺服器也會拒絕存檔。
+    const encoder = new TextEncoder();
+    const ruleFields = Array.from(form.querySelectorAll('textarea[data-max-bytes]'));
+    const validateRules = (textarea) => {
+        const valid = encoder.encode(textarea.value).length <= Number(textarea.dataset.maxBytes);
+        textarea.setCustomValidity(valid ? '' : admin.dataset.rulesTooLong || admin.dataset.error);
+        return valid;
+    };
+    for (const textarea of ruleFields) textarea.addEventListener('input', () => validateRules(textarea));
+
     lifetimeUnit.addEventListener('change', () => {
         const seconds = lifetimeSeconds(previousUnit);
         const units = lifetimeFactors[lifetimeUnit.value];
@@ -265,18 +278,16 @@
             lifetime.reportValidity();
             return;
         }
+        // 輸入時已經標成無效的欄位，瀏覽器不會送出表單；這裡處理沒有觸發 input 的情況（例如瀏覽器重新整理後還原的內容）。
+        // 提示顯示在欄位旁，而不是畫面外的頁首狀態列。
+        const [oversized] = ruleFields.filter((textarea) => !validateRules(textarea));
+        if (oversized) {
+            const panel = oversized.closest('[data-tab-panel]');
+            if (panel) selectTab(panel.dataset.tabPanel);
+            oversized.reportValidity();
+            return;
+        }
         run(event.submitter || form.querySelector('[type="submit"]'), async () => {
-            // 規則欄位的上限是 12000 位元組（YSCache::oversizedRules()），maxlength 卻以字元計：中文規則約 4000 字就超過。
-            // 先在這裡找出是哪一欄，切到它的分頁；伺服器也會拒絕存檔。
-            const encoder = new TextEncoder();
-            const oversized = Array.from(form.querySelectorAll('textarea[maxlength]'))
-                .find((textarea) => encoder.encode(textarea.value).length > textarea.maxLength);
-            if (oversized) {
-                const panel = oversized.closest('[data-tab-panel]');
-                if (panel) selectTab(panel.dataset.tabPanel);
-                oversized.focus();
-                throw new Error(admin.dataset.rulesTooLong);
-            }
             const cdn = Array.from(list.querySelectorAll('[data-cdn-row]'), rowData);
             const settings = {
                 enabled: field('enabled'),
@@ -392,7 +403,13 @@
         if (/^(enhance_|nginx_|litespeed_|opcache_)/.test(input.name)) refreshServerActions();
     });
 
+    // 一次驗證會對每個無效欄位各觸發一次 invalid（依頁面順序）。只切到第一個欄位的分頁：瀏覽器聚焦並提示的是第一個欄位，
+    // 若再切到後面欄位的分頁，第一個欄位就被隱藏、無法聚焦（與存檔時的位元組檢查一致，也是第一個欄位）。
+    let invalidHandled = false;
     form.addEventListener('invalid', (event) => {
+        if (invalidHandled) return;
+        invalidHandled = true;
+        setTimeout(() => { invalidHandled = false; });
         const panel = event.target.closest('[data-tab-panel]');
         if (panel?.hidden) selectTab(panel.dataset.tabPanel);
     }, true);
