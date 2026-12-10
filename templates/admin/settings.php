@@ -366,14 +366,48 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                         <?php endforeach; ?>
                     </fieldset>
                     <p class="description" id="ys-cache-preload-targets-help"><?php esc_html_e( 'Unchecked pages are not preloaded, including after a purge. They are still cached when a visitor opens them. A change applies from the next full preload, which saving the settings starts.', 'ys-cache' ); ?></p>
+                    <?php
+                    // 上次整批預載讀取 sitemap 的結果（YSCacheSitemaps）：取消「sitemap 裡的其他頁面」或還沒讀過時不顯示。
+                    $sitemapStatus = isset( $preloadTargets['sitemap'] ) && ! in_array( 'sitemap', $preloadSkip, true ) && class_exists( YangSheep\Cache\YSCacheSitemaps::class )
+                        ? YangSheep\Cache\YSCacheSitemaps::status() : null;
+                    ?>
+                    <?php if ( $sitemapStatus !== null && $sitemapStatus['at'] > 0 ) : ?>
+                        <p class="description" data-preload-sitemaps><?php
+                            if ( $sitemapStatus['sitemaps'] !== [] ) {
+                                $sitemapPages = count( $sitemapStatus['pages'] );
+                                echo esc_html( sprintf(
+                                    /* translators: 1: date and time, 2: number of pages. */
+                                    _n( 'Sitemaps read %1$s: %2$s page is not in the groups above and is preloaded last.', 'Sitemaps read %1$s: %2$s pages are not in the groups above and are preloaded last.', $sitemapPages, 'ys-cache' ),
+                                    wp_date( 'Y-m-d H:i', $sitemapStatus['at'] ),
+                                    number_format_i18n( $sitemapPages )
+                                ) );
+                            } elseif ( $sitemapStatus['error'] === '' ) {
+                                echo esc_html( sprintf(
+                                    /* translators: %s: date and time. */
+                                    __( 'Sitemaps checked %s: none found. The groups above are listed from the site content and do not need one.', 'ys-cache' ),
+                                    wp_date( 'Y-m-d H:i', $sitemapStatus['at'] )
+                                ) );
+                            }
+                            if ( $sitemapStatus['error'] !== '' ) {
+                                echo $sitemapStatus['sitemaps'] !== [] ? ' ' : '';
+                                /* translators: %s: error message, such as an address and an HTTP status. */
+                                echo esc_html( sprintf( __( 'Sitemap error: %s', 'ys-cache' ), $sitemapStatus['error'] ) );
+                            }
+                        ?></p>
+                    <?php endif; ?>
                 <?php endif; ?>
+                <label class="ys-cache-preload-exclude" for="ys-cache-preload-exclude">
+                    <span class="ys-cache-preload-heading"><?php esc_html_e( 'Do not preload these pages', 'ys-cache' ); ?></span>
+                    <textarea id="ys-cache-preload-exclude" name="preload_exclude" rows="3" data-max-bytes="12000" placeholder="/author/*" aria-describedby="ys-cache-preload-exclude-help"><?php echo esc_textarea( (string) ( $settings['preload_exclude'] ?? '' ) ); ?></textarea>
+                </label>
+                <p class="description" id="ys-cache-preload-exclude-help"><?php esc_html_e( 'One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket with (.*) work too. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded.', 'ys-cache' ); ?></p>
             </div>
             <label class="ys-cache-switch">
                 <input name="prefetch" type="checkbox" role="switch" aria-describedby="ys-cache-prefetch-help" <?php checked( ! empty( $settings['prefetch'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Prefetch links on hover', 'ys-cache' ); ?>
             </label>
-            <p class="description" id="ys-cache-prefetch-help"><?php esc_html_e( 'While the early cache runs, the browser fetches a page when the pointer rests on its link, so cached pages open almost instantly on click. Cart, checkout and account pages are never prefetched, and WordPress turns this off for logged-in users.', 'ys-cache' ); ?></p>
+            <p class="description" id="ys-cache-prefetch-help"><?php esc_html_e( 'While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading. Other browsers that support <link rel="prefetch">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, pages excluded from the cache, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected.', 'ys-cache' ); ?></p>
             <?php if ( $preloadStatus !== null || $earlyStats !== null ) : ?>
                 <div id="ys-cache-preload-status" data-preload-status>
                     <?php if ( $preloadStatus !== null ) : ?>

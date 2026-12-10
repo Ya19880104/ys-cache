@@ -70,6 +70,7 @@ namespace {
     }
 
     function __($text, $domain) { return $text; }
+    function _n($single, $plural, $number, $domain) { return $number === 1 ? $single : $plural; }
     function number_format_i18n($number, $decimals = 0) { return number_format($number, $decimals); }
     function sanitize_email($email) { return filter_var($email, FILTER_VALIDATE_EMAIL) ?: ''; }
     function wp_parse_url($url, $part) { return parse_url($url, $part); }
@@ -383,6 +384,25 @@ namespace {
     verify($result['settings']['ttl_seconds'] === 43200 && count($result['warnings']) === 1, 'long lifetimes are capped at 12 hours');
     $result = YSCacheImportSettings::convert(['purge_cron_interval' => 0], ['ttl' => 37]);
     verify($result['settings']['ttl_seconds'] === 2220 && !isset($result['settings']['ttl']), 'legacy lifetime survives an indefinite source value');
+
+    // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與排除路徑相同的轉換，另外接受 * 開頭；重複的略過，轉不了的
+    // （正規式群組、查詢字串）與放不進 12000 位元組的只提醒，不擋下匯入。
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/author/(.*)', '(.*)/feed/', 'https://sample.test/%E6%B4%BB%E5%8B%95/', '/existing/',
+        '/tag/(one|two)/', '/search?s=(.*)', '/author/(.*)', '//cdn.example/x/']], ['preload_exclude' => '/existing/']);
+    verify($result['settings']['preload_exclude'] === "/existing/\n/author/*\n*/feed/\n/活動/"
+        && $result['warnings'] === ['3 preload exclusions could not be converted and were skipped. If you still need them, add them again under “Do not preload these pages”.']
+        && $result['unsupported'] === [] && $result['oversized'] === [], 'preload exclusions convert, skip duplicates and warn about the rest');
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/one-more/', '/two-more/']], ['preload_exclude' => '/' . str_repeat('a', 11985)]);
+    verify(str_ends_with($result['settings']['preload_exclude'], "\n/one-more/") && strlen($result['settings']['preload_exclude']) <= 12000
+        && $result['warnings'] === ['1 preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”.'], 'preload exclusions stop at 12000 bytes');
+    $result = YSCacheImportSettings::convert([], []);
+    verify($result['settings']['preload_exclude'] === '' && $result['warnings'] === [], 'no preload exclusions to import');
+    fixture(false);
+    $options['wp_rocket_settings']['preload_excluded_uri'] = ['/tag/(one|two)/', '/author/(.*)'];
+    activate_plugin(CORE_FILE);
+    $result = YSCacheImport::lastResult();
+    verify($result['state'] === 'success' && $cache_settings['preload_exclude'] === '/author/*'
+        && $result['warnings'] === ['1 preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”.'], 'an unconvertible preload exclusion only warns');
 
     echo "Automatic import regression checks passed.\n";
 }

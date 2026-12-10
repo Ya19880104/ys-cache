@@ -1245,8 +1245,8 @@ msgid "Prefetch links on hover"
 msgstr "滑鼠停留時預先抓取連結"
 
 #: templates/admin/settings.php
-msgid "While the early cache runs, the browser fetches a page when the pointer rests on its link, so cached pages open almost instantly on click. Cart, checkout and account pages are never prefetched, and WordPress turns this off for logged-in users."
-msgstr "早期快取運作時，訪客的滑鼠停在連結上，瀏覽器就會先抓取該頁，點擊時快取頁面幾乎立即顯示。購物車、結帳與帳戶頁不會預先抓取；登入的使用者由 WordPress 自動停用。"
+msgid "While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading. Other browsers that support <link rel=\"prefetch\">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, pages excluded from the cache, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected."
+msgstr "提前快取運作時，訪客的滑鼠停在連結上或按下連結，瀏覽器就會先抓取該頁，點擊時快取頁面幾乎立即顯示。Chrome 與 Edge 使用 WordPress 的推測載入（speculative loading）；其他支援 <link rel=\"prefetch\"> 的瀏覽器（例如 Firefox），以及 WordPress 6.8 以前的版本，改用一小段腳本。購物車、結帳與帳戶頁、排除快取的頁面、/go/ 與 /refer/ 等聯盟行銷轉址，以及帶查詢字串的連結都不會預先抓取。登入的使用者不受影響。"
 
 #: templates/admin/settings.php
 msgid "Preload public pages (desktop and phone)"
@@ -1553,3 +1553,45 @@ msgstr "%1$s（%2$s 位元組）"
 #: src/Migration/YSCacheImport.php
 msgid "After merging with the existing YS CACHE rules, some exclusion lists would exceed the 12,000-byte limit (about 4,000 Chinese characters): %s. Nothing was imported. Combine rules with the (.*) wildcard or remove rules you no longer need, then try again."
 msgstr "與 YS CACHE 現有的規則合併後，部分排除清單會超過 12000 位元組的上限（中文約 4000 字）：%s。沒有匯入任何設定。請用 (.*) 萬用字元合併規則，或刪除不再需要的規則後重試。"
+
+#: src/YSCachePreload.php
+msgid "Other pages listed in sitemaps"
+msgstr "網站地圖（sitemap）列出的其他頁面"
+
+#. translators: 1: date and time, 2: number of pages.
+#: templates/admin/settings.php
+#, php-format
+msgid "Sitemaps read %1$s: %2$s page is not in the groups above and is preloaded last."
+msgid_plural "Sitemaps read %1$s: %2$s pages are not in the groups above and are preloaded last."
+msgstr[0] "已於 %1$s 讀取網站地圖：有 %2$s 個頁面不在上面的分類裡，最後才預載。"
+
+#. translators: %s: date and time.
+#: templates/admin/settings.php
+#, php-format
+msgid "Sitemaps checked %s: none found. The groups above are listed from the site content and do not need one."
+msgstr "已於 %s 檢查網站地圖：沒有找到。上面的分類直接從網站內容列出，不需要網站地圖。"
+
+#. translators: %s: the address that could not be read and the reason.
+#: templates/admin/settings.php
+#, php-format
+msgid "Sitemap error: %s"
+msgstr "網站地圖錯誤：%s"
+
+#: src/YSCacheSitemaps.php
+msgid "not a sitemap"
+msgstr "不是網站地圖"
+
+#: templates/admin/settings.php
+msgid "Do not preload these pages"
+msgstr "不預載這些頁面"
+
+#: templates/admin/settings.php
+msgid "One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket with (.*) work too. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded."
+msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* 也包括 /path 本身。從 WP Rocket 複製、含 (.*) 的規則也能直接使用。訪客開啟這些頁面時仍會照常快取，只是不會提前產生。排除快取的頁面一律不預載。"
+
+#. translators: %d is the number of preload exclusion rules that were not imported.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%d preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”."
+msgid_plural "%d preload exclusions could not be converted and were skipped. If you still need them, add them again under “Do not preload these pages”."
+msgstr[0] "有 %d 條不預載規則無法轉換，已略過。若仍需要，請在「不預載這些頁面」重新加入。"

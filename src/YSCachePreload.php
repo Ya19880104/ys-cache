@@ -58,9 +58,12 @@ final class YSCachePreload {
     public const MAX_RUN_PAGES = 500;
     public const DEFAULT_DELAY = 0.5;
     public const MAX_DELAY = 10.0;
-    /** 預載對象的分組（設定存的是不預載的分組 preload_skip，新增的分組預設照常預載）。 */
+    /**
+     * 預載對象的分組（設定存的是不預載的分組 preload_skip，新增的分組預設照常預載）。sitemap 是 sitemap 裡其他分組沒有涵蓋的網址
+     * （YSCacheSitemaps）。
+     */
     public const TARGETS = [ 'home', 'shop', 'blog', 'pages', 'posts', 'products', 'product_categories', 'ys_products', 'ys_categories',
-        'categories', 'tags', 'other' ];
+        'categories', 'tags', 'other', 'sitemap' ];
 
     private static ?bool $preloadRequest = null;
     private static bool $sessionSkipped = false;
@@ -117,6 +120,7 @@ final class YSCachePreload {
         self::$queued = [];
         self::$queuedAll = false;
         wp_clear_scheduled_hook( self::HOOK );
+        YSCacheSitemaps::forget();
     }
 
     /** 排入全部公開網址（下一次 cron 才展開清單，只有過期的變體會真的渲染）。 */
@@ -439,7 +443,10 @@ final class YSCachePreload {
             };
             [ $maxPages, $delay ] = self::speed( $settings );
             $skipped = array_flip( self::skipped( $settings ) );
-            $exclude = $skipped === [] ? null : static fn ( string $item ): bool => isset( $skipped[ self::itemGroup( $item, $host ) ] );
+            // 單頁清除排入的網址也要套用排除路徑與「不預載這些頁面」：符合的直接移出佇列，不送請求（永不快取的頁面送了也不會寫入）。
+            $rules = self::excludeRules( $settings );
+            $exclude = $skipped === [] && $rules === '' ? null : static fn ( string $item ): bool =>
+                ( $rules !== '' && self::excluded( $rules, self::split( $item )[0] ) ) || ( $skipped !== [] && isset( $skipped[ self::itemGroup( $item, $host ) ] ) );
             self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay, null, $exclude );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
             $state = self::readState( $directory );
@@ -527,8 +534,9 @@ final class YSCachePreload {
      *
      * @param callable(string,string):array{status:int,error:string,seconds:float,location?:string} $fetch
      * @param callable(string,string):bool                                                          $fresh
-     * 預載對象（設定「預載這些頁面」）：$exclude 不是 null 表示有取消的對象。上次整批預載記下的 excluded 清單裡的項目直接移出，
-     * listed 清單裡的照常處理，兩份都沒有的（之後才發布或改了網址的內容）交給 $exclude 依內容類型判斷。
+     * 預載對象（設定「預載這些頁面」）與排除規則：$exclude 不是 null 表示有取消的對象或排除規則（排除路徑、「不預載這些頁面」）。
+     * 上次整批預載記下的 excluded 清單裡的項目直接移出，listed 清單裡的照常處理（整批清單已套用規則），兩份都沒有的
+     * （單頁清除排入的網址、之後才發布或改了網址的內容）交給 $exclude 依規則與內容類型判斷。
      *
      * @param callable(int):void|null                                                               $sleep   等待微秒數，預設 usleep()。
      * @param callable(string):bool|null                                                            $exclude 不在兩份清單裡的項目是否屬於取消的對象。
@@ -909,24 +917,43 @@ final class YSCachePreload {
             /* translators: %s: names of custom post types, separated by commas. */
             $targets['other'] = sprintf( __( 'Other content: %s', 'ys-cache' ), implode( wp_get_list_item_separator(), $others ) );
         }
+        $targets['sitemap'] = __( 'Other pages listed in sitemaps', 'ys-cache' );
         return $targets;
+    }
+
+    /**
+     * 其他預載對象列舉的內容類型與分類法：YSCacheSitemaps 依檔名略過這些子 sitemap。附件與文章格式不預載，也一併列入。
+     *
+     * @return array{0:string[],1:string[]}
+     */
+    public static function listedKinds(): array {
+        [ $categories, $tags ] = self::publicTaxonomies();
+        return [ array_values( array_unique( [ 'page', 'product', 'attachment', ...self::contentTypes() ] ) ), [ ...$categories, ...$tags, 'post_format' ] ];
+    }
+
+    /**
+     * 預載略過的路徑規則：排除路徑（永不快取）加上「不預載這些頁面」（preload_exclude），每行一條，* 為萬用字元，比對路徑
+     * （與 excluded() 相同）。preload_exclude 的頁面照常快取，只是預載不產生它們。
+     */
+    public static function excludeRules( array $settings ): string {
+        return trim( (string) ( $settings['exclude_paths'] ?? '' ) . "\n" . (string) ( $settings['preload_exclude'] ?? '' ) );
     }
 
     /**
      * 要預載的網站路徑，依重要性排列（超過 2,000 個時保留前面的）：
      * 首頁、商店頁（WooCommerce 與 YS CART）、文章列表頁 → 頁面（排除購物車、結帳、帳戶與 YS CART 私有頁）
      * → 分類（商品分類、文章分類、YS CART 分類等階層分類）→ 商品（WooCommerce 與 YS CART）
-     * → 全部文章與其他可公開瀏覽的內容類型 → 標籤等非階層分類。
+     * → 全部文章與其他可公開瀏覽的內容類型 → 標籤等非階層分類 → sitemap 裡其他分組沒有涵蓋的網址（YSCacheSitemaps）。
      * 設定「預載對象」取消的分組不列入（首頁、文章列表頁與商店頁本身也是頁面，取消它們時也從頁面裡拿掉）。
-     * 去除排除路徑後最多 2,000 個，可用 ys_cache_preload_paths 調整。YS CART 以 ?product=、?ys_ec_cat= 連結的商品與分類
-     * 以「路徑?參數」排入（另外快取的參數）；其他帶查詢字串的網址略過並記下。
+     * 去除排除路徑與「不預載這些頁面」後最多 2,000 個，可用 ys_cache_preload_paths 調整。YS CART 以 ?product=、?ys_ec_cat= 連結的
+     * 商品與分類以「路徑?參數」排入（另外快取的參數）；其他帶查詢字串的網址略過並記下。
      * $skip 指定要取消的分組時以它代替設定（例如傳入 [] 算出不取消任何分組的清單）。
      */
     public static function paths( ?array $skip = null ): array {
         $settings = YSCache::settings();
         $skip = array_flip( $skip ?? self::skipped( $settings ) );
         $host = YSCacheEarly::host();
-        $exclude = (string) ( $settings['exclude_paths'] ?? '' );
+        $exclude = self::excludeRules( $settings );
         $urls = [];
         $skipPages = self::privatePages();
         $shopPage = function_exists( 'wc_get_page_id' ) ? (int) wc_get_page_id( 'shop' ) : 0;
@@ -1010,13 +1037,18 @@ final class YSCachePreload {
         if ( ! isset( $skip['tags'] ) ) {
             $sources[] = static fn ( int $room ): array => self::termLinks( $tags, $room );
         }
-        // 清單滿了就不再查詢後面的來源：大型網站不必載入註定會被截掉的文章與標籤。
+        // sitemap 裡其他分組沒有涵蓋的網址（作者頁、外掛自訂的頁面等）排在最後；清單裡已有的項目不必再分類。
+        if ( ! isset( $skip['sitemap'] ) ) {
+            $sources[] = static fn ( int $room, array $listed ): array => YSCacheSitemaps::pages( $host, $room, $listed, $exclude );
+        }
+        // 清單滿了就不再查詢後面的來源：大型網站不必載入註定會被截掉的文章與標籤，也不必讀 sitemap。
         foreach ( $sources as $source ) {
-            $room = self::MAX_PATHS - count( self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ) );
+            $listed = self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS );
+            $room = self::MAX_PATHS - count( $listed );
             if ( $room <= 0 ) {
                 break;
             }
-            array_push( $urls, ...$source( $room ) );
+            array_push( $urls, ...$source( $room, array_flip( $listed ) ) );
         }
         self::$queryUrls = self::queryUrls( $urls, $host );
         $list = self::withTranslations( self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ), $host, $exclude );

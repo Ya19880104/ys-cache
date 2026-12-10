@@ -303,6 +303,7 @@
                 preload_pages: field('preload_pages'),
                 preload_delay: field('preload_delay'),
                 preload_types: Object.fromEntries(Array.from(form.querySelectorAll('[data-preload-type]'), (input) => [input.dataset.preloadType, input.checked])),
+                preload_exclude: field('preload_exclude'),
                 prefetch: field('prefetch'),
                 ignore_params: field('ignore_params'),
                 cache_query_params: field('cache_query_params'),

@@ -160,6 +160,7 @@ namespace {
     use YangSheep\Cache\YSCacheEarlyRequest as Request;
     use YangSheep\Cache\YSCacheEarlyStore as Store;
     use YangSheep\Cache\YSCachePreload as Preload;
+    use YangSheep\Cache\YSCacheSitemaps;
 
     if ( PHP_SAPI !== 'cli' ) {
         exit;
@@ -373,6 +374,40 @@ namespace {
         return [ 'response' => [ 'code' => 200 ] ];
     }
 
+    /** sitemap 讀取（YSCacheSitemaps）：$GLOBALS['sitemap_files'] 是網址 => 內容（WP_Error 表示連線失敗），其他網址回應 404。 */
+    function wp_safe_remote_get( string $url, array $args ) {
+        $GLOBALS['sitemap_requests'][] = $url;
+        $GLOBALS['sitemap_args'] = $args;
+        $body = $GLOBALS['sitemap_files'][ $url ] ?? null;
+        if ( $body instanceof WP_Error ) {
+            return $body;
+        }
+        return $body === null ? [ 'response' => [ 'code' => 404 ], 'body' => 'Not found' ] : [ 'response' => [ 'code' => 200 ], 'body' => $body ];
+    }
+
+    function wp_remote_retrieve_body( $response ): string {
+        return (string) ( $response['body'] ?? '' );
+    }
+
+    function __( string $text, string $domain = 'default' ): string {
+        return $text;
+    }
+
+    function get_transient( string $name ) {
+        return $GLOBALS['transients'][ $name ] ?? false;
+    }
+
+    function set_transient( string $name, $value, int $expiration = 0 ): bool {
+        $GLOBALS['transients'][ $name ] = $value;
+        $GLOBALS['transient_ttl'][ $name ] = $expiration;
+        return true;
+    }
+
+    function delete_transient( string $name ): bool {
+        unset( $GLOBALS['transients'][ $name ] );
+        return true;
+    }
+
     function registered( string $type, string $hook ): array {
         return array_values( array_filter( $GLOBALS['hooks'] ?? [], static fn ( array $entry ): bool => $entry[0] === $type && $entry[1] === $hook ) );
     }
@@ -407,6 +442,7 @@ namespace {
         require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
         require dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
         require dirname( __DIR__ ) . '/src/YSCachePreload.php';
+        require dirname( __DIR__ ) . '/src/YSCacheSitemaps.php';
         define( 'YS_ECOMMERCE_VERSION', '3.0.1' );
         $host = YSCacheEarly::host();
         $key = wp_salt( 'auth' );
@@ -777,6 +813,143 @@ namespace {
         $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/landing/', '/wp-admin/', 'https://store.example.test/campaign/', '/members/vip/', '/landing/' ];
         expect_same( [ '/', '/landing/', '/campaign/' ], Preload::paths(), 'Revalidate filtered paths' );
         unset( $GLOBALS['filters']['ys_cache_preload_paths'] );
+
+        // 「不預載這些頁面」（preload_exclude）：與排除路徑相同的寫法（* 為萬用字元，/path/* 也包括 /path），只影響預載。
+        YSCache::$settings['preload_exclude'] = "/about\n/product_cat/*\n*/gift/";
+        $limited = Preload::paths();
+        expect_same( [ false, false, false, true, true ], [ in_array( '/about/', $limited, true ), in_array( '/product_cat/soap/', $limited, true ),
+            in_array( '/product_tag/gift/', $limited, true ), in_array( '/category/news/', $limited, true ), in_array( '/store/', $limited, true ) ],
+            'Leave out the paths not to preload' );
+        expect_same( "/members/*\n/about\n/product_cat/*\n*/gift/", Preload::excludeRules( YSCache::$settings ), 'Combine the never-cache paths with the paths not to preload' );
+        unset( YSCache::$settings['preload_exclude'] );
+
+        // sitemap 裡其他分組沒有涵蓋的網址（作者頁、外掛的頁面）排在最後。只在 WP-Cron 與 WP-CLI 讀取：robots.txt 的 Sitemap: 行，
+        // 索引逐層展開，檔名看得出是其他分組列舉的內容（文章、頁面、商品分類）時不下載；別的主機、帶其他參數的網址不列入。
+        YSCacheSitemaps::forget();
+        $sitemapIndex = '<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            . '<sitemap><loc>https://store.example.test/post-sitemap.xml</loc></sitemap><sitemap><loc>https://store.example.test/page-sitemap.xml</loc></sitemap>'
+            . '<sitemap><loc>https://store.example.test/product_cat-sitemap.xml</loc></sitemap><sitemap><loc>https://store.example.test/author-sitemap.xml</loc></sitemap>'
+            . '<sitemap><loc>http://store.example.test/event-sitemap.xml</loc></sitemap><sitemap><loc>https://other.example.test/x-sitemap.xml</loc></sitemap></sitemapindex>';
+        $authors = '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">'
+            . '<url><loc>https://store.example.test/author/alice/</loc><image:image><image:loc>https://store.example.test/wp-content/uploads/a.jpg</image:loc></image:image></url>'
+            . '<url><loc> https://store.example.test/author/bob/ </loc></url><url><loc>https://store.example.test/about/</loc></url>'
+            . '<url><loc>https://store.example.test/2026/11/hello/</loc></url><url><loc>https://store.example.test/author/alice/#top</loc></url></urlset>';
+        $events = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>http://store.example.test/events/fair/</loc></url>'
+            . '<url><loc><![CDATA[https://store.example.test/events/?day=1&amp;x=2]]></loc></url><url><loc>https://store.example.test/members/x/</loc></url>'
+            . '<url><loc>https://store.example.test/events/caf&#233;/</loc></url></urlset>';
+        $GLOBALS['sitemap_files'] = [
+            'https://store.example.test/robots.txt' => "User-agent: *\nDisallow: /wp-admin/\n\nSITEMAP: https://store.example.test/sitemap_index.xml\nSitemap:https://other.example.test/sitemap.xml\n",
+            'https://store.example.test/sitemap_index.xml' => $sitemapIndex,
+            'https://store.example.test/author-sitemap.xml' => $authors,
+            'https://store.example.test/event-sitemap.xml' => gzencode( $events ),
+        ];
+        $GLOBALS['sitemap_requests'] = [];
+        expect_same( $sitePaths, Preload::paths(), 'Read sitemaps only from WP-Cron or WP-CLI' );
+        expect_same( [], $GLOBALS['sitemap_requests'], 'Send no sitemap request from a web request' );
+        $GLOBALS['doing_cron'] = true;
+        $withSitemaps = Preload::paths();
+        expect_same( [ ...$sitePaths, '/author/alice/', '/author/bob/', '/events/fair/', '/events/caf%c3%a9/' ], $withSitemaps,
+            'Add the sitemap addresses that no group covers at the end' );
+        expect_same( [ 'https://store.example.test/robots.txt', 'https://store.example.test/sitemap_index.xml', 'https://store.example.test/author-sitemap.xml',
+            'https://store.example.test/event-sitemap.xml' ], $GLOBALS['sitemap_requests'], 'Skip the sitemaps of covered content and of other hosts' );
+        expect_same( [ 10, 3, 10485760, [], YangSheep\Cache\YSCachePreload::DESKTOP_AGENT ], [ $GLOBALS['sitemap_args']['timeout'], $GLOBALS['sitemap_args']['redirection'],
+            $GLOBALS['sitemap_args']['limit_response_size'], $GLOBALS['sitemap_args']['cookies'], $GLOBALS['sitemap_args']['user-agent'] ], 'Fetch sitemaps without cookies and within limits' );
+        $sitemapState = YSCacheSitemaps::status();
+        expect_same( [ 'store.example.test', [ 'https://store.example.test/sitemap_index.xml' ], [ '/author/alice/', '/author/bob/', '/events/fair/', '/members/x/', '/events/caf%c3%a9/' ], '' ],
+            [ $sitemapState['host'], $sitemapState['sitemaps'], $sitemapState['pages'], $sitemapState['error'] ], 'Remember what the sitemaps listed' );
+        expect_same( [ true, 43200 ], [ abs( $sitemapState['at'] - time() ) < 5, $GLOBALS['transient_ttl'][ YSCacheSitemaps::TRANSIENT ] ], 'Keep the sitemap result for 12 hours' );
+        $GLOBALS['sitemap_requests'] = [];
+        expect_same( $withSitemaps, Preload::paths(), 'Reuse the sitemap result within the run' );
+        expect_same( [], $GLOBALS['sitemap_requests'], 'Read the sitemaps once per run' );
+        // 存下的結果在網頁請求也能用（不重新讀取）；「不預載這些頁面」與排除路徑的網址不占名額。
+        $GLOBALS['doing_cron'] = false;
+        YSCache::$settings['preload_exclude'] = '/author/*';
+        $stored = new ReflectionProperty( YSCacheSitemaps::class, 'memo' );
+        $stored->setValue( null, null );
+        expect_same( [ ...$sitePaths, '/events/fair/', '/events/caf%c3%a9/' ], Preload::paths(), 'Use the stored sitemap result and leave out excluded addresses' );
+        expect_same( [ '/events/fair/' ], YSCacheSitemaps::pages( $host, 1, [], "/members/*\n/author/*" ), 'Excluded sitemap addresses do not take a place' );
+        unset( YSCache::$settings['preload_exclude'] );
+        // 取消「sitemap 裡的其他頁面」：不列入。
+        YSCache::$settings['preload_skip'] = [ 'sitemap' ];
+        expect_same( $sitePaths, Preload::paths(), 'Leave out the sitemap addresses when the group is unchecked' );
+        unset( YSCache::$settings['preload_skip'] );
+        // 清單已有的項目（其他分組列入的網址）不重複；清單滿了就不讀 sitemap。
+        expect_same( [ '/events/fair/' ], YSCacheSitemaps::pages( $host, 5, array_flip( [ '/author/alice/', '/author/bob/', '/members/x/', '/events/caf%c3%a9/' ] ) ),
+            'Skip addresses already on the list' );
+        expect_same( [], YSCacheSitemaps::pages( $host, 0 ), 'Return nothing when the list is full' );
+
+        // 讀不到列出的 sitemap 時記下錯誤，一小時後再試；robots.txt 連不到時不再讀其他檔案。
+        $GLOBALS['doing_cron'] = true;
+        YSCacheSitemaps::forget();
+        $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = "Sitemap: https://store.example.test/missing.xml\nSitemap: https://store.example.test/author-sitemap.xml\n";
+        $GLOBALS['sitemap_requests'] = [];
+        $failed = Preload::paths();
+        expect_same( [ '/author/alice/', '/author/bob/' ], array_slice( $failed, count( $sitePaths ) ), 'Keep reading the other sitemaps after one fails' );
+        expect_same( [ 'https://store.example.test/missing.xml: HTTP 404', 3600 ], [ YSCacheSitemaps::status()['error'], $GLOBALS['transient_ttl'][ YSCacheSitemaps::TRANSIENT ] ],
+            'Report a listed sitemap that cannot be read and retry within an hour' );
+        YSCacheSitemaps::forget();
+        $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = "Sitemap: https://store.example.test/page.xml\n";
+        $GLOBALS['sitemap_files']['https://store.example.test/page.xml'] = '<!doctype html><html><body>Not found</body></html>';
+        expect_same( $sitePaths, Preload::paths(), 'Preload the groups when a listed sitemap is an HTML page' );
+        expect_same( 'https://store.example.test/page.xml: not a sitemap', YSCacheSitemaps::status()['error'], 'Report a listed address that is not a sitemap' );
+        unset( $GLOBALS['sitemap_files']['https://store.example.test/page.xml'] );
+        YSCacheSitemaps::forget();
+        $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = new WP_Error( 'cURL error 7: Failed to connect' );
+        $GLOBALS['sitemap_requests'] = [];
+        expect_same( $sitePaths, Preload::paths(), 'Preload the groups when the site cannot be reached' );
+        expect_same( [ [ 'https://store.example.test/robots.txt' ], 'robots.txt: cURL error 7: Failed to connect', [] ],
+            [ $GLOBALS['sitemap_requests'], YSCacheSitemaps::status()['error'], YSCacheSitemaps::status()['sitemaps'] ], 'Stop when robots.txt cannot be reached' );
+        // robots.txt 沒有 Sitemap: 行、WordPress 內建 sitemap 關閉：依序試常見的位置，用第一個讀得到的，試探不到的位置不算錯誤。
+        YSCacheSitemaps::forget();
+        $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = "User-agent: *\nDisallow:\n";
+        unset( $GLOBALS['sitemap_files']['https://store.example.test/sitemap_index.xml'] );
+        $GLOBALS['sitemap_files']['https://store.example.test/sitemap.xml'] = $authors;
+        $GLOBALS['sitemap_files']['https://store.example.test/sitemaps.xml'] = $events;
+        $GLOBALS['sitemap_requests'] = [];
+        expect_same( [ '/author/alice/', '/author/bob/' ], array_slice( Preload::paths(), count( $sitePaths ) ), 'Find the sitemap at a common location' );
+        expect_same( [ [ 'https://store.example.test/robots.txt', 'https://store.example.test/sitemap_index.xml', 'https://store.example.test/sitemap.xml' ], '',
+            [ 'https://store.example.test/sitemap.xml' ] ], [ $GLOBALS['sitemap_requests'], YSCacheSitemaps::status()['error'], YSCacheSitemaps::status()['sitemaps'] ],
+            'Stop probing at the first sitemap found' );
+        YSCacheSitemaps::forget();
+        unset( $GLOBALS['sitemap_files']['https://store.example.test/sitemap.xml'], $GLOBALS['sitemap_files']['https://store.example.test/sitemaps.xml'] );
+        $GLOBALS['sitemap_requests'] = [];
+        expect_same( $sitePaths, Preload::paths(), 'Preload the groups when the site has no sitemap' );
+        expect_same( [ 5, '', [] ], [ count( $GLOBALS['sitemap_requests'] ), YSCacheSitemaps::status()['error'], YSCacheSitemaps::status()['sitemaps'] ],
+            'Try each common location once without reporting an error' );
+        // ys_cache_preload_sitemaps 篩選器改寫要讀的 sitemap（仍只讀網站本身主機的網址）。
+        YSCacheSitemaps::forget();
+        $GLOBALS['filters']['ys_cache_preload_sitemaps'] = [ 'https://other.example.test/author-sitemap.xml', 'https://store.example.test/author-sitemap.xml' ];
+        $GLOBALS['sitemap_requests'] = [];
+        expect_same( [ '/author/alice/', '/author/bob/' ], array_slice( Preload::paths(), count( $sitePaths ) ), 'Read the sitemaps from the filter' );
+        expect_same( [ 'https://store.example.test/robots.txt', 'https://store.example.test/author-sitemap.xml' ], $GLOBALS['sitemap_requests'], 'Read only same-site sitemaps from the filter' );
+        unset( $GLOBALS['filters']['ys_cache_preload_sitemaps'] );
+        // 下載上限：索引指向的子 sitemap 再多，每次最多下載 50 個檔案（含 robots.txt）。
+        YSCacheSitemaps::forget();
+        $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = "Sitemap: https://store.example.test/sitemap_index.xml\n";
+        $GLOBALS['sitemap_files']['https://store.example.test/sitemap_index.xml'] = '<sitemapindex>' . implode( '', array_map(
+            static fn ( int $i ): string => '<sitemap><loc>https://store.example.test/extra-sitemap' . $i . '.xml</loc></sitemap>', range( 1, 80 ) ) ) . '</sitemapindex>';
+        $GLOBALS['sitemap_requests'] = [];
+        Preload::paths();
+        expect_same( 50, count( $GLOBALS['sitemap_requests'] ), 'Download at most 50 files' );
+        YSCacheSitemaps::forget();
+        unset( $GLOBALS['sitemap_files'], $GLOBALS['sitemap_requests'], $GLOBALS['sitemap_args'] );
+        $GLOBALS['doing_cron'] = false;
+
+        // 解析：索引與網址清單、CDATA 與字元參照；圖片等擴充標籤不是頁面。robots.txt 的 Sitemap: 行不分大小寫。
+        expect_same( [ 'index' => false, 'locs' => [ 'https://a.test/x/', 'https://a.test/?a=1&b=2', 'https://a.test/é/' ] ],
+            YSCacheSitemaps::parse( '<urlset><url><loc>https://a.test/x/</loc><image:loc>https://a.test/i.jpg</image:loc></url><url><loc><![CDATA[https://a.test/?a=1&b=2]]></loc></url>'
+                . '<url><LOC>https://a.test/&#xe9;/</LOC></url></urlset>' ), 'Parse a URL set' );
+        expect_same( [ 'index' => true, 'locs' => [ 'https://a.test/s1.xml' ] ], YSCacheSitemaps::parse( "<?xml version='1.0'?>\n<sitemapindex xmlns='x'>\n<sitemap>\n<loc>\n https://a.test/s1.xml\n</loc>\n</sitemap></sitemapindex>" ),
+            'Parse a sitemap index' );
+        expect_same( [ null, null ], [ YSCacheSitemaps::parse( '<html><body>Not found</body></html>' ), YSCacheSitemaps::parse( '<urlsetting>' ) ], 'Reject pages that are not sitemaps' );
+        expect_same( [ 'https://a.test/s.xml', 'https://a.test/t.xml' ], YSCacheSitemaps::robots( "sitemap: https://a.test/s.xml\n  Sitemap : https://a.test/t.xml\r\n# Sitemap: https://a.test/c.xml\nsitemap: https://a.test/s.xml" ),
+            'Read the Sitemap lines of robots.txt' );
+        [ $kindTypes, $kindTaxonomies ] = Preload::listedKinds();
+        expect_same( [ true, true, true, true, false, false, true, false ], array_map( static fn ( string $url ): bool => YSCacheSitemaps::covered( $url, $kindTypes, $kindTaxonomies ), [
+            'https://a.test/wp-sitemap-posts-post-1.xml', 'https://a.test/wp-sitemap-taxonomies-product_cat-2.xml', 'https://a.test/portfolio-sitemap3.xml', 'https://a.test/post_tag-sitemap.xml',
+            'https://a.test/wp-sitemap-users-1.xml', 'https://a.test/author-sitemap.xml', 'https://a.test/attachment-sitemap.xml', 'https://a.test/sitemap-1.xml' ] ), 'Tell which child sitemaps other groups cover' );
+        expect_same( [ 'https://a.test/blog/x.xml', 'https://a.test/blog/?p=1' ], YSCacheSitemaps::local( [ 'http://A.test/blog/x.xml#frag', 'https://a.test/other.xml', 'https://b.test/blog/y.xml',
+            'ftp://a.test/blog/z.xml', 'https://user:pass@a.test/blog/w.xml', 'https://a.test/blog/?p=1', 'https://a.test:8443/blog/v.xml', 42 ], 'a.test', '/blog/' ), 'Keep same-site addresses under the site address' );
 
         // 佇列檔：位於早期儲存區（網站目錄外），0600，去除重複並依序排列。
         expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'full' => false, 'last_full' => null, 'total' => 0,

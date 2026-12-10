@@ -41,6 +41,36 @@ final class YSCacheImportSettings
             }
         }
 
+        // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與排除路徑相同的轉換，另外接受 * 開頭（例如 (.*)/feed/）。轉不了的規則
+        // （含查詢字串或其他正規式語法）與放不進 12000 位元組的規則只略過並提醒：少一條只是多預載一個本來就會快取的公開頁面，
+        // 不值得擋下整個匯入。
+        $preload = self::lines($current['preload_exclude'] ?? '');
+        $dropped = 0;
+        foreach (self::lines($source['preload_excluded_uri'] ?? []) as $line) {
+            $converted = self::rule($line, 'preload_exclude');
+            if ($converted !== null && in_array($converted, $preload, true)) {
+                continue;
+            }
+            if ($converted === null || strlen(implode("\n", [...$preload, $converted])) > 12000) {
+                $dropped++;
+                continue;
+            }
+            $preload[] = $converted;
+        }
+        $current['preload_exclude'] = implode("\n", $preload);
+        if ($dropped > 0) {
+            $warnings[] = sprintf(
+                /* translators: %d is the number of preload exclusion rules that were not imported. */
+                _n(
+                    '%d preload exclusion could not be converted and was skipped. If you still need it, add it again under “Do not preload these pages”.',
+                    '%d preload exclusions could not be converted and were skipped. If you still need them, add them again under “Do not preload these pages”.',
+                    $dropped,
+                    'ys-cache'
+                ),
+                $dropped
+            );
+        }
+
         if (!isset($current['ttl_seconds']) && is_numeric($current['ttl'] ?? null)) {
             $current['ttl_seconds'] = self::lifetime((float) $current['ttl'] * 60);
         }
@@ -88,13 +118,14 @@ final class YSCacheImportSettings
         }
 
         $line = str_replace(['(.*)', '(.+)', '(*)', '.*'], '*', $line);
-        if ($target === 'exclude_paths') {
+        if ($target === 'exclude_paths' || $target === 'preload_exclude') {
             if (preg_match('#^https?://#i', $line)) {
                 $line = (string) wp_parse_url($line, PHP_URL_PATH);
             }
             $line = rawurldecode($line);
+            $start = $target === 'preload_exclude' ? '(?:/(?!/)|\*)' : '/(?!/)';
 
-            return preg_match('#^/(?!/)[^\x00-\x20\x7f\\\\?\#\[\]{}()|^$+<>]*$#uD', $line) ? $line : null;
+            return preg_match('#^' . $start . '[^\x00-\x20\x7f\\\\?\#\[\]{}()|^$+<>]*$#uD', $line) ? $line : null;
         }
 
         $line = trim(str_replace('\\ ', ' ', $line), ' *');

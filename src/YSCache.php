@@ -10,7 +10,7 @@ defined( 'ABSPATH' ) || exit;
 
 final class YSCache {
     /** 預載設定的鍵：不影響任何頁面的內容或快取規則。 */
-    public const PRELOAD_KEYS = [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip' ];
+    public const PRELOAD_KEYS = [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip', 'preload_exclude' ];
     private static ?self $instance = null;
     private bool $privateResponse = false;
     private ?string $originCacheControl = null;
@@ -69,7 +69,10 @@ final class YSCache {
         add_action( 'template_redirect', [ $this, 'protectPrivateResponse' ], PHP_INT_MAX );
         add_filter( 'template_include', [ $this, 'serveOrCapture' ], PHP_INT_MAX );
         add_filter( 'wp_speculation_rules_href_exclude_paths', [ $this, 'excludeTrackedNavigations' ] );
+        add_filter( 'wp_speculation_rules_href_exclude_paths', [ YSCachePrefetch::class, 'excludeUncached' ] );
         add_filter( 'wp_speculation_rules_configuration', [ $this, 'speculationConfiguration' ] );
+        // 不支援 Speculation Rules 的瀏覽器（例如 Firefox）與 WordPress 6.8 以前：頁尾的小腳本改用 <link rel="prefetch">。
+        add_action( 'wp_footer', [ YSCachePrefetch::class, 'printFallback' ], 20, 0 );
         add_filter( 'trp_translated_html', [ $this, 'rewriteTranslatedHtml' ], PHP_INT_MAX, 4 );
         add_filter( 'litespeed_buffer_before', [ $this, 'protectLiteSpeedBody' ], PHP_INT_MAX );
         add_filter( 'litespeed_buffer_finalize', [ $this, 'protectLiteSpeedBody' ], PHP_INT_MAX );
@@ -126,18 +129,21 @@ final class YSCache {
      * 快取頁面幾十毫秒就能送出，點擊時頁面已在瀏覽器裡；登入者由 WordPress 本身排除（設定為 null）。
      */
     public function speculationConfiguration( $config ) {
-        if ( ! is_array( $config ) ) {
-            return $config;
-        }
-        $settings = self::settings();
-        // 語言網域的頁面在提前快取開啟時一律由 WordPress 產生：維持 WordPress 的預設，不讓滑鼠停留多一次未快取的渲染。
-        // 代理以網站主機的 Host 轉送、把語言網域放在 X-Forwarded-Host 時，請求的主機不是語言網域，home_url() 卻是。
-        if ( empty( $settings['prefetch'] ) || ! YSCacheEarly::active( $settings ) || self::languageHostRequest() || YSCacheEarly::foreignHomeRequest() ) {
+        if ( ! is_array( $config ) || ! self::prefetchWanted( self::settings() ) ) {
             return $config;
         }
         $config['mode'] = 'prefetch';
         $config['eagerness'] = 'moderate';
         return $config;
+    }
+
+    /**
+     * 「滑鼠停留時預先抓取連結」在這次請求是否適用：設定開啟，而且提前快取在運作（預先抓取的頁面由快取送出）。
+     * 語言網域的頁面在提前快取開啟時一律由 WordPress 產生：維持 WordPress 的預設，不讓滑鼠停留多一次未快取的渲染。
+     * 代理以網站主機的 Host 轉送、把語言網域放在 X-Forwarded-Host 時，請求的主機不是語言網域，home_url() 卻是。
+     */
+    public static function prefetchWanted( array $settings ): bool {
+        return ! empty( $settings['prefetch'] ) && YSCacheEarly::active( $settings ) && ! self::languageHostRequest() && ! YSCacheEarly::foreignHomeRequest();
     }
 
     public static function enable( ?array $settings = null, ?string $rocketMigrationId = null ): bool {
@@ -165,6 +171,8 @@ final class YSCache {
             ( self::blockingCache( $settings ) !== '' || YSCacheStorage::directory() === '' ) ) {
             return false;
         }
+        // 儲存設定後的整批預載重新讀取 sitemap（例如剛裝好 SEO 外掛），不等上次結果的 12 小時到期。
+        YSCacheSitemaps::forget();
         // 只改預載設定（開關、速度、對象）不會改變任何頁面的內容或快取規則：不清除 HTML 快取（主機忙時調低速度，
         // 不該讓所有頁面同時失效），只重新排入整批預載（新鮮的頁面不會重新產生）。drop-in 的內容不含預載設定，不必同步，也不能
         // 因為這個程序同步不了就卸下它；只在它不見時（例如命令列的清除卸下了它）試著接回（sync() 接回前會先換一個世代，舊副本
@@ -182,7 +190,7 @@ final class YSCache {
         return self::persist( $settings, $before );
     }
 
-    /** 新舊設定只差在預載設定（preload、preload_pages、preload_delay、preload_skip）。 */
+    /** 新舊設定只差在預載設定（preload、preload_pages、preload_delay、preload_skip、preload_exclude）。 */
     public static function onlyPreloadChanged( array $settings, array $before ): bool {
         $preload = array_flip( self::PRELOAD_KEYS );
         return array_diff_key( self::sanitize( [], $settings ), $preload ) === array_diff_key( self::sanitize( [], $before ), $preload );
@@ -240,6 +248,7 @@ final class YSCache {
             'preload_pages'   => YSCachePreload::speed( $settings )[0],
             'preload_delay'   => YSCachePreload::speed( $settings )[1],
             'preload_skip'    => self::preloadSkip( $input, $settings ),
+            'preload_exclude' => self::preloadRules( $settings['preload_exclude'] ?? '' ),
             'prefetch'        => ! empty( $settings['prefetch'] ),
             'ignore_params'   => self::lines( $settings['ignore_params'] ?? '' ),
             'cache_query_params' => self::queryNames( $settings['cache_query_params'] ?? '' ),
@@ -278,6 +287,27 @@ final class YSCache {
         return array_values( array_intersect( YSCachePreload::TARGETS, $skip ) );
     }
 
+    /**
+     * 不預載的路徑（「不預載這些頁面」）：每行一條，* 為萬用字元，與排除路徑的寫法相同。從 WP Rocket 複製的 (.*) 轉成 *；
+     * 完整網址只留路徑，查詢字串與錨點不參與比對；沒有開頭斜線時補上。去除重複。
+     */
+    private static function preloadRules( $value ): string {
+        $rules = [];
+        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value ) ) ?: [] as $rule ) {
+            $rule = str_replace( [ '(.*)', '(.+)', '(*)', '.*' ], '*', trim( $rule ) );
+            if ( preg_match( '~\Ahttps?://~i', $rule ) ) {
+                $path = wp_parse_url( $rule, PHP_URL_PATH );
+                $rule = is_string( $path ) && $path !== '' ? $path : '/';
+            }
+            $rule = trim( (string) preg_replace( '~[?#].*\z~s', '', $rule ) );
+            if ( $rule === '' ) {
+                continue;
+            }
+            $rules[ $rule[0] === '/' || $rule[0] === '*' ? $rule : '/' . $rule ] = true;
+        }
+        return implode( "\n", array_map( 'strval', array_keys( $rules ) ) );
+    }
+
     /** 另外快取的參數名稱：每行一個，只接受小寫英數、底線與連字號（與 $_GET 的名稱完全相同才算），去除重複。 */
     private static function queryNames( $value ): string {
         $names = [];
@@ -299,7 +329,7 @@ final class YSCache {
         $assets = is_array( $input['assets'] ?? null ) ? $input['assets'] : [];
         foreach ( [
             $input['ignore_params'] ?? '', $input['cache_query_params'] ?? '', $input['exclude_paths'] ?? '', $input['exclude_cookies'] ?? '',
-            $input['exclude_agents'] ?? '', $input['ttl_paths'] ?? '', $input['public_cf7_paths'] ?? '',
+            $input['exclude_agents'] ?? '', $input['ttl_paths'] ?? '', $input['public_cf7_paths'] ?? '', $input['preload_exclude'] ?? '',
             $assets['css_excludes'] ?? '', $assets['js_excludes'] ?? '', $assets['js_defer_include'] ?? '',
         ] as $value ) {
             $text = is_array( $value ) ? implode( "\n", array_filter( $value, 'is_string' ) ) : $value;

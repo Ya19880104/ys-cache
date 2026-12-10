@@ -203,6 +203,8 @@
 .ys-cache-preload-speed input { width: 100%; margin: 0; }
 .ys-cache-preload-targets { margin-block: 12px 4px; padding: 0; border: 0; }
 .ys-cache-preload-targets label { display: inline-flex; gap: 6px; align-items: center; margin: 2px 16px 2px 0; }
+.ys-cache-preload-exclude { display: block; max-width: 40rem; margin-block-start: 12px; }
+.ys-cache-preload-exclude textarea { display: block; width: 100%; font-family: ui-monospace, monospace; }
 @media (max-width: 600px) {
     .ys-cache-preload-options { padding-inline-start: 0; }
     .ys-cache-preload-targets label { display: flex; }

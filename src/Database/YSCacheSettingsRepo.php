@@ -46,6 +46,8 @@ final class YSCacheSettingsRepo {
             'preload_pages'   => 45,
             'preload_delay'   => 0.5,
             'preload_skip'    => [],
+            // 不預載的路徑（每行一條，* 為萬用字元，與 exclude_paths 的寫法相同）：照常快取，只是預載不主動產生。
+            'preload_exclude' => '',
             'prefetch'        => true,
             'ignore_params'   => '',
             // 另外快取的查詢參數（每行一個）：依參數值各存一份；YS CART 啟用時，它的商品、分類與分頁參數固定列入。
