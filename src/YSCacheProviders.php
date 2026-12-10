@@ -828,6 +828,10 @@ final class YSCacheProviders
             } else {
                 $origin = $hostname === '' ? self::origin($parts) : 'https://' . $hostname;
                 $files[] = $origin . self::pathWithQuery($parts);
+                if ($hostname === '' && $site_origin && !empty($site['dual'])) {
+                    // 同網域的靜態檔層、網站位址是 http：訪客經代理載入的是 https 的檔案，一起清。
+                    $files[] = self::origin(array_replace($parts, ['scheme' => 'https', 'port' => 443])) . self::pathWithQuery($parts);
+                }
             }
         }
         return array_values(array_unique($files));
@@ -887,7 +891,11 @@ final class YSCacheProviders
         }
         $roots = [];
         foreach ($sources as $source) {
-            if ($source !== [] && self::sameOrigin($source, $site)) {
+            // 網站位址是 http 的網站（purge() 的 dual）：網頁請求經代理是 HTTPS，content_url()、includes_url() 是 https，命令列是 http；
+            // 兩種都是網站本身主機、預設連接埠的目錄。
+            $dual = !empty($site['dual']) && $source !== [] && $source['host'] === $site['host']
+                && in_array([$source['scheme'], $source['port']], [['http', 80], ['https', 443]], true);
+            if ($source !== [] && (self::sameOrigin($source, $site) || $dual)) {
                 $path = rtrim(rawurldecode($source['path']), '/');
                 if ($path !== '') {
                     $roots[] = ['path' => $path . '/', 'upload' => $source === $upload];

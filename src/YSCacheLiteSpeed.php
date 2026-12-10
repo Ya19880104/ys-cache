@@ -141,7 +141,12 @@ final class YSCacheLiteSpeed {
         $responseFilter = static function ( array $response, array $args, string $url ) use ( $endpoint, &$wordpressResponse, &$http ): array {
             if ( $url === $endpoint ) {
                 $http = (int) wp_remote_retrieve_response_code( $response );
-                $wordpressResponse = $http === 400 && wp_remote_retrieve_body( $response ) === '0';
+                // 沒有 action 的 admin-ajax.php 送出 X-Robots-Tag: noindex 後以 wp_die( '0', 400 ) 結束。WordPress 的 HTTP 函式庫
+                // （Requests 的 empty() 判斷）把剛好是「0」的本體丟成空字串，所以空本體要再看 admin-ajax 的標頭。
+                $body = wp_remote_retrieve_body( $response );
+                $robots = wp_remote_retrieve_header( $response, 'x-robots-tag' );
+                $robots = is_array( $robots ) ? implode( ',', $robots ) : (string) $robots;
+                $wordpressResponse = $http === 400 && ( $body === '0' || ( $body === '' && stripos( $robots, 'noindex' ) !== false ) );
             }
             return $response;
         };

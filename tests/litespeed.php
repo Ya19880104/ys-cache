@@ -63,7 +63,7 @@ namespace LiteSpeed {
                 $GLOBALS['queue'] = '-1';
             }
             if ( $fixture['see_response'] ) {
-                \apply_filters( 'http_response', [ 'code' => $fixture['code'], 'body' => $fixture['body'] ], $GLOBALS['http_args'], $url );
+                \apply_filters( 'http_response', [ 'code' => $fixture['code'], 'body' => $fixture['body'], 'headers' => $fixture['headers'] ], $GLOBALS['http_args'], $url );
             }
             return $fixture['code'] > 0 && $fixture['code'] < 500;
         }
@@ -90,6 +90,7 @@ namespace {
     function wp_parse_url( $url ) { return parse_url( $url ); }
     function wp_remote_retrieve_response_code( $response ) { return $response['code']; }
     function wp_remote_retrieve_body( $response ) { return $response['body']; }
+    function wp_remote_retrieve_header( $response, $header ) { return $response['headers'][ strtolower( $header ) ] ?? ''; }
 
     function add_filter( $hook, $callback, $priority, $args = 1 ): void {
         $GLOBALS['filters'][ $hook ][] = [ $callback, $args ];
@@ -148,6 +149,7 @@ namespace {
             'stale' => false,
             'code' => 400,
             'body' => '0',
+            'headers' => [ 'x-robots-tag' => 'noindex' ],
             'consume' => true,
             'see_response' => true,
         ], $overrides );
@@ -189,8 +191,16 @@ namespace {
     verify( YSCacheLiteSpeed::purge( [ $url ] )['status'] === 'ok', 'OpenLiteSpeed targeted tag dispatch' );
     verify( $events === [ [ 'litespeed_purge_url', $url ] ], 'only the requested page is sent to the origin' );
 
+    // WordPress 的 HTTP 函式庫（Requests 以 empty() 判斷本體）把 admin-ajax.php 的「0」丟成空字串：空本體加上 admin-ajax 送出的
+    // X-Robots-Tag: noindex 也算 WordPress 的回應（多個同名標頭時是陣列）。
+    foreach ( [ [ 'x-robots-tag' => 'noindex' ], [ 'x-robots-tag' => [ 'nofollow', 'noindex' ] ] ] as $headers ) {
+        reset_fixture( [ 'body' => '', 'headers' => $headers ] );
+        verify( YSCacheLiteSpeed::purge()['status'] === 'ok', 'An empty admin-ajax body with its noindex header confirms the dispatch' );
+    }
+
     foreach ( [
         [ 'code' => 302 ], [ 'code' => 403 ], [ 'code' => 500 ], [ 'code' => 0 ], [ 'body' => 'HTML' ],
+        [ 'body' => '', 'headers' => [] ], [ 'body' => 'HTML', 'headers' => [ 'x-robots-tag' => 'noindex' ] ], [ 'code' => 403, 'body' => '' ],
         [ 'consume' => false ], [ 'see_response' => false ], [ 'race' => true ], [ 'write_queue' => false ],
         [ 'alter_tag' => true ], [ 'stale' => true ], [ 'hook_throws' => true ], [ 'transport_throws' => true ],
     ] as $overrides ) {

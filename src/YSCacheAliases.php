@@ -36,13 +36,24 @@ final class YSCacheAliases {
     /** parse_request 動作一開始的查詢變數（request 篩選器之後、其他外掛的 parse_request 之前）；沒有記錄時是 null。 */
     private static ?array $requestVars = null;
 
+    /** parse_request 動作時比對到的規則與它當時的樣板（[規則, 樣板]）；沒有記錄時是 null。 */
+    private static ?array $requestRule = null;
+
     /**
      * parse_request 動作（最先執行）：記下這時的查詢變數。request 篩選器已經跑完，外掛改過的值（文章格式的 post-format-aside、
      * 舊版 SEO Pack 翻譯過的分類 slug、Permalink Manager 的自訂網址）都在裡面；Custom Post Type Permalinks 之類的外掛之後才在
      * parse_request 把階層式分類的值縮成最後一段。
+     *
+     * 也記下比對到的規則這時的樣板：parse_request() 剛讀過規則（$wp_rewrite->rules），不必重讀。Custom Post Type Permalinks 的分類
+     * 在文章類型之前註冊時，分類連結的規則不在已存的規則裡：找不到內容時 resolve_term_link() 以 option_rewrite_rules 篩選器暫時放進
+     * 規則、重新解析（這個動作會再執行一次），解析完就拿掉，之後再讀規則就找不到這條。
      */
     public static function recordRequest( $wp = null ): void {
+        global $wp_rewrite;
         self::$requestVars = is_object( $wp ) && is_array( $wp->query_vars ?? null ) ? $wp->query_vars : null;
+        $rule = is_object( $wp ) ? (string) ( $wp->matched_rule ?? '' ) : '';
+        $rules = $rule !== '' && is_object( $wp_rewrite ) && is_array( $wp_rewrite->rules ?? null ) ? $wp_rewrite->rules : [];
+        self::$requestRule = is_string( $rules[ $rule ] ?? null ) ? [ $rule, $rules[ $rule ] ] : null;
     }
 
     /**
@@ -478,16 +489,22 @@ final class YSCacheAliases {
      * 查詢變數的端點）交給 endpointAlias()。彙整頁（$archive）沒有那種檢查：taxonomy／term 交給 archiveRouteAlias() 的配對判斷，
      * 分類名稱只有現在仍是某個分類的查詢變數時才放過。分類以 query_var=false 或另一個名稱註冊、或前台不公開查詢時，規則寫的
      * 分類名稱（Custom Post Type Permalinks 把 %分類% 換成「分類名稱=」）一定被 WordPress 丟掉，那一段寫什麼都顯示同一頁。
+     * 規則的樣板以 parse_request 時記下的為準（recordRequest()）：外掛暫時放進去的規則（Custom Post Type Permalinks 的分類連結）
+     * 之後讀不到；沒有記錄或記下的不是這條規則時才重讀已存的規則。
      */
     private static function droppedCapture( array $vars, string $query, bool $archive = false ): bool {
         global $wp, $wp_rewrite;
         $rule = is_object( $wp ) ? (string) ( $wp->matched_rule ?? '' ) : '';
-        if ( $rule === '' || $query === '' || ! is_array( $wp->public_query_vars ?? null ) || ! is_object( $wp_rewrite )
-            || ! method_exists( $wp_rewrite, 'wp_rewrite_rules' ) ) {
+        if ( $rule === '' || $query === '' || ! is_array( $wp->public_query_vars ?? null ) ) {
             return false;
         }
-        $rules = $wp_rewrite->wp_rewrite_rules();
-        $template = is_array( $rules ) && is_string( $rules[ $rule ] ?? null ) ? (string) preg_replace( '~\A[^?]*\?~', '', $rules[ $rule ] ) : '';
+        if ( self::$requestRule !== null && self::$requestRule[0] === $rule ) {
+            $source = self::$requestRule[1];
+        } else {
+            $rules = is_object( $wp_rewrite ) && method_exists( $wp_rewrite, 'wp_rewrite_rules' ) ? $wp_rewrite->wp_rewrite_rules() : [];
+            $source = is_array( $rules ) && is_string( $rules[ $rule ] ?? null ) ? $rules[ $rule ] : '';
+        }
+        $template = (string) preg_replace( '~\A[^?]*\?~', '', $source );
         $captured = [];
         foreach ( explode( '&', $template ) as $pair ) {
             [ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );

@@ -822,6 +822,8 @@ namespace {
     $GLOBALS['wp_rewrite'] = new class( $plainRewrite ) {
         public string $pagination_base;
         public array $endpoints;
+        /** parse_request() 讀過的規則（WP_Rewrite::$rules）；沒有指定時是 null。 */
+        public ?array $rules = null;
 
         public function __construct( object $plain ) {
             $this->pagination_base = $plain->pagination_base;
@@ -910,6 +912,26 @@ namespace {
         '/kitsets/setup/x/', 'kitsets/(.+?)/(.+?)/?$', '', 'doc_cat=setup&private_tax=x' );
     $check( new WP_Post_Type( 'doc' ), [ 'post_type' => 'doc' ], true, 'any value of a taxonomy name without a query variable after a post type archive',
         '/doc-archive/zzz/', 'doc-archive/(.+?)/?$', '', 'post_type=doc&private_tax=zzz' );
+    // 分類在文章類型之前註冊時，Custom Post Type Permalinks 的分類連結規則不在已存的規則裡：找不到內容時 resolve_term_link() 以
+    // option_rewrite_rules 篩選器暫時放進規則、重新解析，解析完就拿掉。以 parse_request 時記下的樣板判斷。
+    $termLinkRule = 'novels/bgenre/(.+?)/?$';
+    $reparsed = static function ( bool $recorded, string $path, string $query ) use ( $termLinkRule ): bool {
+        $GLOBALS['queried'] = new WP_Post_Type( 'doc' );
+        $GLOBALS['wp'] = (object) [ 'query_vars' => [ 'post_type' => 'doc' ], 'matched_rule' => $termLinkRule, 'request' => trim( $path, '/' ),
+            'matched_query' => $query, 'public_query_vars' => $GLOBALS['public_query_vars'] ];
+        $GLOBALS['wp_rewrite']->rules = [ $termLinkRule => 'index.php?private_tax=$matches[1]&post_type=doc' ] + $GLOBALS['rewrite_rules'];
+        Aliases::recordRequest( $recorded ? $GLOBALS['wp'] : (object) [ 'query_vars' => [ 'post_type' => 'doc' ] ] );
+        $GLOBALS['wp_rewrite']->rules = $GLOBALS['rewrite_rules'];
+        return Aliases::isAlias( $path );
+    };
+    expect_same( true, $reparsed( true, '/novels/bgenre/zzz/x/', 'private_tax=zzz%2Fx&post_type=doc' ),
+        'Refuse the alias: any parent under a term link rule that CPTP adds only while it parses the request again' );
+    expect_same( true, $reparsed( true, '/novels/bgenre/x/', 'private_tax=x&post_type=doc' ),
+        'Refuse the alias: the CPTP term link itself, which shows the whole post type archive' );
+    expect_same( false, $reparsed( false, '/novels/bgenre/zzz/x/', 'private_tax=zzz%2Fx&post_type=doc' ),
+        'Store the address: a rule that neither the recorded request nor the stored rules know' );
+    $GLOBALS['wp_rewrite']->rules = null;
+    Aliases::recordRequest();
     // 日期彙整也一樣（查詢物件是 null）：殘留的路由要在日期彙整正式網址的清除群組裡，一般的日期彙整照常寫入。
     $GLOBALS['rewrite_rules'] += [
         '([0-9]{4})/([0-9]{1,2})/events/([^/]+)/?$' => 'index.php?year=$matches[1]&monthnum=$matches[2]&r15_event=$matches[3]',

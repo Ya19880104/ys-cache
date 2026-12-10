@@ -22,6 +22,18 @@ final class YSCacheNginx {
         return $connection === null ? '' : hash( 'sha256', serialize( [ $connection['port'], $connection['site'] ] ) );
     }
 
+    /**
+     * 0.2.0-beta.5 的身分：網站位址取自這次請求的 home_url()。網站位址是 http、由代理提供 https 時，網頁請求的 home_url() 是 https，
+     * 與目前的身分不同；升級前由網頁請求排入、還沒執行的清除工作據此辨認（YSCacheEnhancePurge::runJob()），不被當成別的設定而刪掉。
+     * 與目前的身分相同時回傳空字串。只為從 beta.5 升級保留。
+     */
+    public static function legacyFingerprint(): string {
+        $credentials = self::credentials();
+        $site = $credentials === null ? null : self::site( true );
+        $legacy = $site === null ? '' : hash( 'sha256', serialize( [ $credentials['port'], $site ] ) );
+        return $legacy !== self::fingerprint() ? $legacy : '';
+    }
+
     public static function status(): array {
         $probe = self::probe( self::connection() );
         return [
@@ -83,9 +95,10 @@ final class YSCacheNginx {
      * 網站本身的位址：home 選項（get_option()，不經 home_url 篩選器）。語言網域的請求或它觸發的 WP-Cron 裡，home_url() 是語言網域
      * （TranslatePress Multiple Domains）；網站位址是 http、由代理提供 https 時，網頁請求的 home_url() 是 https、命令列是 http。
      * 以 home_url() 為準時，背景工作的身分在這些情境下不同、整筆被刪掉，迴路清除也會核對到語言網域的主機。
+     * $legacy 為 true 時照 beta.5 以 home_url() 為準，只用來辨認升級前排入的工作（legacyFingerprint()）。
      */
-    private static function site(): ?array {
-        $home = function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
+    private static function site( bool $legacy = false ): ?array {
+        $home = ! $legacy && function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
         $parts = wp_parse_url( $home !== '' ? rtrim( $home, '/' ) . '/' : home_url( '/' ) );
         if ( ! is_array( $parts ) ) {
             return null;

@@ -394,6 +394,17 @@ check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://de
 $GLOBALS['http'] = [];
 Providers::purge($siteOnly, 'urls', ['/zh/shop/', 'https://other.example.org/zh/product/', 'https://dev.example.com:8443/zh/product/']);
 check(json_decode($GLOBALS['http'][0][1]['body'], true), ['files' => ['http://dev.example.com/zh/shop/', 'https://dev.example.com/zh/shop/']], 'An https URL on another host or port is not the site');
+// 同網域的靜態檔層（沒有主機名稱）：網頁請求經代理時 content_url()、上傳目錄是 https，網站位址是 http；兩種都是網站本身的目錄，
+// 靜態檔的 http 與 https 兩個版本都清，其他連接埠不算。
+unset($GLOBALS['home_url']);
+$staticOnly = Providers::sanitize(['cdn' => [array_replace($cf, ['scope' => 'static'])]]);
+$GLOBALS['http'] = [];
+Providers::purge($staticOnly, 'urls', ['https://dev.example.com/wp-content/plugins/shop/app.css?ver=2', '/wp-content/uploads/2026/12/a.jpg',
+    'https://dev.example.com:8443/wp-content/plugins/shop/app.css', '/zh/shop/']);
+check(json_decode(end($GLOBALS['http'])[1]['body'], true), ['files' => [
+    'http://dev.example.com/wp-content/plugins/shop/app.css?ver=2', 'https://dev.example.com/wp-content/plugins/shop/app.css?ver=2',
+    'http://dev.example.com/wp-content/uploads/2026/12/a.jpg', 'https://dev.example.com/wp-content/uploads/2026/12/a.jpg',
+]], 'A same-domain static layer on an http site address purges both copies of site files');
 // https 網站不受影響：只清 https。
 $GLOBALS['home_url'] = $GLOBALS['home_option'] = 'https://dev.example.com';
 $GLOBALS['http'] = [];

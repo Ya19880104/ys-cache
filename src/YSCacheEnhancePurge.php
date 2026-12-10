@@ -49,9 +49,11 @@ final class YSCacheEnhancePurge {
         }
         $change = wp_generate_uuid4();
         $now = time();
+        $legacy = self::legacyTarget( $providers, self::automaticCdnLayers( $providers ), $stock, ! empty( $settings['enabled'] ) );
         for ( $try = 0; $try < self::WRITE_ATTEMPTS; $try++ ) {
             $previous = YSCacheSettingsRepo::readPurgeRecord( $name );
-            $sameTarget = ( $previous['target'] ?? '' ) === $target;
+            // 升級前以舊身分排入的同一個設定的工作：合併後換成目前的身分（legacyTarget()）。
+            $sameTarget = ( $previous['target'] ?? '' ) === $target || ( $legacy !== '' && ( $previous['target'] ?? '' ) === $legacy );
             if ( $previous !== [] && ! $sameTarget ) {
                 $current = YSCache::settings( true );
                 $currentProviders = (array) ( $current['providers'] ?? [] );
@@ -157,7 +159,18 @@ final class YSCacheEnhancePurge {
         $stock = $name === self::STOCK_PENDING;
         $providers = (array) ( $settings['providers'] ?? [] );
         $cdn = self::automaticCdnLayers( $providers );
-        if ( empty( $settings['auto_purge'] ) || self::target( $providers, $cdn, $stock, ! empty( $settings['enabled'] ) ) !== ( $pending['target'] ?? '' ) ) {
+        $local = ! empty( $settings['enabled'] );
+        $target = self::target( $providers, $cdn, $stock, $local );
+        $legacy = $target !== '' && ( $pending['target'] ?? '' ) !== $target ? self::legacyTarget( $providers, $cdn, $stock, $local ) : '';
+        if ( ! empty( $settings['auto_purge'] ) && $legacy !== '' && ( $pending['target'] ?? '' ) === $legacy ) {
+            // 升級前以舊身分排入的同一個設定的工作：換成目前的身分照常執行，不當成別的設定整筆刪掉。
+            $upgraded = array_replace( $pending, [ 'target' => $target ] );
+            if ( ! YSCacheSettingsRepo::changePurgeRecord( $name, $pending, $upgraded ) ) {
+                return;
+            }
+            $pending = $upgraded;
+        }
+        if ( empty( $settings['auto_purge'] ) || $target !== ( $pending['target'] ?? '' ) ) {
             YSCacheSettingsRepo::changePurgeRecord( $name, $pending, null );
             return;
         }
@@ -279,7 +292,16 @@ final class YSCacheEnhancePurge {
         } ) );
     }
 
-    private static function target( array $providers, array $cdn, bool $stock, bool $local ): string {
+    /**
+     * 從 0.2.0-beta.5 升級前排入的工作的身分：beta.5 以這次請求的 home_url() 算 Nginx 的身分（YSCacheNginx::legacyFingerprint()），
+     * 網站位址是 http、由代理提供 https 時與目前不同。沒有不同的舊身分時回傳空字串。
+     */
+    private static function legacyTarget( array $providers, array $cdn, bool $stock, bool $local ): string {
+        $nginx = ! empty( $providers['nginx']['enabled'] ) ? YSCacheNginx::legacyFingerprint() : '';
+        return $nginx === '' ? '' : self::target( $providers, $cdn, $stock, $local, $nginx );
+    }
+
+    private static function target( array $providers, array $cdn, bool $stock, bool $local, string $nginx = '' ): string {
         $enhance = $providers['enhance'] ?? [];
         $enhance_enabled = ! empty( $enhance['enabled'] );
         $litespeed_enabled = ! empty( $providers['litespeed']['enabled'] );
@@ -317,7 +339,7 @@ final class YSCacheEnhancePurge {
             $identity['litespeed'] = true;
         }
         if ( $nginx_enabled ) {
-            $identity['nginx'] = YSCacheNginx::fingerprint();
+            $identity['nginx'] = $nginx !== '' ? $nginx : YSCacheNginx::fingerprint();
         }
         if ( $aliases !== [] ) {
             $identity['aliases'] = $aliases;

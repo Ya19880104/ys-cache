@@ -7,6 +7,8 @@ namespace YangSheep\Cache {
 
     final class YSCacheNginx {
         public static function fingerprint(): string { return $GLOBALS['nginx_fingerprint'] ?? 'configured-host'; }
+        /** beta.5 以這次請求的 home_url() 算出的身分；與目前相同時是空字串。 */
+        public static function legacyFingerprint(): string { return $GLOBALS['nginx_legacy'] ?? ''; }
     }
 
     final class YSCache {
@@ -533,6 +535,33 @@ namespace {
     $nginx_fingerprint = 'reconfigured-host';
     run_worker( pending()['next_run'] );
     verify( count( $dispatched ) === 1 && ! pending(), 'A pending job cannot clear a different Nginx listener' );
+
+    // 從 beta.5 手動升級：網站位址是 http、由代理提供 https 時，beta.5 的網頁請求以 home_url()（https）算 Nginx 的身分。
+    // 升級前排入的工作換成目前的身分照常執行；升級後的變更與它合併，排入的頁面不會遺失。
+    $responses = [ $nativeNginx, $nativeNginx ];
+    $nginx_fingerprint = 'beta5-https-home';
+    $nginx_legacy = '';
+    stock_change( [ $stock_urls[0] ] );
+    content_change( $provider_settings );
+    $beta5Target = pending( true )['target'];
+    $nginx_fingerprint = 'home-option-http';
+    $nginx_legacy = 'beta5-https-home';
+    stock_change( [ $stock_urls[1] ] );
+    verify( pending( true )['target'] !== $beta5Target && array_keys( pending( true )['urls'] ) === [ $stock_urls[0], $stock_urls[1] ],
+        'A stock change after the upgrade merges into the job queued before it' );
+    // 庫存工作的合併視窗比整站工作長：輪到它時兩筆都執行。
+    run_worker( pending( true )['next_run'] );
+    verify( end( $stock_dispatched )[0] === [ $stock_urls[0], $stock_urls[1] ] && ! pending( true ), 'The merged stock job runs with every page' );
+    verify( count( $dispatched ) === 2 && ! pending(), 'A full job queued before the upgrade still runs' );
+    // 舊身分也對不上（例如連接埠改了）時照常刪掉。
+    $nginx_fingerprint = 'beta5-https-home';
+    $nginx_legacy = '';
+    content_change( $provider_settings );
+    $nginx_fingerprint = 'home-option-http';
+    $nginx_legacy = 'another-listener';
+    run_worker( pending()['next_run'] );
+    verify( count( $dispatched ) === 2 && ! pending(), 'A job from another listener is still dropped after the upgrade' );
+    unset( $nginx_fingerprint, $nginx_legacy );
 
     echo "Automatic origin and CDN purge checks passed.\n";
 }
