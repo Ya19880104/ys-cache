@@ -292,6 +292,28 @@ namespace {
             echo json_encode( YangSheep\Cache\YSCache::purgeStockPages( [ 'https://' . FIXTURE_HOST . '/stock-item/' ], [] ) );
             return;
         }
+        if ( $path === '/__purge-stock-http/' ) {
+            // 主機排程以純 http 直接呼叫原站的 wp-cron.php（網頁請求，不是命令列）：網站位址是 http、沒有 HTTPS，佇列裡是網頁記下的
+            // https 網址。?foreign=1 時 drop-in 換成別人的，提前快取沒有在運作，工作要照常清除。
+            unset( $_SERVER['HTTPS'] );
+            $GLOBALS['fixture_options']['home'] = 'http://' . FIXTURE_HOST;
+            $GLOBALS['fixture_home_scheme'] = 'http';
+            $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
+            $saved = ! empty( $_GET['foreign'] ) ? (string) file_get_contents( $dropin ) : null;
+            if ( $saved !== null ) {
+                file_put_contents( $dropin, "<?php\n// another cache plugin\n" );
+            }
+            try {
+                $result = YangSheep\Cache\YSCache::purgeStockPages( [ 'https://' . FIXTURE_HOST . '/stock-item/' ], [] );
+            } finally {
+                if ( $saved !== null ) {
+                    file_put_contents( $dropin, $saved );
+                }
+            }
+            header( 'Content-Type: application/json' );
+            echo json_encode( [ 'cli' => defined( 'WP_CLI' ), 'result' => $result ] );
+            return;
+        }
         if ( $path === '/__save/' ) {
             $saved = YangSheep\Cache\YSCache::save( [ 'early' => '1', 'serve_cart_visitors' => '', 'preload' => 0,
                 'ignore_params' => "campaign_ref\n<b>partner</b>", 'early_paths' => '/', 'early_pixel_shell' => true, 'guest_template' => true ] );
@@ -1476,6 +1498,16 @@ namespace {
         expect_same( 'ok', $cliWorker[0]['status'] ?? null, 'The background stock job run from the command line reports success' );
         expect_same( '', (string) @file_get_contents( $root . '/events.log' ), 'The command-line job does not purge the page twice' );
         expect_same( 'HIT', $header( $fetch( '/stock-item/' ), 'x-ys-cache' ), 'The command-line job keeps the refilled early entry' );
+        // 主機排程以純 http 呼叫 wp-cron.php（網頁請求、沒有 HTTPS）：drop-in 仍屬於這個網站，同樣不再清一次。
+        $httpWorker = json_decode( $fetch( '/__purge-stock-http/' )['body'], true );
+        expect_same( [ false, 'ok' ], [ $httpWorker['cli'] ?? null, $httpWorker['result'][0]['status'] ?? null ], 'The background stock job run by plain-http WP-Cron reports success' );
+        expect_same( '', (string) @file_get_contents( $root . '/events.log' ), 'The plain-http WP-Cron job does not purge the page twice' );
+        expect_same( 'HIT', $header( $fetch( '/stock-item/' ), 'x-ys-cache' ), 'The plain-http WP-Cron job keeps the refilled early entry' );
+        // drop-in 不是我們的（提前快取沒有在運作）時，工作照常清除本機頁面。
+        $foreignWorker = json_decode( $fetch( '/__purge-stock-http/?foreign=1' )['body'], true );
+        expect_same( 'ok', $foreignWorker['result'][0]['status'] ?? null, 'The plain-http job with another drop-in reports success' );
+        expect_same( "purged /stock-item/\n", (string) @file_get_contents( $root . '/events.log' ), 'Without our drop-in the plain-http job purges the page' );
+        @unlink( $root . '/events.log' );
 
         // 推測式預取只排除購物車、結帳與帳戶頁。
         expect_same( [ '/wp-admin/*', '/cart', '/cart/*', '/checkout', '/checkout/*', '/my-account', '/my-account/*' ],

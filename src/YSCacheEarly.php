@@ -417,14 +417,15 @@ final class YSCacheEarly {
 
     /**
      * 這個網站能用提前快取：設定要求（wanted()），WP_CACHE 開啟、不是多站台，而且網站位址是 HTTPS（sync() 接上 drop-in 的條件）。
-     * 命令列看不出 HTTPS 時（網站位址是 http、網頁由代理提供 https）以 drop-in 是否在為準。不看 drop-in 現在在不在：
-     * 命令列的清除卸下 drop-in 時，提示與預載佇列仍然有意義。
+     * 請求看不出 HTTPS 時（網站位址是 http、網頁由代理提供 https；命令列，或主機排程以純 http 直接呼叫原站的 wp-cron.php）
+     * 以 drop-in 是否在為準：這種網站的 drop-in 只有 https 請求接得上，在就代表提前快取正為這個網站運作。網站位址是 https 時
+     * 不看 drop-in 現在在不在：命令列的清除卸下 drop-in 時，提示與預載佇列仍然有意義。
      */
     public static function possible( array $settings ): bool {
         if ( ! self::wanted( $settings ) || ! defined( 'WP_CACHE' ) || ! WP_CACHE || ( function_exists( 'is_multisite' ) && is_multisite() ) ) {
             return false;
         }
-        return self::host() !== '' || ( self::commandLine() && self::owned() );
+        return self::host() !== '' || self::owned();
     }
 
     /** 早期讀取器已安裝，且這次請求可以使用寫入端。 */

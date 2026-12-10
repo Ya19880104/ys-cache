@@ -441,7 +441,7 @@ final class YSCache {
         $results = [];
         if ( self::usesLocalHtml( $settings ) || self::usesLiteSpeed( $settings ) || self::usesNginx( $settings ) || self::hasEdgeHtml( $settings ) ) {
             // 早期快取的頁面已在變更當下由 invalidateStockOnChange() 同步清除；再清一次只會丟掉預載剛補上的頁面。
-            // 命令列看不出 HTTPS（網站位址是 http、由代理提供 https）時以 possible() 判斷：drop-in 仍屬於這個網站就不再清。
+            // 看不出 HTTPS 的命令列或純 http 的 WP-Cron（網站位址是 http、由代理提供 https）以 possible() 判斷：drop-in 仍屬於這個網站就不再清。
             foreach ( YSCacheEarly::activeOnSite( $settings ) || YSCacheEarly::possible( $settings ) ? [] : array_keys( $paths ) as $path ) {
                 if ( ! YSCacheSettingsRepo::invalidatePage( $path ) ) {
                     return [ self::pagePurgeResult( 'YS CACHE', 'error', __( 'The page cache generation could not be updated.', 'ys-cache' ) ) + [ 'retryable' => true ] ];
