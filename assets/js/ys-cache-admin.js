@@ -405,9 +405,14 @@
 
     // 一次驗證會對每個無效欄位各觸發一次 invalid（依頁面順序）。只切到第一個欄位的分頁：瀏覽器聚焦並提示的是第一個欄位，
     // 若再切到後面欄位的分頁，第一個欄位就被隱藏、無法聚焦（與存檔時的位元組檢查一致，也是第一個欄位）。
+    // 後面的欄位留在原本的分頁。藏起來、看不到的欄位取消預設處理：瀏覽器一次只提示一個欄位，不取消的話 Chrome 會在
+    // console 記錄「An invalid form control … is not focusable」。看得到的欄位不取消，第一個欄位萬一無法聚焦時，瀏覽器改提示它。
     let invalidHandled = false;
     form.addEventListener('invalid', (event) => {
-        if (invalidHandled) return;
+        if (invalidHandled) {
+            if (!event.target.getClientRects().length) event.preventDefault();
+            return;
+        }
         invalidHandled = true;
         setTimeout(() => { invalidHandled = false; });
         const panel = event.target.closest('[data-tab-panel]');

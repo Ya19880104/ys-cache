@@ -198,8 +198,11 @@ namespace {
     expect_same( true, str_contains( $script, "querySelectorAll('textarea[data-max-bytes]')" ) && str_contains( $script, 'oversized.reportValidity()' )
         && str_contains( $script, 'setCustomValidity(valid' ), 'The settings page checks the byte limit and reports it next to the field' );
     // 兩個分頁的欄位同時超過時，只切到第一個欄位的分頁：再切到後面的分頁會把第一個欄位藏起來，瀏覽器無法聚焦提示。
-    expect_same( true, (bool) preg_match( "~addEventListener\('invalid', \(event\) => \{\s*if \(invalidHandled\) return;\s*invalidHandled = true;~", $script ),
-        'An invalid event switches tabs only for the first invalid field' );
+    // 後面藏在其他分頁的欄位取消預設處理（Chrome 才不會記錄無法聚焦的錯誤），第一個欄位與看得到的欄位不取消，瀏覽器照常提示。
+    $invalidListener = preg_match( "~addEventListener\('invalid', \(event\) => \{(.*?)\}, true\);~s", $script, $listener ) ? $listener[1] : '';
+    expect_same( true, (bool) preg_match( "~^\s*if \(invalidHandled\) \{\s*if \(!event\.target\.getClientRects\(\)\.length\) event\.preventDefault\(\);\s*return;\s*\}\s*invalidHandled = true;~", $invalidListener ),
+        'An invalid event switches tabs only for the first invalid field and silences later hidden ones' );
+    expect_same( 1, substr_count( $invalidListener, 'preventDefault' ), 'The first invalid field keeps the browser report' );
     // 整份設定的上限大於所有規則欄位都填到上限的大小（瀏覽器的 JSON.stringify 不跳脫中文與 /，wp_magic_quotes() 再加反斜線）：
     // 每個欄位都合法時，整份設定不會被當成格式錯誤。
     $admin = (string) file_get_contents( dirname( __DIR__ ) . '/src/Admin/YSCacheAdmin.php' );
