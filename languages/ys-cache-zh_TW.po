@@ -1481,8 +1481,8 @@ msgid "YS CACHE turned on WP_CACHE in wp-config.php. The early cache starts with
 msgstr "YS CACHE 已在 wp-config.php 開啟 WP_CACHE，下一次載入頁面時提前快取就會開始運作。"
 
 #: src/YSCacheWpConfig.php
-msgid "wp-config.php turns on WP_CACHE, but WordPress still sees it as off, so the early cache cannot run. The setting must come before the line that loads wp-settings.php, and nothing earlier, such as another configuration file, may set WP_CACHE to false. If the server keeps running old PHP files, clear OPcache."
-msgstr "wp-config.php 已開啟 WP_CACHE，但 WordPress 仍視為關閉，提前快取無法運作。這項設定必須位於載入 wp-settings.php 的那一行之前，而且在它之前不能有其他地方（例如另一個設定檔）把 WP_CACHE 設為 false。若伺服器仍在執行舊的 PHP 檔案，請清除 OPcache。"
+msgid "wp-config.php turns on WP_CACHE, but WordPress still sees it as off, so the early cache cannot run. Check that the definition is not inside a condition that is false on this site, that it comes before the line that loads wp-settings.php, and that nothing earlier, such as another configuration file, sets WP_CACHE to false. If the server keeps running old PHP files, clear OPcache."
+msgstr "wp-config.php 已開啟 WP_CACHE，但 WordPress 仍視為關閉，提前快取無法運作。請確認這個定義沒有放在這個網站不成立的條件裡、位於載入 wp-settings.php 的那一行之前，而且在它之前沒有其他地方（例如另一個設定檔）把 WP_CACHE 設為 false。若伺服器仍在執行舊的 PHP 檔案，請清除 OPcache。"
 
 #: src/YSCacheWpConfig.php
 msgid "WP_CACHE is off, so the early cache cannot run. YS CACHE does not turn it on while wp-content holds an advanced-cache.php file from another plugin. Delete that file if its plugin is no longer used."
@@ -1517,9 +1517,24 @@ msgid "Open YS CACHE settings"
 msgstr "開啟 YS CACHE 設定"
 
 #. translators: %s: path of the wp-config.php file.
-#: templates/admin/settings.php
-msgid "To turn it on yourself, set WP_CACHE to true in %s, above the line that loads wp-settings.php:"
-msgstr "若要自行開啟，請在 %s 載入 wp-settings.php 的那一行之前，將 WP_CACHE 設為 true："
+#: src/YSCacheWpConfig.php
+msgid "To turn it on yourself, add this line to %s, above the line that loads wp-settings.php:"
+msgstr "若要自行開啟，請在 %s 載入 wp-settings.php 的那一行之前，加上這一行："
+
+#. translators: %s: path of the wp-config.php file.
+#: src/YSCacheWpConfig.php
+msgid "To turn it on yourself, change the value of the existing WP_CACHE definition in %s from false to true:"
+msgstr "若要自行開啟，請將 %s 裡現有 WP_CACHE 定義的值從 false 改成 true："
+
+#. translators: %s: path of the wp-config.php file.
+#: src/YSCacheWpConfig.php
+msgid "To turn it on yourself, replace every WP_CACHE definition in %s with this one line, above the line that loads wp-settings.php. Do not add it next to the existing definitions:"
+msgstr "若要自行開啟，請把 %s 裡所有 WP_CACHE 的定義換成下面這一行，放在載入 wp-settings.php 的那一行之前。不要在現有的定義之外另外加上："
+
+#. translators: %s: path of the wp-config.php file.
+#: src/YSCacheWpConfig.php
+msgid "To turn it on yourself, edit %s. If it already defines WP_CACHE, change that definition to true instead of adding a line. Otherwise add this line above the line that loads wp-settings.php:"
+msgstr "若要自行開啟，請編輯 %s：已經有 WP_CACHE 的定義時，把那個定義改成 true，不要另外加一行；沒有定義時，在載入 wp-settings.php 的那一行之前加上這一行："
 
 #: src/Admin/YSCacheAdmin.php
 msgid "WP_CACHE was turned on in wp-config.php, so the early cache starts with the next page load."

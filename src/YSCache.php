@@ -341,7 +341,15 @@ final class YSCache {
             if ( $slug === 'litespeed-cache' && self::usesLiteSpeed( $settings ) ) {
                 continue;
             }
-            if ( in_array( $slug, [ 'wp-rocket', 'wp-super-cache', 'w3-total-cache', 'litespeed-cache', 'cache-enabler', 'wp-fastest-cache', 'breeze', 'flying-press', 'swift-performance', 'swift-performance-lite', 'siteground-optimizer', 'comet-cache' ], true ) ) {
+            // SiteGround Speed Optimizer（資料夾 sg-cachepress）在 SiteGround 主機上預先安裝、一直啟用：只在它的動態快取或檔案快取
+            // 開啟時讓開，兩種都關閉時照常快取（與 SG 自己的 Options::is_enabled() 判斷相同）。
+            if ( $slug === 'sg-cachepress' ) {
+                if ( (int) get_option( 'siteground_optimizer_enable_cache', 0 ) === 1 || (int) get_option( 'siteground_optimizer_file_caching', 0 ) === 1 ) {
+                    return $slug;
+                }
+                continue;
+            }
+            if ( in_array( $slug, [ 'wp-rocket', 'wp-super-cache', 'w3-total-cache', 'litespeed-cache', 'cache-enabler', 'wp-fastest-cache', 'breeze', 'flying-press', 'swift-performance', 'swift-performance-lite', 'comet-cache' ], true ) ) {
                 return $slug;
             }
         }

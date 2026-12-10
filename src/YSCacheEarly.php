@@ -898,8 +898,9 @@ final class YSCacheEarly {
      * invalidate() 清不掉而卸下 drop-in 之後（例如 WP-CLI 或系統排程以 root、另一個帳號執行，存取不到網頁建立的儲存區），
      * 由之後的網頁請求重新接上：sync() 重新接上前會先換一個世代，舊副本不會復活；接上後清除全站，讓預載補回。
      * 命令列不重新接上（它正是存取不到儲存區的那一方）。最近一次卸下、卸下期間清不到儲存區的清除（postponeReattach()）或接回失敗後
-     * 5 分鐘內不嘗試，命令列工作一再清除時等它停下來才接回。這個網頁請求也用不了儲存區時不嘗試，也不佔用這次機會。
-     * 只看自動載入的選項清單，平常的請求不會多一次查詢。
+     * 5 分鐘內不嘗試，命令列工作一再清除時等它停下來才接回。這個網頁請求本來就接不上時不嘗試，也不佔用這次機會：用不了儲存區、
+     * 這個請求的 WP_CACHE 仍是 false（wp-config.php 剛開啟 WP_CACHE 之前就開始的請求、OPcache 還在用舊的編譯結果），
+     * 或沒有 HTTPS（網站位址是 http、由代理提供 https 時的 http 請求）。只看自動載入的選項清單，平常的請求不會多一次查詢。
      */
     private static function maybeReattach( array $settings ): void {
         $options = self::commandLine() || ! function_exists( 'wp_load_alloptions' ) ? [] : wp_load_alloptions();
@@ -910,7 +911,8 @@ final class YSCacheEarly {
             delete_option( self::REATTACH_OPTION );
             return;
         }
-        if ( (int) $options[ self::REATTACH_OPTION ] > time() - self::REATTACH_RETRY || self::directory() === '' ) {
+        if ( (int) $options[ self::REATTACH_OPTION ] > time() - self::REATTACH_RETRY || self::directory() === ''
+            || ! ( defined( 'WP_CACHE' ) && WP_CACHE ) || self::host() === '' ) {
             return;
         }
         update_option( self::REATTACH_OPTION, time(), true );
@@ -1053,7 +1055,7 @@ final class YSCacheEarly {
 
     /**
      * wp-config.php 剛開啟 WP_CACHE（YSCacheWpConfig）：這個請求的 WP_CACHE 仍是 false，接不上 drop-in。接回紀錄記成 0，
-     * 下一個網頁請求就由 maybeReattach() 接上（不必等 REATTACH_RETRY 秒），網站管理員不必再存一次設定。
+     * 下一個能接上的網頁請求就由 maybeReattach() 接上（不必等 REATTACH_RETRY 秒），網站管理員不必再存一次設定。
      */
     public static function attachSoon(): void {
         self::recordReattach( 0 );

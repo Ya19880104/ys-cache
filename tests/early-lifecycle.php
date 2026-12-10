@@ -583,6 +583,17 @@ namespace {
         expect_same( false, Early::owned(), 'Without the record a missing drop-in is left alone' );
         expect_same( true, Early::sync( $settings ), 'Reattach for the following checks' );
 
+        // wp-config.php 剛開啟 WP_CACHE（attachSoon() 把紀錄記成 0）：本來就接不上的請求（沒有 HTTPS、WP_CACHE 仍是 false）
+        // 不佔用這次機會，下一個能接上的請求立刻接上，不必等 5 分鐘。
+        expect_same( true, Early::remove(), 'Detach before WP_CACHE is turned on' );
+        Early::attachSoon();
+        $GLOBALS['home_url_scheme'] = 'http';
+        Early::maybeUpgrade( $settings );
+        unset( $GLOBALS['home_url_scheme'] );
+        expect_same( [ false, 0 ], [ Early::owned(), $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ], 'A request without HTTPS does not use up the attach' );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'The next HTTPS request attaches right away' );
+
         // 卸下期間又有清不到儲存區的清除（長時間的命令列工作，directory() 是空字串）：等待從最近一次這種清除起算，最多每分鐘寫一次。
         $setDirectory( '' );
         $resetStore();

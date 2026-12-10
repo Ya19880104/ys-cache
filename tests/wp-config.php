@@ -30,6 +30,20 @@ namespace YangSheep\Cache {
             $GLOBALS['attach_soon'] = ( $GLOBALS['attach_soon'] ?? 0 ) + 1;
         }
     }
+
+    /** 測試替身：$GLOBALS['fsync_fails'] 模擬網路儲存在寫回時才回報的錯誤（例如 NFS 配額已滿）：資料沒有留下，回傳 false。 */
+    function fsync( $stream ): bool {
+        if ( ! empty( $GLOBALS['fsync_fails'] ) ) {
+            ftruncate( $stream, 0 );
+            return false;
+        }
+        return \fsync( $stream );
+    }
+
+    /** 測試替身：$GLOBALS['rename_fails'] 模擬檔案與資料夾都能寫、卻無法取代原檔（例如以單一檔案掛載進容器）。 */
+    function rename( string $from, string $to ): bool {
+        return empty( $GLOBALS['rename_fails'] ) && \rename( $from, $to );
+    }
 }
 
 namespace {
@@ -152,7 +166,7 @@ namespace {
         $status = static fn ( string $code ): string => Config::plan( $code )['status'];
 
         // 一般的 wp-config.php：加在載入 wp-settings.php 的那一行上面，再分析一次就不需要再改。
-        expect_same( [ 'status' => 'change', 'code' => $inserted ], $plan( $sample ), 'The setting goes right above the line that loads wp-settings.php' );
+        expect_same( [ 'status' => 'change', 'kind' => 'add', 'code' => $inserted ], $plan( $sample ), 'The setting goes right above the line that loads wp-settings.php' );
         expect_same( 'present', $status( $inserted ), 'A file with the YS CACHE line needs no second line' );
         expect_same( 1, substr_count( $inserted, "define( 'WP_CACHE'" ), 'Exactly one definition is added' );
 
@@ -202,14 +216,29 @@ namespace {
         $top = "<?php define( 'WP_CACHE', false ); ?>\n<?php\n" . substr( $sample, 6 );
         expect_same( str_replace( 'false', 'true', $top ), $plan( $top )['code'] ?? null, 'A definition closed by ?> is changed in place' );
 
-        // YS CACHE 的那一行已在，WP Rocket 停用時又在最上面寫了 false：把那個 false 改成 true，不再加一行。
+        // YS CACHE 的那一行已在，WP Rocket 停用時又在最上面寫了 false（它看不到包在 if 裡的那一行）：把那個 false 改成 true，
+        // 並移除 YS CACHE 的那一行，檔案裡只留一個定義（之後改寫每個 define 的外掛不會把它變成兩個沒有保護的定義）。
         $rocketAgain = "<?php\ndefine( 'WP_CACHE', false ); // Added by WP Rocket\n" . substr( $inserted, 6 );
-        expect_same( "<?php\ndefine( 'WP_CACHE', true ); // Added by WP Rocket\n" . substr( $inserted, 6 ), $plan( $rocketAgain )['code'] ?? null, 'An earlier false is changed instead of adding a line' );
+        $rocketOn = "<?php\ndefine( 'WP_CACHE', true ); // Added by WP Rocket\n" . substr( $sample, 6 );
+        expect_same( [ 'status' => 'change', 'kind' => 'change', 'code' => $rocketOn ], $plan( $rocketAgain ), 'An earlier false is changed and the YS CACHE line goes' );
+        expect_same( 1, substr_count( $plan( $rocketAgain )['code'], "define( 'WP_CACHE'" ), 'One definition is left' );
+        expect_same( $rocketOn, $plan( str_replace( $line, $line . "\n" . $line, $rocketAgain ) )['code'] ?? null, 'Every copy of the YS CACHE line goes' );
+        expect_same( str_replace( "/* That's all", "define( 'WP_CACHE', true );\n/* That's all", $sample ),
+            $plan( str_replace( "/* That's all", "define( 'WP_CACHE', false );\n/* That's all", $inserted ) )['code'] ?? null, 'A false in the middle of the file' );
+        expect_same( str_replace( $require, "define( 'WP_CACHE', true );\n" . $require, $sample ),
+            $plan( str_replace( $line . "\n", $line . "\ndefine( 'WP_CACHE', false );\n", $inserted ) )['code'] ?? null, 'A false right below the YS CACHE line' );
+        $rocketCrlf = str_replace( "\n", "\r\n", $rocketAgain );
+        expect_same( str_replace( "\n", "\r\n", $rocketOn ), $plan( $rocketCrlf )['code'] ?? null, 'The YS CACHE line goes with its CRLF line end' );
 
         // 已經是 true（這個請求卻仍是關閉的）：不改。
         foreach ( [ "define( 'WP_CACHE', true );", "define( 'WP_CACHE', 1 );", "define( 'WP_CACHE', \\TRUE );" ] as $true ) {
             expect_same( 'present', $status( "<?php\n" . $true . "\n" . substr( $sample, 6 ) ), 'An existing true definition is left alone: ' . $true );
         }
+        // 條件裡的 true（例如只在正式站開啟）在條件不成立的網站上仍是關閉的：不改，說明先提到條件。
+        expect_same( 'present', $status( "<?php\nif ( getenv( 'WP_ENV' ) === 'production' ) { define( 'WP_CACHE', true ); }\n" . substr( $sample, 6 ) ),
+            'A true definition inside a condition is left alone' );
+        expect_same( true, str_contains( Config::message( 'present' ), 'Check that the definition is not inside a condition that is false on this site' ),
+            'The explanation names the condition first' );
 
         // YS CACHE 不改的定義：運算式、多個定義、條件裡的定義、const。
         foreach ( [
@@ -273,6 +302,25 @@ namespace {
         // 語法錯誤：不改。
         expect_same( 'error', $status( "<?php\ndefine( 'WP_CACHE', false\n" . $require . "\n" ), 'A file with a syntax error is left alone' );
 
+        // 包在括號、函式參數或陣列裡的 require／include 不是載入 wp-settings.php 的那一行：它的運算式在外層的右括號或逗號結束，
+        // 不會一路掃到真正那一行而變成兩個（以前因此回報找不到唯一一行）。包括舊版沒有大括號的結尾。
+        $oldTail = "if ( !defined('ABSPATH') )\n\tdefine('ABSPATH', dirname(__FILE__) . '/');\nrequire_once(ABSPATH . 'wp-settings.php');\n";
+        foreach ( [
+            "<?php\ndefine( 'DB_PASSWORD', require __DIR__ . '/secret.php' );\n" . $oldTail,
+            "<?php\nforeach ( ( require __DIR__ . '/salts.php' ) as \$k => \$v ) { define( \$k, \$v ); }\n" . substr( $sample, 6 ),
+            "<?php\nforeach ( ( require __DIR__ . '/salts.php' ) as \$k => \$v ) define( \$k, \$v );\n" . substr( $sample, 6 ),
+            "<?php\n\$cfg = [ 'local' => include __DIR__ . '/local.php' ];\n" . $oldTail,
+            "<?php\n\$files = [ require __DIR__ . '/a.php', 'wp-settings.php' ];\n" . $oldTail,
+            "<?php\nif ( is_file( __DIR__ . '/env.php' ) && ( \$env = include __DIR__ . '/env.php' ) ) { define( 'YS_ENV', \$env ); }\n" . substr( $sample, 6 ),
+        ] as $nested ) {
+            $label = strtok( substr( $nested, 6 ), "\n" );
+            $nestedPlan = $plan( $nested );
+            expect_same( 'change', $nestedPlan['status'], 'A nested require is not the wp-settings.php line: ' . $label );
+            expect_same( 1, substr_count( $nestedPlan['code'] ?? '', $line . "\nrequire_once" ), 'The line goes above the real wp-settings.php line: ' . $label );
+        }
+        expect_same( 'anchor', $status( "<?php\ndefine( 'DB_PASSWORD', require __DIR__ . '/secret.php' );\n" . $oldTail . "require_once(ABSPATH . 'wp-settings.php');\n" ),
+            'Two real wp-settings.php lines are still ambiguous' );
+
         // 實際執行改過的 wp-config.php：WP_CACHE 是 true，沒有任何警告；前面引入的設定檔已經定義時沿用它，也沒有警告。
         $site = $root . '/run/';
         mkdir( $site );
@@ -330,7 +378,7 @@ namespace {
         file_put_contents( $configFile, $commented );
         expect_same( 'skipped', Config::restore(), 'A commented-out copy is not code' );
         expect_same( $commented, file_get_contents( $configFile ), 'The comment stays' );
-        file_put_contents( $configFile, str_replace( "\n", "\r\n", $plan( $rocketAgain )['code'] ) );
+        file_put_contents( $configFile, str_replace( "\n", "\r\n", "<?php\ndefine( 'WP_CACHE', true ); // Added by WP Rocket\n" . substr( $inserted, 6 ) ) );
         $doubled = str_replace( $line, $line . "\r\n  " . $line, file_get_contents( $configFile ) );
         file_put_contents( $configFile, $doubled );
         expect_same( 'written', Config::restore(), 'Both copies of the line are removed' );
@@ -341,6 +389,33 @@ namespace {
         expect_same( 'written', Config::ensure( [] ), 'A leftover false is turned on' );
         expect_same( "<?php\ndefine( 'WP_CACHE', true ); // Added by WP Rocket\n" . substr( $sample, 6 ), file_get_contents( $configFile ), 'Only the value changed' );
         expect_same( 'skipped', Config::restore(), 'Deactivation does not touch a line YS CACHE did not add' );
+
+        // 檔案裡同時有 YS CACHE 的那一行與 WP Rocket 停用時寫的 false：改成 true 並移除那一行，只留一個定義。
+        file_put_contents( $configFile, $rocketAgain );
+        expect_same( 'written', Config::ensure( [] ), 'The false is turned on and the YS CACHE line removed' );
+        expect_same( $rocketOn, file_get_contents( $configFile ), 'One definition is left in the file' );
+
+        // 停用時 wp-content 裡還有別的外掛的 advanced-cache.php（例如先啟用另一個快取外掛、再停用 YS CACHE）：那個外掛看到
+        // WP_CACHE 已經是 true 就沒有自己定義，保留那一行它的頁面快取才不會停。YS CACHE 自己的 drop-in 移除不掉時照常移除那一行。
+        $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
+        file_put_contents( $configFile, $inserted );
+        file_put_contents( $dropin, "<?php // another cache plugin\n" );
+        expect_same( 'dropin', Config::restore(), 'Another plugin\'s drop-in keeps the line' );
+        expect_same( $inserted, file_get_contents( $configFile ), 'The line stays for the other plugin' );
+        $GLOBALS['owned'] = true;
+        expect_same( 'written', Config::restore(), 'A YS CACHE drop-in that could not be removed does not keep the line' );
+        expect_same( $sample, file_get_contents( $configFile ), 'The line is removed' );
+        unset( $GLOBALS['owned'] );
+        file_put_contents( $dropin, '' );
+        file_put_contents( $configFile, $inserted );
+        expect_same( 'written', Config::restore(), 'An empty drop-in does not keep the line' );
+        unlink( $dropin );
+        // 篩選器關閉自動修改時，停用也不移除那一行。
+        file_put_contents( $configFile, $inserted );
+        $GLOBALS['filters']['ys_cache_manage_wp_config'] = false;
+        expect_same( 'skipped', Config::restore(), 'The filter turns the removal off too' );
+        unset( $GLOBALS['filters'] );
+        expect_same( $inserted, file_get_contents( $configFile ), 'The filtered deactivation leaves the file alone' );
 
         // 不需要提前快取、交給其他快取外掛、篩選器關閉、多站台或 http：不改。
         file_put_contents( $configFile, $sample );
@@ -368,21 +443,112 @@ namespace {
         expect_same( 'written', Config::ensure( [] ), 'An empty drop-in does not block the change' );
         unlink( $dropin );
 
-        // 無法寫入：不改，設定頁說明怎麼自己加上。
+        // 無法寫入：不改，設定頁依檔案內容說明怎麼自己修改。已經有定義時改那個定義，不叫人再加一行（重複定義只會產生警告）。
         file_put_contents( $configFile, $sample );
         chmod( $configFile, 0444 );
         clearstatcache();
         if ( ! is_writable( $configFile ) ) {
             expect_same( 'readonly', Config::ensure( [] ), 'A read-only wp-config.php is left alone' );
             expect_same( $sample, file_get_contents( $configFile ), 'Nothing was written' );
+            expect_same( true, str_starts_with( Config::manual( 'readonly' ), 'To turn it on yourself, add this line to %s' ), 'Without a definition the settings page shows the line to add' );
+            chmod( $configFile, 0644 );
+            file_put_contents( $configFile, "<?php\ndefine( 'WP_CACHE', false ); // Added by WP Rocket\n" . substr( $sample, 6 ) );
+            chmod( $configFile, 0444 );
+            clearstatcache();
+            expect_same( 'readonly', Config::ensure( [] ), 'A read-only file with a false definition is left alone' );
+            expect_same( true, str_contains( Config::manual( 'readonly' ), 'change the value of the existing WP_CACHE definition in %s from false to true' ),
+                'With a false definition the settings page asks to change it instead of adding a line' );
+            chmod( $configFile, 0644 );
+            file_put_contents( $configFile, $inserted );
+            chmod( $configFile, 0444 );
+            clearstatcache();
+            expect_same( 'present', Config::ensure( [] ), 'A read-only file that already has the line reports why WP_CACHE is still off' );
         }
         chmod( $configFile, 0644 );
+        file_put_contents( $configFile, "<?php\ndefined( 'WP_CACHE' ) || define( 'WP_CACHE', false );\n" . substr( $sample, 6 ) );
+        expect_same( 'defined', Config::ensure( [] ), 'A guarded false is left for the site owner' );
+        expect_same( true, str_contains( Config::manual( 'defined' ), 'replace every WP_CACHE definition in %s with this one line' ), 'Existing definitions are replaced, not added to' );
+        expect_same( true, str_contains( Config::manual( 'anchor' ), 'add this line to %s' ), 'Without the wp-settings.php line there is no definition to change' );
+        file_put_contents( $configFile, $sample );
+        foreach ( [ 'present', 'dropin', 'written', 'on', 'skipped' ] as $result ) {
+            expect_same( '', Config::manual( $result ), 'Nothing to change by hand for ' . $result );
+        }
+        $template = (string) file_get_contents( YS_CACHE_DIR . 'templates/admin/settings.php' );
+        expect_same( true, str_contains( $template, 'YSCacheWpConfig::manual( $wpConfigStatus )' ) && ! str_contains( $template, 'To turn it on yourself' ),
+            'The settings page takes its instructions from manual()' );
 
         // 寫入前檔案被別人改過：放棄，不覆蓋別人的修改。
         $write = new ReflectionMethod( Config::class, 'write' );
         expect_same( 'error', $write->invoke( null, $configFile, $sample . '// changed elsewhere', $inserted ), 'A file changed meanwhile is not overwritten' );
         expect_same( $sample, file_get_contents( $configFile ), 'The other change stays' );
         expect_same( [], $temporaries(), 'An aborted write leaves no temporary file' );
+
+        // 兩種寫法在任何系統都測：Windows 的就地改寫（overwrite()）與其他系統的暫存檔取代（replace()）。
+        $replace = new ReflectionMethod( Config::class, 'replace' );
+        $overwrite = new ReflectionMethod( Config::class, 'overwrite' );
+        foreach ( [ 'replace' => $replace, 'overwrite' => $overwrite ] as $name => $method ) {
+            file_put_contents( $configFile, $sample );
+            expect_same( 'written', $method->invoke( null, $configFile, $sample, $inserted ), $name . ': the new content is written' );
+            expect_same( $inserted, file_get_contents( $configFile ), $name . ': the file has the line' );
+            expect_same( 'written', $method->invoke( null, $configFile, $inserted, $sample ), $name . ': a shorter content is written' );
+            expect_same( $sample, file_get_contents( $configFile ), $name . ': nothing is left after the shorter content' );
+            expect_same( 'error', $method->invoke( null, $configFile, $sample . '// changed elsewhere', $inserted ), $name . ': a file changed meanwhile is not overwritten' );
+            expect_same( $sample, file_get_contents( $configFile ), $name . ': the other change stays' );
+            // 網路儲存在寫回時才回報空間或配額不足：fwrite() 回報整份寫入、fsync() 才失敗。原檔要完整保留，不能換成空檔。
+            foreach ( [ [ $sample, $inserted ], [ $inserted, $sample ] ] as [ $before, $after ] ) {
+                file_put_contents( $configFile, $before );
+                $GLOBALS['fsync_fails'] = true;
+                expect_same( 'error', $method->invoke( null, $configFile, $before, $after ), $name . ': a failed fsync() is an error' );
+                unset( $GLOBALS['fsync_fails'] );
+                expect_same( $before, file_get_contents( $configFile ), $name . ': the file is intact after a failed fsync()' );
+            }
+            expect_same( [], $temporaries(), $name . ': no temporary file is left behind' );
+        }
+        // 就地改寫的過渡狀態（補到同一個長度）不能改變程式的行為：一般補空白；檔案結尾在 PHP 結束標記之後時，
+        // 空白會被當成輸出送出，改補一段空的 PHP 區塊。（單行註解裡不能寫結束標記本身，否則 PHP 在這裡就離開程式碼。）
+        file_put_contents( $configFile, $sample . "?>\n" );
+        expect_same( 'written', $overwrite->invoke( null, $configFile, $sample . "?>\n", $inserted . "?>\n" ), 'overwrite: a file that ends with ?> gets the line' );
+        expect_same( $inserted . "?>\n", file_get_contents( $configFile ), 'overwrite: nothing is left after ?>' );
+        $filler = new ReflectionMethod( Config::class, 'filler' );
+        expect_same( str_repeat( ' ', 84 ), $filler->invoke( null, $sample, 84 ), 'A file that ends in PHP code is padded with spaces' );
+        $closedFill = $filler->invoke( null, $sample . "?>\n", 84 );
+        expect_same( [ 84, true ], [ strlen( $closedFill ), str_starts_with( $closedFill, '<?php ' ) && str_ends_with( $closedFill, '?>' ) ], 'A file that ends after ?> is padded with an empty PHP block' );
+        foreach ( [ $sample . str_repeat( ' ', 84 ), $sample . "?>\n" . $closedFill ] as $padded ) {
+            file_put_contents( $site . 'wp-config.php', $padded );
+            expect_same( "WP_CACHE=NULL\n", run_php( [ $runner, $site . 'wp-config.php' ] ), 'A padded file runs the same and prints nothing extra' );
+        }
+        expect_same( [ null, str_repeat( ' ', 5 ), '' ], [ $filler->invoke( null, $sample . "?>\n", 5 ), $filler->invoke( null, $sample, 5 ), $filler->invoke( null, $sample . "?>\n", 0 ) ],
+            'Less than 8 bytes cannot hold a PHP block; nothing to pad is empty' );
+        // 只差 1 個位元組（false 改成 true）又結尾在 PHP 程式碼之外：兩邊都多補 8 個位元組，來回都寫得進去。
+        $closedFalse = "<?php\ndefine( 'WP_CACHE', false );\n" . substr( $sample, 6 ) . "?>\n";
+        $closedTrue = str_replace( "'WP_CACHE', false", "'WP_CACHE', true", $closedFalse );
+        file_put_contents( $configFile, $closedFalse );
+        expect_same( 'written', $overwrite->invoke( null, $configFile, $closedFalse, $closedTrue ), 'overwrite: one byte shorter after ?> is written' );
+        expect_same( $closedTrue, file_get_contents( $configFile ), 'overwrite: the shorter content is exact' );
+        expect_same( 'written', $overwrite->invoke( null, $configFile, $closedTrue, $closedFalse ), 'overwrite: one byte longer after ?> is written' );
+        expect_same( $closedFalse, file_get_contents( $configFile ), 'overwrite: the longer content is exact' );
+        $GLOBALS['fsync_fails'] = true;
+        expect_same( 'error', $overwrite->invoke( null, $configFile, $closedFalse, $closedTrue ), 'overwrite: a failed fsync() after ?> is an error' );
+        unset( $GLOBALS['fsync_fails'] );
+        expect_same( $closedFalse, file_get_contents( $configFile ), 'overwrite: the file after ?> is intact after a failed fsync()' );
+
+        // 檔案與資料夾都能寫、卻無法取代（例如以單一檔案掛載進容器）：不是權限問題，回報 error，不叫人去改權限。
+        file_put_contents( $configFile, $sample );
+        $GLOBALS['rename_fails'] = true;
+        expect_same( 'error', $replace->invoke( null, $configFile, $sample, $inserted ), 'A file that cannot be replaced is an error, not read-only' );
+        unset( $GLOBALS['rename_fails'] );
+        expect_same( $sample, file_get_contents( $configFile ), 'The file stays when it cannot be replaced' );
+        expect_same( [], $temporaries(), 'No temporary file is left after a failed replace' );
+        if ( DIRECTORY_SEPARATOR === '\\' ) {
+            // Windows：別的程序開著 wp-config.php 時 rename() 無法取代它；就地改寫不受影響，也不建立含資料庫密碼的暫存檔。
+            $hold = fopen( $configFile, 'r' );
+            expect_same( 'error', $replace->invoke( null, $configFile, $sample, $inserted ), 'Windows: an open file cannot be replaced' );
+            expect_same( 'written', $write->invoke( null, $configFile, $sample, $inserted ), 'Windows: the file is rewritten in place while it is open' );
+            fclose( $hold );
+            expect_same( $inserted, file_get_contents( $configFile ), 'Windows: the rewritten file has the line' );
+            expect_same( [], $temporaries(), 'Windows: no temporary file' );
+            file_put_contents( $configFile, $sample );
+        }
 
         // 上一層的 wp-config.php（與 wp-load.php 相同）：上一層有 wp-settings.php 時屬於另一個 WordPress，不碰。
         unlink( $configFile );

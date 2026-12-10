@@ -6,24 +6,30 @@ defined( 'ABSPATH' ) || exit;
 
 /**
  * 在 wp-config.php 開啟 WP_CACHE：WordPress 只在 WP_CACHE 為 true 時載入 wp-content/advanced-cache.php，提前快取才會運作。
- * 與 WP Rocket 相同，由 YS CACHE 自動加上；做不到時，設定頁、儀表板與外掛頁說明原因，以及要自己加上的那一行。
+ * 與 WP Rocket 相同，由 YS CACHE 自動加上；做不到時，設定頁、儀表板與外掛頁說明原因，設定頁另外依檔案內容說明怎麼自己修改。
  *
  * 不會重複定義：
  * - 這個請求的 WP_CACHE 已經是 true 就不碰檔案。
  * - 以 PHP 語法分析（token_get_all）找出檔案裡所有有效的 define( 'WP_CACHE', … )，註解與字串裡的不算。已經有定義時不再加入；
- *   唯一的定義是明確的 false（例如 WP Rocket 停用時改寫成的那一行）時，只把 false 換成 true。
+ *   唯一的定義是明確的 false（例如 WP Rocket 停用時改寫成的那一行）時，只把 false 換成 true，並移除 YS CACHE 先前加入的那一行，
+ *   檔案裡只留一個定義。
  * - 加入的那一行放在載入 wp-settings.php 的那一行之前，並以 defined() 保護：前面引入的設定檔（例如 Bedrock 的
  *   config/application.php）已經定義時不會再定義一次，也不會出現「Constant WP_CACHE already defined」警告。
  *   放在同一行的大括號裡：其他快取外掛以正規表示式刪掉 define( 'WP_CACHE', … ); 時，剩下的 if (…) { } 仍是完整的敘述。
- * - 改完再分析一次，確認語法正確、而且不需要再改；以同一個目錄的暫存檔 rename() 取代原檔，其他請求與 OPcache 不會讀到
- *   寫到一半的檔案。
+ * - 改完再分析一次，確認語法正確、而且不需要再改。
+ *
+ * 寫入（write()）：
+ * - Linux 等系統：先寫同一個目錄的暫存檔，確認真的寫進儲存裝置、讀回的內容正確，再以 rename() 取代原檔，其他請求與 OPcache
+ *   不會讀到寫到一半的檔案。保留權限位元與群組；擁有者或群組會因此改變時不寫入。ACL、延伸屬性與 SELinux 標籤屬於原本的檔案，
+ *   不會跟著保留。
+ * - Windows：就地改寫，保留原檔的 ACL、擁有者與屬性（見 overwrite()）。
  */
 final class YSCacheWpConfig {
     /** YS CACHE 加入 wp-config.php 的那一行；停用外掛時只移除與它完全相同、而且是有效程式碼的行。 */
     public const LINE = "if ( ! defined( 'WP_CACHE' ) ) { define( 'WP_CACHE', true ); } // Added by YS CACHE";
     /** 請網站管理員自己加上的寫法。 */
     public const MANUAL_LINE = "define( 'WP_CACHE', true );";
-    /** 需要網站管理員自己處理、可以照設定頁說明加上那一行的結果（'dropin' 要先刪掉別的外掛留下的檔案，另外說明）。 */
+    /** 需要網站管理員自己修改、設定頁說明怎麼改的結果（見 manual()；'dropin' 要先刪掉別的外掛留下的檔案，另外說明）。 */
     public const MANUAL = [ 'missing', 'readonly', 'owner', 'defined', 'anchor', 'error' ];
     /** 提前快取因為 WP_CACHE 不能運作的結果。 */
     public const PROBLEMS = [ 'present', 'dropin', 'missing', 'readonly', 'owner', 'defined', 'anchor', 'error' ];
@@ -32,6 +38,8 @@ final class YSCacheWpConfig {
 
     /** 這個請求最近一次 ensure() 的結果；沒有執行過是 null。 */
     private static ?string $status = null;
+    /** 這個請求最近一次 ensure() 讀檔後決定的改法：add（加上那一行）或 change（把現有的 false 改成 true）；沒讀到檔案是 null。 */
+    private static ?string $kind = null;
 
     public static function register(): void {
         add_action( 'admin_init', [ self::class, 'maintain' ], 20, 0 );
@@ -60,6 +68,7 @@ final class YSCacheWpConfig {
      * present（檔案裡已經開啟，這個請求卻仍是關閉的），或其他說明原因的結果（見 message()）。
      */
     public static function ensure( array $settings ): string {
+        self::$kind = null;
         try {
             self::$status = self::run( $settings );
         } catch ( \Throwable $error ) {
@@ -78,9 +87,7 @@ final class YSCacheWpConfig {
             return 'skipped';
         }
         // WP_CACHE 會讓 WordPress 載入 wp-content/advanced-cache.php：那是別的外掛留下的檔案時不能開啟。
-        $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
-        clearstatcache( true, $dropin );
-        if ( is_link( $dropin ) || ( is_file( $dropin ) && filesize( $dropin ) > 0 && ! YSCacheEarly::owned() ) ) {
+        if ( self::foreignDropin() ) {
             return 'dropin';
         }
         $located = self::located();
@@ -88,14 +95,7 @@ final class YSCacheWpConfig {
         if ( ! is_string( $path ) || ! is_file( $path ) ) {
             return 'missing';
         }
-        clearstatcache( true, $path );
-        if ( ! is_writable( $path ) ) {
-            return 'readonly';
-        }
-        // 以 root 或其他帳號執行的命令列寫入後，檔案會換成那個帳號擁有：先擋下，不必寫暫存檔才發現。
-        if ( function_exists( 'posix_geteuid' ) && @fileowner( $path ) !== posix_geteuid() ) {
-            return 'owner';
-        }
+        // 先讀檔決定怎麼改（只需要讀取權限）：寫不進去時，設定頁才能依檔案內容說明，已經有定義時不會叫人再加一行。
         $code = @file_get_contents( $path );
         if ( ! is_string( $code ) || $code === '' || strlen( $code ) > self::MAX_BYTES ) {
             return 'error';
@@ -103,6 +103,15 @@ final class YSCacheWpConfig {
         $plan = self::plan( $code );
         if ( ! isset( $plan['code'] ) ) {
             return $plan['status'];
+        }
+        self::$kind = $plan['kind'];
+        clearstatcache( true, $path );
+        if ( ! is_writable( $path ) ) {
+            return 'readonly';
+        }
+        // 以 root 或其他帳號執行的命令列寫入後，檔案會換成那個帳號擁有：先擋下，不必寫暫存檔才發現。
+        if ( function_exists( 'posix_geteuid' ) && @fileowner( $path ) !== posix_geteuid() ) {
+            return 'owner';
         }
         $result = self::write( $path, $code, $plan['code'] );
         if ( $result === 'written' ) {
@@ -115,6 +124,13 @@ final class YSCacheWpConfig {
             }
         }
         return $result;
+    }
+
+    /** wp-content 裡有別的外掛留下的 advanced-cache.php（非空檔案或符號連結）：WP_CACHE 開啟時 WordPress 會載入它。 */
+    private static function foreignDropin(): bool {
+        $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
+        clearstatcache( true, $dropin );
+        return is_link( $dropin ) || ( is_file( $dropin ) && filesize( $dropin ) > 0 && ! YSCacheEarly::owned() );
     }
 
     /** WordPress 載入的 wp-config.php（與 wp-load.php 相同：網站目錄，或上一層、而且那一層不是另一個 WordPress）。 */
@@ -131,7 +147,7 @@ final class YSCacheWpConfig {
     }
 
     /**
-     * 決定 wp-config.php 要怎麼改：回傳 [ 'status' => 'change', 'code' => 新內容 ]，或不改的原因
+     * 決定 wp-config.php 要怎麼改：回傳 [ 'status' => 'change', 'kind' => add 或 change, 'code' => 新內容 ]，或不改的原因
      * （present：已經開啟；defined：有 YS CACHE 不改的定義；anchor：找不到唯一一行載入 wp-settings.php；error：無法解析）。
      */
     public static function plan( string $code, bool $verify = true ): array {
@@ -160,13 +176,30 @@ final class YSCacheWpConfig {
             if ( $anchor === null ) {
                 return [ 'status' => 'anchor' ];
             }
+            $kind = 'add';
             $updated = self::insert( $code, $anchor['offset'] );
         } elseif ( count( $relevant ) === 1 && $relevant[0]['literal'] === true ) {
             return [ 'status' => 'present' ];
         } elseif ( count( $relevant ) === 1 && $relevant[0]['literal'] === false && $relevant[0]['simple'] ) {
             // 唯一的定義是頂層、單獨一個敘述的 false（例如 WP Rocket 停用時寫的 define( 'WP_CACHE', false );）：只換掉這個值。
+            // YS CACHE 先前加入的那一行一併移除：WP Rocket、Breeze 只認得行首的 define，看不到它才另外寫了這一行；兩個定義都留著的話，
+            // 之後以正規表示式改寫每一個 define( 'WP_CACHE' … 的外掛（例如 SiteGround Speed Optimizer）會把兩行都換成沒有保護的定義，
+            // 每個請求都出現「already defined」警告。
+            $kind = 'change';
             [ $at, $text ] = $relevant[0]['value'];
-            $updated = substr( $code, 0, $at ) . 'true' . substr( $code, $at + strlen( $text ) );
+            $edits = [ [ $at, $at + strlen( $text ), 'true' ] ];
+            foreach ( $found['defines'] as $define ) {
+                if ( $define['ours'] ) {
+                    [ $start, $end ] = self::lineRange( $code, $define['offset'] );
+                    $edits[] = [ $start, $end, '' ];
+                }
+            }
+            // 從後面往前改，前面各處的位置才不會改變。
+            usort( $edits, static fn ( array $a, array $b ): int => $b[0] <=> $a[0] );
+            $updated = $code;
+            foreach ( $edits as [ $start, $end, $replacement ] ) {
+                $updated = substr( $updated, 0, $start ) . $replacement . substr( $updated, $end );
+            }
         } else {
             return [ 'status' => 'defined' ];
         }
@@ -174,7 +207,7 @@ final class YSCacheWpConfig {
         if ( $verify && self::plan( $updated, false )['status'] !== 'present' ) {
             return [ 'status' => 'error' ];
         }
-        return [ 'status' => 'change', 'code' => $updated ];
+        return [ 'status' => 'change', 'kind' => $kind, 'code' => $updated ];
     }
 
     /** 在載入 wp-settings.php 的那一行上面加入 LINE（沿用那一行的縮排與換行字元）。 */
@@ -311,13 +344,16 @@ final class YSCacheWpConfig {
         return [ 'value' => $position, 'literal' => $literal, 'end' => $j ];
     }
 
-    /** 這個 require／include 載入 wp-settings.php（敘述裡有含這個檔名的字串）。 */
+    /**
+     * 這個 require／include 載入 wp-settings.php（它的運算式裡有含這個檔名的字串）。運算式在同一層的 ;、?>、逗號，或外層的
+     * 右括號結束：包在括號、函式參數或陣列裡的 require（例如 define( 'DB_PASSWORD', require … );）不會一路掃到後面那一行。
+     */
     private static function loadsSettings( array $tokens, int $i ): bool {
         $count = count( $tokens );
         $nesting = 0;
         for ( $j = $i + 1; $j < $count; $j++ ) {
             $id = $tokens[ $j ][0];
-            if ( $nesting === 0 && ( $id === ';' || $id === T_CLOSE_TAG ) ) {
+            if ( $nesting === 0 && ( $id === ';' || $id === T_CLOSE_TAG || $id === ',' ) ) {
                 return false;
             }
             if ( ( $id === T_CONSTANT_ENCAPSED_STRING || $id === T_ENCAPSED_AND_WHITESPACE ) && str_contains( $tokens[ $j ][1], 'wp-settings.php' ) ) {
@@ -326,6 +362,9 @@ final class YSCacheWpConfig {
             if ( in_array( $id, [ '(', '[', '{', T_CURLY_OPEN, T_DOLLAR_OPEN_CURLY_BRACES ], true ) ) {
                 $nesting++;
             } elseif ( in_array( $id, [ ')', ']', '}' ], true ) ) {
+                if ( $nesting === 0 ) {
+                    return false;
+                }
                 $nesting--;
             }
         }
@@ -347,10 +386,18 @@ final class YSCacheWpConfig {
 
     /**
      * 停用外掛時移除 YS CACHE 加入的那一行（只移除與 LINE 完全相同、而且是有效程式碼的行）。從 false 改成 true 的別人的定義
-     * 維持原狀：停用時 drop-in 已經移除，沒有 advanced-cache.php 時 WP_CACHE 不影響 WordPress。
+     * 維持原狀。wp-content 裡還有別的外掛的 advanced-cache.php 時保留這一行：例如先啟用另一個快取外掛、再停用 YS CACHE，
+     * 那個外掛看到 WP_CACHE 已經是 true 就不自己定義，移除這一行它的頁面快取就停了（停用時 YS CACHE 自己的 drop-in
+     * 已經先移除，還留著的非空檔案屬於別的外掛）。篩選器關閉自動修改時也不移除。
      */
     public static function restore(): string {
         try {
+            if ( ! apply_filters( 'ys_cache_manage_wp_config', true ) ) {
+                return 'skipped';
+            }
+            if ( self::foreignDropin() ) {
+                return 'dropin';
+            }
             $located = self::located();
             $path = $located === null ? false : realpath( $located );
             if ( ! is_string( $path ) || ! is_file( $path ) ) {
@@ -394,10 +441,27 @@ final class YSCacheWpConfig {
     }
 
     /**
-     * 以同一個目錄的暫存檔取代 wp-config.php（rename() 是原子操作，其他請求與 OPcache 不會讀到寫到一半的檔案）。
-     * 檔案的擁有者或群組會因此改變時不寫入；換上去之前再讀一次，期間被別人改過就放棄，不覆蓋別人的修改。
+     * 寫入改好的內容：Windows 就地改寫（overwrite()），其他系統以暫存檔取代（replace()）。回傳 written，或 readonly（資料夾不能
+     * 建立暫存檔）、owner（改寫會改變擁有者或群組），以及 error（期間被別人改過、沒有完整寫進儲存裝置，或檔案能寫卻無法取代，
+     * 例如正被別的程序開著，或以單一檔案掛載進容器）。
      */
     private static function write( string $path, string $original, string $updated ): string {
+        $result = DIRECTORY_SEPARATOR === '\\' ? self::overwrite( $path, $original, $updated ) : self::replace( $path, $original, $updated );
+        if ( $result === 'written' ) {
+            clearstatcache( true, $path );
+            if ( function_exists( 'opcache_invalidate' ) ) {
+                @opcache_invalidate( $path, true );
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * 以同一個目錄的暫存檔取代 wp-config.php（rename() 是原子操作，其他請求與 OPcache 不會讀到寫到一半的檔案）。
+     * 檔案的擁有者或群組會因此改變時不寫入。換上去之前確認暫存檔真的寫進儲存裝置、內容正確，並再讀一次原檔，期間被別人改過就放棄，
+     * 不覆蓋別人的修改。
+     */
+    private static function replace( string $path, string $original, string $updated ): string {
         // 暫存檔以 .php 結尾、權限 0600：萬一程序在換上去之前中斷而留下，網頁伺服器也不會把裡面的資料庫密碼當成文字送出。
         $temporary = dirname( $path ) . '/.ys-cache-wp-config-' . bin2hex( random_bytes( 8 ) ) . '.php';
         $handle = @fopen( $temporary, 'x' );
@@ -407,12 +471,13 @@ final class YSCacheWpConfig {
         try {
             @chmod( $temporary, 0600 );
             $written = @fwrite( $handle, $updated );
-            if ( function_exists( 'fsync' ) ) {
-                @fsync( $handle );
-            }
+            // NFS、SMB 這類網路儲存在寫回時才回報空間或配額不足：fwrite() 照樣回報整份寫入，fsync() 才失敗。讀回比對另外涵蓋
+            // 沒有 fsync() 的 PHP 8.0，以及錯誤到關閉檔案時才回報的情況。沒有確實寫進去就不換上去，原檔保持完整。
+            $synced = ! function_exists( 'fsync' ) || @fsync( $handle );
             fclose( $handle );
             $handle = null;
-            if ( $written !== strlen( $updated ) ) {
+            clearstatcache( true, $temporary );
+            if ( $written !== strlen( $updated ) || ! $synced || @file_get_contents( $temporary ) !== $updated ) {
                 return 'error';
             }
             $group = @filegroup( $path );
@@ -428,8 +493,9 @@ final class YSCacheWpConfig {
             if ( @file_get_contents( $path ) !== $original ) {
                 return 'error';
             }
+            // 檔案與資料夾都能寫卻無法取代（例如以單一檔案掛載進容器，rename() 得到 EBUSY）：不是權限問題，不回報 readonly。
             if ( ! @rename( $temporary, $path ) ) {
-                return 'readonly';
+                return 'error';
             }
             if ( is_int( $mode ) ) {
                 @chmod( $path, $mode & 0777 );
@@ -442,11 +508,83 @@ final class YSCacheWpConfig {
                 @unlink( $temporary );
             }
         }
-        clearstatcache( true, $path );
-        if ( function_exists( 'opcache_invalidate' ) ) {
-            @opcache_invalidate( $path, true );
-        }
         return 'written';
+    }
+
+    /**
+     * Windows：就地改寫。rename() 換上的是暫存檔這個新的檔案物件，原檔的 ACL、擁有者與隱藏等屬性都會不見（暫存檔只有資料夾
+     * 繼承的 ACL，裡面卻有資料庫密碼）；PHP 在 Windows 回報不出擁有者與群組，replace() 的檢查擋不下來；別的程序開著原檔時
+     * rename() 也會失敗。不用 flock()：Windows 的檔案鎖是強制鎖，鎖住期間其他請求載入 wp-config.php 會讀到空內容。
+     * 其他請求隨時可能正在讀，每一步之後的內容都要是完整、行為不變的 PHP（見下面的步驟與 filler()）；Windows 上以三個讀取程序
+     * 對上 800 次來回改寫實測，沒有讀到寫到一半的內容。沒有完整寫進去時寫回原本的內容。
+     */
+    private static function overwrite( string $path, string $original, string $updated ): string {
+        $handle = @fopen( $path, 'r+b' );
+        if ( $handle === false ) {
+            // is_writable() 已經通過：檔案正被別的程序以不允許寫入的方式開著（例如備份或防毒軟體）。
+            return 'error';
+        }
+        $result = 'error';
+        try {
+            // 期間被別人改過就放棄，不覆蓋別人的修改。
+            if ( stream_get_contents( $handle ) !== $original ) {
+                return 'error';
+            }
+            // 每一步之後檔案都是完整、行為不變的 PHP：先在結尾補到新的長度（內容仍是原本的程式碼，見 filler()），再只改寫從第一個
+            // 不同的位元組開始的部分（通常只有最後幾行，長度不變），最後截掉多出的部分。其他請求載入 wp-config.php 時先看檔案大小、
+            // 再讀那麼多位元組：變長時兩步之間隔一下，看大小與讀內容就不會一個在補之前、一個在寫入新內容之後（讀到新內容被截斷的前半段）。
+            $length = max( strlen( $original ), strlen( $updated ) );
+            $grow = self::filler( $original, $length - strlen( $original ) );
+            $shrink = self::filler( $updated, $length - strlen( $updated ) );
+            if ( $grow === null || $shrink === null ) {
+                // 長度差放不下一段空的 PHP 區塊（例如 false 改成 true 只差 1 個位元組）：兩邊都多補 8 個位元組。
+                $length += 8;
+                $grow = (string) self::filler( $original, $length - strlen( $original ) );
+                $shrink = (string) self::filler( $updated, $length - strlen( $updated ) );
+            }
+            $from = strspn( $original ^ $updated, "\0" );
+            $padded = self::put( $handle, $original . $grow, strlen( $original ) );
+            if ( $padded && $length > strlen( $original ) ) {
+                fflush( $handle );
+                usleep( 50000 );
+            }
+            if ( $padded && self::put( $handle, $updated . $shrink, $from ) && ftruncate( $handle, strlen( $updated ) )
+                && fflush( $handle ) && ( ! function_exists( 'fsync' ) || @fsync( $handle ) ) ) {
+                $result = 'written';
+            } else {
+                // 從頭整份寫回（檔案可能已被截短），截斷之前同樣是補過的原本內容。
+                self::put( $handle, $original . $grow, 0 );
+                ftruncate( $handle, strlen( $original ) );
+                fflush( $handle );
+            }
+        } finally {
+            fclose( $handle );
+        }
+        clearstatcache( true, $path );
+        // 讀回確認：寫完之後立刻被別的程序改掉時不回報成功。
+        return $result === 'written' && @file_get_contents( $path ) === $updated ? 'written' : 'error';
+    }
+
+    /**
+     * 補到檔案結尾、讓長度一致的內容（寫入新內容或截斷之前的過渡狀態），不能改變程式的行為：一般是空白；檔案結尾在 PHP 程式碼之外
+     * （例如舊版範本最後的 ?>）時空白會被當成輸出送出，改用不輸出任何東西的 <?php … ?>，不到 8 個位元組放不下時回傳 null。
+     */
+    private static function filler( string $code, int $bytes ): ?string {
+        if ( $bytes <= 0 ) {
+            return '';
+        }
+        $tokens = token_get_all( $code );
+        $last = $tokens === [] ? null : $tokens[ count( $tokens ) - 1 ];
+        if ( ! is_array( $last ) || ! in_array( $last[0], [ T_INLINE_HTML, T_CLOSE_TAG ], true ) ) {
+            return str_repeat( ' ', $bytes );
+        }
+        return $bytes >= 8 ? '<?php ' . str_repeat( ' ', $bytes - 8 ) . '?>' : null;
+    }
+
+    /** 寫入內容從 $from 開始的部分（檔案裡的同一個位置）。 */
+    private static function put( $handle, string $content, int $from ): bool {
+        $part = (string) substr( $content, $from );
+        return fseek( $handle, $from ) === 0 && @fwrite( $handle, $part ) === strlen( $part );
     }
 
     /** 說明 ensure() 結果的一句話；不需要說明的結果是空字串。 */
@@ -455,7 +593,7 @@ final class YSCacheWpConfig {
             case 'written':
                 return __( 'YS CACHE turned on WP_CACHE in wp-config.php. The early cache starts with the next page load.', 'ys-cache' );
             case 'present':
-                return __( 'wp-config.php turns on WP_CACHE, but WordPress still sees it as off, so the early cache cannot run. The setting must come before the line that loads wp-settings.php, and nothing earlier, such as another configuration file, may set WP_CACHE to false. If the server keeps running old PHP files, clear OPcache.', 'ys-cache' );
+                return __( 'wp-config.php turns on WP_CACHE, but WordPress still sees it as off, so the early cache cannot run. Check that the definition is not inside a condition that is false on this site, that it comes before the line that loads wp-settings.php, and that nothing earlier, such as another configuration file, sets WP_CACHE to false. If the server keeps running old PHP files, clear OPcache.', 'ys-cache' );
             case 'dropin':
                 return __( 'WP_CACHE is off, so the early cache cannot run. YS CACHE does not turn it on while wp-content holds an advanced-cache.php file from another plugin. Delete that file if its plugin is no longer used.', 'ys-cache' );
             case 'missing':
@@ -474,7 +612,32 @@ final class YSCacheWpConfig {
         return '';
     }
 
-    /** 儀表板與外掛頁的提醒（設定頁的提前快取區塊另有完整說明與要加上的那一行）。 */
+    /**
+     * 設定頁要網站管理員自己修改時的說明（%s 是 wp-config.php 的路徑，設定頁接著列出 MANUAL_LINE）；不需要自己修改的結果是空字串。
+     * 依這個請求的 ensure() 讀到的檔案內容：已經有 WP_CACHE 定義時改那個定義，不能再加一行（重複定義只會產生警告，WordPress
+     * 仍以先定義的為準）。沒讀到檔案時兩種情況都說明。
+     */
+    public static function manual( string $status ): string {
+        if ( ! in_array( $status, self::MANUAL, true ) ) {
+            return '';
+        }
+        $kind = [ 'defined' => 'replace', 'anchor' => 'add' ][ $status ] ?? self::$kind;
+        switch ( $kind ) {
+            case 'add':
+                /* translators: %s: path of the wp-config.php file. */
+                return __( 'To turn it on yourself, add this line to %s, above the line that loads wp-settings.php:', 'ys-cache' );
+            case 'change':
+                /* translators: %s: path of the wp-config.php file. */
+                return __( 'To turn it on yourself, change the value of the existing WP_CACHE definition in %s from false to true:', 'ys-cache' );
+            case 'replace':
+                /* translators: %s: path of the wp-config.php file. */
+                return __( 'To turn it on yourself, replace every WP_CACHE definition in %s with this one line, above the line that loads wp-settings.php. Do not add it next to the existing definitions:', 'ys-cache' );
+        }
+        /* translators: %s: path of the wp-config.php file. */
+        return __( 'To turn it on yourself, edit %s. If it already defines WP_CACHE, change that definition to true instead of adding a line. Otherwise add this line above the line that loads wp-settings.php:', 'ys-cache' );
+    }
+
+    /** 儀表板與外掛頁的提醒（設定頁的提前快取區塊另有完整說明與怎麼自己修改）。 */
     public static function notice(): void {
         $screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
         $status = self::$status;

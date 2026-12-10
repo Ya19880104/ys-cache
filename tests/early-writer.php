@@ -320,6 +320,13 @@ namespace {
                 'kept' => $generation === YangSheep\Cache\Database\YSCacheSettingsRepo::generation() ] );
             return;
         }
+        if ( $path === '/__blocking/' ) {
+            // 其他頁面快取外掛（YSCache::blockingCache()）：外掛清單與選項由查詢字串指定。
+            $GLOBALS['fixture_options'] = [ 'active_plugins' => explode( ',', (string) $_GET['plugins'] ) ]
+                + (array) json_decode( (string) ( $_GET['options'] ?? '{}' ), true );
+            echo YangSheep\Cache\YSCache::blockingCache();
+            return;
+        }
         if ( $path === '/__save-blocked/' ) {
             // 另一個快取外掛啟用時讀取器無法依新設定接上：卸下舊 drop-in，設定照常儲存。
             $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
@@ -1505,6 +1512,19 @@ namespace {
         $nextSecond();
         expect_same( 'HIT', $header( $fetch( '/clean/' ), 'x-ys-cache' ), 'Cached pages are still served after that save' );
         file_put_contents( $root . '/events.log', '' );
+
+        // SiteGround Speed Optimizer（資料夾 sg-cachepress，SiteGround 主機預先安裝）：只在它的動態快取或檔案快取開啟時讓開。
+        foreach ( [
+            [ 'sg-cachepress/sg-cachepress.php', [], '' ],
+            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_enable_cache' => 0, 'siteground_optimizer_file_caching' => '0' ], '' ],
+            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_enable_cache' => 1 ], 'sg-cachepress' ],
+            [ 'sg-cachepress/sg-cachepress.php', [ 'siteground_optimizer_file_caching' => '1' ], 'sg-cachepress' ],
+            [ 'wp-rocket/wp-rocket.php', [], 'wp-rocket' ],
+            [ 'woocommerce/woocommerce.php', [ 'siteground_optimizer_enable_cache' => 1 ], '' ],
+        ] as [ $plugin, $options, $expected ] ) {
+            expect_same( $expected, $fetch( '/__blocking/?' . http_build_query( [ 'plugins' => $plugin, 'options' => json_encode( (object) $options ) ] ) )['body'],
+                'Another page cache: ' . $plugin . ' ' . json_encode( (object) $options ) );
+        }
 
         // 讀取器無法重新接上時，設定仍可儲存，舊的 drop-in 不會繼續以舊規則送出頁面。
         expect_same( [ 'saved' => true, 'dropin' => false, 'ttl' => 30000 ], json_decode( $fetch( '/__save-blocked/' )['body'], true ),

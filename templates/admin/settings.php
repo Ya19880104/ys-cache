@@ -54,6 +54,8 @@ $earlyBlocked = ! empty( $settings['early'] ) && $localPurgeReady && ! $earlyAct
 $wpConfigStatus = isset( $wpConfigStatus ) && is_string( $wpConfigStatus ) ? $wpConfigStatus : null;
 $wpConfigPath = isset( $wpConfigPath ) && is_string( $wpConfigPath ) ? $wpConfigPath : null;
 $wpConfigMessage = $wpConfigStatus !== null ? \YangSheep\Cache\YSCacheWpConfig::message( $wpConfigStatus ) : '';
+// 要自己修改時怎麼改（依檔案內容：已經有定義時改那個定義，不再加一行）。
+$wpConfigManual = $wpConfigStatus !== null ? \YangSheep\Cache\YSCacheWpConfig::manual( $wpConfigStatus ) : '';
 $preloadStatus = isset( $preloadStatus ) && is_array( $preloadStatus ) ? $preloadStatus : null;
 $earlyStats = isset( $earlyStats ) && is_array( $earlyStats ) ? $earlyStats : null;
 $ignoreParams = is_string( $settings['ignore_params'] ?? null ) ? $settings['ignore_params'] : '';
@@ -283,11 +285,10 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <?php if ( $earlyBlocked && $wpConfigMessage !== '' ) : ?>
                 <div class="notice <?php echo $wpConfigStatus === 'written' ? 'notice-success' : 'notice-warning'; ?> inline" id="ys-cache-early-inactive" data-wp-config="<?php echo esc_attr( (string) $wpConfigStatus ); ?>">
                     <p><?php echo esc_html( $wpConfigMessage ); ?></p>
-                    <?php if ( in_array( $wpConfigStatus, \YangSheep\Cache\YSCacheWpConfig::MANUAL, true ) ) : ?>
+                    <?php if ( $wpConfigManual !== '' ) : ?>
                         <p><?php
                             printf(
-                                /* translators: %s: path of the wp-config.php file. */
-                                esc_html__( 'To turn it on yourself, set WP_CACHE to true in %s, above the line that loads wp-settings.php:', 'ys-cache' ),
+                                esc_html( $wpConfigManual ),
                                 '<code>' . esc_html( $wpConfigPath !== null ? $wpConfigPath : 'wp-config.php' ) . '</code>'
                             );
                         ?></p>
