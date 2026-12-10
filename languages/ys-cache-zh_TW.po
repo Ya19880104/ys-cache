@@ -1138,7 +1138,9 @@ msgstr "請在獨立的 WordPress 網站執行匯入。"
 msgid "Settings imported. YS CACHE HTML caching is enabled."
 msgstr "設定已匯入，YS CACHE 的 HTML 快取已啟用。"
 
-#: src/Migration/YSCacheImport.php:230
+#. translators: %s is a list of WP Rocket field names.
+#: src/Migration/YSCacheImport.php
+#, php-format
 msgid "Some exclusion rules could not be converted (%s). Use literal values, URL paths, or the (.*) wildcard format and try again."
 msgstr "部分排除規則無法轉換（%s）。請改用字面值、URL 路徑或 (.*) 萬用字元格式後重試。"
 
@@ -1354,8 +1356,8 @@ msgstr "WP-CLI 或主機排程看到的暫存目錄與網頁伺服器不同（�
 msgid "WP-CLI or a server cron job cannot use the folder that holds the cache, for example because YS_CACHE_STORAGE_ROOT does not exist or is not writable for it. Its purges pause the early cache for a few minutes, and it cannot preload. Make that folder available to it, or run it as the web server’s user."
 msgstr "WP-CLI 或主機排程用不了存放快取的資料夾（例如 YS_CACHE_STORAGE_ROOT 不存在，或它沒有寫入權限）：它的清除會讓提前快取暫停幾分鐘，也無法預載。請讓它能使用這個資料夾，或改以網頁伺服器的使用者執行。"
 
-msgid "WP-CLI or a server cron job cannot preload, because the site address in WordPress is http and only web requests use HTTPS. Have the server cron job request wp-cron.php over HTTPS instead, for example with curl."
-msgstr "WP-CLI 或主機排程無法預載：WordPress 的網站位址是 http，只有網頁請求使用 HTTPS。請改由主機排程以 HTTPS 呼叫 wp-cron.php（例如用 curl）。"
+msgid "WP-CLI, or a server cron job that requests wp-cron.php over http://, cannot preload: the site address in WordPress is http, and only requests that arrive over HTTPS can preload. Have the server cron job request wp-cron.php over https:// instead, for example with curl."
+msgstr "WP-CLI 或以 http:// 呼叫 wp-cron.php 的主機排程無法預載：WordPress 的網站位址是 http，只有經由 HTTPS 進來的請求才能預載。請讓主機排程改以 https:// 呼叫 wp-cron.php（例如用 curl）。"
 
 #. translators: %s: date and time.
 #, php-format
@@ -1540,16 +1542,6 @@ msgstr "已在 wp-config.php 開啟 WP_CACHE，下一次載入頁面時提前快
 msgid "The early cache cannot run while WP_CACHE is off. Reload this page to see why and how to turn it on."
 msgstr "WP_CACHE 未開啟時提前快取無法運作。請重新載入這個頁面，查看原因與開啟方式。"
 
-#. translators: 1: settings field key, 2: size in bytes.
-#: src/Migration/YSCacheImport.php
-msgid "%1$s (%2$s bytes)"
-msgstr "%1$s（%2$s 位元組）"
-
-#. translators: %s is a list of settings field keys with their sizes.
-#: src/Migration/YSCacheImport.php
-msgid "After merging with the existing YS CACHE rules, some exclusion lists would exceed the 12,000-byte limit (about 4,000 Chinese characters): %s. Nothing was imported. Combine rules with the (.*) wildcard or remove rules you no longer need, then try again."
-msgstr "與 YS CACHE 現有的規則合併後，部分排除清單會超過 12000 位元組的上限（中文約 4000 字）：%s。沒有匯入任何設定。請用 (.*) 萬用字元合併規則，或刪除不再需要的規則後重試。"
-
 #: src/YSCachePreload.php
 msgid "Other pages listed in sitemaps"
 msgstr "網站地圖（sitemap）列出的其他頁面"
@@ -1615,3 +1607,41 @@ msgstr "%s 已啟用，它有自己的頁面快取。它啟用期間，YS CACHE 
 #, php-format
 msgid "%s Restoring the previous plugin state."
 msgstr "%s 正在還原先前的外掛狀態。"
+
+#: src/YSCacheWpConfig.php
+msgid "WP_CACHE is on in wp-config.php, so the early cache starts with the next page load."
+msgstr "wp-config.php 已開啟 WP_CACHE，提前快取會在下一次載入頁面時開始運作。"
+
+#: templates/admin/settings.php
+msgid "After you change the file, reload this page."
+msgstr "修改檔案後，請重新載入這個頁面。"
+
+#: src/Migration/YSCacheImport.php
+msgid "Never Cache URL(s)"
+msgstr "不快取的網址"
+
+#: src/Migration/YSCacheImport.php
+msgid "Never Cache Cookies"
+msgstr "不快取的 Cookies"
+
+#: src/Migration/YSCacheImport.php
+msgid "Never Cache User Agent(s)"
+msgstr "不快取的裝置"
+
+#. translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket.
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the 12,000-byte limit (about 4,000 Chinese characters)."
+msgstr "WP Rocket「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組（YS CACHE 已有 %4$s 位元組，WP Rocket 加入 %5$s 位元組），超過 12000 位元組的上限（中文約 4000 字）。"
+
+#: src/Migration/YSCacheImport.php
+msgid "Nothing was imported. Shorten the longer list, then try again."
+msgstr "沒有匯入任何設定。請縮短較長的那一份清單後重試。"
+
+#: src/Migration/YSCacheImport.php
+msgid "In WP Rocket, (.*) combines path rules. YS CACHE path rules use * instead."
+msgstr "WP Rocket 以 (.*) 合併路徑規則；YS CACHE 的路徑規則改用 *。"
+
+#: src/Migration/YSCacheImport.php
+msgid "YS CACHE cookie rules match name prefixes and User-Agent rules match part of the text, so one shorter rule can replace several."
+msgstr "YS CACHE 的 Cookie 規則比對名稱前綴、User-Agent 規則比對部分文字，一條較短的規則就能涵蓋好幾條。"

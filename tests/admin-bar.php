@@ -18,6 +18,13 @@ namespace YangSheep\Cache {
             return [];
         }
     }
+
+    /** 測試替身：依參數值另存的參數（$GLOBALS['cache_query']，例如 YS CART 的 product）。 */
+    final class YSCacheEarly {
+        public static function cacheQueryKeys( array $settings ): array {
+            return $GLOBALS['cache_query'] ?? [];
+        }
+    }
 }
 
 namespace {
@@ -58,7 +65,10 @@ namespace {
     function wp_get_canonical_url( $post ) { return 'https://example.test/site/example-post/'; }
     function is_preview() { return false; }
     function is_search() { return false; }
-    function is_404() { return false; }
+    function is_404() { return ! empty( $GLOBALS['is_404'] ); }
+    // 可公開查詢的文章類型與公開分類法（只帶 query_var）。
+    function get_post_types( $args, $output ) { return [ 'post' => (object) [ 'query_var' => false ], 'book' => (object) [ 'query_var' => 'book' ], 'product' => (object) [ 'query_var' => 'product' ] ]; }
+    function get_taxonomies( $args, $output ) { return [ 'category' => (object) [ 'query_var' => 'category_name' ], 'product_cat' => (object) [ 'query_var' => 'product_cat' ] ]; }
     function is_feed() { return false; }
     function wp_unslash( $text ) { return stripslashes( $text ); }
     function wp_parse_url( $url, $component = -1 ) { return parse_url( $url, $component ); }
@@ -99,8 +109,14 @@ namespace {
     expect( $bar->nodes === [] && ! isset( $GLOBALS['enqueued'] ), 'Non-admins see no purge links or assets.' );
     expect( submit( 'site', 'toolbar-test-nonce' ) === 403, 'Non-admins cannot purge.' );
 
+    /** 換一個請求：「清除此頁」的網址每個請求只算一次。 */
+    function reset_toolbar_page(): void {
+        ( new ReflectionProperty( YSCacheAdminBar::class, 'page' ) )->setValue( null, null );
+    }
+
     // 依目前畫面重新產生工具列：回傳「清除此頁」是否出現（與全站清除同在「清除快取」底下）。
     function toolbar_offers_page(): bool {
+        reset_toolbar_page();
         $bar = new WP_Admin_Bar();
         YSCacheAdminBar::menu( $bar );
         YSCacheAdminBar::enqueue();
@@ -125,6 +141,32 @@ namespace {
     $_GET = [ 'p' => '123' ];
     $_SERVER['REQUEST_URI'] = '/site/?p=123';
     expect( ! toolbar_offers_page(), 'Query-based routes do not silently select the homepage.' );
+    // 以查詢參數選出內容的網址：WordPress 不轉址到正式網址時，畫面上是那篇內容，路徑卻是首頁。
+    foreach ( [ 'pagename' => 'sample-page', 'author_name' => 'demo', 'name' => 'hello-world', 'year' => '2026', 'book' => 'r19-book',
+        'product' => 'soap', 'product_cat' => 'soap', 'category_name' => 'news' ] as $var => $value ) {
+        $_GET = [ $var => $value ];
+        $_SERVER['REQUEST_URI'] = '/site/?' . $var . '=' . $value;
+        expect( ! toolbar_offers_page(), 'A page chosen by ?' . $var . '= offers no page purge.' );
+    }
+    // 不換內容的參數，以及依參數值另存在路徑群組裡的參數（YS CART 的 ?product=）：清除路徑會清到這一頁。
+    $_GET = [ 'orderby' => 'price' ];
+    $_SERVER['REQUEST_URI'] = '/site/shop/?orderby=price';
+    expect( toolbar_offers_page() && $GLOBALS['localization']['page'] === 'https://example.test/site/shop/', 'Sorting keeps the purge of its path.' );
+    $GLOBALS['cache_query'] = [ 'product', 'ys_ec_cat', 'ys_ec_page' ];
+    $_GET = [ 'product' => 'soap' ];
+    $_SERVER['REQUEST_URI'] = '/site/shop/?product=soap';
+    expect( toolbar_offers_page() && $GLOBALS['localization']['page'] === 'https://example.test/site/shop/', 'A parameter cached by value is purged with its path.' );
+    unset( $GLOBALS['cache_query'] );
+    // 主題沒有呼叫 wp_body_open()：工具列到頁尾才輸出，404 範本在那之前用 query_posts() 換掉了主查詢。選單沿用載入腳本時的結果。
+    reset_toolbar_page();
+    $_GET = [];
+    $_SERVER['REQUEST_URI'] = '/site/no-such-page/';
+    $GLOBALS['is_404'] = true;
+    YSCacheAdminBar::enqueue();
+    $GLOBALS['is_404'] = false;
+    $late = new WP_Admin_Bar();
+    YSCacheAdminBar::menu( $late );
+    expect( $GLOBALS['localization']['page'] === '' && ! isset( $late->nodes['ys-cache-purge-page'] ), 'A toolbar printed after the main query changed matches the script.' );
 
     $GLOBALS['admin'] = true;
     $GLOBALS['public_post'] = true;
@@ -146,6 +188,8 @@ namespace {
         'The toolbar script handles clicks on window in the capture phase.' );
     expect( ! str_contains( $script, 'getElementById' ) && ! str_contains( $script, 'prompt(' ), 'The toolbar script neither looks up the toolbar at load time nor asks for a URL.' );
     expect( str_contains( $script, "url: scope === 'page' ? config.page : ''" ), 'The page purge sends the URL the server computed.' );
+    expect( preg_match( "/if \\(scope === 'page' && !config\\.page\\) \\{[^}]*window\\.alert\\(config\\.failed\\);\\s*return;/", $script ) === 1,
+        'A page purge without a URL still answers the click.' );
     expect( strpos( $script, 'anchor.textContent = config.pending' ) < strpos( $script, 'await fetch(' ), 'Progress shows before the purge request starts.' );
 
     expect( submit( 'site', 'toolbar-test-nonce', 'GET' ) === 403, 'GET must never purge.' );
@@ -162,9 +206,11 @@ namespace {
     $_SERVER['REQUEST_URI'] = '/site/de/hello-world/';
     // 沒有早期讀取器時（關閉早期快取、CDN 模式等）以 YS CACHE 載入時記下的網址為準。
     define( 'YS_CACHE_LOADED_REQUEST_URI', '/site/de/geladene-seite/' );
+    reset_toolbar_page();
     YSCacheAdminBar::enqueue();
     expect( $GLOBALS['localization']['page'] === 'https://example.test/site/de/geladene-seite/', 'Without the early reader the page purge targets the address recorded when YS CACHE loaded.' );
     define( 'YS_CACHE_REQUEST_URI', '/site/de/hallo-welt/' );
+    reset_toolbar_page();
     YSCacheAdminBar::enqueue();
     expect( $GLOBALS['localization']['page'] === 'https://example.test/site/de/hallo-welt/', 'The page purge targets the address the visitor requested.' );
     echo "Admin bar checks passed.\n";

@@ -479,13 +479,6 @@ final class YSCacheEarly {
                 $ignore[] = strtolower( $name );
             }
         }
-        $cacheQuery = self::ysCartActive() ? YSCacheEarlyRequest::YS_CART_QUERY_KEYS : [];
-        foreach ( self::lines( $settings['cache_query_params'] ?? '' ) as $name ) {
-            // wc-ajax 保留給迷你購物車片段的 JSON 項目，不能當成頁面的參數另存。
-            if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) && $name !== 'wc-ajax' ) {
-                $cacheQuery[] = $name;
-            }
-        }
         $writer = (array) apply_filters( 'ys_cache_writer_cookie_prefixes', YSCacheEarlyRequest::ANALYTICS_COOKIES );
         $session = function_exists( 'session_name' ) ? (string) session_name() : '';
         $languages = self::suggestionLanguages();
@@ -496,9 +489,7 @@ final class YSCacheEarly {
             'deny_cookies'     => array_values( array_unique( array_filter( $deny, 'is_string' ) ) ),
             'deny_agents'      => self::lines( $settings['exclude_agents'] ?? '' ),
             'ignore_params'    => array_values( array_unique( $ignore ) ),
-            // 另外快取的參數：YS CART 啟用時固定的三個，加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings）。
-            // 只依設定與未經篩選的外掛清單決定，drop-in 內容不隨請求改變。
-            'cache_query'      => array_values( array_unique( $cacheQuery ) ),
+            'cache_query'      => self::cacheQueryKeys( $settings ),
             // 寫入端一律不存的路徑（排除路徑、公開表單路徑與商店私人頁）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
             'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ),
                 ...self::privatePagePaths() ] ) ),
@@ -640,6 +631,21 @@ final class YSCacheEarly {
             }
         }
         return true;
+    }
+
+    /**
+     * 另外快取的參數：YS CART 啟用時固定的三個，加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings），
+     * 副本與路徑在同一個清除群組。只依設定與未經篩選的外掛清單決定，drop-in 內容不隨請求改變。
+     */
+    public static function cacheQueryKeys( array $settings ): array {
+        $keys = self::ysCartActive() ? YSCacheEarlyRequest::YS_CART_QUERY_KEYS : [];
+        foreach ( self::lines( $settings['cache_query_params'] ?? '' ) as $name ) {
+            // wc-ajax 保留給迷你購物車片段的 JSON 項目，不能當成頁面的參數另存。
+            if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) && $name !== 'wc-ajax' ) {
+                $keys[] = $name;
+            }
+        }
+        return array_values( array_unique( $keys ) );
     }
 
     /**
@@ -1071,6 +1077,29 @@ final class YSCacheEarly {
      */
     public static function attachSoon(): void {
         self::recordReattach( 0 );
+    }
+
+    /**
+     * WP_CACHE 已經開啟、drop-in 卻不在，也沒有接回紀錄：網站管理員照設定頁的說明自己開啟了 WP_CACHE，或刪掉了別的外掛留下的
+     * advanced-cache.php（YSCacheWpConfig 在後台載入時呼叫）。與 attachSoon() 相同，交給下一個網頁請求（maybeReattach()）接上，
+     * 不必再存一次設定。條件與 sync() 接上 drop-in 的前提相同；已有紀錄時不覆寫（命令列卸下 drop-in 後的等待照舊），wp-content
+     * 不能寫入時也不記錄（反正接不上，不必每 5 分鐘重試一次）。回傳是否記下了。
+     */
+    public static function attachIfDetached( array $settings ): bool {
+        if ( ! self::wanted( $settings ) || ! defined( 'WP_CACHE' ) || ! WP_CACHE || is_multisite() || self::host() === '' || self::owned()
+            || YSCache::blockingCache( $settings ) !== '' || self::directory() === '' || ! is_writable( WP_CONTENT_DIR ) ) {
+            return false;
+        }
+        $file = WP_CONTENT_DIR . '/advanced-cache.php';
+        clearstatcache( true, $file );
+        if ( is_link( $file ) || ( is_file( $file ) && filesize( $file ) > 0 ) ) {
+            return false;
+        }
+        if ( ! function_exists( 'wp_load_alloptions' ) || array_key_exists( self::REATTACH_OPTION, (array) wp_load_alloptions() ) ) {
+            return false;
+        }
+        self::attachSoon();
+        return true;
     }
 
     private static function recordReattach( int $time ): void {

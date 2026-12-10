@@ -25,7 +25,12 @@
         event.preventDefault();
         event.stopPropagation();
         // 「清除此頁」只在伺服器算得出這一頁的公開網址時出現（前台頁面、後台編輯已發布的內容），點了直接清除那個網址。
-        if (busy || (scope === 'page' && !config.page)) return;
+        if (busy) return;
+        if (scope === 'page' && !config.page) {
+            // 選單與腳本拿到的網址不一致時（不應發生）至少給回應，不要點了沒反應。
+            window.alert(config.failed);
+            return;
+        }
 
         busy = true;
         const toolbar = anchor.closest('#wp-admin-bar-ys-cache-purge');

@@ -662,7 +662,9 @@ final class YSCache {
             $content = $json . "\n" . $html;
             $ttl = YSCacheEarly::ttl( $settings, (string) $this->fragmentsRequest['path'] );
             $status = http_response_code();
+            // 外掛在 parse_request 之後才讓未登入訪客各有自己的 nonce（例如在 wp 或片段回呼裡登記 nonce_user_logged_out）：輸出時再確認一次。
             if ( $html === null || $ttl <= 0 || headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() ||
+                YSCacheIntegrations::nonceVariant() === null ||
                 ! self::fragmentsVaryAllowed( headers_list() ) || self::fragmentsStateCookie( $settings, $content ) ||
                 YSCacheIntegrations::printsRequestIdentity( $content, $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
                 ! YSCacheIntegrations::shareableHtml( $html ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
@@ -1012,6 +1014,13 @@ final class YSCache {
         if ( ( ! self::usesLocalHtml( $settings ) && ! self::delegatesHtml( $settings ) && ! $this->edgeHtml && ! $this->liteSpeedHtml ) || headers_sent() ) {
             return;
         }
+        // 另一個頁面快取在運作、YS CACHE 讓開（blockingCache()），而且只用本機 HTML（沒有 CDN、伺服器快取或 LiteSpeed 依這裡的
+        // 標頭決定能不能存）：不送出 private、no-store。YS CACHE 這時不送出也不寫入頁面，這些標頭只會讓那個快取也存不了頁面
+        // （SiteGround 的檔案快取看到 no-cache 就不存，NGINX 的快取一般也遵守 Cache-Control），整個網站變成沒有頁面快取。
+        // 購物車與結帳頁仍由 protectCartHeaders() 保持私人。以設定判斷：語言網域的請求 $this->edgeHtml 是 false，CDN 卻仍在。
+        if ( ! self::delegatesHtml( $settings ) && ! self::hasEdgeHtml( $settings ) && ! $this->liteSpeedHtml && self::blockingCache( $settings ) !== '' ) {
+            return;
+        }
         if ( self::delegatesHtml( $settings ) && ! in_array( 'X-Accel-Expires: 0', headers_list(), true ) ) {
             $this->externalHold = false;
             header( 'X-Accel-Expires: 0', true );
@@ -1275,6 +1284,12 @@ final class YSCache {
             return $template;
         }
 
+        if ( self::blockingCache( $settings ) !== '' ) {
+            // 另一個頁面快取在運作：不寫入。公開表單頁也不在這裡送出 no-store，交給那個快取決定（見 protectPrivateResponse()）。
+            $this->excludeLiteSpeedResponse();
+            $this->captureAssets( $settings['providers'] );
+            return $template;
+        }
         $settings['ttl_seconds'] = self::pathLifetime( $settings['ttl_seconds'], $settings['ttl_paths'], $path );
         if ( $localContactForm ) {
             $settings['ttl_seconds'] = min( $settings['ttl_seconds'], 300 );
@@ -1299,7 +1314,7 @@ final class YSCache {
             $this->excludeLiteSpeedResponse();
             $this->edgeHtml = false;
         }
-        if ( ( ! $local && ! $fastcgi && ! $this->edgeHtml && ! $this->liteSpeedCandidate ) || self::blockingCache( $settings ) !== '' ) {
+        if ( ! $local && ! $fastcgi && ! $this->edgeHtml && ! $this->liteSpeedCandidate ) {
             $this->excludeLiteSpeedResponse();
             $this->captureAssets( $settings['providers'] );
             return $template;
@@ -1494,10 +1509,11 @@ final class YSCache {
 
     /**
      * 先快取：完整的 HTML 只要沒有某位訪客的資料就共用（表單與訪客 nonce 照常快取）。
-     * 頁面印出這次請求帶來的訪客身分（請求 cookie、IP、PHP session 裡的值）時不寫入。
+     * 頁面印出這次請求帶來的訪客身分（請求 cookie、IP、PHP session 裡的值）時不寫入。外掛在樣板輸出期間才讓未登入訪客
+     * 各有自己的 nonce（template_include 時還沒登記 nonce_user_logged_out）時也不寫入。
      */
     private function earlyHtmlAllowed( string $html ): bool {
-        return self::isCompleteHtml( $html ) && YSCacheIntegrations::shareableHtml( $html ) && ! self::readVisitorSession() &&
+        return self::isCompleteHtml( $html ) && YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::shareableHtml( $html ) && ! self::readVisitorSession() &&
             ! YSCacheIntegrations::printsRequestIdentity( $html, $_COOKIE, YSCachePreload::isPreloadRequest() ? [] : $_SERVER,
                 isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) &&
             // 另外快取的參數值不合格就不必再比對追蹤參數（較便宜的檢查先跑）。

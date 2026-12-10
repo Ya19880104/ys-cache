@@ -3,12 +3,15 @@
 namespace YangSheep\Cache\Admin;
 
 use YangSheep\Cache\YSCache;
+use YangSheep\Cache\YSCacheEarly;
 
 defined( 'ABSPATH' ) || exit;
 
 final class YSCacheAdminBar {
     private const ACTION = 'ys_cache_toolbar_purge';
     private const HANDLE = 'ys-cache-admin-bar';
+    /** 這個請求「清除此頁」的網址（currentPage()）。 */
+    private static ?string $page = null;
 
     public static function register(): void {
         add_action( 'admin_bar_menu', [ self::class, 'menu' ], 90 );
@@ -65,7 +68,16 @@ final class YSCacheAdminBar {
         wp_add_inline_style( 'admin-bar', '@media screen and (max-width: 782px) { #wpadminbar li#wp-admin-bar-ys-cache-purge { display: block; } }' );
     }
 
+    /**
+     * 「清除此頁」的網址，每個請求只算一次：第一次是載入腳本時（wp_enqueue_scripts 在 wp_head 裡、後台的 admin_enqueue_scripts），
+     * 主查詢剛完成。主題沒有呼叫 wp_body_open() 時工具列到 wp_footer 才輸出，範本可能已用 query_posts() 換掉主查詢；
+     * 選單沿用同一個結果，出現「清除此頁」時腳本一定拿到網址。
+     */
     private static function currentPage(): string {
+        return self::$page ??= self::computePage();
+    }
+
+    private static function computePage(): string {
         if ( is_admin() ) {
             $screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
             if ( ! $screen || $screen->base !== 'post' || $screen->action === 'add' ) {
@@ -75,8 +87,7 @@ final class YSCacheAdminBar {
             $url = $post instanceof \WP_Post && is_post_publicly_viewable( $post ) ? wp_get_canonical_url( $post ) : false;
             return is_string( $url ) && wp_parse_url( $url, PHP_URL_QUERY ) === null ? $url : '';
         }
-        if ( is_preview() || is_search() || is_404() || is_feed() ||
-            array_intersect( [ 'p', 'page_id', 'attachment_id', 'cat', 'tag', 'author', 'post_type', 'lang' ], array_keys( $_GET ) ) ) {
+        if ( is_preview() || is_search() || is_404() || is_feed() || array_intersect( self::contentQueryVars(), array_keys( $_GET ) ) ) {
             return '';
         }
         // 訪客請求的網址（外掛可能改寫了 REQUEST_URI，例如 TranslatePress SEO Pack），快取以它為鍵寫入（同 YSCache::visitorUri()）：
@@ -103,6 +114,25 @@ final class YSCacheAdminBar {
         }
         $port = isset( $home['port'] ) ? ':' . $home['port'] : '';
         return $home['scheme'] . '://' . $home['host'] . $port . $path;
+    }
+
+    /**
+     * 以查詢參數選出內容的參數：畫面上是那篇內容或彙整（/?pagename=x、/?author_name=x、/?product=x），路徑卻是首頁或別的頁面，
+     * 清除路徑清不到這一頁，所以不提供「清除此頁」。包括 WordPress 的內容與日期參數、可公開查詢的文章類型與公開分類法的查詢變數。
+     * 不包括 orderby、paged、cpage 等不換內容的參數，以及 YS CACHE 依參數值另存、副本在路徑群組裡的參數（YS CART 的 product 等與
+     * 「另外快取的參數」）：清除路徑會一併清掉它們。
+     */
+    private static function contentQueryVars(): array {
+        $vars = [ 'p', 'page_id', 'attachment_id', 'cat', 'tag', 'author', 'post_type', 'lang', 'name', 'pagename', 'author_name', 'category_name',
+            'taxonomy', 'term', 'attachment', 'subpost', 'subpost_id', 'm', 'w', 'year', 'monthnum', 'day', 'hour', 'minute', 'second' ];
+        $types = array_merge( array_values( (array) get_post_types( [ 'publicly_queryable' => true ], 'objects' ) ),
+            array_values( (array) get_taxonomies( [ 'public' => true ], 'objects' ) ) );
+        foreach ( $types as $type ) {
+            if ( is_object( $type ) && is_string( $type->query_var ?? null ) && $type->query_var !== '' ) {
+                $vars[] = $type->query_var;
+            }
+        }
+        return array_values( array_diff( $vars, YSCacheEarly::cacheQueryKeys( YSCache::settings() ) ) );
     }
 
     public static function purge(): void {

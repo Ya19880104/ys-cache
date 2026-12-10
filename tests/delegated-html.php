@@ -36,6 +36,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         return $value;
     }
     function get_option( $name, $default = false ) {
+        // 路徑以 -blocked/ 結尾：另一個頁面快取（WP Rocket）在運作。
+        if ( $name === 'active_plugins' && str_ends_with( (string) parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH ), '-blocked/' ) ) {
+            return [ 'wp-rocket/wp-rocket.php' ];
+        }
         return $name === 'trp_settings' && $_SERVER['REQUEST_URI'] === '/stock-test-purge/'
             ? [ 'publish-languages' => [ 'en_US', 'zh_TW' ] ] : $default;
     }
@@ -376,6 +380,17 @@ try {
         [ , $headers ] = request( $address, $path, $sent );
         check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'Ineligible edge HTML remains private for ' . $path );
     }
+    // 另一個頁面快取在運作、YS CACHE 讓開：只用本機 HTML 時不送 private、no-store（那個快取才能存頁面），也不寫入；
+    // 有 CDN 依標頭決定能不能存時照舊保持私人。
+    $stored = count( glob( $root . '/ys-cache-*/*/*.html' ) );
+    foreach ( [ 1, 2 ] as $attempt ) {
+        [ $body, $headers ] = request( $address, '/local-blocked/' );
+        check( [ $body, $headers['x-ys-cache'] ?? '', $headers['cache-control'] ?? '' ], [ '<!doctype html><html><p>fixture</p></html>', '', '' ],
+            'Leave the page headers to the other page cache in local mode, request ' . $attempt );
+    }
+    check( count( glob( $root . '/ys-cache-*/*/*.html' ) ), $stored, 'Store nothing while another page cache runs' );
+    [ , $headers ] = request( $address, '/edge-blocked/' );
+    check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'Keep HTML private for the CDN while another page cache runs' );
     [ , $headers ] = request( $address, '/edge-short/' );
     check( preg_match( '/s-maxage=([1-6]),/', $headers['cache-control'] ?? '' ), 1, 'Shortest matching path lifetime caps eligible edge HTML' );
     request( $address, '/local-short/' );

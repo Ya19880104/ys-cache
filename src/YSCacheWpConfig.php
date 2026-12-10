@@ -64,7 +64,8 @@ final class YSCacheWpConfig {
 
     /**
      * 提前快取需要 WP_CACHE、而這個請求的 WP_CACHE 不是 true 時，在 wp-config.php 開啟它。
-     * 回傳 on（已經開啟）、skipped（用不到提前快取或交給篩選器關閉）、written（剛寫入，下一個請求生效）、
+     * 回傳 on（已經開啟）、attach（已經開啟、drop-in 卻不在：交給下一個請求接上）、skipped（用不到提前快取或交給篩選器關閉）、
+     * written（剛寫入，下一個請求生效）、
      * present（檔案裡已經開啟，這個請求卻仍是關閉的），或其他說明原因的結果（見 message()）。
      */
     public static function ensure( array $settings ): string {
@@ -79,7 +80,9 @@ final class YSCacheWpConfig {
 
     private static function run( array $settings ): string {
         if ( defined( 'WP_CACHE' ) && WP_CACHE ) {
-            return 'on';
+            // drop-in 卻不在、也沒有接回紀錄（網站管理員照設定頁的說明自己開啟了 WP_CACHE，或刪掉了別的外掛留下的
+            // advanced-cache.php）：與剛寫入時相同，交給下一個網頁請求接上，不必再存一次設定。
+            return YSCacheEarly::attachIfDetached( $settings ) ? 'attach' : 'on';
         }
         // 與 YSCacheEarly::sync() 接上 drop-in 的條件相同：用不到提前快取時不改 wp-config.php。
         if ( ! YSCacheEarly::wanted( $settings ) || is_multisite() || YSCacheEarly::host() === '' || YSCache::blockingCache( $settings ) !== ''
@@ -645,6 +648,8 @@ final class YSCacheWpConfig {
         switch ( $status ) {
             case 'written':
                 return __( 'YS CACHE turned on WP_CACHE in wp-config.php. The early cache starts with the next page load.', 'ys-cache' );
+            case 'attach':
+                return __( 'WP_CACHE is on in wp-config.php, so the early cache starts with the next page load.', 'ys-cache' );
             case 'present':
                 return __( 'wp-config.php turns on WP_CACHE, but WordPress still sees it as off, so the early cache cannot run. Check that the definition is not inside a condition that is false on this site, that it comes before the line that loads wp-settings.php, and that nothing earlier, such as another configuration file, sets WP_CACHE to false. If the server keeps running old PHP files, clear OPcache.', 'ys-cache' );
             case 'dropin':
@@ -703,7 +708,7 @@ final class YSCacheWpConfig {
         }
         printf(
             '<div class="notice %1$s"><p>%2$s <a href="%3$s">%4$s</a></p></div>',
-            $status === 'written' ? 'notice-success' : 'notice-warning',
+            in_array( $status, [ 'written', 'attach' ], true ) ? 'notice-success' : 'notice-warning',
             esc_html( $message ),
             esc_url( admin_url( 'admin.php?page=ys-cache' ) ),
             esc_html__( 'Open YS CACHE settings', 'ys-cache' )

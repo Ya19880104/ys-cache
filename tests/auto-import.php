@@ -317,19 +317,34 @@ namespace {
     fixture();
     $options['wp_rocket_settings']['cache_reject_uri'] = array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/(.*)', $n), range(1, 450));
     $result = YSCacheImport::migrate();
-    verify(is_wp_error($result) && $result->code === 'oversized' && str_contains($result->message, 'cache_reject_uri (13,049 bytes)')
-        && !str_contains($result->message, 'could not be converted') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'a merged rule list over 12000 bytes is refused with a length message');
+    verify(is_wp_error($result) && $result->code === 'oversized'
+        && str_contains($result->message, 'WP Rocket “Never Cache URL(s)” and YS CACHE “Exclusions → Paths” would come to 13,049 bytes together (0 bytes already in YS CACHE, 13,049 bytes from WP Rocket)')
+        && str_contains($result->message, 'YS CACHE path rules use * instead') && !str_contains($result->message, 'cookie rules')
+        && !str_contains($result->message, 'cache_reject_uri') && !str_contains($result->message, 'could not be converted') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE),
+        'a merged rule list over 12000 bytes is refused with a length message in the names both screens show');
     $converted = YSCacheImportSettings::convert($options['wp_rocket_settings'], []);
-    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_reject_uri' => 13049], 'convertible rules over the limit are reported as oversized, not unsupported');
-    // 現有清單已接近上限，WP Rocket 只多一條合法規則。
+    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_reject_uri' => ['bytes' => 13049, 'existing' => 0]], 'convertible rules over the limit are reported as oversized, not unsupported');
+    // 現有清單已接近上限，WP Rocket 只多一條合法規則：訊息分開兩邊的大小，看得出該縮短的是 YS CACHE 的清單。
     $converted = YSCacheImportSettings::convert(['cache_reject_uri' => ['/members/extra/(.*)']], ['exclude_paths' => '/' . str_repeat('a', 11990)]);
-    verify($converted['unsupported'] === [] && array_keys($converted['oversized']) === ['cache_reject_uri'], 'an existing list near the limit is reported as oversized');
+    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_reject_uri' => ['bytes' => 12008, 'existing' => 11991]], 'an existing list near the limit is reported as oversized');
+    fixture();
+    $options['wp_rocket_settings']['cache_reject_uri'] = ['/members/extra/(.*)'];
+    $cache_settings['exclude_paths'] = '/' . str_repeat('a', 11990);
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'oversized' && str_contains($result->message, '(11,991 bytes already in YS CACHE, 17 bytes from WP Rocket)'),
+        'the message shows that the existing YS CACHE list is the long one');
+    // Cookie 清單：兩邊都不接受萬用字元，建議改用較短的前綴，不建議 (.*)。
+    fixture();
+    $options['wp_rocket_settings']['cache_reject_cookies'] = array_map(static fn (int $n): string => sprintf('wordpress_private_cookie_%04d', $n), range(1, 500));
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'oversized' && str_contains($result->message, 'WP Rocket “Never Cache Cookies” and YS CACHE “Exclusions → Cookie”')
+        && str_contains($result->message, 'cookie rules match name prefixes') && !str_contains($result->message, '(.*)'), 'an oversized cookie list gets advice that fits cookie rules');
     // 兩種問題同時出現時兩個都說。
     fixture();
     $options['wp_rocket_settings']['cache_reject_uri'] = array_merge(['/anything/(one|two)/'], array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/(.*)', $n), range(1, 450)));
     $result = YSCacheImport::migrate();
-    verify(is_wp_error($result) && $result->code === 'unsupported' && str_contains($result->message, 'could not be converted (cache_reject_uri)')
-        && str_contains($result->message, 'cache_reject_uri (13,049 bytes)') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'unsupported and oversized rules are both reported');
+    verify(is_wp_error($result) && $result->code === 'unsupported' && str_contains($result->message, 'could not be converted (Never Cache URL(s))')
+        && str_contains($result->message, 'would come to 13,049 bytes together') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'unsupported and oversized rules are both reported');
 
     fixture();
     $authorized = false;

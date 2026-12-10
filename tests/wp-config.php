@@ -29,6 +29,11 @@ namespace YangSheep\Cache {
         public static function attachSoon(): void {
             $GLOBALS['attach_soon'] = ( $GLOBALS['attach_soon'] ?? 0 ) + 1;
         }
+
+        /** 測試替身：$GLOBALS['detached'] 代表 drop-in 不在、也沒有接回紀錄。 */
+        public static function attachIfDetached( array $settings ): bool {
+            return ! empty( $GLOBALS['detached'] );
+        }
     }
 
     /**
@@ -155,6 +160,12 @@ namespace {
             file_put_contents( ABSPATH . 'wp-config.php', "<?php\nrequire_once ABSPATH . 'wp-settings.php';\n" );
             expect_same( 'on', Config::ensure( [] ), 'WP_CACHE already on leaves wp-config.php alone' );
             expect_same( "<?php\nrequire_once ABSPATH . 'wp-settings.php';\n", file_get_contents( ABSPATH . 'wp-config.php' ), 'Nothing is written while WP_CACHE is on' );
+            // 網站管理員自己開啟 WP_CACHE 後 drop-in 還不在：交給下一個請求接上，設定頁說明下一次載入就開始運作。
+            $GLOBALS['detached'] = true;
+            expect_same( 'attach', Config::ensure( [] ), 'WP_CACHE turned on by hand gets the drop-in attached' );
+            expect_same( true, str_contains( Config::message( 'attach' ), 'next page load' ), 'The settings page says when the early cache starts' );
+            unset( $GLOBALS['detached'] );
+            expect_same( "<?php\nrequire_once ABSPATH . 'wp-settings.php';\n", file_get_contents( ABSPATH . 'wp-config.php' ), 'Attaching never writes wp-config.php' );
 
             // 停用 YS CACHE 時 wp-content 裡是別的外掛的 advanced-cache.php：WP_CACHE 保留給它，YS CACHE 那一行換成行首的定義，
             // WP Rocket、Breeze 停用時才找得到它、就地改成 false，不會另外加一個定義（之後 SiteGround Speed Optimizer 改寫時
@@ -652,7 +663,7 @@ namespace {
         expect_same( [ 'admin_init', 'admin_notices' ], array_keys( $GLOBALS['hooks'] ), 'Hooks are registered' );
 
         // 每個需要說明的結果都有訊息；其他結果沒有。
-        foreach ( array_merge( Config::PROBLEMS, [ 'written' ] ) as $result ) {
+        foreach ( array_merge( Config::PROBLEMS, [ 'written', 'attach' ] ) as $result ) {
             expect_same( true, Config::message( $result ) !== '', 'A message for ' . $result );
         }
         foreach ( [ 'on', 'skipped' ] as $result ) {

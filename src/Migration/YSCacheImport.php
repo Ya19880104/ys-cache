@@ -225,25 +225,37 @@ final class YSCacheImport
         }
         $migration = YSCacheImportSettings::convert($source, YSCache::settings(true));
         if ($migration['unsupported'] || $migration['oversized']) {
+            $names = self::ruleFields();
             $messages = [];
             if ($migration['unsupported']) {
                 $messages[] = sprintf(
-                    /* translators: %s is a list of settings field keys. */
+                    /* translators: %s is a list of WP Rocket field names. */
                     __('Some exclusion rules could not be converted (%s). Use literal values, URL paths, or the (.*) wildcard format and try again.', 'ys-cache'),
-                    implode(', ', $migration['unsupported'])
+                    implode(', ', array_map(static fn (string $field): string => $names[$field][0] ?? $field, $migration['unsupported']))
                 );
             }
             if ($migration['oversized']) {
-                $fields = [];
-                foreach ($migration['oversized'] as $field => $bytes) {
-                    /* translators: 1: settings field key, 2: size in bytes. */
-                    $fields[] = sprintf(__('%1$s (%2$s bytes)', 'ys-cache'), $field, number_format_i18n($bytes));
+                // 以兩邊介面上的欄位名稱說明，並分開 YS CACHE 原有與 WP Rocket 加入的大小：該縮短的可能是 YS CACHE 自己的清單。
+                foreach ($migration['oversized'] as $field => $size) {
+                    $messages[] = sprintf(
+                        /* translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket. */
+                        __('WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the 12,000-byte limit (about 4,000 Chinese characters).', 'ys-cache'),
+                        $names[$field][0] ?? $field,
+                        $names[$field][1] ?? $field,
+                        number_format_i18n($size['bytes']),
+                        number_format_i18n($size['existing']),
+                        number_format_i18n(max(0, $size['bytes'] - $size['existing']))
+                    );
                 }
-                $messages[] = sprintf(
-                    /* translators: %s is a list of settings field keys with their sizes. */
-                    __('After merging with the existing YS CACHE rules, some exclusion lists would exceed the 12,000-byte limit (about 4,000 Chinese characters): %s. Nothing was imported. Combine rules with the (.*) wildcard or remove rules you no longer need, then try again.', 'ys-cache'),
-                    implode(', ', $fields)
-                );
+                $messages[] = __('Nothing was imported. Shorten the longer list, then try again.', 'ys-cache');
+                // 兩邊的寫法不同：WP Rocket 的路徑用 (.*)，YS CACHE 的路徑用 *（YS CACHE 把 (.*) 當成文字，規則會比對不到）；
+                // Cookie 與 User-Agent 兩邊都不接受萬用字元，YS CACHE 以前綴與部分文字比對。
+                if (isset($migration['oversized']['cache_reject_uri'])) {
+                    $messages[] = __('In WP Rocket, (.*) combines path rules. YS CACHE path rules use * instead.', 'ys-cache');
+                }
+                if (isset($migration['oversized']['cache_reject_cookies']) || isset($migration['oversized']['cache_reject_ua'])) {
+                    $messages[] = __('YS CACHE cookie rules match name prefixes and User-Agent rules match part of the text, so one shorter rule can replace several.', 'ys-cache');
+                }
             }
             return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', implode(' ', $messages));
         }
@@ -295,6 +307,21 @@ final class YSCacheImport
             /* translators: %s: why YS CACHE does not cache pages, for example that another page cache plugin is active. */
             ? sprintf(__('%s Restoring the previous plugin state.', 'ys-cache'), YSCache::blockingNotice($blocking))
             : __('Could not enable YS CACHE HTML caching. Restoring the previous plugin state.', 'ys-cache'));
+    }
+
+    /**
+     * 排除清單在兩邊介面上的名稱（WP Rocket「進階規則」的欄位、YS CACHE「排除」分頁的欄位），訊息不顯示內部鍵名。
+     *
+     * @return array<string, array{0: string, 1: string}>
+     */
+    private static function ruleFields(): array
+    {
+        $exclusions = __('Exclusions', 'ys-cache');
+        return [
+            'cache_reject_uri' => [__('Never Cache URL(s)', 'ys-cache'), $exclusions . ' → ' . __('Paths', 'ys-cache')],
+            'cache_reject_cookies' => [__('Never Cache Cookies', 'ys-cache'), $exclusions . ' → Cookie'],
+            'cache_reject_ua' => [__('Never Cache User Agent(s)', 'ys-cache'), $exclusions . ' → User-Agent'],
+        ];
     }
 
     private static function clearRecovery(): void

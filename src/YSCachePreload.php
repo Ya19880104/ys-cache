@@ -354,6 +354,18 @@ final class YSCachePreload {
             }
             $languageDomain = ! empty( $settings['preload'] ) && YSCacheEarly::activeOnSite( $settings );
             if ( ! $languageDomain ) {
+                // 網站位址是 http、網頁由代理提供 https，WP-Cron 卻由純 http 的請求執行（主機排程以 http:// 呼叫 wp-cron.php）：
+                // 這次請求看不出 HTTPS，drop-in 卻是我們的（possible()），提前快取正為 https 的訪客運作。比照命令列，不在這裡預載
+                // （這次請求算不出 https 的預載清單，整批預載會記成 0 頁完成），也不取消排程，改成立即到期，留給 https 請求觸發的
+                // WP-Cron。主機排程（DISABLE_WP_CRON，或不帶 doing_wp_cron 的外部呼叫，與 wp-cron.php 的判斷相同）另外記下
+                // 「沒有 HTTPS」的提示；偶爾以 http 進來的請求以 spawn_cron() 觸發的 WP-Cron 不記，網站照常運作時不會誤報。
+                if ( ! empty( $settings['preload'] ) && YSCacheEarly::host() === '' && YSCacheEarly::possible( $settings ) ) {
+                    if ( ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) || empty( $_GET['doing_wp_cron'] ) ) {
+                        YSCacheStorage::noteHttpCron();
+                    }
+                    self::dueNow();
+                    return;
+                }
                 // 停止每分鐘喚醒；早期快取恢復作用後由 maintainSchedule() 重新排程。
                 wp_clear_scheduled_hook( self::HOOK );
                 return;

@@ -25,6 +25,7 @@ final class YSCacheImportSettings
 
         foreach ($rules as $field => $target) {
             $lines = self::lines($current[$target] ?? '');
+            $existing = strlen(implode("\n", $lines));
             foreach (self::lines($source[$field] ?? []) as $line) {
                 $converted = self::rule($line, $target);
                 if ($converted === null) {
@@ -35,9 +36,9 @@ final class YSCacheImportSettings
             }
             $current[$target] = implode("\n", array_unique($lines));
             // 合併後超過 12000 位元組時整個匯入停下（存檔時 YSCache::lines() 會丟掉尾端的排除規則）。與格式不支援分開回報，
-            // 使用者才知道要縮短清單，而不是去找不存在的格式問題。
+            // 使用者才知道要縮短清單，而不是去找不存在的格式問題。分別記下 YS CACHE 原有的大小，訊息才說得出該縮短哪一邊。
             if (strlen($current[$target]) > 12000) {
-                $oversized[$field] = strlen($current[$target]);
+                $oversized[$field] = ['bytes' => strlen($current[$target]), 'existing' => $existing];
             }
         }
 

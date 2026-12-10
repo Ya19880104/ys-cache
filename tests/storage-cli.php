@@ -186,6 +186,24 @@ namespace {
         $GLOBALS['options'][ $option( 'https' ) ]['time'] = time() - 700;
         $storage::forgetCommandLine( 'https', 600 );
         expect_same( [], $causes(), 'Forget an https note not recorded for ten minutes' );
+        // 網頁請求觸發的 WP-Cron 沒有 HTTPS（網站位址是 http，主機排程以 http:// 呼叫 wp-cron.php）：同樣記在 https 底下，
+        // 最多每 5 分鐘更新一次時間，設定頁照常顯示；命令列不經這裡記下（由 noteCommandLine() 記）。
+        $storage::noteHttpCron();
+        expect_same( [ [ 'https' ], true ], [ $causes(), ( $GLOBALS['options'][ $option( 'https' ) ]['time'] ?? 0 ) >= time() - 5 ],
+            'A web-triggered WP-Cron without HTTPS records the https note' );
+        $stamp = time() - 120;
+        $GLOBALS['options'][ $option( 'https' ) ]['time'] = $stamp;
+        $storage::noteHttpCron();
+        expect_same( $stamp, $GLOBALS['options'][ $option( 'https' ) ]['time'], 'Refresh the web note at most every five minutes' );
+        $GLOBALS['options'][ $option( 'https' ) ]['time'] = time() - 400;
+        $storage::noteHttpCron();
+        expect_same( [ true, [ 'https' ] ], [ $GLOBALS['options'][ $option( 'https' ) ]['time'] >= time() - 5, array_keys( $storage::commandLineNotes() ) ],
+            'Refresh a web note older than five minutes and show it on the settings page' );
+        $setNotes( [] );
+        $sapi->setValue( null, null );
+        $storage::noteHttpCron();
+        $sapi->setValue( null, 'fpm-fcgi' );
+        expect_same( [], $causes(), 'A command line does not record through the web entry point' );
         $setNotes( [ 'root' => [ 'time' => time() - 3 * 86400 - 60, 'user' => 0, 'root' => 'another:root' ],
             'https' => [ 'time' => time() - 30, 'user' => 0, 'root' => $webRoot ], 'user' => [ 'time' => time() - 90, 'user' => 4242, 'root' => $webRoot ] ] );
         expect_same( [ 'https', 'user' ], array_keys( $storage::commandLineNotes() ), 'Show every recent cause, newest first, without the three-day-old one' );

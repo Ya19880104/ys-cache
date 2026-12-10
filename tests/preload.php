@@ -30,8 +30,13 @@ namespace YangSheep\Cache {
             return ! empty( $settings['early'] );
         }
 
+        /** 與正式版相同：請求看不出 HTTPS 時，以 drop-in 是否在為準（$GLOBALS['owned']：網站位址是 http、網頁由代理提供 https）。 */
         public static function possible( array $settings ): bool {
-            return self::wanted( $settings ) && self::host() !== '';
+            return self::wanted( $settings ) && ( self::host() !== '' || self::owned() );
+        }
+
+        public static function owned(): bool {
+            return $GLOBALS['owned'] ?? false;
         }
 
         public static function active( array $settings ): bool {
@@ -68,6 +73,10 @@ namespace YangSheep\Cache {
 
         public static function forgetCommandLine( string $reason, int $olderThan = 0 ): void {
             $GLOBALS['forgotten'][] = [ $reason, $olderThan ];
+        }
+
+        public static function noteHttpCron(): void {
+            $GLOBALS['http_cron_notes'] = ( $GLOBALS['http_cron_notes'] ?? 0 ) + 1;
         }
     }
 }
@@ -248,6 +257,11 @@ namespace {
     function wp_clear_scheduled_hook( string $hook ): int {
         unset( $GLOBALS['scheduled'][ $hook ] );
         return 1;
+    }
+
+    function wp_unschedule_event( int $time, string $hook ): bool {
+        unset( $GLOBALS['scheduled'][ $hook ] );
+        return true;
     }
 
     function wp_doing_cron(): bool {
@@ -1312,7 +1326,29 @@ namespace {
         expect_same( [ [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], [], true, 3, [], true ], [ array_column( $GLOBALS['remote'], 0 ),
             $state['pending'], $state['full'], $state['total'], $GLOBALS['forgotten'], isset( $GLOBALS['scheduled']['ys_cache_preload'] ) ],
             'On an http language domain, render only the stale queued page on the site host and keep the full preload, the command-line note and the schedule' );
-        unset( $GLOBALS['home_host'], $GLOBALS['home_scheme'] );
+        unset( $GLOBALS['home_host'] );
+        // 網站位址是 http、網頁由代理提供 https（drop-in 是我們的），主機排程卻以 http:// 呼叫 wp-cron.php（wp-cron.php 已把
+        // 這個週期事件排到一分鐘後）：不預載、不取消排程，改成立即到期，並記下「沒有 HTTPS」的提示。偶爾以 http 進來的請求以
+        // spawn_cron() 觸發的 WP-Cron（帶 doing_wp_cron）不記；網站本身只有 HTTP 時（drop-in 不在）照舊取消排程。
+        $GLOBALS['owned'] = true;
+        $GLOBALS['remote'] = [];
+        $GLOBALS['http_cron_notes'] = 0;
+        $GLOBALS['scheduled']['ys_cache_preload'] = time() + 60;
+        Preload::run();
+        expect_same( [ [], 1, true, true, 3, [] ], [ $GLOBALS['remote'], $GLOBALS['http_cron_notes'], ( $GLOBALS['scheduled']['ys_cache_preload'] ?? PHP_INT_MAX ) <= time(),
+            Preload::readState( $directory )['full'], Preload::readState( $directory )['total'], $GLOBALS['forgotten'] ],
+            'A server cron job calling wp-cron.php over http on a proxied https site keeps the schedule due, records the HTTPS note and leaves the queue alone' );
+        $_GET['doing_wp_cron'] = '1765400000.1234567890123456789012';
+        $GLOBALS['scheduled']['ys_cache_preload'] = time() + 60;
+        Preload::run();
+        expect_same( [ [], 1, true ], [ $GLOBALS['remote'], $GLOBALS['http_cron_notes'], ( $GLOBALS['scheduled']['ys_cache_preload'] ?? PHP_INT_MAX ) <= time() ],
+            'WP-Cron spawned by an occasional http request keeps the schedule without a note' );
+        unset( $_GET['doing_wp_cron'] );
+        $GLOBALS['owned'] = false;
+        Preload::run();
+        expect_same( [ 1, false ], [ $GLOBALS['http_cron_notes'], isset( $GLOBALS['scheduled']['ys_cache_preload'] ) ], 'An http-only site without the drop-in clears the schedule' );
+        unset( $GLOBALS['home_scheme'], $GLOBALS['owned'] );
+        $GLOBALS['scheduled']['ys_cache_preload'] = time();
         $GLOBALS['remote'] = [];
         Preload::run();
         expect_same( [ false, 3 ], [ Preload::readState( $directory )['full'], Preload::readState( $directory )['total'] ], 'Expand the full preload on the site itself' );
@@ -1409,6 +1445,16 @@ namespace {
         expect_same( [ 'next' => null, 'overdue' => 0, 'cron_disabled' => false ], Preload::schedule( 4000 ), 'Nothing is overdue without a schedule' );
         define( 'DISABLE_WP_CRON', true );
         expect_same( true, Preload::schedule( 4000 )['cron_disabled'], 'Report that WP-Cron is disabled on the site' );
+        // 停用 WP-Cron 的網站只有主機排程會呼叫 wp-cron.php：帶 doing_wp_cron（常見的 wget …/wp-cron.php?doing_wp_cron=…）也記下提示。
+        $GLOBALS['home_scheme'] = 'http';
+        $GLOBALS['owned'] = true;
+        $GLOBALS['http_cron_notes'] = 0;
+        $_GET['doing_wp_cron'] = '1765400000';
+        $GLOBALS['scheduled']['ys_cache_preload'] = time() + 60;
+        Preload::run();
+        expect_same( [ 1, true ], [ $GLOBALS['http_cron_notes'], ( $GLOBALS['scheduled']['ys_cache_preload'] ?? PHP_INT_MAX ) <= time() ],
+            'With WP-Cron disabled, an http call to wp-cron.php is the server cron job even with doing_wp_cron' );
+        unset( $GLOBALS['home_scheme'], $GLOBALS['owned'], $_GET['doing_wp_cron'] );
 
         echo "Preload checks passed.\n";
     } finally {

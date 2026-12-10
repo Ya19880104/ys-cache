@@ -15,8 +15,8 @@ final class YSCacheStorage {
     /**
      * 命令列用不了網頁儲存區（或不能預載）的紀錄，每個原因各存一個選項（名稱是這個前綴加 _原因，不自動載入）：
      * ['time', 'user', 'root', 'web', 'node', 'base']。原因是 user（使用者不同）、root（暫存目錄不同）、location（儲存根目錄不可用）
-     * 或 https（命令列沒有 HTTPS，無法預載）。分開存放，網站有兩種命令列、甚至同時執行時也不會互相覆蓋。web 是記下時網頁使用的
-     * 儲存根目錄，node 與 base 是命令列的主機名稱與設定的儲存根目錄寫法。設定頁據此提示（commandLineNotes()）；同一個命令列環境
+     * 或 https（命令列沒有 HTTPS，無法預載；以 http:// 呼叫 wp-cron.php 的主機排程也記在這裡，見 noteHttpCron()）。
+     * 分開存放，網站有兩種命令列、甚至同時執行時也不會互相覆蓋。web 是記下時網頁使用的儲存根目錄，node 與 base 是命令列的主機名稱與設定的儲存根目錄寫法。設定頁據此提示（commandLineNotes()）；同一個命令列環境
      * 之後又能存取時刪除（noteCommandLine()）。沒有原因後綴的這個名稱是測試版存放全部原因的舊選項，設定頁看到就刪掉。
      */
     public const COMMAND_LINE_MISMATCH_OPTION = 'ys_cache_cli_mismatch';
@@ -107,9 +107,25 @@ final class YSCacheStorage {
             }
             return;
         }
-        if ( ! in_array( $reason, self::NOTE_REASONS, true ) ) {
+        if ( in_array( $reason, self::NOTE_REASONS, true ) ) {
+            self::recordNote( $reason, $environment, $origin );
+        }
+    }
+
+    /**
+     * 網頁請求觸發的 WP-Cron 沒有 HTTPS、因此不能預載時記下 https 提示：網站位址是 http、網頁由代理提供 https，主機排程卻以
+     * http:// 呼叫 wp-cron.php。與命令列共用 https 這個原因：解法相同（改以 https:// 呼叫 wp-cron.php），之後以 HTTPS
+     * 預載成功時同樣由 forgetCommandLine() 刪除。只在網頁請求記下，最多每 5 分鐘更新一次時間。
+     */
+    public static function noteHttpCron(): void {
+        if ( self::commandLine() || ! function_exists( 'get_option' ) || ! function_exists( 'update_option' ) ) {
             return;
         }
+        self::recordNote( 'https', self::environment(), self::origin() );
+    }
+
+    /** 記下一個原因的紀錄：環境與上次記下的不同時立即更新，否則最多每 NOTE_REFRESH 秒更新一次時間。 */
+    private static function recordNote( string $reason, array $environment, array $origin ): void {
         $web = (string) ( self::webRecord()['root'] ?? '' );
         $note = self::readNote( $reason );
         if ( $note === null || $note['time'] < time() - self::NOTE_REFRESH || $note['user'] !== $environment['user']

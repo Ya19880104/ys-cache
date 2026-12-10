@@ -641,6 +641,10 @@ namespace {
                 $referer = stripslashes( (string) ( $_REQUEST['_wp_http_referer'] ?? $_SERVER['HTTP_REFERER'] ?? '' ) );
                 $fragmentsReply['fragments']['a.fixture-back'] = '<a class="fixture-back" href="' . htmlspecialchars( $referer !== '' ? $referer : '/shop/', ENT_QUOTES, 'UTF-8' ) . '">Continue shopping</a>';
             }
+            // 外掛在片段回呼裡才讓每位未登入訪客有自己的 nonce 身分（parse_request 時還沒登記）。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_LATE_GUEST_NONCE'] ) ) {
+                $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
+            }
             // 開著 display_errors 的網站：外掛的 PHP 警告印在 JSON 前面，瀏覽器解析失敗。
             if ( isset( $_SERVER['HTTP_X_FIXTURE_NOTICE'] ) ) {
                 echo "<br />\n<b>Warning</b>:  Undefined array key \"fixture\" in <b>/fixture.php</b> on line <b>12</b><br />\n";
@@ -740,6 +744,10 @@ namespace {
         }
         if ( $path === '/late-private/' ) {
             header( 'Cache-Control: private, no-store', true );
+        }
+        if ( $path === '/late-guest-nonce/' ) {
+            // 外掛在樣板輸出期間才讓每位未登入訪客有自己的 nonce 身分（template_include 時還沒登記）。
+            $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
         }
         if ( $path === '/purged-during-render/' ) {
             YangSheep\Cache\Database\YSCacheSettingsRepo::invalidatePage( $path );
@@ -1283,6 +1291,7 @@ namespace {
             'X-Fixture-Deny-Marker: 1' => 'A reply whose fragment HTML a ys_cache_allow_html filter matches by its quoted markup',
             'X-Fixture-Guest-Token: 1' => 'A reply whose fragment carries a guest token',
             'X-Fixture-Vary: Accept-Language' => 'A reply that varies by the browser language',
+            'X-Fixture-Late-Guest-Nonce: 1' => 'A reply rendered after a plugin gave each guest their own nonce',
             'X-Fixture-Notice: 1' => 'A reply with a PHP warning printed before the JSON' ] as $flag => $label ) {
             expect_same( 'fragments', $header( $post( $fragmentsUrl, [ $flag ] ), 'x-fixture-rendered' ), $label . ' reaches WooCommerce' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ' is not stored' );
@@ -1432,6 +1441,8 @@ namespace {
         expect_same( 'BYPASS', $header( $latePrivate, 'x-ys-cache' ), 'A late private header blocks the write' );
         expect_same( 'private, no-store', $header( $latePrivate, 'cache-control' ), 'The plugin header is preserved' );
         expect_same( null, $stored( '/late-private/' ), 'Late private pages are not stored' );
+        $fetch( '/late-guest-nonce/' );
+        expect_same( null, $stored( '/late-guest-nonce/' ), 'A page rendered after a plugin gave each guest their own nonce is not stored' );
         foreach ( [
             '/plugin-private/' => 'A response the plugin marked private',
             '/missing/' => 'A 404 page',

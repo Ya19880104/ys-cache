@@ -647,6 +647,36 @@ namespace {
         Early::maybeUpgrade( $settings );
         expect_same( true, Early::owned(), 'The next web request after the wait reattaches' );
 
+        // 網站管理員照設定頁的說明自己開啟 WP_CACHE，或刪掉別的外掛留下的 advanced-cache.php：drop-in 不在、也沒有接回紀錄。
+        // 後台載入時（YSCacheWpConfig::run()）記成 0，下一個網頁請求接上，不必再存一次設定。
+        expect_same( false, Early::attachIfDetached( $settings ), 'An attached drop-in needs nothing' );
+        expect_same( true, Early::remove(), 'Detach without a record, as before WP_CACHE was turned on by hand' );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ false, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Fixture: without a record nothing attaches' );
+        $GLOBALS['blocking'] = 'wp-rocket';
+        expect_same( [ false, false ], [ Early::attachIfDetached( $settings ), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Not while another page cache runs' );
+        unset( $GLOBALS['blocking'] );
+        file_put_contents( $dropin, "<?php // another cache plugin\n" );
+        expect_same( [ false, false ], [ Early::attachIfDetached( $settings ), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Not while another plugin\'s drop-in is there' );
+        unlink( $dropin );
+        expect_same( false, Early::attachIfDetached( array_replace( $settings, [ 'early' => false ] ) ), 'Not when the early cache is off' );
+        $GLOBALS['home_url_scheme'] = 'http';
+        expect_same( false, Early::attachIfDetached( $settings ), 'Not without HTTPS' );
+        unset( $GLOBALS['home_url_scheme'] );
+        expect_same( [ true, 0 ], [ Early::attachIfDetached( $settings ), $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ], 'A missing drop-in is left to the next request' );
+        $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false, $purges + 1 ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ), \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges ],
+            'The next web request attaches it and purges the whole site' );
+        // 已有紀錄（命令列清不到儲存區而卸下）時不覆寫，等待照舊。
+        expect_same( true, Early::remove(), 'Detach again, as a purge that cannot reach the store does' );
+        $recent = time() - 10;
+        update_option( Early::REATTACH_OPTION, $recent, true );
+        expect_same( [ false, $recent ], [ Early::attachIfDetached( $settings ), $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ], 'An existing record keeps its wait' );
+        update_option( Early::REATTACH_OPTION, time() - 301, true );
+        Early::maybeUpgrade( $settings );
+        expect_same( true, Early::owned(), 'Reattached once the wait is over' );
+
         // 儲存區根本不存在（重開機清空 /tmp 之後、網頁請求還沒建立它），這個程序也不建立它（以其他使用者執行的命令列）：
         // 沒有東西可清，drop-in 照常接著；下一個網頁請求建立儲存區。
         $wipe( dirname( $directory ) );
