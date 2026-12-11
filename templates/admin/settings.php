@@ -327,22 +327,27 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     <p><?php
                     switch ( $commandLineReason ) {
                         case 'user':
-                            esc_html_e( 'WP-CLI or a server cron job runs as another user than the web server, so it cannot use the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user.', 'ys-cache' );
+                            $commandLineText = __( 'WP-CLI or a server cron job runs as another user than the web server, so it cannot use the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Run it as the web server’s user.', 'ys-cache' );
                             break;
                         case 'root':
-                            esc_html_e( 'WP-CLI or a server cron job sees another temporary directory than the web server, for example a private /tmp, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use.', 'ys-cache' );
+                            $commandLineText = __( 'WP-CLI or a server cron job sees another temporary directory than the web server, for example a private /tmp, so it cannot reach the cache folder. Its purges pause the early cache for a few minutes, and it cannot preload. Define YS_CACHE_STORAGE_ROOT in wp-config.php with a folder outside the site that both can use.', 'ys-cache' );
                             break;
                         case 'location':
-                            esc_html_e( 'WP-CLI or a server cron job cannot use the folder that holds the cache, for example because YS_CACHE_STORAGE_ROOT does not exist or is not writable for it. Its purges pause the early cache for a few minutes, and it cannot preload. Make that folder available to it, or run it as the web server’s user.', 'ys-cache' );
+                            $commandLineText = __( 'WP-CLI or a server cron job cannot use the folder that holds the cache, for example because YS_CACHE_STORAGE_ROOT does not exist or is not writable for it. Its purges pause the early cache for a few minutes, and it cannot preload. Make that folder available to it, or run it as the web server’s user.', 'ys-cache' );
                             break;
                         default:
-                            esc_html_e( 'WP-CLI, or a server cron job that requests wp-cron.php over http://, cannot preload: the site address in WordPress is http, and only requests that arrive over HTTPS can preload. Have the server cron job request wp-cron.php over https:// instead, for example with curl.', 'ys-cache' );
+                            $commandLineText = __( 'WP-CLI, or a server cron job that requests wp-cron.php over http://, cannot preload: the site address in WordPress is http, and only requests that arrive over HTTPS can preload. Have the server cron job request wp-cron.php over https:// instead, for example with curl.', 'ys-cache' );
                     }
-                    echo ' ', esc_html( sprintf(
-                        /* translators: %s: date and time. */
-                        __( 'Last seen: %s.', 'ys-cache' ),
-                        wp_date( 'Y-m-d H:i', $commandLineNote['time'] )
-                    ) ), ' ', esc_html__( 'This notice disappears three days after it was last seen.', 'ys-cache' );
+                    // 句子之間的分隔可翻譯（中文的句號後面不加空白）。
+                    echo esc_html( YangSheep\Cache\Admin\YSCacheAdmin::sentences( [
+                        $commandLineText,
+                        sprintf(
+                            /* translators: %s: date and time. */
+                            __( 'Last seen: %s.', 'ys-cache' ),
+                            wp_date( 'Y-m-d H:i', $commandLineNote['time'] )
+                        ),
+                        __( 'This notice disappears three days after it was last seen.', 'ys-cache' ),
+                    ] ) );
                     ?></p>
                 </div>
             <?php endforeach; ?>
@@ -377,44 +382,44 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     ?>
                     <?php if ( $sitemapStatus !== null && $sitemapStatus['at'] > 0 ) : ?>
                         <p class="description" data-preload-sitemaps><?php
+                            $sitemapSentences = [];
                             if ( $sitemapStatus['sitemaps'] !== [] ) {
                                 // 以目前的排除路徑與「不預載這些頁面」計數（排除的頁面不占名額）。這些頁面排在清單最後：上次整批預載時
                                 // 其他分組與翻譯網址已占滿 2,000 個的話，另外說明實際排入幾個（YSCachePreload::sitemapShare()）。
                                 $sitemapPages = YangSheep\Cache\YSCacheSitemaps::listedCount( $sitemapStatus['pages'], $settings );
                                 $sitemapShare = is_array( $preloadStatus['sitemap'] ?? null ) ? min( $sitemapPages, (int) $preloadStatus['sitemap']['included'] ) : null;
                                 if ( $sitemapShare === null || $sitemapShare >= $sitemapPages ) {
-                                    echo esc_html( sprintf(
+                                    $sitemapSentences[] = sprintf(
                                         /* translators: 1: date and time, 2: number of pages. */
                                         _n( 'Sitemaps read %1$s: %2$s page is not in the groups above and is preloaded last.', 'Sitemaps read %1$s: %2$s pages are not in the groups above and are preloaded last.', $sitemapPages, 'ys-cache' ),
                                         wp_date( 'Y-m-d H:i', $sitemapStatus['at'] ),
                                         number_format_i18n( $sitemapPages )
-                                    ) );
+                                    );
                                 } else {
-                                    echo esc_html( sprintf(
+                                    $sitemapSentences[] = sprintf(
                                         /* translators: 1: date and time, 2: number of pages. */
                                         _n( 'Sitemaps read %1$s: %2$s page is not in the groups above.', 'Sitemaps read %1$s: %2$s pages are not in the groups above.', $sitemapPages, 'ys-cache' ),
                                         wp_date( 'Y-m-d H:i', $sitemapStatus['at'] ),
                                         number_format_i18n( $sitemapPages )
-                                    ) );
-                                    echo ' ';
-                                    echo esc_html( $sitemapShare > 0 ? sprintf(
+                                    );
+                                    $sitemapSentences[] = $sitemapShare > 0 ? sprintf(
                                         /* translators: %s: number of pages. */
                                         _n( 'Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them was preloaded in the last full preload.', 'Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them were preloaded in the last full preload.', $sitemapShare, 'ys-cache' ),
                                         number_format_i18n( $sitemapShare )
-                                    ) : _n( 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so this page was not preloaded.', 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded.', $sitemapPages, 'ys-cache' ) );
+                                    ) : _n( 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so this page was not preloaded.', 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded.', $sitemapPages, 'ys-cache' );
                                 }
                             } elseif ( $sitemapStatus['error'] === '' ) {
-                                echo esc_html( sprintf(
+                                $sitemapSentences[] = sprintf(
                                     /* translators: %s: date and time. */
                                     __( 'Sitemaps checked %s: none found. The groups above are listed from the site content and do not need one.', 'ys-cache' ),
                                     wp_date( 'Y-m-d H:i', $sitemapStatus['at'] )
-                                ) );
+                                );
                             }
                             if ( $sitemapStatus['error'] !== '' ) {
-                                echo $sitemapStatus['sitemaps'] !== [] ? ' ' : '';
                                 /* translators: %s: error message, such as an address and an HTTP status. */
-                                echo esc_html( sprintf( __( 'Sitemap error: %s', 'ys-cache' ), $sitemapStatus['error'] ) );
+                                $sitemapSentences[] = sprintf( __( 'Sitemap error: %s', 'ys-cache' ), $sitemapStatus['error'] );
                             }
+                            echo esc_html( YangSheep\Cache\Admin\YSCacheAdmin::sentences( $sitemapSentences ) );
                         ?></p>
                     <?php endif; ?>
                 <?php endif; ?>
@@ -514,15 +519,16 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                         <?php if ( is_array( $preloadSchedule ?? null ) && (int) $preloadSchedule['overdue'] > 0 ) : ?>
                             <div class="notice notice-warning inline" data-preload-overdue>
                                 <p><?php
-                                    echo esc_html( sprintf(
-                                        /* translators: %s: how long, such as "2 hours". */
-                                        __( 'Preload has been waiting for WP-Cron for %s.', 'ys-cache' ),
-                                        human_time_diff( (int) $preloadSchedule['next'], time() )
-                                    ) );
-                                    echo ' ';
-                                    echo esc_html( ! empty( $preloadSchedule['cron_disabled'] )
-                                        ? __( 'WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php every minute, for example:', 'ys-cache' )
-                                        : __( 'WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:', 'ys-cache' ) );
+                                    echo esc_html( YangSheep\Cache\Admin\YSCacheAdmin::sentences( [
+                                        sprintf(
+                                            /* translators: %s: how long, such as "2 hours". */
+                                            __( 'Preload has been waiting for WP-Cron for %s.', 'ys-cache' ),
+                                            human_time_diff( (int) $preloadSchedule['next'], time() )
+                                        ),
+                                        ! empty( $preloadSchedule['cron_disabled'] )
+                                            ? __( 'WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php every minute, for example:', 'ys-cache' )
+                                            : __( 'WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:', 'ys-cache' ),
+                                    ] ) );
                                 ?></p>
                                 <p><code><?php echo esc_html( '* * * * * curl -fsS -o /dev/null ' . site_url( 'wp-cron.php' ) ); ?></code></p>
                             </div>

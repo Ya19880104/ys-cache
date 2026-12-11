@@ -614,9 +614,14 @@ final class YSCache {
     }
 
     /**
-     * 查詢物件已知、PixelYourSite 還沒開 session（它在 wp 優先序 10 開）時，先排除一定不會寫入的請求：
-     * WordPress 正規化後才找到內容的別名寫法（YSCacheAliases），以及不是 YS CART 會連結的參數形狀。
-     * 這次渲染不再當成共用渲染：撤掉 parse_request 時加上的 pys_skip_session，之後也不移除 Referer。
+     * 查詢物件已知、PixelYourSite 還沒開 session（它在 wp 優先序 10 開）時，先排除一定不會寫入的請求。這次渲染不再當成共用
+     * 渲染：撤掉 parse_request 時加上的 pys_skip_session，也不拿掉舊版 PixelYourSite 開 session 的動作，它才記得到訪客的
+     * 著陸頁與來源。
+     * - WordPress 正規化後才找到內容的別名寫法（YSCacheAliases），以及不是 YS CART 會連結的參數形狀：不再是提前快取的候選，
+     *   之後也不移除 Referer。
+     * - 提前快取這時就能確定不寫入的請求（earlyRequestEligible()：購物車、結帳與帳戶頁、404、排除路徑、依訪客所在地計價的
+     *   商店等）：仍是候選，寫入與否、回應標頭照舊由 earlyEligible() 與 protectPrivateResponse() 決定。公開表單頁改由
+     *   WordPress 內的快取判斷（inlineWriterCandidate()）。
      */
     public function reviewSharedRender(): void {
         $this->sharedRenderReviewed = true;
@@ -625,11 +630,16 @@ final class YSCache {
             $this->earlySnapshot = null;
             remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
         }
+        $settings = self::settings();
+        $early = $this->earlyRequest !== null && $this->earlyRequestEligible( $settings );
+        if ( $this->earlyRequest !== null && ! $early ) {
+            remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+        }
         // WordPress 內的快取（提前快取沒有作用：關閉、純 http 的請求、多站台、CDN 或伺服器快取 HTML；以及公開表單頁）寫入的渲染
         // 一樣給所有訪客共用。PixelYourSite 在 wp 優先序 10 呼叫 session_start()，PHP 隨之送出 no-store 與 Pragma: no-cache，
         // protectPrivateResponse() 就把每一頁當成私人回應（BYPASS），快取永遠是空的。與提前快取相同，請它不要開 session。
-        $shared = $this->earlyRequest !== null || $this->fragmentsRequest !== null;
-        if ( ! $shared && $this->inlineWriterCandidate( self::settings() ) ) {
+        $shared = $early || $this->fragmentsRequest !== null;
+        if ( ! $shared && $this->inlineWriterCandidate( $settings ) ) {
             add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
             $shared = true;
         }
@@ -1464,12 +1474,32 @@ final class YSCache {
     }
 
     /**
-     * 這次渲染能否寫入早期快取。請求本身已由 YSCacheEarlyRequest::writerPath() 確認是乾淨請求，
-     * 這裡檢查只有 WordPress 才知道的條件：頁面類型、排除規則、購物車、通知、即將推出模式與 nonce 身分。
+     * 這次渲染能否寫入早期快取。請求本身已由 YSCacheEarlyRequest::writerPath() 確認是乾淨請求，這裡檢查只有 WordPress 才知道的
+     * 條件：earlyRequestEligible() 的請求條件，加上回應已送出的標頭（protectPrivateResponse() 的判斷）、通知與購物車。
      */
     private function earlyEligible( array $settings ): bool {
-        if ( $this->earlyRequest === null || $this->originCacheControl === null || $this->privateResponse ||
-            ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' || is_user_logged_in() || is_404() || is_search() ||
+        if ( $this->originCacheControl === null || $this->privateResponse || ! $this->earlyRequestEligible( $settings ) ) {
+            return false;
+        }
+        $woocommerce = function_exists( 'WC' ) ? WC() : null;
+        if ( is_object( $woocommerce ) ) {
+            if ( function_exists( 'wc_notice_count' ) && is_object( $woocommerce->session ) && (int) wc_notice_count() !== 0 ) {
+                return false;
+            }
+            $cart = $woocommerce->cart;
+            if ( is_object( $cart ) && ( ! is_callable( [ $cart, 'is_empty' ] ) || ! $cart->is_empty() ) ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * 提前快取的請求在查詢物件已知時（wp 階段）就能確定的寫入條件：頁面類型、排除規則、即將推出模式、依訪客所在地計價、
+     * 語言與 nonce 身分。reviewSharedRender() 在 PixelYourSite 開 session 之前用同一套條件，找出一定不會寫入的請求。
+     */
+    private function earlyRequestEligible( array $settings ): bool {
+        if ( $this->earlyRequest === null || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' || is_user_logged_in() || is_404() || is_search() ||
             ( is_singular() && post_password_required() ) ) {
             return false;
         }
@@ -1487,16 +1517,6 @@ final class YSCache {
             YSCacheIntegrations::bypass( false, false, true ) || ! apply_filters( 'ys_cache_allow_request', true, $path ) || self::comingSoon() ||
             self::variesByLocation() ) {
             return false;
-        }
-        $woocommerce = function_exists( 'WC' ) ? WC() : null;
-        if ( is_object( $woocommerce ) ) {
-            if ( function_exists( 'wc_notice_count' ) && is_object( $woocommerce->session ) && (int) wc_notice_count() !== 0 ) {
-                return false;
-            }
-            $cart = $woocommerce->cart;
-            if ( is_object( $cart ) && ( ! is_callable( [ $cart, 'is_empty' ] ) || ! $cart->is_empty() ) ) {
-                return false;
-            }
         }
         return YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::languageVariant() !== null &&
             self::blockingCache( $settings ) === '';

@@ -1609,7 +1609,7 @@ msgstr "%s 已啟用，它有自己的頁面快取。它啟用期間，YS CACHE 
 #: src/Migration/YSCacheImport.php
 #, php-format
 msgid "%s Restoring the previous plugin state."
-msgstr "%s 正在還原先前的外掛狀態。"
+msgstr "%s正在恢復原外掛狀態。"
 
 #: src/YSCacheWpConfig.php
 msgid "WP_CACHE is on in wp-config.php, so the early cache starts with the next page load."

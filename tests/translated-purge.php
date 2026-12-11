@@ -229,7 +229,8 @@ namespace {
     $samples = [ '/author/(.*)', '(.*)/feed/', 'https://store.example.test/shop/(.*)', 'https://store.example.test', '/sample-page/#top', '^/category/(.*)$',
         '/tag/(one|two)/', '/blog/.+', 'landing', '/about/*', '/category/(.*)/?$', '/file.(.*)', '/shop/?(.*)', '/checkout/??(.*)', '/blog/?$', '/feed/?',
         '/?', '/sample-page/?.*', '/products?/(.*)', '^https://store.example.test/landing/', '//cdn.example/x/', '/colou?r/', '/?(.*)', '/?*', '/shop/?(.+)',
-        '/shop/??(.+)', '/?(.+)', '/a$$', '/blog/?$$', '$/?', '/a$/?', '/?$', '*?*', '/*?*', '/shop??(.+)', '/x/?(*)', '/x(.+)/?', '((.*))', '/\\d+/', '/[a-z]+/(.*)$' ];
+        '/shop/??(.+)', '/?(.+)', '/a$$', '/blog/?$$', '$/?', '/a$/?', '/?$', '*?*', '/*?*', '/shop??(.+)', '/x/?(*)', '/x(.+)/?', '((.*))', '/\\d+/', '/[a-z]+/(.*)$',
+        '/?.(.*)', '((*))', '/feed..*', '(.*)$/', '(.*)/?/', '$ $' ];
     foreach ( [ true, false ] as $trailing ) {
         $GLOBALS['trailing_slashes'] = $trailing;
         foreach ( $samples as $sample ) {
@@ -240,6 +241,36 @@ namespace {
             }
         }
     }
+    // 一次轉換留下下一次才會處理的寫法時，轉換到不再改變為止：存下的就是最後的結果（舊版第一次存成語法提醒 /?*/，下一次存檔
+    // 變成比對全站的 */，所有頁面都不再預載）。
+    $GLOBALS['trailing_slashes'] = true;
+    expect_same( [ [ 'rule', '*/' ], [ 'rule', '/*/' ], [ 'rule', '/feed*/' ], [ 'rule', '/' ], [ 'rule', '/a*/' ] ],
+        array_map( [ YangSheep\Cache\YSCachePreloadRules::class, 'convert' ], [ '/?.(.*)', '((*))', '/feed..*', '$ $', '/a' . str_repeat( '.', 30 ) . '*' ] ),
+        'Convert a rule until it no longer changes' );
+    $GLOBALS['trailing_slashes'] = false;
+    expect_same( [ [ 'rule', '*' ], [ 'rule', '*' ] ], array_map( [ YangSheep\Cache\YSCachePreloadRules::class, 'convert' ], [ '(.*)$/', '(.*)/?/' ] ),
+        'Convert a rule until it no longer changes without trailing slashes' );
+    // 各種寫法最多四段的所有組合：存下的規則（包括語法提醒）再轉換一次都不變，兩種結尾斜線設定都檢查。
+    $pieces = [ '/', '?', '??', '$', '^', '(.*)', '(.+)', '(*)', '.*', '*', '.', '(', ')', '\\', ' ', 'a', '+' ];
+    $unstable = [];
+    foreach ( [ true, false ] as $trailing ) {
+        $GLOBALS['trailing_slashes'] = $trailing;
+        $level = [ '' ];
+        for ( $length = 1; $length <= 4; $length++ ) {
+            $next = [];
+            foreach ( $level as $prefix ) {
+                foreach ( $pieces as $piece ) {
+                    $sample = $next[] = $prefix . $piece;
+                    [ $kind, $rule ] = YangSheep\Cache\YSCachePreloadRules::convert( $sample );
+                    if ( ( $kind === 'rule' || $kind === 'syntax' ) && YangSheep\Cache\YSCachePreloadRules::convert( $rule ) !== [ $kind, $rule ] ) {
+                        $unstable[] = $sample . ( $trailing ? '' : ' without trailing slashes' );
+                    }
+                }
+            }
+            $level = $next;
+        }
+    }
+    expect_same( [], array_slice( $unstable, 0, 10 ), 'Every stored rule built from up to four pieces converts to itself again' );
     // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，/shop/(.*) 照舊是 /shop/*。
     $GLOBALS['trailing_slashes'] = false;
     expect_same( [ '/shop/*', '*/feed', '/shop*', '/blog' ], $preloadRules( "/shop/(.*)\n(.*)/feed/\n/shop/?(.*)\n/blog/?$" )['rules'],
@@ -294,6 +325,21 @@ namespace {
     expect_same( '/x/', $display( '/x/%F0%9F%98' ), 'Drop an incomplete four-byte character' );
     expect_same( '/a%ffb/', $display( '/a%ffb/' ), 'Show the encoded address when an invalid byte sits in the middle' );
     expect_same( '/ab/', $display( "/a\xffb/" ), 'Keep only visible ASCII of a raw address with an invalid byte' );
+
+    // 設定頁的說明句子以可翻譯的分隔接起來（YSCacheAdmin::sentences()，中文翻成不加空白）：不直接印半形空白，中文的句號後面
+    // 才不會多一個空格。
+    expect_same( [ 0, 3 ], [ preg_match_all( "~echo\s+'\s+'|,\s*'\s+',|\?\s*'\s+'\s*:~", $template ), substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::sentences( ' ) ],
+        'The settings page joins sentences with the translatable separator' );
+    if ( ! function_exists( '_x' ) ) {
+        function _x( $text, $context, $domain = 'default' ) {
+            return $context === 'join two sentences' && ( $GLOBALS['fixture_locale'] ?? '' ) === 'zh_TW' ? '%1$s%2$s' : $text;
+        }
+    }
+    $GLOBALS['fixture_locale'] = 'zh_TW';
+    expect_same( '上次出現：2026-12-12 10:00。這則提醒在最後一次出現三天後消失。', YangSheep\Cache\Admin\YSCacheAdmin::sentences( [ '上次出現：2026-12-12 10:00。', '這則提醒在最後一次出現三天後消失。' ] ),
+        'Chinese sentences are joined without a space' );
+    unset( $GLOBALS['fixture_locale'] );
+    expect_same( 'One. Two. Three.', YangSheep\Cache\Admin\YSCacheAdmin::sentences( [ 'One.', 'Two.', 'Three.' ] ), 'English sentences are joined with a space' );
 
     echo "Translated purge checks passed.\n";
 }

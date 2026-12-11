@@ -116,6 +116,10 @@ namespace {
             if ( $hook === 'ys_cache_allow_request' ) {
                 return $GLOBALS['fixture_allow_request'] ?? $value;
             }
+            // 站方宣告依訪客所在地計價（ys_cache_varies_by_location）。
+            if ( $hook === 'ys_cache_varies_by_location' && isset( $_SERVER['HTTP_X_FIXTURE_VARIES_BY_LOCATION'] ) ) {
+                return true;
+            }
             // 站方的篩選器：X-Fixture-Deny-Html 否決這次回應，X-Fixture-Deny-Marker 否決帶有會員標記的 HTML，
             // X-Fixture-Personal-Cookie 登記會員外掛自己的 cookie 名稱。
             if ( $hook === 'ys_cache_allow_html' && isset( $_SERVER['HTTP_X_FIXTURE_DENY_HTML'] ) ) {
@@ -434,7 +438,7 @@ namespace {
                 return $woocommerce ??= (object) [ 'cart' => new FixtureWooCart( $GLOBALS['path'] !== '/woo-cart/' ), 'session' => new FixtureWooSession() ];
             }
             function wc_notice_count() { return $GLOBALS['path'] === '/woo-notice/' ? 1 : 0; }
-            function is_cart() { return false; }
+            function is_cart() { return $GLOBALS['path'] === '/woo-cart-page/'; }
             function is_checkout() { return false; }
             function is_account_page() { return false; }
             function is_wc_endpoint_url() { return false; }
@@ -1170,6 +1174,24 @@ namespace {
         $legacyPrivate = $fetch( '/landing-grid/?product=abc-soap', [ 'X-Fixture-Legacy-Pys: 1' ] );
         expect_same( [ 'BYPASS', '' ], [ $header( $legacyPrivate, 'x-ys-cache' ), $header( $legacyPrivate, 'x-fixture-pys-action-removed' ) ],
             'A legacy PixelYourSite keeps its session on a render that is never stored' );
+        // 提前快取在 wp 階段就能確定不寫入的請求（404、排除路徑、購物車頁、依訪客所在地計價的商店）：撤掉 pys_skip_session，
+        // 舊版 PixelYourSite 開 session 的動作也不拿掉，它照常記得訪客的著陸頁與來源。回應照樣是 BYPASS、no-store，也不寫入。
+        foreach ( [ [ '/missing/', [], 'A 404 page' ], [ '/private-page/', [], 'An excluded path' ], [ '/woo-cart-page/', [], 'A WooCommerce cart page' ],
+            [ '/location-priced/', [ 'X-Fixture-Varies-By-Location: 1' ], 'A store that prices by the visitor\'s location' ] ] as [ $path, $extra, $label ] ) {
+            $never = $fetch( $path, [ 'X-Fixture-Legacy-Pys: 1', ...$extra ] );
+            $bypassed( $never, $label );
+            expect_same( [ 'yes', 'yes', '' ], [ $header( $never, 'x-fixture-pys-skip-session' ), $header( $never, 'x-fixture-pys-skip-session-removed' ),
+                $header( $never, 'x-fixture-pys-action-removed' ) ], $label . ' keeps its PixelYourSite session' );
+            expect_same( null, $stored( $path ), $label . ' is not stored' );
+        }
+        // 同一頁沒有依所在地計價時照常是共用渲染。
+        $locationShared = $fetch( '/location-priced/', [ 'X-Fixture-Legacy-Pys: 1' ] );
+        expect_same( [ 'MISS', '', 'yes' ], [ $header( $locationShared, 'x-ys-cache' ), $header( $locationShared, 'x-fixture-pys-skip-session-removed' ),
+            $header( $locationShared, 'x-fixture-pys-action-removed' ) ], 'The same page without location pricing is a shared render' );
+        // 公開表單頁不進提前快取，改由 WordPress 內的快取寫入：照樣是共用渲染。
+        $formShared = $fetch( '/contact/', [ 'X-Fixture-Legacy-Pys: 1' ] );
+        expect_same( [ 'yes', 'yes' ], [ $header( $formShared, 'x-fixture-pys-skip-session' ), $header( $formShared, 'x-fixture-pys-action-removed' ) ],
+            'A public form page that the WordPress cache stores is a shared render' );
         // YS CART 列在外掛清單、這次卻沒有載入時，?product= 無法確認：不是寫入候選，保留 Referer 與 PixelYourSite 的 session。
         $foreignProduct = $fetch( '/wpforms-page/?product=hoodie', [ 'Referer: https://www.google.com/search?q=hoodie' ] );
         $bypassed( $foreignProduct, 'A product parameter of another plugin' );

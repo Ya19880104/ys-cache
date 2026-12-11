@@ -267,8 +267,8 @@ final class YSCacheAdmin {
         ] );
     }
 
-    /** 把幾句話接成一段：句子之間的分隔可翻譯（英文是空白，中文的句號後面不加空白）。 */
-    private static function sentences( array $sentences ): string {
+    /** 把幾句話接成一段：句子之間的分隔可翻譯（英文是空白，中文的句號後面不加空白）。設定頁的範本也用它。 */
+    public static function sentences( array $sentences ): string {
         $text = (string) array_shift( $sentences );
         foreach ( $sentences as $sentence ) {
             /* translators: 1: a sentence, 2: the sentence that follows it. */

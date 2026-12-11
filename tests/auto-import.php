@@ -453,6 +453,12 @@ namespace {
     verify($result['settings']['preload_exclude'] === "/shop*/\n/checkout*/\n/blog\n/news\n/\n/landing/"
         && $result['warnings'] === [$skipped(['/products?/(.*)', '/go/https://partner.example/(.*)'])],
         'preload exclusions import the same way as a manual save');
+    // 解碼後才出現的 .*（.%2A、%2E%2A）照設定頁存檔的方式轉換，之後在設定頁存檔規則不會再變；解碼出的 #（%23）照舊略過，
+    // 不會被當成錨點去掉而匯入較短的路徑。
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/sale.%2A', '/sale%2E%2A/(.*)', '/a%23b']], []);
+    verify($result['settings']['preload_exclude'] === "/sale*/\n/sale*/*/" && $result['warnings'] === [$skipped(['/a%23b'])]
+        && \YangSheep\Cache\YSCachePreloadRules::convert('/sale*/') === ['rule', '/sale*/'] && \YangSheep\Cache\YSCachePreloadRules::convert('/sale*/*/') === ['rule', '/sale*/*/'],
+        'a .* that appears after decoding converts like a manual save and stays the same on the next save');
     // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，規則照舊是 /shop/*。
     $GLOBALS['trailing_slashes'] = false;
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/shop/(.*)', '(.*)/feed/']], []);

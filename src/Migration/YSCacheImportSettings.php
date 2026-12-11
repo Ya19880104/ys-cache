@@ -159,8 +159,16 @@ final class YSCacheImportSettings
             }
             $line = rawurldecode($line);
             $start = $target === 'preload_exclude' ? '(?:/(?!/)|\*)' : '/(?!/)';
+            if (!preg_match('#^' . $start . '[^\x00-\x20\x7f\\\\?\#\[\]{}()|^$+<>]*$#uD', $line)) {
+                return null;
+            }
+            // 解碼後才出現的 .*（例如 .%2A）照設定頁存檔的方式再轉換：之後在設定頁存檔（每次都再轉換一次），規則不會再變。
+            if ($target === 'preload_exclude') {
+                [$kind, $line] = YSCachePreloadRules::convert($line);
+                return $kind === 'rule' ? $line : null;
+            }
 
-            return preg_match('#^' . $start . '[^\x00-\x20\x7f\\\\?\#\[\]{}()|^$+<>]*$#uD', $line) ? $line : null;
+            return $line;
         }
 
         $line = trim(str_replace('\\ ', ' ', $line), ' *');

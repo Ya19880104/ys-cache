@@ -25,10 +25,31 @@ defined( 'ABSPATH' ) || exit;
 final class YSCachePreloadRules {
     /**
      * 一條規則轉成存下的寫法。種類：rule（照常存下）、syntax（存下並提醒）、query（略過並提醒）、empty（空白或只有錨點）。
+     * 存下的規則每次存檔都會再轉換一次（YSCache::sanitize()），轉換結果再轉換必須不變。一次轉換可能留下下一次才會處理的寫法
+     * （((*)) 換成 * 之後剩下 (*)、$ $ 去掉結尾的 $ 後又以 $ 結尾、/?.(.*) 換成 /?* 之後 /? 又接著 *），所以轉換到結果不再
+     * 改變為止。
      *
      * @return array{0:string,1:string} [ 種類, 轉換後的規則 ]
      */
     public static function convert( string $line ): array {
+        $result = self::once( $line );
+        // 第一次之後每次改變都會縮短規則（結尾斜線最多補一次），一定會停下，次數不超過規則長度（/a.....* 每次少一個點）；上限只是保險。
+        for ( $limit = strlen( $line ) + 10; $limit > 0 && ( $result[0] === 'rule' || $result[0] === 'syntax' ); $limit-- ) {
+            $next = self::once( $result[1] );
+            if ( $next === $result ) {
+                break;
+            }
+            $result = $next;
+        }
+        return $result;
+    }
+
+    /**
+     * 轉換一次（convert() 重複到結果不變）。
+     *
+     * @return array{0:string,1:string} [ 種類, 轉換後的規則 ]
+     */
+    private static function once( string $line ): array {
         $rule = trim( (string) preg_replace( '~#.*\z~s', '', trim( $line ) ) );
         $rule = (string) preg_replace( '~\A\^~', '', $rule );
         $url = (bool) preg_match( '~\Ahttps?://[^/?#]*~i', $rule, $authority );
@@ -36,7 +57,7 @@ final class YSCachePreloadRules {
             $rule = substr( $rule, strlen( $authority[0] ) );
             $rule = $rule === '' ? '/' : $rule;
         }
-        // 存下的規則每次存檔都會再轉換一次（YSCache::sanitize()），轉換結果再轉換必須不變：結尾的 $ 在去掉 /? 前後都要去掉。
+        // 結尾的 $ 在去掉 /? 前後都要去掉（/blog/?$ 與 /a$/? 一次就轉換完成）。
         $rule = trim( (string) preg_replace(
             [ '~\$+\z~', '~/\?\??(?=\(\.\+\))~', '~/\?\??(?=\(\.\*\)|\(\*\)|\.\*|\*)~', '~(?<=.)/\?\??\z~s', '~\A/\?\??\z~', '~\$+\z~' ],
             [ '', '/', '', '', '/', '' ],
