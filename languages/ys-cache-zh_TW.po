@@ -1548,6 +1548,24 @@ msgid "Sitemaps read %1$s: %2$s page is not in the groups above and is preloaded
 msgid_plural "Sitemaps read %1$s: %2$s pages are not in the groups above and are preloaded last."
 msgstr[0] "已於 %1$s 讀取網站地圖：有 %2$s 個頁面不在上面的分類裡，最後才預載。"
 
+#. translators: 1: date and time, 2: number of pages.
+#: templates/admin/settings.php
+#, php-format
+msgid "Sitemaps read %1$s: %2$s page is not in the groups above."
+msgid_plural "Sitemaps read %1$s: %2$s pages are not in the groups above."
+msgstr[0] "已於 %1$s 讀取網站地圖：有 %2$s 個頁面不在上面的分類裡。"
+
+#. translators: %s: number of pages.
+#: templates/admin/settings.php
+#, php-format
+msgid "Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them was preloaded in the last full preload."
+msgid_plural "Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them were preloaded in the last full preload."
+msgstr[0] "預載最多列出 2,000 個網址（含翻譯），這些頁面排在最後：上次整批預載只預載了其中 %s 個。"
+
+#: templates/admin/settings.php
+msgid "Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded."
+msgstr "預載最多列出 2,000 個網址（含翻譯），上次整批預載時已被上面的分類占滿，這些頁面沒有預載。"
+
 #. translators: %s: date and time.
 #: templates/admin/settings.php
 #, php-format
@@ -1624,17 +1642,17 @@ msgstr "WP Rocket 以 (.*) 合併路徑規則；YS CACHE 的路徑規則改用 *
 msgid "YS CACHE cookie rules match name prefixes and User-Agent rules match part of the text, so one shorter rule can replace several."
 msgstr "YS CACHE 的 Cookie 規則比對名稱前綴、User-Agent 規則比對部分文字，一條較短的規則就能涵蓋好幾條。"
 
-#. translators: %s: list of the removed rules.
+#. translators: %s is a list of rules.
 #: src/Admin/YSCacheAdmin.php
 #, php-format
-msgid "Rules in “Do not preload these pages” that contain a query string (?) were removed, because preload never requests addresses with a query string: %s."
-msgstr "「不預載這些頁面」裡含查詢字串（?）的規則已移除，因為預載不會請求帶查詢字串的網址：%s。"
+msgid "Rules in “Do not preload these pages” with a query string were removed, because preload matches paths only and such a rule never matches a page: %s."
+msgstr "「不預載這些頁面」裡含查詢字串的規則已移除，因為預載只比對路徑，這種規則不會符合任何頁面：%s。"
 
-#. translators: %s: list of the rules.
+#. translators: %s is a list of rules.
 #: src/Admin/YSCacheAdmin.php
 #, php-format
-msgid "These rules in “Do not preload these pages” use regular expression syntax that is not supported, so they match no page. Rewrite them with *, for example /blog/* instead of /blog/.+: %s."
-msgstr "「不預載這些頁面」的這些規則使用了不支援的正規表示式語法，不會符合任何頁面。請改用 * 重寫，例如以 /blog/* 取代 /blog/.+：%s。"
+msgid "These rules in “Do not preload these pages” use syntax that is not supported, such as regular expressions or an address without https:, so they match no page. Rewrite them as paths with *, for example /blog/* instead of /blog/.+: %s."
+msgstr "「不預載這些頁面」的這些規則使用了不支援的語法（例如正規表示式，或沒有 https: 的網址），不會符合任何頁面。請改寫成含 * 的路徑，例如以 /blog/* 取代 /blog/.+：%s。"
 
 #. translators: 1: a sentence, 2: the sentence that follows it.
 #: src/Admin/YSCacheAdmin.php
@@ -1652,12 +1670,12 @@ msgstr "YS CACHE 的 User-Agent 規則比對一段連續的文字，所以 (.*) 
 msgid "WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the %6$s-byte limit (about %7$s Chinese characters)."
 msgstr "WP Rocket「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組（YS CACHE 已有 %4$s 位元組，WP Rocket 加入 %5$s 位元組），超過 %6$s 位元組的上限（中文約 %7$s 字）。"
 
-#. translators: %d is the number of preload exclusion rules that could not be converted.
+#. translators: 1: number of preload exclusion rules that were not imported, 2: list of those rules (at most five).
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
-msgid "%d preload exclusion could not be converted and was skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there."
-msgid_plural "%d preload exclusions could not be converted and were skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there."
-msgstr[0] "有 %d 條不預載規則無法轉換，已略過。「不預載這些頁面」只比對路徑，以 * 為萬用字元（不支援查詢字串與其他正規表示式）。若仍需要，請照這個寫法改寫後加入該欄位。"
+msgid "%1$d preload exclusion could not be converted and was skipped: %2$s. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there."
+msgid_plural "%1$d preload exclusions could not be converted and were skipped: %2$s. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there."
+msgstr[0] "有 %1$d 條不預載規則無法轉換，已略過：%2$s。「不預載這些頁面」只比對路徑，以 * 為萬用字元（不支援查詢字串與其他正規表示式）。若仍需要，請照這個寫法改寫後加入該欄位。"
 
 #. translators: %d is the number of preload exclusion rules that did not fit.
 #: src/Migration/YSCacheImportSettings.php
@@ -1667,8 +1685,8 @@ msgid_plural "%d preload exclusions did not fit within the 12,000-byte limit of 
 msgstr[0] "有 %d 條不預載規則放不進「不預載這些頁面」的 12,000 位元組上限（中文約 4,000 字），沒有匯入。若仍需要，請先縮短該清單（例如用 * 合併路徑）再加入。"
 
 #: templates/admin/settings.php
-msgid "One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded."
-msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* 也包括 /path 本身。從 WP Rocket 複製的規則在儲存時轉換：/path/(.*) 存成 /path/*/，與 WP Rocket 一樣，/path 本身仍會預載。不支援查詢字串與其他正規表示式。訪客開啟這些頁面時仍會照常快取，只是不會提前產生。排除快取的頁面一律不預載。"
+msgid "One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: when permalinks end with a slash, /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded."
+msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* 也包括 /path 本身。從 WP Rocket 複製的規則在儲存時轉換：固定網址以斜線結尾時，/path/(.*) 存成 /path/*/，與 WP Rocket 一樣，/path 本身仍會預載。不支援查詢字串與其他正規表示式。訪客開啟這些頁面時仍會照常快取，只是不會提前產生。排除快取的頁面一律不預載。"
 
 #: templates/admin/settings.php
 msgid "While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading; a mode or eagerness that another plugin or custom code sets for it is kept. Other browsers that support <link rel=\"prefetch\">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, the login page, the first 30 path rules under Exclusions, feeds, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected."

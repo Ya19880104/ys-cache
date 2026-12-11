@@ -85,13 +85,20 @@ namespace {
     // 大寫 ASCII 加上小寫跳脫字元：瀏覽器把原文連結編成大寫跳脫字元，ASCII 照原樣（/Shop/禮/）或是小寫 slug（/shop/禮/）都要排除。
     expect_same( [ '/Shop/%e7%a6%ae/', '/shop/%e7%a6%ae/', '/Shop/%E7%A6%AE/', '/shop/%E7%A6%AE/', '/Shop/%e7%a6%ae', '/shop/%e7%a6%ae', '/Shop/%E7%A6%AE', '/shop/%E7%A6%AE' ],
         YSCachePrefetch::rulePatterns( '/Shop/%e7%a6%ae/' ), 'Mixed-case rules add every escape and letter case form' );
-    expect_same( [ '/a\\(b\\)\\?c{\\:}d\\+\\{e\\}', '/a\\(b\\)\\?c{\\:}d\\+\\{e\\}/' ], YSCachePrefetch::rulePatterns( '/a(b)?c:d+{e}' ),
+    expect_same( [ '/a\\(b\\)c{\\:}d\\+\\{e\\}', '/a\\(b\\)c{\\:}d\\+\\{e\\}/' ], YSCachePrefetch::rulePatterns( '/a(b)c:d+{e}' ),
         'Pattern syntax is escaped; a colon is wrapped in a group so it does not end the protocol' );
+    // 群組後面的 * 是修飾字：{\:}* 是「零個以上的冒號」，所以冒號後的萬用字元另外包成 {*}。
+    expect_same( [ '/wiki/special{\\:}{*}' ], YSCachePrefetch::rulePatterns( '/wiki/special:*' ), 'A wildcard after a colon stays a wildcard' );
+    expect_same( [ '/*{\\:}{*}' ], YSCachePrefetch::rulePatterns( '/*:*' ), 'A rule for paths with a colon does not cover every path' );
+    // 含 ? 或 # 的規則比對不到任何頁面（YS CACHE 只以路徑比對），不加樣式。
+    expect_same( [ [], [], [] ], [ YSCachePrefetch::rulePatterns( '/search?q=*' ), YSCachePrefetch::rulePatterns( '/page#top' ), YSCachePrefetch::rulePatterns( '/a(b)?c' ) ],
+        'Rules with a query string or a fragment add no pattern' );
 
     // 路徑樣式轉成比對整個路徑的 JavaScript 正規式；遇到其他樣式語法時改成比對前綴（寧可多排除）。
     expect_same( '^\\/site\\/wp-.*\\.php$', YSCachePrefetch::regex( '/site/wp-*.php' ), 'A wildcard matches any characters' );
     expect_same( '^\\/site\\/a:b$', YSCachePrefetch::regex( '/site/a\\:b' ), 'An escaped character matches literally' );
     expect_same( '^\\/site\\/a:b\\/.*$', YSCachePrefetch::regex( '/site/a{\\:}b/*' ), 'A wrapped colon matches literally instead of falling back to a prefix' );
+    expect_same( '^\\/site\\/wiki\\/special:.*$', YSCachePrefetch::regex( '/site/wiki/special{\\:}{*}' ), 'A wrapped wildcard after a colon is a wildcard' );
     expect_same( '^\\/site\\/product\\/', YSCachePrefetch::regex( '/site/product/:slug' ), 'A named group falls back to a prefix' );
     expect_same( '^\\/site\\/.*\\?', YSCachePrefetch::regex( '/site/*\\?(.+)' ), 'A query pattern falls back to a prefix (the script checks queries itself)' );
     expect_same( '^\\/site\\/a\\.b\\|c\\[d\\]$', YSCachePrefetch::regex( '/site/a.b|c[d]' ), 'Regular expression characters are literal' );
@@ -137,6 +144,10 @@ namespace {
     $GLOBALS['settings']['exclude_paths'] = implode( "\n", array_map( static fn ( int $n ): string => '/r' . $n . '/*', range( 1, 31 ) ) );
     $many = YSCachePrefetch::excludeUncached( [] );
     expect_same( [ true, false ], [ in_array( '/r30', $many, true ), in_array( '/r31', $many, true ) ], 'Only the first 30 never-cached rules travel with every page' );
+    // 含 ? 或 # 的規則比對不到頁面，不占 30 條的名額。
+    $GLOBALS['settings']['exclude_paths'] = "/search?q=*\n/page#top\n" . $GLOBALS['settings']['exclude_paths'];
+    $many = YSCachePrefetch::excludeUncached( [] );
+    expect_same( [ true, false ], [ in_array( '/r30', $many, true ), in_array( '/r31', $many, true ) ], 'Rules with ? or # do not take any of the 30 places' );
     $GLOBALS['settings'] = [ 'enabled' => true, 'delegated' => true, 'prefetch' => true, 'exclude_paths' => '/members/*' ];
     expect_same( [ '/core/*' ], YSCachePrefetch::excludeUncached( [ '/core/*' ] ), 'Nothing is added when YS CACHE does not serve the HTML' );
     $GLOBALS['settings'] = [ 'enabled' => false, 'prefetch' => true ];
@@ -357,15 +368,17 @@ JS );
 
     // 推測規則的路徑樣式由瀏覽器以 URLPattern 解析：一條無效，Chrome 就丟掉 WordPress 的整條推測規則。Node.js 有 URLPattern 時
     // （24 起），照 WordPress 的寫法（WP_URL_Pattern_Prefixer）接上網站位址後逐條解析，並確認原文、大寫與小寫編碼的連結都被排除。
-    $GLOBALS['settings'] = [ 'enabled' => true, 'prefetch' => true, 'exclude_paths' => "/wiki/Special:Random\n/%e5%95%86/*\n/商品/*\n/a(b)?c+d{e}/\n/Gift/%e7%a6%ae/*" ];
+    $GLOBALS['settings'] = [ 'enabled' => true, 'prefetch' => true, 'exclude_paths' => "/wiki/Special:Random\n/%e5%95%86/*\n/商品/*\n/a(b)c+d{e}/\n/Gift/%e7%a6%ae/*\n"
+        . "/talk/*:*\n/w/Special:*\n/search?q=*\n/page#top" ];
     $GLOBALS['wc_pages'] = [ 'cart' => 21, 'checkout' => 22 ];
     file_put_contents( $workspace . '/patterns.json', (string) json_encode( [
         'patterns' => YSCachePrefetch::excludeUncached( [] ),
         'excluded' => [ '/site/wiki/Special:Random', '/site/wiki/Special:Random/', '/site/%e5%95%86/x/', '/site/%E5%95%86/x/', '/site/商/x/', '/site/商品/',
             '/site/%e5%95%86%e5%93%81/y/', '/site/結帳/', '/site/%e7%b5%90%e5%b8%b3/', '/site/%E7%B5%90%E5%B8%B3/step/', '/site/cart/', '/site/feed/', '/site/feed/atom/',
             '/site/category/news/feed/', '/site/comments/feed/', '/site/refer/x/', '/site/shop/?orderby=price', '/site/wp/wp-login.php',
-            '/site/Gift/禮/x/', '/site/gift/禮/', '/site/gift/%e7%a6%ae/x/' ],
-        'allowed' => [ '/site/', '/site/shop/', '/site/wiki/', '/site/feed-guide/', '/site/商店/', '/site/cartoon/', '/site/gift/' ],
+            '/site/Gift/禮/x/', '/site/gift/禮/', '/site/gift/%e7%a6%ae/x/', '/site/talk/a:b', '/site/w/Special:Search' ],
+        'allowed' => [ '/site/', '/site/shop/', '/site/wiki/', '/site/feed-guide/', '/site/商店/', '/site/cartoon/', '/site/gift/', '/site/talk/shop/', '/site/w/Special',
+            '/site/search', '/site/page' ],
     ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) );
     file_put_contents( $workspace . '/urlpattern.js', <<<'JS'
 'use strict';

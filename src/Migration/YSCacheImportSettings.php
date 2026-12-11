@@ -3,6 +3,7 @@
 namespace YangSheep\Cache\Migration;
 
 use YangSheep\Cache\Database\YSCacheSettingsRepo;
+use YangSheep\Cache\YSCachePreloadRules;
 use YangSheep\Cache\YSCacheProviders;
 
 defined('ABSPATH') || exit;
@@ -42,16 +43,17 @@ final class YSCacheImportSettings
             }
         }
 
-        // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與排除路徑相同的轉換，另外接受 * 開頭（例如 (.*)/feed/）。轉不了的規則
-        // （含查詢字串、錨點或其他正規式語法）與放不進 12000 位元組的規則只略過並分別提醒：少一條只是多預載一個本來就會快取的
-        // 公開頁面，不值得擋下整個匯入。兩種原因的處理方式不同（改寫規則，或先縮短清單），訊息要分開。
+        // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與設定頁存檔相同的轉換（YSCachePreloadRules），另外接受 * 開頭
+        // （例如 (.*)/feed/）。轉不了的規則（含查詢字串、錨點或其他正規式語法）與放不進 12000 位元組的規則只略過並分別提醒：
+        // 少一條只是多預載一個本來就會快取的公開頁面，不值得擋下整個匯入。兩種原因的處理方式不同（改寫規則，或先縮短清單），
+        // 訊息要分開。匯入後 WP Rocket 已停用，轉不了的規則列出來（最多五條），使用者才知道要改寫哪幾條。
         $preload = self::lines($current['preload_exclude'] ?? '');
-        $unconvertible = 0;
+        $unconvertible = [];
         $overflow = 0;
         foreach (self::lines($source['preload_excluded_uri'] ?? []) as $line) {
             $converted = self::rule($line, 'preload_exclude');
             if ($converted === null) {
-                $unconvertible++;
+                $unconvertible[$line] = true;
                 continue;
             }
             if (in_array($converted, $preload, true)) {
@@ -64,16 +66,18 @@ final class YSCacheImportSettings
             $preload[] = $converted;
         }
         $current['preload_exclude'] = implode("\n", $preload);
-        if ($unconvertible > 0) {
+        if ($unconvertible !== []) {
+            $skipped = array_map('strval', array_keys($unconvertible));
             $warnings[] = sprintf(
-                /* translators: %d is the number of preload exclusion rules that were not imported. */
+                /* translators: 1: number of preload exclusion rules that were not imported, 2: list of those rules (at most five). */
                 _n(
-                    '%d preload exclusion could not be converted and was skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there.',
-                    '%d preload exclusions could not be converted and were skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there.',
-                    $unconvertible,
+                    '%1$d preload exclusion could not be converted and was skipped: %2$s. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there.',
+                    '%1$d preload exclusions could not be converted and were skipped: %2$s. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there.',
+                    count($skipped),
                     'ys-cache'
                 ),
-                $unconvertible
+                count($skipped),
+                implode(wp_get_list_item_separator(), array_slice($skipped, 0, 5)) . (count($skipped) > 5 ? '…' : '')
             );
         }
         if ($overflow > 0) {
@@ -136,15 +140,16 @@ final class YSCacheImportSettings
         }
 
         if ($target === 'preload_exclude') {
-            // WP Rocket 比對前先去掉網址的查詢字串，含 ? 或 # 的規則（包括帶查詢字串的完整網址）在它那裡比對不到任何頁面；
-            // 只取路徑會變成範圍更大的規則（https://網站/?s=(.*) 變成首頁），所以不轉換、改為提醒。
-            if (strpbrk($line, '?#') !== false) {
+            // 與設定頁存檔相同的轉換（YSCachePreloadRules）：/shop/(.*) 依 WP Rocket 的比對方式轉成 /shop/*/，/blog/? 轉成 /blog，
+            // 沒有路徑的完整網址是首頁。含查詢字串的規則在 WP Rocket 比對不到任何頁面（它比對前先去掉網址的查詢字串），只取路徑
+            // 反而範圍更大（https://網站/?s=(.*) 變成首頁）；其他正規式語法 YS CACHE 比對不到頁面。這兩種不轉換、改為提醒。
+            // 含錨點（#）的規則在 WP Rocket 也比對不到（網址不帶錨點），不去掉錨點匯入。
+            if (str_contains($line, '#')) {
                 return null;
             }
-            // WP Rocket 比對前也以 user_trailingslashit() 處理規則：/shop/(.*) 是 /shop/(.*)/，不含 /shop/ 本身。照做之後轉成
-            // /shop/*/（YS CACHE 的 /path/* 包括 /path）。
-            if (preg_match('~\(\.\*\)|\(\.\+\)|\(\*\)|\.\*~', $line)) {
-                $line = user_trailingslashit($line);
+            [$kind, $line] = YSCachePreloadRules::convert($line);
+            if ($kind !== 'rule') {
+                return null;
             }
         }
         $line = str_replace(['(.*)', '(.+)', '(*)', '.*'], '*', $line);

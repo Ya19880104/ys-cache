@@ -97,6 +97,7 @@ namespace {
     // 訪客網址：SEO Pack 在 plugins_loaded 把 REQUEST_URI 換回原文 slug。早期讀取器記下的網址優先，
     // 沒有讀取器時用 YS CACHE 載入時記下的網址（快取鍵與「清除此頁」都以訪客的網址為準）。
     require dirname( __DIR__ ) . '/src/YSCache.php';
+    require dirname( __DIR__ ) . '/src/YSCachePreloadRules.php';
     $_SERVER['REQUEST_URI'] = '/de/hello-world/';
     expect_same( '/de/hello-world/', YangSheep\Cache\YSCache::visitorUri(), 'Without a recorded address use REQUEST_URI' );
     define( 'YS_CACHE_LOADED_REQUEST_URI', '/de/hallo-welt/?utm_source=news' );
@@ -200,12 +201,23 @@ namespace {
     ], $preloadRules( implode( "\r\n", [ '/author/(.*)', '(.*)/feed/', 'https://store.example.test/shop/(.*)', 'https://store.example.test', '/sample-page/#top',
         '^/category/(.*)$', '/?s=*', '/(.*)?add-to-cart=(.*)', '*?orderby=*', 'https://store.example.test/shop/?orderby=price', '/tag/(one|two)/', '/blog/.+',
         'landing', '/about/*', '/author/(.*)', '/category/(.*)/?$', '/file.(.*)' ] ) ), 'Convert preload exclusions, skip query rules and list unsupported syntax' );
+    // WP Rocket 的 /?(.*)、/??(.*)、/?.*（WooCommerce 的 /checkout/??(.*) 也是）是「斜線可有可無再接任意字元」，等於 (.*)，不是
+    // 查詢字串；結尾的 /? 整個去掉（/blog/?$ 存成 /blog，固定網址結尾沒有斜線時也比對得到 /blog）。只有 ? 後面像參數（name=、&）
+    // 或完整網址帶著 ? 時才是查詢字串，其他的 ? 照存並提醒。^https://… 與 https://… 相同；// 開頭的網址列入提醒。
+    expect_same( [
+        'rules' => [ '/shop*/', '/checkout*/', '/blog', '/feed', '/', '/sample-page*/', '/products?/*/', '/landing/', '//cdn.example/x/', '/colou?r/' ],
+        'query' => [ 'https://store.example.test/page?x', '/q?a&b' ],
+        'syntax' => [ '/products?/*/', '//cdn.example/x/', '/colou?r/' ],
+    ], $preloadRules( implode( "\n", [ '/shop/?(.*)', '/checkout/??(.*)', '/blog/?$', '/feed/?', '/?', '/sample-page/?.*', '/products?/(.*)',
+        '^https://store.example.test/landing/', '//cdn.example/x/', '/colou?r/', 'https://store.example.test/page?x', '/q?a&b' ] ) ),
+        'Read a ? quantifier as a regular expression and a query string only when it has parameters' );
     // 存下的規則再存一次不變（設定頁沒有送出這個欄位時，存檔會再整理一次原本的值）。
-    $stored = implode( "\n", $preloadRules( "/author/(.*)\n/file.(.*)\n^/category/(.*)$\n/blog/.+" )['rules'] );
+    $stored = implode( "\n", $preloadRules( "/author/(.*)\n/file.(.*)\n^/category/(.*)$\n/blog/.+\n/shop/?(.*)\n/blog/?$\n/products?/(.*)\n/?(.*)" )['rules'] );
     expect_same( $stored, implode( "\n", $preloadRules( $stored )['rules'] ), 'Converting stored preload exclusions again changes nothing' );
     // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，/shop/(.*) 照舊是 /shop/*。
     $GLOBALS['trailing_slashes'] = false;
-    expect_same( [ '/shop/*', '*/feed' ], $preloadRules( "/shop/(.*)\n(.*)/feed/" )['rules'], 'Without trailing slashes WP Rocket rules keep no trailing slash' );
+    expect_same( [ '/shop/*', '*/feed', '/shop*', '/blog' ], $preloadRules( "/shop/(.*)\n(.*)/feed/\n/shop/?(.*)\n/blog/?$" )['rules'],
+        'Without trailing slashes WP Rocket rules keep no trailing slash' );
     unset( $GLOBALS['trailing_slashes'] );
     expect_same( [ 'rules' => [], 'query' => [], 'syntax' => [] ], $preloadRules( null ), 'No preload exclusions' );
 

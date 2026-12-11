@@ -237,14 +237,14 @@ final class YSCacheAdmin {
         if ( $preloadRules['query'] ) {
             $messages[] = sprintf(
                 /* translators: %s is a list of rules. */
-                __( 'Rules in “Do not preload these pages” that contain a query string (?) were removed, because preload never requests addresses with a query string: %s.', 'ys-cache' ),
+                __( 'Rules in “Do not preload these pages” with a query string were removed, because preload matches paths only and such a rule never matches a page: %s.', 'ys-cache' ),
                 self::ruleList( $preloadRules['query'] )
             );
         }
         if ( $preloadRules['syntax'] ) {
             $messages[] = sprintf(
                 /* translators: %s is a list of rules. */
-                __( 'These rules in “Do not preload these pages” use regular expression syntax that is not supported, so they match no page. Rewrite them with *, for example /blog/* instead of /blog/.+: %s.', 'ys-cache' ),
+                __( 'These rules in “Do not preload these pages” use syntax that is not supported, such as regular expressions or an address without https:, so they match no page. Rewrite them as paths with *, for example /blog/* instead of /blog/.+: %s.', 'ys-cache' ),
                 self::ruleList( $preloadRules['syntax'] )
             );
         }

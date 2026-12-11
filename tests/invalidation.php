@@ -112,7 +112,7 @@ function get_post( int $id ): ?WP_Post {
 }
 
 function get_post_type_object( string $type ): object {
-    return (object) [ 'public' => in_array( $type, [ 'page', 'post', 'product' ], true ) ];
+    return (object) [ 'public' => in_array( $type, [ 'page', 'post', 'product', 'novel', 'tome' ], true ) ];
 }
 
 function is_post_type_viewable( object $type ): bool {
@@ -137,19 +137,21 @@ function get_taxonomy( string $taxonomy ): object {
         'category' => [ 'page', 'post' ],
         'post_tag', 'series' => [ 'post' ],
         'product_visibility', 'product_cat', 'product_tag' => [ 'product' ],
+        'shelf' => [ 'novel', 'tome' ],
         default => [ 'user' ],
     } ];
 }
 
-/** department：可公開瀏覽、只註冊給使用者的分類法（使用者 ID 可能與文章 ID 相同）。 */
+/** department：可公開瀏覽、只註冊給使用者的分類法（使用者 ID 可能與文章 ID 相同）。shelf：novel 與 tome 共用的分類法。 */
 function is_taxonomy_viewable( string $taxonomy ): bool {
-    return in_array( $taxonomy, [ 'category', 'post_tag', 'product_cat', 'product_tag', 'department' ], true );
+    return in_array( $taxonomy, [ 'category', 'post_tag', 'product_cat', 'product_tag', 'department', 'shelf' ], true );
 }
 
 function get_object_taxonomies( string $type ): array {
     return match ( $type ) {
         'post' => [ 'category', 'post_tag' ],
         'product' => [ 'product_cat', 'product_tag', 'product_visibility' ],
+        'novel', 'tome' => [ 'shelf' ],
         default => [],
     };
 }
@@ -198,6 +200,7 @@ function get_permalink( int|WP_Post $post ): string|false {
         'page' => home_url( '/' . $post->post_name . '/' ),
         'post' => home_url( '/blog/' . $post->post_name . '/' ),
         'product' => home_url( '/product/' . $post->post_name . '/' ),
+        'novel', 'tome' => home_url( '/' . $post->post_type . 's/' . $post->post_name . '/' ),
         default => home_url( '/?p=' . $post->ID ),
     };
 }
@@ -249,6 +252,13 @@ function get_ancestors( int $termId, string $taxonomy, string $type ): array {
 
 function get_term_link( int|WP_Term $term, string $taxonomy = '' ): string {
     $term = $term instanceof WP_Term ? $term : $GLOBALS['terms'][ $term ];
+    if ( $term->taxonomy === 'shelf' ) {
+        // Custom Post Type Permalinks（term_link 篩選器）：全域 $post 的文章類型是分類註冊的類型之一時放在它底下，否則用第一個類型。
+        $types = get_taxonomy( 'shelf' )->object_type;
+        $global = $GLOBALS['post'] ?? null;
+        $type = $global instanceof WP_Post && in_array( $global->post_type, $types, true ) ? $global->post_type : $types[0];
+        return home_url( '/' . $type . 's/shelf/' . $term->term_id . '/' );
+    }
     return home_url( '/' . $term->taxonomy . '/' . $term->term_id . '/' );
 }
 
@@ -574,6 +584,32 @@ expect_scoped( $pageUrls, 'deleted_comment', 1, $GLOBALS['comments'][1] );
 // 精選商品（product_visibility 非缺貨）只清該商品的相關網址；缺貨標記沿用庫存範圍。
 expect_scoped( $productUrls, 'added_term_relationship', $product->ID, 102, 'product_visibility' );
 expect_scoped( $availabilityUrls, 'deleted_term_relationships', $product->ID, [ 101, 102 ], 'product_visibility' );
+// Custom Post Type Permalinks：novel 與 tome 共用的分類（shelf）的連結依全域 $post 的文章類型放在它底下，寫入端存下的 tome 分類頁
+// 是 /tomes/shelf/…。WP-Cron 發佈、WP-CLI（沒有全域 $post）與快速編輯（全域 $post 是別篇）時，以變更的文章計算分類連結，之後還原。
+$tome = new WP_Post( 60, 'tome', 'publish', 0, 'tome-one' );
+$novel = new WP_Post( 63, 'novel', 'publish', 0, 'novel-one' );
+$GLOBALS['posts'] += [ 60 => $tome, 63 => $novel ];
+$GLOBALS['terms'] += [ 61 => new WP_Term( 'shelf', 61 ), 62 => new WP_Term( 'shelf', 62 ) ];
+$GLOBALS['object_terms'] += [ 60 => [ 61 ], 63 => [] ];
+$tomeUrls = urls( '/tomes/tome-one/', '/', '/tomes/shelf/61/' );
+$GLOBALS['post'] = $page;
+expect_scoped( [ ...$tomeUrls, home_url( '/tomes/shelf/62/' ) ], 'deleted_term_relationships', $tome->ID, [ 62 ], 'shelf' );
+if ( ( $GLOBALS['post'] ?? null ) !== $page ) {
+    throw new RuntimeException( 'Purging restores the global post of a quick edit' );
+}
+unset( $GLOBALS['post'] );
+expect_scoped( $tomeUrls, 'wp_after_insert_post', $tome->ID, $tome, true, $tome );
+if ( array_key_exists( 'post', $GLOBALS ) ) {
+    throw new RuntimeException( 'Purging leaves no global post behind in WP-Cron or WP-CLI' );
+}
+request();
+fire( 'deleted_term_relationships', $novel->ID, [ 62 ], 'shelf' );
+fire( 'deleted_term_relationships', $tome->ID, [ 62 ], 'shelf' );
+fire( 'shutdown' );
+if ( array_diff( urls( '/novels/shelf/62/', '/tomes/shelf/62/' ), $GLOBALS['scoped_purges'][0] ?? [] ) !== [] ) {
+    throw new RuntimeException( 'A shared term removed from two post types is purged under both: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
+unset( $GLOBALS['posts'][60], $GLOBALS['posts'][63], $GLOBALS['terms'][61], $GLOBALS['terms'][62], $GLOBALS['object_terms'][60], $GLOBALS['object_terms'][63] );
 // 沒有公開上層文章、也沒有被引用的圖片不清任何頁面。
 expect_nothing( 'deleted_post', $media->ID, $media );
 expect_nothing( 'updated_post_meta', 1, $media->ID, '_wp_attachment_metadata' );

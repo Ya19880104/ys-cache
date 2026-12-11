@@ -11,8 +11,8 @@ defined( 'ABSPATH' ) || exit;
  * - 偵測：robots.txt 的 Sitemap: 行與 WordPress 內建 sitemap（開啟時），再經 ys_cache_preload_sitemaps 篩選器；都沒有時依序試
  *   網站位址底下的 sitemap_index.xml、sitemap.xml、sitemaps.xml、wp-sitemap.xml，用第一個讀得到的。只讀網站本身主機的網址。
  * - 讀取：和預載一樣以本機回送的 HTTP 請求取得，不帶 cookie。sitemap 索引逐層展開；檔名看得出是文章、頁面、商品、分類等其他
- *   預載對象已經列舉的內容時不下載。網址以 YSCachePreload::itemGroup() 分類，只留下判斷不出分組的網址；.kml、.pdf 等不是
- *   網頁的檔案不列入。
+ *   預載對象已經列舉的內容時不下載。網址以 YSCachePreload::itemGroup() 分類，只留下判斷不出分組的網址；.kml、.pdf、影音、
+ *   壓縮檔等常見的非網頁檔案不列入。
  * - 結果存成暫存資料 12 小時（讀取失敗時 1 小時），只在 WP-Cron 或 WP-CLI 的整批預載時重新讀取；儲存設定時清掉，下一次整批
  *   預載重新讀取。下載的檔案數、大小與時間都有上限，不拖住預載。
  */
@@ -30,10 +30,13 @@ final class YSCacheSitemaps {
     /** 沒有其他線索時試探的位置（Yoast、Rank Math；AIOSEO、The SEO Framework、Jetpack；SEOPress；WordPress 內建）。 */
     private const PROBES = [ 'sitemap_index.xml', 'sitemap.xml', 'sitemaps.xml', 'wp-sitemap.xml' ];
     /**
-     * sitemap 列出、但不是網頁的檔案（例如 Local SEO 外掛的 /locations.kml）：寫入端只存 HTML，預載它們一定失敗。WP Rocket
-     * 預載同樣拒絕 php、xml、xsl、kml。WordPress 的 slug 不含「.」；.html 結尾的網頁不在此列。
+     * sitemap 列出、但不是網頁的常見檔案（例如 Local SEO 外掛的 /locations.kml、文件、圖片、影音、壓縮檔與安裝檔）：寫入端只存
+     * HTML，預載它們一定失敗，大檔案還白白下載。WP Rocket 預載同樣拒絕 php、xml、xsl、kml。WordPress 的 slug 不含「.」；.html
+     * 結尾的網頁不在此列。這裡沒列到的大檔案由預載請求的回應大小上限保護（YSCachePreload::requestArgs()）。
      */
-    private const NOT_PAGE = '~\.(?:xml|xsl|kml|kmz|rss|atom|rdf|txt|json|csv|pdf|zip|gz|jpe?g|png|gif|webp|avif|svg|ico|mp[34]|webm|mov)\z~i';
+    private const NOT_PAGE = '~\.(?:xml|xsl|kml|kmz|rss|atom|rdf|txt|json|csv|ics|vcf|pdf|rtf|epub|docx?|xlsx?|pptx?|od[tsp]|zip|gz|tgz|tar|bz2|xz|7z|rar'
+        . '|exe|msi|dmg|iso|apk|jpe?g|png|gif|webp|avif|svg|ico|bmp|tiff?|heic|psd|mp[34]|m4[av]|mpe?g|webm|mov|avi|mkv|wmv|flv|ogv|3gp|wav|flac|og[ga]|aac|wma'
+        . '|css|js|woff2?|ttf|otf|eot)\z~i';
 
     /** 這次請求已讀到的結果：整批預載一次執行會計算好幾次清單，只讀一次。 */
     private static ?array $memo = null;
@@ -111,7 +114,8 @@ final class YSCacheSitemaps {
             }
             if ( preg_match( '~\A(?:\xEF\xBB\xBF)?+\s*+https?://~i', $xml ) ) {
                 $locs = [];
-                foreach ( preg_split( '~\R~', (string) preg_replace( '~\A\xEF\xBB\xBF~', '', $xml ) ) ?: [] as $line ) {
+                // 只以 CR、LF 分行：沒有 u 修飾的 \R 也比對 0x85，會把「包」（E5 8C 85）等中文網址從中間切開。
+                foreach ( preg_split( '~\r\n?|\n~', (string) preg_replace( '~\A\xEF\xBB\xBF~', '', $xml ) ) ?: [] as $line ) {
                     $line = trim( $line );
                     if ( preg_match( '~\Ahttps?://\S+\z~i', $line ) ) {
                         $locs[] = $line;

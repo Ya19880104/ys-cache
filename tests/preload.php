@@ -532,9 +532,9 @@ namespace {
             expect_same( $device === 'm', Request::isMobile( [ 'HTTP_USER_AGENT' => $args['user-agent'] ] ), 'Match wp_is_mobile(): ' . $device );
             expect_same( $device . '-zh_tw', Request::variant( Preload::server( $device, 'zh_TW' ), [ 'languages' => [ 'en_US', 'zh_TW' ] ] ), 'Fill the site-language suggestion variant: ' . $device );
             expect_same( [
-                'timeout' => 20, 'redirection' => 0, 'sslverify' => false, 'cookies' => [], 'user-agent' => $args['user-agent'],
+                'timeout' => 20, 'redirection' => 0, 'limit_response_size' => 8388608, 'sslverify' => false, 'cookies' => [], 'user-agent' => $args['user-agent'],
                 'headers' => [ 'Accept' => 'text/html,application/xhtml+xml', 'Accept-Language' => 'zh-TW,zh;q=0.9', 'Sec-CH-UA-Mobile' => $hint, 'X-YS-Cache-Preload' => 'signed-token' ],
-            ], $args, 'Send a cookie-free, non-following request: ' . $device );
+            ], $args, 'Send a cookie-free, non-following request that keeps at most 8 MB of the response: ' . $device );
             $loopback = [ 'REQUEST_METHOD' => 'GET', 'HTTPS' => 'on', 'HTTP_HOST' => $host, 'REQUEST_URI' => '/shop/', 'HTTP_ACCEPT' => $args['headers']['Accept'],
                 Request::PRELOAD_HEADER => 'signed-token' ] + Preload::server( $device, 'zh_TW' );
             expect_same( [ 'path' => '/shop/', 'variant' => $device ], Request::writerPath( $loopback, [], [ 'host' => $host ] ), 'The loopback qualifies as a clean writer request: ' . $device );
@@ -840,6 +840,11 @@ namespace {
         expect_same( [ false, false, true, true ], [ Preload::excluded( '/author/*/', '/author/' ), Preload::excluded( '/author/*/', '/author' ),
             Preload::excluded( '/author/*/', '/author/admin/' ), Preload::excluded( '/author/*/', '/author/admin/page/2/' ) ],
             'A rule copied from WP Rocket leaves the directory itself preloaded' );
+        // WP Rocket 比對前也替網址補上結尾斜線：/events/(.*)、(.*).html 存成 /events/*/、*.html/，照樣排除 .html 這類沒有結尾斜線的
+        // 網址（Permalink Manager 等外掛產生的頁面）。沒有 * 的規則照 YS CACHE 的寫法比對。
+        expect_same( [ true, true, true, false, false ], [ Preload::excluded( '/events/*/', '/events/spring-fair.html' ), Preload::excluded( '*.html/', '/docs/guide.html' ),
+            Preload::excluded( "/other/\n*.html/", '/docs/%E6%8C%87%E5%8D%97.html' ), Preload::excluded( '*.html/', '/docs/guide.htm' ), Preload::excluded( '/events/', '/events' ) ],
+            'Rules copied from WP Rocket also match addresses without a trailing slash' );
 
         // sitemap 裡其他分組沒有涵蓋的網址（作者頁、外掛的頁面）排在最後。只在 WP-Cron 與 WP-CLI 讀取：robots.txt 的 Sitemap: 行，
         // 索引逐層展開，檔名看得出是其他分組列舉的內容（文章、頁面、商品分類）時不下載；別的主機、帶其他參數的網址不列入。
@@ -953,9 +958,20 @@ namespace {
         YSCacheSitemaps::forget();
         $GLOBALS['sitemap_files']['https://store.example.test/robots.txt'] = "Sitemap: https://store.example.test/local-sitemap.xml\n";
         $GLOBALS['sitemap_files']['https://store.example.test/local-sitemap.xml'] = '<urlset><url><loc>https://store.example.test/locations.kml</loc></url>'
-            . '<url><loc>https://store.example.test/menu.PDF</loc></url><url><loc>https://store.example.test/events/x.html</loc></url></urlset>';
+            . '<url><loc>https://store.example.test/menu.PDF</loc></url><url><loc>https://store.example.test/catalog.docx</loc></url>'
+            . '<url><loc>https://store.example.test/media/intro.m4v</loc></url><url><loc>https://store.example.test/events/x.html</loc></url></urlset>';
         expect_same( [ '/events/x.html' ], array_slice( Preload::paths(), count( $sitePaths ) ), 'Leave out sitemap addresses that are not web pages' );
         expect_same( [ [ '/events/x.html' ], '' ], [ YSCacheSitemaps::status()['pages'], YSCacheSitemaps::status()['error'] ], 'Store only the web pages' );
+        // 網站地圖的頁面排在 2,000 個網址的最後：只有清單滿了、而且有網站地圖頁面沒排進去時才記下排進去幾頁（設定頁據此說明）。
+        $share = new ReflectionMethod( Preload::class, 'sitemapShare' );
+        $fullPaths = array_map( static fn ( int $i ): string => '/post-' . $i . '/', range( 1, 2000 ) );
+        expect_same( [ [ 'included' => 0, 'available' => 1 ], null, null, null ], [
+            $share->invoke( null, $fullPaths, YSCache::$settings ),
+            $share->invoke( null, array_merge( array_slice( $fullPaths, 1 ), [ '/events/x.html' ] ), YSCache::$settings ),
+            $share->invoke( null, array_slice( $fullPaths, 1 ), YSCache::$settings ),
+            $share->invoke( null, $fullPaths, [ 'preload_skip' => [ 'sitemap' ] ] + YSCache::$settings ),
+        ], 'Record the sitemap pages that fit only when the full list left some out' );
+        unset( $fullPaths );
         // RSS、Atom 與純文字的 sitemap（AIOSEO 會在 robots.txt 列出 sitemap.rss）：讀到、不算錯誤，結果照常保留 12 小時；
         // RSS、Atom 不列網址，純文字檔每行一個網址。HTML 頁面仍是錯誤（上面的 page.xml）。
         YSCacheSitemaps::forget();
@@ -965,9 +981,11 @@ namespace {
             . "<!-- generated -->\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\"><channel><item><link>https://store.example.test/events/rss/</link></item></channel></rss>";
         $GLOBALS['sitemap_files']['https://store.example.test/atom.xml'] = "<?xml version=\"1.0\"?><feed xmlns=\"http://www.w3.org/2005/Atom\"><entry><link href=\"https://store.example.test/events/atom/\"/></entry></feed>";
         $GLOBALS['sitemap_files']['https://store.example.test/sitemap.txt'] = "\xEF\xBB\xBF\r\nhttps://store.example.test/events/text/\r\nhttp://store.example.test/events/plain/ \nnot an address\n"
-            . "https://store.example.test/locations.kml\n";
+            . "https://store.example.test/locations.kml\nhttps://store.example.test/events/香皂包裝/\nhttps://store.example.test/events/持久保濕/\n";
         $GLOBALS['transient_ttl'] = [];
-        expect_same( [ '/events/text/', '/events/plain/' ], array_slice( Preload::paths(), count( $sitePaths ) ), 'Read a plain-text sitemap and list nothing from feeds' );
+        // 「包」（E5 8C 85）、「久」（E4 B9 85）含 0x85：只以 CR、LF 分行，網址不會從中間切開。
+        expect_same( [ '/events/text/', '/events/plain/', '/events/%e9%a6%99%e7%9a%82%e5%8c%85%e8%a3%9d/', '/events/%e6%8c%81%e4%b9%85%e4%bf%9d%e6%bf%95/' ],
+            array_slice( Preload::paths(), count( $sitePaths ) ), 'Read a plain-text sitemap and list nothing from feeds' );
         expect_same( [ [ 'https://store.example.test/sitemap.rss', 'https://store.example.test/atom.xml', 'https://store.example.test/sitemap.txt' ], '', 43200 ],
             [ YSCacheSitemaps::status()['sitemaps'], YSCacheSitemaps::status()['error'], $GLOBALS['transient_ttl'][ YSCacheSitemaps::TRANSIENT ] ?? null ],
             'Feeds and text files are sitemaps, not errors' );
@@ -1005,7 +1023,7 @@ namespace {
 
         // 佇列檔：位於早期儲存區（網站目錄外），0600，去除重複並依序排列。
         expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'full' => false, 'last_full' => null, 'total' => 0,
-            'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null ], Preload::status(), 'Start with an empty queue' );
+            'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null, 'sitemap' => null ], Preload::status(), 'Start with an empty queue' );
         expect_same( true, Preload::writeQueue( $directory, [ '/a/', '/b/', '/a/', '/wp-admin/', 'https://store.example.test/c/' ], false ), 'Write the queue' );
         $state = Preload::readState( $directory );
         expect_same( [ '/a/' => 1, '/b/' => 1 ], $state['pending'], 'Store valid unique paths in order' );
@@ -1087,6 +1105,8 @@ namespace {
         expect_same( [ '/a/' => [ 'time' => $now, 'status' => 301, 'location' => 'https://x.example/' ] ], Preload::normalize( $noted, $now, 'v' )['notes'], 'Keep clean skip reasons only for cooled-down paths' );
         expect_same( [], Preload::normalize( $noted, $now, 'w' )['notes'], 'Forget skip reasons written by another plugin version' );
         expect_same( null, Preload::normalize( $noted, $now, 'v' )['coverage'], 'Drop a damaged coverage record' );
+        expect_same( [ [ 'included' => 3, 'available' => 9 ], null ], [ Preload::normalize( [ 'sitemap' => [ 'included' => 3, 'available' => 9, 'extra' => 1 ] ], $now, 'v' )['sitemap'],
+            Preload::normalize( [ 'sitemap' => [ 'included' => '3', 'available' => 9 ] ], $now, 'v' )['sitemap'] ], 'Keep a clean sitemap record and drop a damaged one' );
         $full = Preload::withFull( $state, [ '/', '/x/', '/cool/', '/y/', '/wp-admin/' ], $now, $epoch );
         expect_same( [ '/x/' => 3, '/' => 4, '/y/' => 4 ], $full['pending'], 'Append unqueued paths outside their cooldown' );
         expect_same( [ false, $now, 5, $epoch ], [ $full['full'], $full['last_full'], $full['total'], $full['epoch'] ], 'Record the full refresh' );
@@ -1507,6 +1527,17 @@ namespace {
             'With WP-Cron disabled, an http call to wp-cron.php is the server cron job even with doing_wp_cron' );
         unset( $GLOBALS['home_scheme'], $GLOBALS['owned'], $_GET['doing_wp_cron'] );
         $_SERVER['REQUEST_URI'] = '/shop/';
+
+        // 清單滿 2,000 個、sitemap 的其他頁面沒有全部排入：整批預載記下實際排入與可排入的頁數，設定頁據此說明。
+        YSCacheSitemaps::forget();
+        $GLOBALS['transients'][ YSCacheSitemaps::TRANSIENT ] = [ 'host' => 'store.example.test', 'at' => time(), 'sitemaps' => [ 'https://store.example.test/sitemap.xml' ],
+            'pages' => [ '/events/a/', '/events/b/', '/events/c/' ], 'error' => '' ];
+        $GLOBALS['filters']['ys_cache_preload_paths'] = array_merge( [ '/events/a/' ], array_map( static fn ( int $i ): string => '/post-' . $i . '/', range( 1, 1999 ) ) );
+        Preload::enqueueAll();
+        Preload::persist();
+        Preload::run();
+        expect_same( [ 'included' => 1, 'available' => 3 ], Preload::status()['sitemap'], 'Record how many sitemap pages fit in the full preload list' );
+        YSCacheSitemaps::forget();
 
         echo "Preload checks passed.\n";
     } finally {

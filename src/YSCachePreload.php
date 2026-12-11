@@ -32,6 +32,11 @@ final class YSCachePreload {
     private const MAX_LOCATION_LENGTH = 200;
     private const BUDGET_SECONDS = 40.0;
     private const TIMEOUT = 20;
+    /**
+     * 預載只看狀態碼與 Location，回應內容最多收 8 MB：sitemap 列出影片、壓縮檔等大檔案時，整個檔案收進記憶體會讓 WP-Cron
+     * 記憶體用盡、每分鐘重來一次。超過的部分 Requests 照樣讀完再丟掉，伺服器端的寫入端照常產生完整的頁面。
+     */
+    private const MAX_RESPONSE_BYTES = 8388608;
     private const SLOW_SECONDS = 10.0;
     /**
      * 補件間隔與新鮮度門檻依快取壽命計算（timing()）：壽命 10 小時時為每小時補件、剩不到 90 分鐘就重新產生；
@@ -188,9 +193,10 @@ final class YSCachePreload {
      * 佇列概況。pending 為待處理路徑數；full 表示已要求整批預載、下一次執行才展開；
      * skipped 為冷卻中（轉址、不存在或無法快取）的路徑數，notes 是其中最近的幾筆原因；
      * coverage 是上次整批預載完成後實際檢查的覆蓋率（pending 為 0 不代表每個網址都已快取）；
-     * query 是整批預載時因為帶查詢字串而略過的本站網址數量與例子。
+     * query 是整批預載時因為帶查詢字串而略過的本站網址數量與例子；sitemap 是清單滿 2,000 個、sitemap 裡的其他頁面沒有全部排入時，
+     * 實際排入（included）與可排入（available）的頁數（sitemapShare()）。
      *
-     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array}
+     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array,sitemap:?array}
      */
     public static function status(): array {
         $state = self::readState( YSCacheEarly::directory() );
@@ -216,6 +222,7 @@ final class YSCachePreload {
             'notes'         => array_slice( $notes, 0, 5, true ),
             'coverage'      => $state['coverage'],
             'query'         => $state['query'],
+            'sitemap'       => $state['sitemap'],
         ];
     }
 
@@ -271,12 +278,13 @@ final class YSCachePreload {
         return hash_equals( self::sign( $path, (int) $parts[1], $key ), $token );
     }
 
-    /** 預載請求參數（不帶 cookie、不跟隨轉址）。 */
+    /** 預載請求參數（不帶 cookie、不跟隨轉址、回應內容最多收 8 MB）。 */
     public static function requestArgs( string $device, string $token, string $locale ): array {
         $server = self::server( $device, $locale );
         return [
             'timeout'     => self::TIMEOUT,
             'redirection' => 0,
+            'limit_response_size' => self::MAX_RESPONSE_BYTES,
             'sslverify'   => (bool) apply_filters( 'https_local_ssl_verify', false ),
             'cookies'     => [],
             'user-agent'  => $server['HTTP_USER_AGENT'],
@@ -420,9 +428,11 @@ final class YSCachePreload {
                 $paths = self::paths();
                 $query = self::$queryUrls;
                 $excluded = $skipping ? array_values( array_diff( $everything, $paths ) ) : [];
-                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch, $skipping, $excluded ): array {
+                $sitemap = self::sitemapShare( $paths, $settings );
+                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch, $skipping, $excluded, $sitemap ): array {
                     $state = self::withFull( $state, $paths, time(), $epoch );
                     $state['query'] = [ 'count' => count( $query ), 'examples' => array_slice( $query, 0, 5 ) ];
+                    $state['sitemap'] = $sitemap;
                     // 帶另外快取參數的項目（例如 YS CART 的 ?product=）：清除它們所在的路徑群組時一起重新排入。
                     $state['query_items'] = self::queryItems( $paths );
                     // 有取消的預載對象時記下兩份清單：要預載的（listed）與取消的對象的（excluded）。單頁清除排入的網址與改設定前
@@ -1119,6 +1129,22 @@ final class YSCachePreload {
     }
 
     /**
+     * sitemap 裡的其他頁面排在清單最後：其他分組與翻譯網址已經占滿 2,000 個時，只排得進一部分、甚至一個也排不進。這時記下實際
+     * 排入與規則沒有排除的頁數，設定頁才不會說它們全都會預載。清單沒滿、取消了這個分組或全部排入時回傳 null。
+     *
+     * @return array{included:int,available:int}|null
+     */
+    private static function sitemapShare( array $paths, array $settings ): ?array {
+        $status = YSCacheSitemaps::status();
+        if ( $status === null || count( $paths ) < self::MAX_PATHS || in_array( 'sitemap', self::skipped( $settings ), true ) ) {
+            return null;
+        }
+        $included = count( array_intersect( $paths, $status['pages'] ) );
+        $available = YSCacheSitemaps::listedCount( $status['pages'], $settings );
+        return $included < $available ? [ 'included' => $included, 'available' => $available ] : null;
+    }
+
+    /**
      * 某種內容已發布、未設密碼的網址，依指定順序每批查詢 200 篇，最多 $limit 篇（同時間或同排序值時再依 ID，分批的邊界才固定）。
      * 頁面另外排除寫入端不會共用的私有頁（YS CART 頁面、WooCommerce 購物車與結帳區塊），避免每次預載都被拒絕。
      */
@@ -1301,7 +1327,11 @@ final class YSCachePreload {
         return $authority === strtolower( $host ) && self::validPath( $path ) ? $path : null;
     }
 
-    /** 與 YSCache 的 exclude_paths 比對相同：* 為萬用字元，/path/* 也排除 /path 本身，原始與解碼後的路徑都比對。 */
+    /**
+     * 與 YSCache 的 exclude_paths 比對相同：* 為萬用字元，/path/* 也排除 /path 本身，原始與解碼後的路徑都比對。以 / 結尾、含 * 的
+     * 規則（WP Rocket 的 (.*) 規則轉成的 /events/*\/、*.html/，見 YSCachePreloadRules）在網址沒有結尾斜線時，像 WP Rocket 比對前
+     * 對網址做 user_trailingslashit() 一樣補上斜線再比一次：.html 這類沒有結尾斜線的網址照樣排除。
+     */
     public static function excluded( string $rules, string $path ): bool {
         $decoded = rawurldecode( $path );
         foreach ( preg_split( '/\r\n?|\n/', $rules, -1, PREG_SPLIT_NO_EMPTY ) ?: [] as $item ) {
@@ -1310,9 +1340,10 @@ final class YSCachePreload {
                 continue;
             }
             $pattern = '~\A' . str_replace( '\*', '.*', preg_quote( $item, '~' ) ) . '/?\z~iD';
+            $slashed = str_ends_with( $item, '/' ) && str_contains( $item, '*' );
             foreach ( [ $path, $decoded ] as $subject ) {
                 if ( ( str_ends_with( $item, '/*' ) && strcasecmp( substr( $item, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) ||
-                    preg_match( $pattern, $subject ) ) {
+                    preg_match( $pattern, $subject ) || ( $slashed && ! str_ends_with( $subject, '/' ) && preg_match( $pattern, $subject . '/' ) ) ) {
                     return true;
                 }
             }
@@ -1502,8 +1533,9 @@ final class YSCachePreload {
             'epoch'         => is_string( $data['epoch'] ?? null ) && preg_match( '~\A[a-f0-9]{32}\z~', $data['epoch'] ) ? $data['epoch'] : '',
             'version'       => $version,
             'notes'         => [],
-            'coverage'      => self::coverageValue( $data['coverage'] ?? null ),
+            'coverage'      => self::countsValue( $data['coverage'] ?? null, [ 'at', 'paths', 'desktop', 'phone', 'skipped' ] ),
             'query'         => self::queryValue( $data['query'] ?? null ),
+            'sitemap'       => self::countsValue( $data['sitemap'] ?? null, [ 'included', 'available' ] ),
             'query_items'   => self::queryItems( is_array( $data['query_items'] ?? null ) ? $data['query_items'] : [] ),
             'listed'        => self::listedItems( is_array( $data['listed'] ?? null ) ? $data['listed'] : [] ),
             'excluded'      => self::listedItems( is_array( $data['excluded'] ?? null ) ? $data['excluded'] : [] ),
@@ -1592,19 +1624,19 @@ final class YSCachePreload {
         return [ 'count' => $value['count'], 'examples' => $examples ];
     }
 
-    /** 覆蓋率紀錄：欄位都是非負整數才採用。 */
-    private static function coverageValue( $value ): ?array {
+    /** 覆蓋率與 sitemap 頁數的紀錄：列出的欄位都是非負整數才採用。 */
+    private static function countsValue( $value, array $keys ): ?array {
         if ( ! is_array( $value ) ) {
             return null;
         }
-        $coverage = [];
-        foreach ( [ 'at', 'paths', 'desktop', 'phone', 'skipped' ] as $key ) {
+        $counts = [];
+        foreach ( $keys as $key ) {
             if ( ! is_int( $value[ $key ] ?? null ) || $value[ $key ] < 0 ) {
                 return null;
             }
-            $coverage[ $key ] = $value[ $key ];
+            $counts[ $key ] = $value[ $key ];
         }
-        return $coverage;
+        return $counts;
     }
 
     private static function number( $value ): int {

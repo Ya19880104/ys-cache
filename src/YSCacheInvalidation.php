@@ -75,6 +75,8 @@ final class YSCacheInvalidation {
     private array $posts = [];
     /** 關係有變動的 term_taxonomy_id => taxonomy。 */
     private array $terms = [];
+    /** 關係有變動的 term_taxonomy_id => [ 文章類型 => 文章 ID ]：計算分類連結時的全域 $post（見 withPost()）。 */
+    private array $termPosts = [];
     private array $stockProducts = [];
     private array $deferredPriceWrites = [];
     /** 文章 ID => 是否被全站引用（資料庫查詢結果，同一次請求只查一次）。 */
@@ -242,8 +244,13 @@ final class YSCacheInvalidation {
         }
         foreach ( $this->terms as $termTaxonomyId => $taxonomy ) {
             $term = get_term_by( 'term_taxonomy_id', $termTaxonomyId, $taxonomy );
-            if ( $term instanceof \WP_Term ) {
-                foreach ( self::termUrls( $term ) as $url ) {
+            if ( ! $term instanceof \WP_Term ) {
+                continue;
+            }
+            // 加入或移出這個分類的文章（每個文章類型一篇）當作全域 $post：與 postUrls() 相同，分類連結才放在那個文章類型底下。
+            foreach ( $this->termPosts[ $termTaxonomyId ] ?? [ 0 ] as $postId ) {
+                $post = $postId > 0 ? get_post( $postId ) : null;
+                foreach ( self::withPost( $post instanceof \WP_Post ? $post : null, static fn (): array => self::termUrls( $term ) ) as $url ) {
                     $urls[] = $url;
                 }
             }
@@ -296,20 +303,46 @@ final class YSCacheInvalidation {
                 $urls[] = get_day_link( (int) $date[1], (int) $date[2], (int) $date[3] );
             }
         }
-        foreach ( get_object_taxonomies( $type ) as $taxonomy ) {
-            if ( ! is_string( $taxonomy ) || ! is_taxonomy_viewable( $taxonomy ) ) {
-                continue;
-            }
-            $terms = get_the_terms( $post, $taxonomy );
-            foreach ( is_array( $terms ) ? $terms : [] as $term ) {
-                if ( $term instanceof \WP_Term ) {
-                    foreach ( self::termUrls( $term ) as $url ) {
-                        $urls[] = $url;
+        return array_merge( $urls, self::withPost( $post, static function () use ( $post, $type ): array {
+            $urls = [];
+            foreach ( get_object_taxonomies( $type ) as $taxonomy ) {
+                if ( ! is_string( $taxonomy ) || ! is_taxonomy_viewable( $taxonomy ) ) {
+                    continue;
+                }
+                $terms = get_the_terms( $post, $taxonomy );
+                foreach ( is_array( $terms ) ? $terms : [] as $term ) {
+                    if ( $term instanceof \WP_Term ) {
+                        array_push( $urls, ...self::termUrls( $term ) );
                     }
                 }
             }
+            return $urls;
+        } ) );
+    }
+
+    /**
+     * 以 $post 當作全域 $post 執行 $callback（分類連結），之後還原。Custom Post Type Permalinks 依全域 $post 的文章類型決定分類連結
+     * 放在哪個文章類型底下（沒有時用分類註冊的第一個類型）：寫入端渲染彙整時全域 $post 是那個類型的文章，WP-Cron 發佈排程文章、
+     * WP-CLI 與快速編輯清除時卻沒有（或是別篇），多個文章類型共用的分類就會清成另一個類型底下的網址。$post 是 null 時照原樣執行。
+     *
+     * @param callable(): array $callback
+     */
+    private static function withPost( ?\WP_Post $post, callable $callback ): array {
+        if ( $post === null ) {
+            return $callback();
         }
-        return $urls;
+        $had = array_key_exists( 'post', $GLOBALS );
+        $previous = $GLOBALS['post'] ?? null;
+        $GLOBALS['post'] = $post;
+        try {
+            return $callback();
+        } finally {
+            if ( $had ) {
+                $GLOBALS['post'] = $previous;
+            } else {
+                unset( $GLOBALS['post'] );
+            }
+        }
     }
 
     /** 分類彙整與所有上層分類（Woo 上層分類頁也會列出子分類的商品與縮圖）。 */
@@ -735,6 +768,7 @@ final class YSCacheInvalidation {
         if ( is_taxonomy_viewable( $taxonomy ) ) {
             foreach ( $ids as $termTaxonomyId ) {
                 $this->terms[ $termTaxonomyId ] = $taxonomy;
+                $this->termPosts[ $termTaxonomyId ][ $post->post_type ] = $post->ID;
             }
         }
     }

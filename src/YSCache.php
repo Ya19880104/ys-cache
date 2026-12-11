@@ -289,13 +289,8 @@ final class YSCache {
 
     /**
      * 不預載的路徑（「不預載這些頁面」）：每行一條，* 為萬用字元，與排除路徑的寫法相同；沒有開頭斜線時補上，去除重複。
-     * - 完整網址只去掉協定與網域。錨點（#）不會送到伺服器，去掉。
-     * - 含查詢字串（?）的規則略過（query）：預載不產生帶查詢字串的網址（另外快取的參數也只比對路徑），WP Rocket 比對前同樣先去掉
-     *   網址的查詢字串，這類規則在兩邊都比對不到頁面。截成路徑反而範圍更大：/?s=* 會變成首頁，(.*)?add-to-cart=(.*) 會變成全站。
-     * - 從 WP Rocket 複製的 (.*) 規則照 WP Rocket 的比對方式，先以 user_trailingslashit() 處理再換成 *：/shop/(.*) 成為 /shop/*
-     *   再加上結尾斜線，和 WP Rocket 一樣不含 /shop/ 本身（YS CACHE 自己的 /path/* 則包括 /path）。正規式開頭的 ^、結尾的 $
-     *   與結尾斜線後的 ? 在這裡多餘，去掉。
-     * - 其他正規式語法（\ [ ] { } ( ) | ^ $ + < >）照存，但只當成文字比對、不會比對到頁面，存檔時列出來提醒（syntax）。
+     * 每條規則的轉換（完整網址、錨點、WP Rocket 的 (.*) 與 /?(.*) 寫法、查詢字串、其他正規式語法）見 YSCachePreloadRules，
+     * 從 WP Rocket 匯入時也用同一套。query 是含查詢字串、略過的規則（原文）；syntax 是照存、但比對不到頁面的規則。
      *
      * @return array{rules:string[],query:string[],syntax:string[]}
      */
@@ -303,30 +298,16 @@ final class YSCache {
         $rules = [];
         $query = [];
         $syntax = [];
-        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value ) ) ?: [] as $line ) {
-            $line = trim( $line );
-            $rule = (string) preg_replace( '~#.*\z~s', '', $line );
-            if ( preg_match( '~\Ahttps?://[^/?#]*~i', $rule, $authority ) ) {
-                $rule = substr( $rule, strlen( $authority[0] ) );
-                $rule = $rule === '' ? '/' : $rule;
+        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value ), -1, PREG_SPLIT_NO_EMPTY ) ?: [] as $line ) {
+            [ $kind, $rule ] = YSCachePreloadRules::convert( $line );
+            if ( $kind === 'query' ) {
+                $query[ trim( $line ) ] = true;
+            } elseif ( $kind !== 'empty' ) {
+                $rules[ $rule ] = true;
+                if ( $kind === 'syntax' ) {
+                    $syntax[ $rule ] = true;
+                }
             }
-            $rule = trim( (string) preg_replace( [ '~\A\^~', '~\$\z~', '~/\?\z~' ], [ '', '', '/' ], $rule ) );
-            if ( $rule === '' ) {
-                continue;
-            }
-            if ( str_contains( $rule, '?' ) ) {
-                $query[ $line ] = true;
-                continue;
-            }
-            if ( preg_match( '~\(\.\*\)|\(\.\+\)|\(\*\)|\.\*~', $rule ) ) {
-                $rule = user_trailingslashit( $rule );
-            }
-            $rule = str_replace( [ '(.*)', '(.+)', '(*)', '.*' ], '*', $rule );
-            $rule = $rule[0] === '/' || $rule[0] === '*' ? $rule : '/' . $rule;
-            if ( preg_match( '~[\\\\\[\]{}()|^$+<>]~', $rule ) ) {
-                $syntax[ $rule ] = true;
-            }
-            $rules[ $rule ] = true;
         }
         return [
             'rules' => array_map( 'strval', array_keys( $rules ) ),
@@ -644,6 +625,28 @@ final class YSCache {
             $this->earlySnapshot = null;
             remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
         }
+        // WordPress 內的快取（提前快取沒有作用：關閉、純 http 的請求、多站台、CDN 或伺服器快取 HTML；以及公開表單頁）寫入的渲染
+        // 一樣給所有訪客共用。PixelYourSite 在 wp 優先序 10 呼叫 session_start()，PHP 隨之送出 no-store 與 Pragma: no-cache，
+        // protectPrivateResponse() 就把每一頁當成私人回應（BYPASS），快取永遠是空的。與提前快取相同，請它不要開 session。
+        if ( $this->earlyRequest === null && $this->inlineWriterCandidate( self::settings() ) ) {
+            add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+        }
+    }
+
+    /**
+     * 這次渲染會由 WordPress 內的快取寫入（不是提前快取）：與 serveOrCapture() 相同的條件，在 wp 階段（PixelYourSite 開 session
+     * 之前）判斷。cachePath() 只接受不帶查詢字串、沒有訪客 Cookie 的 GET 與 HEAD，並排除排除路徑、購物車、結帳、帳戶與私人內容。
+     */
+    private function inlineWriterCandidate( array $settings ): bool {
+        $early = YSCacheEarly::active( $settings ) || ( self::languageHostRequest() && YSCacheEarly::activeOnSite( $settings ) );
+        if ( ( $early && ! self::publicFormPath( $settings ) ) || self::blockingCache( $settings ) !== '' ||
+            ! ( self::usesLocalHtml( $settings ) || self::delegatesHtml( $settings ) || self::hasEdgeHtml( $settings ) || self::usesLiteSpeed( $settings ) ) ||
+            is_user_logged_in() || is_404() || is_search() || is_feed() || is_preview() || is_trackback() || is_embed() || is_customize_preview() ||
+            ( is_singular() && post_password_required() ) ) {
+            return false;
+        }
+        $localContactForm = false;
+        return self::cachePath( $settings, $localContactForm ) !== null;
     }
 
     /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */

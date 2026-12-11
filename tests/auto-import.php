@@ -212,6 +212,7 @@ namespace {
     };
     require dirname(__DIR__) . '/src/Database/YSCacheSettingsRepo.php';
     require dirname(__DIR__) . '/src/YSCacheProviders.php';
+    require dirname(__DIR__) . '/src/YSCachePreloadRules.php';
     require dirname(__DIR__) . '/src/Migration/YSCacheImportSettings.php';
     require dirname(__DIR__) . '/src/Migration/YSCacheMigrationState.php';
     require dirname(__DIR__) . '/src/Migration/YSCacheImport.php';
@@ -431,9 +432,11 @@ namespace {
     // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與排除路徑相同的轉換，另外接受 * 開頭；重複的略過，轉不了的
     // （正規式群組、查詢字串、錨點，包括帶查詢字串的完整網址）與放不進 12000 位元組的只分別提醒，不擋下匯入。
     // WP Rocket 比對前以 user_trailingslashit() 處理規則：/author/(.*) 是 /author/(.*)/，不含 /author/ 本身，轉成 /author/*/。
-    $skipped = static fn (int $count): string => $count === 1
-        ? '1 preload exclusion could not be converted and was skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there.'
-        : $count . ' preload exclusions could not be converted and were skipped. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there.';
+    // 轉不了的規則列在提醒裡（最多五條，以 WordPress 的清單分隔符號接起來）：匯入後 WP Rocket 已停用，使用者才知道要改寫哪幾條。
+    $skipped = static fn (array $rules): string => count($rules) === 1
+        ? '1 preload exclusion could not be converted and was skipped: ' . $rules[0] . '. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there.'
+        : count($rules) . ' preload exclusions could not be converted and were skipped: ' . implode(', ', array_slice($rules, 0, 5)) . (count($rules) > 5 ? '…' : '')
+            . '. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there.';
     $overflowed = static fn (int $count): string => $count === 1
         ? '1 preload exclusion did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *.'
         : $count . ' preload exclusions did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *.';
@@ -441,8 +444,15 @@ namespace {
         '/tag/(one|two)/', '/search?s=(.*)', '/author/(.*)', '//cdn.example/x/', 'https://sample.test/?s=(.*)', 'https://sample.test/(.*)?add-to-cart=(.*)',
         'https://sample.test/shop/(.*)', '/about/#team']], ['preload_exclude' => '/existing/']);
     verify($result['settings']['preload_exclude'] === "/existing/\n/author/*/\n*/feed/\n/活動/\n/shop/*/"
-        && $result['warnings'] === [$skipped(6)]
+        && $result['warnings'] === [$skipped(['/tag/(one|two)/', '/search?s=(.*)', '//cdn.example/x/', 'https://sample.test/?s=(.*)', 'https://sample.test/(.*)?add-to-cart=(.*)', '/about/#team'])]
         && $result['unsupported'] === [] && $result['oversized'] === [], 'preload exclusions convert like WP Rocket, skip duplicates and warn about the rest');
+    // 與設定頁存檔相同的轉換（YSCachePreloadRules）：WP Rocket 的 /?(.*)、/??(.*) 是「斜線可有可無再接任意字元」，結尾的 /? 去掉，
+    // 沒有路徑的完整網址是首頁，^https://… 也是完整網址；? 當量詞的其他寫法（/products?/）與路徑中間的完整網址比對不到頁面，列出來提醒。
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/shop/?(.*)', '/checkout/??(.*)', '/blog/?', '/news/?$', 'https://sample.test',
+        '^https://sample.test/landing/', '/products?/(.*)', '/go/https://partner.example/(.*)']], []);
+    verify($result['settings']['preload_exclude'] === "/shop*/\n/checkout*/\n/blog\n/news\n/\n/landing/"
+        && $result['warnings'] === [$skipped(['/products?/(.*)', '/go/https://partner.example/(.*)'])],
+        'preload exclusions import the same way as a manual save');
     // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，規則照舊是 /shop/*。
     $GLOBALS['trailing_slashes'] = false;
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/shop/(.*)', '(.*)/feed/']], []);
@@ -453,7 +463,7 @@ namespace {
         && $result['warnings'] === [$overflowed(1)], 'preload exclusions stop at 12000 bytes with a length message');
     // 兩種原因同時出現時分開提醒：格式要改寫，長度要先縮短清單。
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/tag/(one|two)/', '/one-more/', '/two-more/', '/three-more/']], ['preload_exclude' => '/' . str_repeat('a', 11985)]);
-    verify($result['warnings'] === [$skipped(1), $overflowed(2)], 'unconvertible and oversized preload exclusions are reported separately');
+    verify($result['warnings'] === [$skipped(['/tag/(one|two)/']), $overflowed(2)], 'unconvertible and oversized preload exclusions are reported separately');
     $result = YSCacheImportSettings::convert([], []);
     verify($result['settings']['preload_exclude'] === '' && $result['warnings'] === [], 'no preload exclusions to import');
     fixture(false);
@@ -461,7 +471,7 @@ namespace {
     activate_plugin(CORE_FILE);
     $result = YSCacheImport::lastResult();
     verify($result['state'] === 'success' && $cache_settings['preload_exclude'] === '/author/*/'
-        && $result['warnings'] === [$skipped(1)], 'an unconvertible preload exclusion only warns');
+        && $result['warnings'] === [$skipped(['/tag/(one|two)/'])], 'an unconvertible preload exclusion only warns');
 
     // 匯入錯誤訊息：欄位名稱以 WordPress 的清單分隔符號接起來（中文是「、」），句子之間的分隔可翻譯；WP Rocket 範例的
     // User-Agent 規則（中間有 (.*)）說明 YS CACHE 只接受開頭或結尾的 (.*)。

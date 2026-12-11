@@ -120,8 +120,10 @@ JS;
         $feed = is_object( $GLOBALS['wp_rewrite'] ?? null ) && is_string( $GLOBALS['wp_rewrite']->feed_base ?? null ) && $GLOBALS['wp_rewrite']->feed_base !== ''
             ? trim( $GLOBALS['wp_rewrite']->feed_base, '/' ) : 'feed';
         array_push( $paths, ...self::rulePatterns( '/' . $feed . '/*' ), ...self::rulePatterns( '/*/' . $feed . '/*' ) );
+        // 比對不到任何頁面的規則（含 ? 或 #，見 rulePatterns()）不占 30 條的名額。
         $rules = preg_split( '/\r\n?|\n/', (string) ( $settings['exclude_paths'] ?? '' ), -1, PREG_SPLIT_NO_EMPTY ) ?: [];
-        foreach ( array_slice( array_values( array_filter( array_map( 'trim', $rules ), 'strlen' ) ), 0, self::MAX_EXCLUDE_RULES ) as $rule ) {
+        $rules = array_filter( array_map( 'trim', $rules ), static fn ( string $rule ): bool => $rule !== '' && strpbrk( $rule, '?#' ) === false );
+        foreach ( array_slice( array_values( $rules ), 0, self::MAX_EXCLUDE_RULES ) as $rule ) {
             array_push( $paths, ...self::rulePatterns( $rule ) );
         }
         $links = [];
@@ -161,12 +163,14 @@ JS;
      * 樣式語法的特殊字元加上反斜線。YS CACHE 比對路徑不分大小寫，推測規則的樣式分大小寫：另加全部小寫、非 ASCII 字元以
      * 百分比編碼的寫法（WordPress 的 slug 與固定網址都是小寫、小寫編碼），以及大寫跳脫字元的寫法（瀏覽器把原文與大寫編碼的
      * 連結一律編成大寫跳脫字元）。ASCII 大小寫不同或跳脫字元大小寫混用的連結仍可能被抓取。
+     * 含 ? 或 # 的規則不加：YS CACHE 只以路徑比對，含這兩個字元的路徑本來就不快取，規則比對不到任何頁面；# 照寫還會變成
+     * 樣式的錨點部分。
      *
      * @return string[]
      */
     public static function rulePatterns( string $rule ): array {
         $rule = trim( $rule );
-        if ( $rule === '' ) {
+        if ( $rule === '' || strpbrk( $rule, '?#' ) !== false ) {
             return [];
         }
         $forms = [ $rule ];
@@ -199,9 +203,11 @@ JS;
     /**
      * 路徑樣式（URL Pattern）裡有特殊意義的字元加上反斜線，只保留 * 萬用字元。冒號即使加了反斜線，在群組外仍會被當成協定的
      * 結尾，整個樣式無效（Chrome 會丟掉 WordPress 的整條推測規則）：與 WordPress 的 WP_URL_Pattern_Prefixer 相同，以 {} 包住。
+     * 群組後面緊接的 * 是群組的修飾字（{\:}* 是「零個以上的冒號」，/*:* 會變成整個網站都不抓取），所以冒號後的 * 也包成 {*}。
      */
     private static function escapePattern( string $text ): string {
-        return (string) preg_replace_callback( '~[\\\\:(){}+?]~', static fn ( array $char ): string => $char[0] === ':' ? '{\\:}' : '\\' . $char[0], $text );
+        $escaped = (string) preg_replace_callback( '~[\\\\:(){}+?]~', static fn ( array $char ): string => $char[0] === ':' ? '{\\:}' : '\\' . $char[0], $text );
+        return str_replace( '{\\:}*', '{\\:}{*}', $escaped );
     }
 
     /**
@@ -268,12 +274,12 @@ JS;
     }
 
     /**
-     * 路徑樣式轉成比對整個路徑的 JavaScript 正規式：* 是任意字元，反斜線後的字元照字面比對（escapePattern() 包住的 {\:} 也是）。
-     * 遇到其他樣式語法（具名群組 :name、正規式群組、{}、+、?）時改成比對到那裡為止的前綴：寧可多排除幾個網址，也不抓取網站
-     * 想排除的頁面。
+     * 路徑樣式轉成比對整個路徑的 JavaScript 正規式：* 是任意字元，反斜線後的字元照字面比對（escapePattern() 包住的 {\:} 也是，
+     * {*} 與 * 相同）。遇到其他樣式語法（具名群組 :name、正規式群組、{}、+、?）時改成比對到那裡為止的前綴：寧可多排除幾個網址，
+     * 也不抓取網站想排除的頁面。
      */
     public static function regex( string $pattern ): string {
-        $pattern = str_replace( '{\\:}', '\\:', $pattern );
+        $pattern = str_replace( [ '{\\:}', '{*}' ], [ '\\:', '*' ], $pattern );
         $regex = '';
         $length = strlen( $pattern );
         for ( $index = 0; $index < $length; $index++ ) {

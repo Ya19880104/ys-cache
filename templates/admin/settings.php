@@ -378,14 +378,31 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     <?php if ( $sitemapStatus !== null && $sitemapStatus['at'] > 0 ) : ?>
                         <p class="description" data-preload-sitemaps><?php
                             if ( $sitemapStatus['sitemaps'] !== [] ) {
-                                // 以目前的排除路徑與「不預載這些頁面」計數，與實際排入預載的頁面相同。
+                                // 以目前的排除路徑與「不預載這些頁面」計數（排除的頁面不占名額）。這些頁面排在清單最後：上次整批預載時
+                                // 其他分組與翻譯網址已占滿 2,000 個的話，另外說明實際排入幾個（YSCachePreload::sitemapShare()）。
                                 $sitemapPages = YangSheep\Cache\YSCacheSitemaps::listedCount( $sitemapStatus['pages'], $settings );
-                                echo esc_html( sprintf(
-                                    /* translators: 1: date and time, 2: number of pages. */
-                                    _n( 'Sitemaps read %1$s: %2$s page is not in the groups above and is preloaded last.', 'Sitemaps read %1$s: %2$s pages are not in the groups above and are preloaded last.', $sitemapPages, 'ys-cache' ),
-                                    wp_date( 'Y-m-d H:i', $sitemapStatus['at'] ),
-                                    number_format_i18n( $sitemapPages )
-                                ) );
+                                $sitemapShare = is_array( $preloadStatus['sitemap'] ?? null ) ? min( $sitemapPages, (int) $preloadStatus['sitemap']['included'] ) : null;
+                                if ( $sitemapShare === null || $sitemapShare >= $sitemapPages ) {
+                                    echo esc_html( sprintf(
+                                        /* translators: 1: date and time, 2: number of pages. */
+                                        _n( 'Sitemaps read %1$s: %2$s page is not in the groups above and is preloaded last.', 'Sitemaps read %1$s: %2$s pages are not in the groups above and are preloaded last.', $sitemapPages, 'ys-cache' ),
+                                        wp_date( 'Y-m-d H:i', $sitemapStatus['at'] ),
+                                        number_format_i18n( $sitemapPages )
+                                    ) );
+                                } else {
+                                    echo esc_html( sprintf(
+                                        /* translators: 1: date and time, 2: number of pages. */
+                                        _n( 'Sitemaps read %1$s: %2$s page is not in the groups above.', 'Sitemaps read %1$s: %2$s pages are not in the groups above.', $sitemapPages, 'ys-cache' ),
+                                        wp_date( 'Y-m-d H:i', $sitemapStatus['at'] ),
+                                        number_format_i18n( $sitemapPages )
+                                    ) );
+                                    echo ' ';
+                                    echo esc_html( $sitemapShare > 0 ? sprintf(
+                                        /* translators: %s: number of pages. */
+                                        _n( 'Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them was preloaded in the last full preload.', 'Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them were preloaded in the last full preload.', $sitemapShare, 'ys-cache' ),
+                                        number_format_i18n( $sitemapShare )
+                                    ) : __( 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded.', 'ys-cache' ) );
+                                }
                             } elseif ( $sitemapStatus['error'] === '' ) {
                                 echo esc_html( sprintf(
                                     /* translators: %s: date and time. */
@@ -405,7 +422,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     <span class="ys-cache-preload-heading"><?php esc_html_e( 'Do not preload these pages', 'ys-cache' ); ?></span>
                     <textarea id="ys-cache-preload-exclude" name="preload_exclude" rows="3" data-max-bytes="12000" placeholder="/author/*" aria-describedby="ys-cache-preload-exclude-help"><?php echo esc_textarea( (string) ( $settings['preload_exclude'] ?? '' ) ); ?></textarea>
                 </label>
-                <p class="description" id="ys-cache-preload-exclude-help"><?php esc_html_e( 'One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded.', 'ys-cache' ); ?></p>
+                <p class="description" id="ys-cache-preload-exclude-help"><?php esc_html_e( 'One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: when permalinks end with a slash, /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded.', 'ys-cache' ); ?></p>
             </div>
             <label class="ys-cache-switch">
                 <input name="prefetch" type="checkbox" role="switch" aria-describedby="ys-cache-prefetch-help" <?php checked( ! empty( $settings['prefetch'] ) ); ?>>

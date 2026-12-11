@@ -114,7 +114,7 @@ namespace {
         return (object) [ 'query_var' => in_array( $type, [ 'product', 'guide', 'doc' ], true ) ? $type : false ];
     }
 
-    /** genre 以另一個查詢變數（genre_q）註冊，private_tax 沒有查詢變數。 */
+    /** genre 以另一個查詢變數（genre_q）註冊，private_tax 與 shelf 沒有查詢變數（shelf 前台可查詢）。 */
     function get_taxonomy( string $taxonomy ) {
         $var = [ 'category' => 'category_name', 'post_tag' => 'tag', 'product_cat' => 'product_cat', 'doc_cat' => 'doc_cat', 'post_format' => 'post_format', 'genre' => 'genre_q' ][ $taxonomy ] ?? false;
         return (object) [ 'name' => $taxonomy, 'query_var' => $var, 'rewrite' => $var === false ? false : [ 'slug' => $taxonomy ] ];
@@ -127,7 +127,7 @@ namespace {
 
     /** 已註冊的分類（含 Polylang 那種以分類記錄語言、查詢變數是 lang 的外掛）。 */
     function get_taxonomies( array $args = [], string $output = 'names' ): array {
-        return array_map( 'get_taxonomy', [ 'category', 'post_tag', 'product_cat', 'doc_cat', 'private_tax', 'genre' ] )
+        return array_map( 'get_taxonomy', [ 'category', 'post_tag', 'product_cat', 'doc_cat', 'private_tax', 'genre', 'shelf' ] )
             + [ 'language' => (object) [ 'name' => 'language', 'query_var' => 'lang', 'rewrite' => false ],
                 'post_format' => (object) [ 'name' => 'post_format', 'query_var' => 'post_format', 'rewrite' => [ 'slug' => 'type' ] ] ];
     }
@@ -298,6 +298,8 @@ namespace {
         8 => new WP_Term( 8, 'setup', 'doc_cat' ),
         91 => new WP_Term( 91, 'romance', 'genre' ),
         92 => new WP_Term( 92, 'slow-burn', 'genre', 91 ),
+        93 => new WP_Term( 93, 'nq1', 'shelf' ),
+        94 => new WP_Term( 94, 'nq1c', 'shelf', 93 ),
     ];
     $GLOBALS['post_terms'] = [ 10 => [ 1, 3 ], 40 => [ 7 ], 50 => [ 8, 5 ] ];
     $GLOBALS['options'] = [ 'comments_per_page' => 2 ];
@@ -957,6 +959,12 @@ namespace {
         $reparsed( true, '/novels/bgenre/romance,slow-burn/', 'genre=romance%2Cslow-burn&post_type=doc', 'genre' ),
         $reparsed( true, '/novels/bgenre/romance+slow-burn/', 'genre=romance+slow-burn&post_type=doc', 'genre' ) ],
         'Refuse the alias: a wrong or missing parent, a missing term, or several terms under a CPTP term link rule' );
+    // 沒有查詢變數（query_var=false）、前台可查詢的分類（shelf）也一樣：分類連結本身照常寫入，寫錯的上層照舊拒絕。
+    $GLOBALS['term_links'] += [ 93 => 'https://store.example.test/novels/bgenre/nq1/', 94 => 'https://store.example.test/novels/bgenre/nq1/nq1c/' ];
+    expect_same( [ false, false, true ], [ $reparsed( true, '/novels/bgenre/nq1/', 'shelf=nq1&post_type=doc', 'shelf' ),
+        $reparsed( true, '/novels/bgenre/nq1/nq1c/', 'shelf=nq1%2Fnq1c&post_type=doc', 'shelf' ),
+        $reparsed( true, '/novels/bgenre/zzz/nq1c/', 'shelf=zzz%2Fnq1c&post_type=doc', 'shelf' ) ],
+        'Store the CPTP term links of a publicly queryable taxonomy without a query variable, and refuse a wrong parent' );
     // 分類在文章類型之後註冊時，分類連結的規則在已存的規則裡：同樣只放行分類連結本身。
     $GLOBALS['rewrite_rules'][ $termLinkRule ] = 'index.php?genre=$matches[1]&post_type=doc';
     expect_same( [ false, true ], [ $reparsed( false, '/novels/bgenre/romance/slow-burn/', 'genre=romance%2Fslow-burn&post_type=doc', 'genre' ),
