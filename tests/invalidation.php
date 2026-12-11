@@ -609,6 +609,16 @@ fire( 'shutdown' );
 if ( array_diff( urls( '/novels/shelf/62/', '/tomes/shelf/62/' ), $GLOBALS['scoped_purges'][0] ?? [] ) !== [] ) {
     throw new RuntimeException( 'A shared term removed from two post types is purged under both: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
 }
+// 永久刪除（wp_delete_post() 先移除分類關係，再刪掉文章）：shutdown 時已經讀不到這篇文章，分類連結仍以它的文章類型計算。
+request();
+fire( 'before_delete_post', $tome->ID, $tome );
+fire( 'deleted_term_relationships', $tome->ID, [ 62 ], 'shelf' );
+unset( $GLOBALS['posts'][60] );
+fire( 'deleted_post', $tome->ID, $tome );
+fire( 'shutdown' );
+if ( ! in_array( home_url( '/tomes/shelf/62/' ), $GLOBALS['scoped_purges'][0] ?? [], true ) ) {
+    throw new RuntimeException( 'A deleted post purges its term under its own post type: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
 unset( $GLOBALS['posts'][60], $GLOBALS['posts'][63], $GLOBALS['terms'][61], $GLOBALS['terms'][62], $GLOBALS['object_terms'][60], $GLOBALS['object_terms'][63] );
 // 沒有公開上層文章、也沒有被引用的圖片不清任何頁面。
 expect_nothing( 'deleted_post', $media->ID, $media );
@@ -675,6 +685,25 @@ if ( count( $GLOBALS['queries'] ) !== 2 ) {
     throw new RuntimeException( 'slug change: expected one menu and one child page lookup, got ' . json_encode( $GLOBALS['queries'] ) );
 }
 $GLOBALS['posts'] = $fixturePosts;
+
+// 改文章類型（文章改成 tome）：固定網址換了，舊類型的網址與彙整在寫入前記下並清除；沒有經過 pre_post_update 的儲存由儲存後的
+// 比較補上。
+$retyped = new WP_Post( 12, 'tome', 'publish', 0, 'news', 3, '2026-11-20 08:00:00' );
+foreach ( [ 'pre_post_update', 'wp_after_insert_post' ] as $hook ) {
+    request();
+    if ( $hook === 'pre_post_update' ) {
+        fire( 'pre_post_update', $news->ID, [ 'post_type' => 'tome', 'post_name' => 'news', 'post_parent' => 0, 'post_status' => 'publish' ] );
+    }
+    $GLOBALS['posts'][12] = $retyped;
+    if ( $hook === 'wp_after_insert_post' ) {
+        fire( 'wp_after_insert_post', $retyped->ID, $retyped, true, $news );
+    }
+    fire( 'shutdown' );
+    if ( array_diff( $newsUrls, $GLOBALS['scoped_purges'][0] ?? [] ) !== [] ) {
+        throw new RuntimeException( 'Changing the post type purges the addresses of the old type (' . $hook . '): ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+    }
+    $GLOBALS['posts'] = $fixturePosts;
+}
 
 // 下架或移到回收桶：寫入前就記下目前網址與所屬分類（之後網址會變成 ?p= 或 __trashed）。
 request();

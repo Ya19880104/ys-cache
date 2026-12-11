@@ -1563,8 +1563,9 @@ msgid_plural "Preload lists at most 2,000 addresses, translations included, and 
 msgstr[0] "預載最多列出 2,000 個網址（含翻譯），這些頁面排在最後：上次整批預載只預載了其中 %s 個。"
 
 #: templates/admin/settings.php
-msgid "Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded."
-msgstr "預載最多列出 2,000 個網址（含翻譯），上次整批預載時已被上面的分類占滿，這些頁面沒有預載。"
+msgid "Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so this page was not preloaded."
+msgid_plural "Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded."
+msgstr[0] "預載最多列出 2,000 個網址（含翻譯），上次整批預載時已被上面的分類占滿，所以沒有預載。"
 
 #. translators: %s: date and time.
 #: templates/admin/settings.php

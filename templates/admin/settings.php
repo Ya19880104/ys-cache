@@ -401,7 +401,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                                         /* translators: %s: number of pages. */
                                         _n( 'Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them was preloaded in the last full preload.', 'Preload lists at most 2,000 addresses, translations included, and these pages come last: only %s of them were preloaded in the last full preload.', $sitemapShare, 'ys-cache' ),
                                         number_format_i18n( $sitemapShare )
-                                    ) : __( 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded.', 'ys-cache' ) );
+                                    ) : _n( 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so this page was not preloaded.', 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded.', $sitemapPages, 'ys-cache' ) );
                                 }
                             } elseif ( $sitemapStatus['error'] === '' ) {
                                 echo esc_html( sprintf(

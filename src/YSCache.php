@@ -628,30 +628,80 @@ final class YSCache {
         // WordPress 內的快取（提前快取沒有作用：關閉、純 http 的請求、多站台、CDN 或伺服器快取 HTML；以及公開表單頁）寫入的渲染
         // 一樣給所有訪客共用。PixelYourSite 在 wp 優先序 10 呼叫 session_start()，PHP 隨之送出 no-store 與 Pragma: no-cache，
         // protectPrivateResponse() 就把每一頁當成私人回應（BYPASS），快取永遠是空的。與提前快取相同，請它不要開 session。
-        if ( $this->earlyRequest === null && $this->inlineWriterCandidate( self::settings() ) ) {
+        $shared = $this->earlyRequest !== null || $this->fragmentsRequest !== null;
+        if ( ! $shared && $this->inlineWriterCandidate( self::settings() ) ) {
             add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+            $shared = true;
+        }
+        if ( $shared ) {
+            self::skipLegacyPixelSession();
         }
     }
 
     /**
-     * 這次渲染會由 WordPress 內的快取寫入（不是提前快取）：與 serveOrCapture() 相同的條件，在 wp 階段（PixelYourSite 開 session
-     * 之前）判斷。cachePath() 只接受不帶查詢字串、沒有訪客 Cookie 的 GET 與 HEAD，並排除排除路徑、購物車、結帳、帳戶與私人內容。
+     * 這次渲染會由 WordPress 內的快取寫入或交給共用快取（不是提前快取）：在 wp 階段（PixelYourSite 開 session 之前）比對
+     * serveOrCapture() 在渲染前就能確定的條件。不會寫入的請求照常讓 PixelYourSite 開 session，它才記得到訪客的著陸頁與來源。
+     * - cachePath()：不帶查詢字串、沒有訪客 Cookie 的 GET 與 HEAD，不在排除路徑。
+     * - 頁面類型與購物車、結帳頁（protectCartHeaders() 會送出 no-store）。
+     * - 已經有 session（別的外掛在 wp 之前開的）、已經送出禁止快取的標頭（protectPrivateResponse() 會當成私人回應），或有寫入端
+     *   不接受的標頭（Set-Cookie、Vary 等）。
+     * - 有會寫入或送出的方式：本機 HTML（儲存區可用），或通過檢查的 YS CLOUD／Nginx、CDN、LiteSpeed（規則已驗證、不是語言網域、
+     *   沒有依瀏覽器自動切換語言）。
+     * - 語言與 nonce 不因訪客而不同。
+     * 狀態碼與範本之後送出的標頭只有輸出時才知道，照樣由 serveOrCapture() 與寫入端判斷。
      */
     private function inlineWriterCandidate( array $settings ): bool {
         $early = YSCacheEarly::active( $settings ) || ( self::languageHostRequest() && YSCacheEarly::activeOnSite( $settings ) );
+        $headers = headers_list();
         if ( ( $early && ! self::publicFormPath( $settings ) ) || self::blockingCache( $settings ) !== '' ||
-            ! ( self::usesLocalHtml( $settings ) || self::delegatesHtml( $settings ) || self::hasEdgeHtml( $settings ) || self::usesLiteSpeed( $settings ) ) ||
             is_user_logged_in() || is_404() || is_search() || is_feed() || is_preview() || is_trackback() || is_embed() || is_customize_preview() ||
-            ( is_singular() && post_password_required() ) ) {
+            ( is_singular() && post_password_required() ) || self::isCartOrCheckout() ||
+            ( function_exists( 'session_status' ) && session_status() === PHP_SESSION_ACTIVE ) ||
+            self::privateHeaders( $headers ) || ! self::headersAllowCache( $headers ) ) {
             return false;
         }
         $localContactForm = false;
-        return self::cachePath( $settings, $localContactForm ) !== null;
+        if ( self::cachePath( $settings, $localContactForm ) === null ) {
+            return false;
+        }
+        // 與 serveOrCapture() 相同的交付方式判斷（edgeHtml、liteSpeedHtml 的初始值見 protectPrivateResponse()）。
+        $delegated = self::delegatesHtml( $settings );
+        $liteSpeedHtml = self::usesLiteSpeed( $settings );
+        $edgeHtml = ! $localContactForm && self::hasEdgeHtml( $settings ) && ! self::languageHostRequest();
+        $externalLanguageSafe = ( $delegated || $edgeHtml || $liteSpeedHtml ) && ! self::languageHostRequest()
+            && YSCacheIntegrations::allowsExternalHtml();
+        $sharedSafe = $this->externalHold && $externalLanguageSafe;
+        $fastcgi = $sharedSafe && $delegated && ( self::usesNginx( $settings )
+            ? ! empty( $settings['providers']['nginx']['rules_verified'] ) && YSCacheNginx::configured()
+            : ! empty( $settings['providers']['enhance']['rules_verified'] ) );
+        $liteSpeed = ! $localContactForm && $liteSpeedHtml && $externalLanguageSafe && ! $delegated &&
+            ! empty( $settings['providers']['litespeed']['rules_verified'] );
+        $edgeHtml = $sharedSafe && $edgeHtml && ( ! $delegated || $fastcgi ) && ( ! $liteSpeedHtml || $liteSpeed );
+        $local = self::usesLocalHtml( $settings );
+        if ( $local ? YSCacheStorage::directory() === '' : ( ! $fastcgi && ! $edgeHtml && ! $liteSpeed ) ) {
+            return false;
+        }
+        return YSCacheIntegrations::languageVariant() !== null && YSCacheIntegrations::nonceVariant() !== null;
     }
 
     /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */
     public static function skipPixelSession(): bool {
         return true;
+    }
+
+    /**
+     * 舊版 PixelYourSite（例如免費版 11.2.0.7）不讀 pys_skip_session：共用渲染直接拿掉它在 wp 優先序 10 開 session 的
+     * 動作（controllSessionStart()），效果與篩選器相同。在 wp 優先序 0 呼叫，WordPress 這一輪就不會執行它。讀得到篩選器的版本
+     * （有 shouldSkipSession()）照常由篩選器處理。
+     */
+    private static function skipLegacyPixelSession(): void {
+        if ( ! function_exists( 'PixelYourSite\\PYS' ) ) {
+            return;
+        }
+        $pixel = \PixelYourSite\PYS();
+        if ( is_object( $pixel ) && ! method_exists( $pixel, 'shouldSkipSession' ) ) {
+            remove_action( 'wp', [ $pixel, 'controllSessionStart' ], 10 );
+        }
     }
 
     /**
@@ -1040,11 +1090,8 @@ final class YSCache {
             $this->externalHold = false;
             header( 'X-Accel-Expires: 0', true );
         }
-        foreach ( headers_list() as $header ) {
-            if ( preg_match( '/^(?:Cache-Control:.*(?:private|no-cache|no-store|max-age\s*=\s*0\b)|Pragma:\s*no-cache)/i', $header ) ) {
-                $this->privateResponse = true;
-                break;
-            }
+        if ( self::privateHeaders( headers_list() ) ) {
+            $this->privateResponse = true;
         }
         if ( ! $this->liteSpeedHtml || $this->edgeHtml || $this->privateResponse ) {
             // Shared HTML caching needs an explicit eligibility decision.
@@ -1057,6 +1104,16 @@ final class YSCache {
             header( $control, true );
         }
         header( 'X-YS-Cache: BYPASS', true );
+    }
+
+    /** 已送出禁止共用的快取標頭（private、no-cache、no-store、max-age=0 或 Pragma: no-cache）：回應是私人回應。 */
+    private static function privateHeaders( array $headers ): bool {
+        foreach ( $headers as $header ) {
+            if ( preg_match( '/^(?:Cache-Control:.*(?:private|no-cache|no-store|max-age\s*=\s*0\b)|Pragma:\s*no-cache)/i', $header ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function excludeLiteSpeedResponse(): void {

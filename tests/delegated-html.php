@@ -33,6 +33,11 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             $GLOBALS['fixture_pys_skip'][] = $args[1];
         }
     }
+    // 記下拿掉的動作（舊版 PixelYourSite 開 session 的 controllSessionStart）。
+    function remove_action( ...$args ) {
+        $GLOBALS['fixture_removed_actions'][] = $args;
+        return true;
+    }
     function has_action( ...$args ) { return false; }
     function apply_filters( $name, $value ) {
         if ( $name === 'nonce_life' ) {
@@ -67,7 +72,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
 
     $path = parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
     final class FixtureNginx {
-        public static function configured(): bool { return $GLOBALS['path'] !== '/nginx-offline/'; }
+        public static function configured(): bool { return ! str_starts_with( $GLOBALS['path'], '/nginx-offline' ); }
         public static function purge( array $urls ): array {
             return [ 'layer' => 'Nginx', 'status' => 'ok', 'message' => implode( ',', $urls ), 'http' => 204 ];
         }
@@ -103,9 +108,9 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             $local = $edge || str_starts_with( $this->path, '/local' ) || str_ends_with( $this->path, '-purge/' );
             return json_encode( [ 'enabled' => true, 'ttl' => 3, 'auto_purge' => $this->path !== '/auto-off-purge/', 'exclude_paths' => '/protected/',
                 'ttl_paths' => "/edge-short/* 9\n/edge-short 6\n/local-short 1\n/local-short 0", 'providers' => [
-                'enhance' => [ 'enabled' => ! $local && ! $native && ! $nginx, 'delegate_html' => ! $local && ! $native && ! $nginx, 'rules_verified' => $this->path !== '/unverified/' ],
-                'litespeed' => [ 'enabled' => $native, 'rules_verified' => $this->path !== '/native-unverified/' ],
-                'nginx' => [ 'enabled' => $nginx, 'rules_verified' => $this->path !== '/nginx-unverified/' ],
+                'enhance' => [ 'enabled' => ! $local && ! $native && ! $nginx, 'delegate_html' => ! $local && ! $native && ! $nginx, 'rules_verified' => ! str_starts_with( $this->path, '/unverified' ) ],
+                'litespeed' => [ 'enabled' => $native, 'rules_verified' => ! str_starts_with( $this->path, '/native-unverified' ) ],
+                'nginx' => [ 'enabled' => $nginx, 'rules_verified' => ! str_starts_with( $this->path, '/nginx-unverified' ) ],
                 'opcache' => [ 'enabled' => false ],
                 'alias_hosts' => [ 'store-alias.example.test' ],
                 'cdn' => $edge ? [[ 'provider' => 'cloudflare', 'enabled' => true, 'scope' => $this->path === '/edge-static/' ? 'static' : 'html',
@@ -184,22 +189,55 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         echo json_encode( $results );
         return;
     }
+    // PixelYourSite 的主物件：old-pys 是不讀 pys_skip_session 的舊版，new-pys 是讀得到篩選器的版本。
+    if ( str_contains( $path, 'old-pys' ) || str_contains( $path, 'new-pys' ) ) {
+        require __DIR__ . '/fixtures/pixelyoursite.php';
+        $GLOBALS['fixture_pys'] = str_contains( $path, 'old-pys' ) ? new PixelYourSite\LegacyPYS() : new PixelYourSite\CurrentPYS();
+    }
+    // wp 之前就確定不會寫入的請求：外掛在 init 送出禁止快取或 Set-Cookie 標頭、外掛讓未登入訪客各有自己的 nonce、
+    // TranslatePress 依瀏覽器自動切換語言、購物車頁（WordPress 內的快取在 wp 最後送出 no-store）。
+    if ( $path === '/local-early-private-pys/' ) {
+        header( 'Cache-Control: no-cache' );
+    }
+    if ( $path === '/local-early-cookie-pys/' ) {
+        header( 'Set-Cookie: fixture-plugin=1; path=/', false );
+    }
+    if ( $path === '/local-guest-nonce-pys/' ) {
+        $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
+    }
+    if ( $path === '/local-autodetect-pys/' ) {
+        class TRP_Translate_Press {}
+        class TRP_IN_Automatic_Language_Detection {}
+    }
+    if ( $path === '/local-cart-pys/' ) {
+        function WC() {}
+        function is_cart() { return true; }
+        function is_checkout() { return false; }
+    }
     $cache->holdExternalHtml();
     $cache->captureGeneration();
     $cache->reviewSharedRender();
     if ( str_contains( $path, 'pys' ) ) {
-        // PixelYourSite 在 wp 優先序 10 呼叫 session_start()（pys_skip_session 回傳 true 時不呼叫）；
-        // PHP 的 session.cache_limiter=nocache 隨之送出這些標頭。
+        // PixelYourSite 在 wp 優先序 10 呼叫 session_start()；PHP 的 session.cache_limiter=nocache 隨之送出這些標頭。讀得到
+        // pys_skip_session 的版本在篩選器回傳 true 時不呼叫；舊版只有拿掉 controllSessionStart 這個動作時才不會呼叫。
+        $removed = isset( $GLOBALS['fixture_pys'] ) &&
+            in_array( [ 'wp', [ $GLOBALS['fixture_pys'], 'controllSessionStart' ], 10 ], $GLOBALS['fixture_removed_actions'] ?? [], true );
+        header( 'X-Fixture-Pys-Action: ' . ( $removed ? 'removed' : 'kept' ) );
         $skip = false;
-        foreach ( $GLOBALS['fixture_pys_skip'] ?? [] as $callback ) {
-            $skip = $callback( $skip );
+        if ( ! str_contains( $path, 'old-pys' ) ) {
+            foreach ( $GLOBALS['fixture_pys_skip'] ?? [] as $callback ) {
+                $skip = $callback( $skip );
+            }
         }
-        if ( ! $skip ) {
+        if ( ! $skip && ! $removed ) {
             header( 'Set-Cookie: PHPSESSID=fixture-pys; path=/', false );
             header( 'Expires: Thu, 19 Nov 1981 08:52:00 GMT' );
             header( 'Cache-Control: no-store, no-cache, must-revalidate' );
             header( 'Pragma: no-cache' );
         }
+    }
+    if ( $path === '/local-cart-pys/' ) {
+        ( $GLOBALS['fixture_cart_header_hook'] )();
     }
     header( 'Content-Type: text/html; charset=UTF-8' );
     header( $path === '/nonce-header/' ? 'Content-Security-Policy: script-src \'nonce-fixture\'' : 'Content-Security-Policy: upgrade-insecure-requests' );
@@ -460,6 +498,28 @@ try {
     check( [ $headers['x-litespeed-cache-control'] ?? '', $headers['set-cookie'] ?? '' ], [ 'public,max-age=300,esi=on', '' ], 'PixelYourSite does not start a session on LiteSpeed HTML' );
     [ , $headers ] = request( $address, '/local-pys/', [ 'Cookie: wp_woocommerce_session_mock=fixture' ] );
     check( [ $headers['x-ys-cache'] ?? '', $headers['set-cookie'] ?? '' ], [ 'BYPASS', 'PHPSESSID=fixture-pys; path=/' ], 'A visitor with a state cookie keeps the PixelYourSite session' );
+    // 舊版 PixelYourSite 不讀 pys_skip_session：共用渲染拿掉它在 wp 開 session 的動作，頁面照常寫入與命中。讀得到篩選器的
+    // 版本照常由篩選器處理、不拿掉動作；帶狀態 cookie 的訪客照常開 session。
+    foreach ( [ 'MISS', 'HIT' ] as $expected ) {
+        [ , $headers ] = request( $address, '/local-old-pys/' );
+        check( [ $headers['x-ys-cache'] ?? '', $headers['set-cookie'] ?? '', $headers['x-fixture-pys-action'] ?? '' ], [ $expected, '', 'removed' ],
+            'A legacy PixelYourSite does not start a session on a shared local render: ' . $expected );
+        [ , $headers ] = request( $address, '/local-new-pys/' );
+        check( [ $headers['x-ys-cache'] ?? '', $headers['set-cookie'] ?? '', $headers['x-fixture-pys-action'] ?? '' ], [ $expected, '', 'kept' ],
+            'A current PixelYourSite skips its session through the filter: ' . $expected );
+    }
+    [ , $headers ] = request( $address, '/old-pys/' );
+    check( [ $headers['x-ys-cache'] ?? '', $headers['set-cookie'] ?? '' ], [ 'DELEGATED', '' ], 'A legacy PixelYourSite does not start a session on delegated HTML' );
+    [ , $headers ] = request( $address, '/local-old-pys/', [ 'Cookie: wp_woocommerce_session_mock=fixture' ] );
+    check( [ $headers['x-ys-cache'] ?? '', $headers['set-cookie'] ?? '', $headers['x-fixture-pys-action'] ?? '' ], [ 'BYPASS', 'PHPSESSID=fixture-pys; path=/', 'kept' ],
+        'A legacy PixelYourSite keeps the session of a visitor with a state cookie' );
+    // 一定不會寫入或送出的渲染照常讓 PixelYourSite 開 session，它才記得到訪客的著陸頁：外部快取的規則未驗證、Nginx 沒有設定
+    // 清除、外掛在 wp 之前送出禁止快取或 Set-Cookie 標頭、訪客各有自己的 nonce、依瀏覽器自動切換語言、購物車頁。
+    foreach ( [ '/unverified-pys/', '/nginx-unverified-pys/', '/nginx-offline-pys/', '/native-unverified-pys/', '/local-early-private-pys/',
+        '/local-early-cookie-pys/', '/local-guest-nonce-pys/', '/local-autodetect-pys/', '/local-cart-pys/' ] as $path ) {
+        [ , $headers ] = request( $address, $path );
+        check( $headers['set-cookie'] ?? '', 'PHPSESSID=fixture-pys; path=/', 'PixelYourSite keeps its session on a render that is never stored: ' . $path );
+    }
 } catch ( Throwable $error ) {
     fwrite( STDERR, $error->getMessage() . "\n" . (string) @file_get_contents( $log ) );
     $failure = true;

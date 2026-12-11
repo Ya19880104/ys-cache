@@ -7,9 +7,9 @@
  */
 
 namespace PixelYourSite {
-    /** 測試用的 PixelYourSite 主程式：只提供寫入端會詢問的機器人與快取預載判斷。 */
-    function PYS(): object {
-        return $GLOBALS['fixture_pys'];
+    /** 測試用的 PixelYourSite 主程式：只提供寫入端會詢問的機器人與快取預載判斷（沒有設定時與沒有載入主物件相同）。 */
+    function PYS(): ?object {
+        return $GLOBALS['fixture_pys'] ?? null;
     }
 }
 
@@ -102,6 +102,13 @@ namespace {
             return true;
         }
         function has_filter( ...$args ) { return false; }
+        // 舊版 PixelYourSite（X-Fixture-Legacy-Pys）：寫入端拿掉它在 wp 優先序 10 開 session 的動作。
+        function remove_action( string $hook, $callback, $priority = 10 ) {
+            if ( $hook === 'wp' && $priority === 10 && is_array( $callback ) && $callback === [ $GLOBALS['fixture_pys'] ?? null, 'controllSessionStart' ] ) {
+                header( 'X-Fixture-Pys-Action-Removed: yes' );
+            }
+            return true;
+        }
         function apply_filters( string $hook, $value, ...$args ) {
             if ( $hook === 'nonce_life' ) {
                 return $GLOBALS['fixture_nonce_life'] ?? $value;
@@ -477,6 +484,9 @@ namespace {
                 public function __construct( private bool $bot ) {}
                 public function is_user_agent_bot(): bool { return $this->bot; }
                 public function isCachePreload(): bool { return false; }
+                public function controllSessionStart(): void {}
+                // 12.6.8 讀 pys_skip_session，寫入端不拿掉它開 session 的動作。
+                private function shouldSkipSession(): bool { return false; }
             };
         }
         if ( str_starts_with( $path, '/en/' ) ) {
@@ -583,6 +593,10 @@ namespace {
         if ( isset( $_SERVER['HTTP_X_FIXTURE_DROP_GET'] ) ) {
             // 模擬 PHP 漏掉參數（max_input_vars）或外掛改動 $_GET。
             unset( $_GET[ (string) $_SERVER['HTTP_X_FIXTURE_DROP_GET'] ] );
+        }
+        if ( isset( $_SERVER['HTTP_X_FIXTURE_LEGACY_PYS'] ) ) {
+            require __DIR__ . '/fixtures/pixelyoursite.php';
+            $GLOBALS['fixture_pys'] = new PixelYourSite\LegacyPYS();
         }
         $cache->captureGeneration();
         // do_action( 'wp' )：查詢物件已知、PixelYourSite 開 session 之前。
@@ -1149,6 +1163,13 @@ namespace {
             $header( $wrongShape, 'x-fixture-pys-skip-session-removed' ), $header( $wrongShape, 'x-fixture-pys-foreign-filter-removed' ) ],
             'A render that is never stored gets its PixelYourSite session back before the session starts, without touching filters of others' );
         expect_same( '', $header( $fetch( '/shop/?product=43' ), 'x-fixture-pys-skip-session-removed' ), 'A shared render keeps skipping the PixelYourSite session' );
+        // 舊版 PixelYourSite 不讀 pys_skip_session：共用渲染在 wp 階段拿掉它開 session 的動作，不會寫入的渲染不動它。
+        $legacyShared = $fetch( '/legacy-pixel/', [ 'X-Fixture-Legacy-Pys: 1' ] );
+        expect_same( [ 'MISS', 'yes' ], [ $header( $legacyShared, 'x-ys-cache' ), $header( $legacyShared, 'x-fixture-pys-action-removed' ) ],
+            'A legacy PixelYourSite does not start a session for a shared render' );
+        $legacyPrivate = $fetch( '/landing-grid/?product=abc-soap', [ 'X-Fixture-Legacy-Pys: 1' ] );
+        expect_same( [ 'BYPASS', '' ], [ $header( $legacyPrivate, 'x-ys-cache' ), $header( $legacyPrivate, 'x-fixture-pys-action-removed' ) ],
+            'A legacy PixelYourSite keeps its session on a render that is never stored' );
         // YS CART 列在外掛清單、這次卻沒有載入時，?product= 無法確認：不是寫入候選，保留 Referer 與 PixelYourSite 的 session。
         $foreignProduct = $fetch( '/wpforms-page/?product=hoodie', [ 'Referer: https://www.google.com/search?q=hoodie' ] );
         $bypassed( $foreignProduct, 'A product parameter of another plugin' );
@@ -1474,6 +1495,8 @@ namespace {
         // PixelYourSite：共用版本移除 noscript eid，當次回應保留。
         $pixelMiss = $fetch( '/pixel-ajax/' );
         expect_same( 'MISS', $header( $pixelMiss, 'x-ys-cache' ), 'AJAX-mode PixelYourSite pages are candidates' );
+        expect_same( [ 'yes', '' ], [ $header( $pixelMiss, 'x-fixture-pys-skip-session' ), $header( $pixelMiss, 'x-fixture-pys-action-removed' ) ],
+            'A PixelYourSite that reads pys_skip_session skips its session through the filter and keeps its action' );
         expect_same( true, str_contains( $pixelMiss['body'], '&eid=123456789012345' ), 'The visitor who triggered the render keeps the event id' );
         $pixelHit = $fetch( '/pixel-ajax/' );
         expect_same( 'HIT', $header( $pixelHit, 'x-ys-cache' ), 'Serve the PixelYourSite page early' );

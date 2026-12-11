@@ -214,6 +214,32 @@ namespace {
     // 存下的規則再存一次不變（設定頁沒有送出這個欄位時，存檔會再整理一次原本的值）。
     $stored = implode( "\n", $preloadRules( "/author/(.*)\n/file.(.*)\n^/category/(.*)$\n/blog/.+\n/shop/?(.*)\n/blog/?$\n/products?/(.*)\n/?(.*)" )['rules'] );
     expect_same( $stored, implode( "\n", $preloadRules( $stored )['rules'] ), 'Converting stored preload exclusions again changes nothing' );
+    // 以 ? 開頭的規則是查詢字串，略過並提醒。舊版補上開頭斜線存成語法提醒 /?*，下一次存檔把 /? 當成「可有可無的斜線」去掉，
+    // 變成比對全站的 *：所有頁面都不再預載，也不再提醒。
+    expect_same( [ 'rules' => [], 'query' => [ '?*', '?(.*)', '?.*', '??(.*)', '?', '?(.+)', '^?*' ], 'syntax' => [] ],
+        $preloadRules( "?*\n?(.*)\n?.*\n??(.*)\n?\n?(.+)\n^?*" ), 'Skip rules that start with a query string' );
+    // WP Rocket 的 /shop/?(.+)：(.+) 至少要一個字元，不排除 /shop/ 本身。只把 /? 換成 /，與 /shop/(.+) 相同。
+    expect_same( [ '/shop/*/', '/*/' ], $preloadRules( "/shop/?(.+)\n/shop/??(.+)\n/shop/(.+)\n/?(.+)" )['rules'],
+        'A WP Rocket /?(.+) rule keeps the page itself' );
+    require_once dirname( __DIR__ ) . '/src/YSCachePreload.php';
+    $excluded = [ YangSheep\Cache\YSCachePreload::class, 'excluded' ];
+    expect_same( [ false, true, true ], [ $excluded( '/shop/*/', '/shop/' ), $excluded( '/shop/*/', '/shop/x/' ), $excluded( '/shop/*/', '/shop/page/2/' ) ],
+        'The converted /shop/?(.+) rule skips the shop children but not the shop page' );
+    // 每一條存下的規則（包括語法提醒）再轉換一次結果不變：存檔都會把已存的值再轉換一次（YSCache::sanitize()）。
+    $samples = [ '/author/(.*)', '(.*)/feed/', 'https://store.example.test/shop/(.*)', 'https://store.example.test', '/sample-page/#top', '^/category/(.*)$',
+        '/tag/(one|two)/', '/blog/.+', 'landing', '/about/*', '/category/(.*)/?$', '/file.(.*)', '/shop/?(.*)', '/checkout/??(.*)', '/blog/?$', '/feed/?',
+        '/?', '/sample-page/?.*', '/products?/(.*)', '^https://store.example.test/landing/', '//cdn.example/x/', '/colou?r/', '/?(.*)', '/?*', '/shop/?(.+)',
+        '/shop/??(.+)', '/?(.+)', '/a$$', '/blog/?$$', '$/?', '/a$/?', '/?$', '*?*', '/*?*', '/shop??(.+)', '/x/?(*)', '/x(.+)/?', '((.*))', '/\\d+/', '/[a-z]+/(.*)$' ];
+    foreach ( [ true, false ] as $trailing ) {
+        $GLOBALS['trailing_slashes'] = $trailing;
+        foreach ( $samples as $sample ) {
+            [ $kind, $rule ] = YangSheep\Cache\YSCachePreloadRules::convert( $sample );
+            if ( $kind === 'rule' || $kind === 'syntax' ) {
+                expect_same( [ $kind, $rule ], YangSheep\Cache\YSCachePreloadRules::convert( $rule ),
+                    'Converting the stored rule for ' . $sample . ' again changes nothing' . ( $trailing ? '' : ' without trailing slashes' ) );
+            }
+        }
+    }
     // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，/shop/(.*) 照舊是 /shop/*。
     $GLOBALS['trailing_slashes'] = false;
     expect_same( [ '/shop/*', '*/feed', '/shop*', '/blog' ], $preloadRules( "/shop/(.*)\n(.*)/feed/\n/shop/?(.*)\n/blog/?$" )['rules'],

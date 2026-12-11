@@ -485,5 +485,12 @@ namespace {
         && $result->message === 'Some exclusion rules could not be converted (Never Cache URL(s)、Never Cache User Agent(s)). Use literal values, URL paths, or the (.*) wildcard format and try again. '
             . 'YS CACHE User-Agent rules match one continuous piece of text, so (.*) can only appear at the start or end.' && !$events, 'unsupported fields use the list separator and explain the User-Agent limit');
 
+    // 匯入頁的表單有 name="action" 的隱藏欄位（admin-ajax 的動作名稱），form.action 拿到的是那個欄位：按鈕要送到表單的
+    // action 屬性（admin-ajax.php），不能用 form.action，否則每次匯入與還原都送到不存在的網址。
+    $importAdmin = (string) file_get_contents(dirname(__DIR__) . '/src/Admin/YSCacheImportAdmin.php');
+    $importScript = (string) file_get_contents(dirname(__DIR__) . '/assets/js/ys-cache-import.js');
+    verify(str_contains($importAdmin, '<input type="hidden" name="action"') && str_contains($importScript, "form.getAttribute('action')")
+        && !preg_match('/\bform\.action\b/', $importScript), 'the import button posts to the form action attribute, not the hidden action field');
+
     echo "Automatic import regression checks passed.\n";
 }

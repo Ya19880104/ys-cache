@@ -75,7 +75,10 @@ final class YSCacheInvalidation {
     private array $posts = [];
     /** 關係有變動的 term_taxonomy_id => taxonomy。 */
     private array $terms = [];
-    /** 關係有變動的 term_taxonomy_id => [ 文章類型 => 文章 ID ]：計算分類連結時的全域 $post（見 withPost()）。 */
+    /**
+     * 關係有變動的 term_taxonomy_id => [ 文章類型 => 文章 ]：計算分類連結時的全域 $post（見 withPost()）。存文章本身而不是 ID：
+     * 同一次請求先移出分類再永久刪除時，shutdown 已經讀不到這篇文章。
+     */
     private array $termPosts = [];
     private array $stockProducts = [];
     private array $deferredPriceWrites = [];
@@ -248,8 +251,7 @@ final class YSCacheInvalidation {
                 continue;
             }
             // 加入或移出這個分類的文章（每個文章類型一篇）當作全域 $post：與 postUrls() 相同，分類連結才放在那個文章類型底下。
-            foreach ( $this->termPosts[ $termTaxonomyId ] ?? [ 0 ] as $postId ) {
-                $post = $postId > 0 ? get_post( $postId ) : null;
+            foreach ( $this->termPosts[ $termTaxonomyId ] ?? [ null ] as $post ) {
                 foreach ( self::withPost( $post instanceof \WP_Post ? $post : null, static fn (): array => self::termUrls( $term ) ) as $url ) {
                     $urls[] = $url;
                 }
@@ -472,8 +474,10 @@ final class YSCacheInvalidation {
             return;
         }
         $status = is_string( $data['post_status'] ?? null ) ? $data['post_status'] : $before->post_status;
+        // 改文章類型（例如從文章改成自訂文章類型）也換了網址：舊類型的固定網址與彙整要清除。
         $moved = (string) ( $data['post_name'] ?? $before->post_name ) !== (string) $before->post_name
             || (int) ( $data['post_parent'] ?? $before->post_parent ) !== (int) $before->post_parent
+            || (string) ( $data['post_type'] ?? $before->post_type ) !== (string) $before->post_type
             || ! $this->publicPost( $before, $status );
         if ( $moved ) {
             $this->addUrls( self::postUrls( $before ) );
@@ -493,7 +497,7 @@ final class YSCacheInvalidation {
             return;
         }
         $moved = $before instanceof \WP_Post && ( (string) $before->post_name !== (string) $post->post_name
-            || (int) $before->post_parent !== (int) $post->post_parent );
+            || (int) $before->post_parent !== (int) $post->post_parent || (string) $before->post_type !== (string) $post->post_type );
         // 後備：沒有經過 pre_post_update 的更新也要清除舊網址。
         if ( $wasPublic && $this->ownAddress( $before ) && ( ! $public || $moved ) ) {
             $this->addUrls( self::postUrls( $before ) );
@@ -768,7 +772,7 @@ final class YSCacheInvalidation {
         if ( is_taxonomy_viewable( $taxonomy ) ) {
             foreach ( $ids as $termTaxonomyId ) {
                 $this->terms[ $termTaxonomyId ] = $taxonomy;
-                $this->termPosts[ $termTaxonomyId ][ $post->post_type ] = $post->ID;
+                $this->termPosts[ $termTaxonomyId ][ $post->post_type ] = $post;
             }
         }
     }

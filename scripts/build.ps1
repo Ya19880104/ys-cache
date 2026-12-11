@@ -60,6 +60,7 @@ $mainFiles = @(
     'src/YSCacheNginx.php',
     'src/YSCachePrefetch.php',
     'src/YSCachePreload.php',
+    'src/YSCachePreloadRules.php',
     'src/YSCacheProviders.php',
     'src/YSCachePublicForms.php',
     'src/YSCacheSitemaps.php',
@@ -113,6 +114,19 @@ if ($optimizerFiles -notcontains 'LICENSE' -or $optimizerFiles -notcontains 'REA
     throw 'The optimizer dependency contains unexpected files or is missing required source.'
 }
 $mainFiles += $optimizerFiles | ForEach-Object { "$optimizerPrefix/$_" }
+# Every file the plugin loads at run time must be on the list. The list above is only checked for files that exist, and
+# the autoloader skips a missing class file silently, so a class left off the list would only fail when a site used it.
+# Translation sources (.po) stay out of the package.
+$runtimeFiles = @(Get-ChildItem -LiteralPath $projectRoot -File -Filter '*.php' | ForEach-Object { $_.Name })
+foreach ($directory in 'assets', 'languages', 'src', 'templates') {
+    $runtimeFiles += Get-ChildItem -LiteralPath (Join-Path $projectRoot $directory) -File -Recurse | ForEach-Object {
+        [System.IO.Path]::GetRelativePath($projectRoot, $_.FullName).Replace('\', '/')
+    }
+}
+$unlisted = @($runtimeFiles | Where-Object { $_ -notmatch '^languages/[^/]+\.po$' -and $mainFiles -notcontains $_ })
+if ($unlisted.Count -gt 0) {
+    throw "Runtime files are missing from the package list: $($unlisted -join ', ')"
+}
 function Get-ArchiveEntries {
     param([string] $Slug, [string] $SourceRoot, [string[]] $RelativePaths)
 

@@ -6,8 +6,10 @@
     }
 
     const submit = form.querySelector('[type="submit"]');
+    // 表單裡有 name="action" 的隱藏欄位（admin-ajax 的動作名稱），表單物件的 action 屬性會拿到那個欄位而不是表單的網址。
+    const endpoint = form.getAttribute('action');
     const send = async (body) => {
-        const response = await fetch(form.action, {
+        const response = await fetch(endpoint, {
             method: 'POST',
             credentials: 'same-origin',
             body,

@@ -999,8 +999,13 @@ namespace {
             YSCacheSitemaps::listedCount( $sitemapPagesStored, [ 'exclude_paths' => '/members/*', 'preload_exclude' => '/author/*' ] ),
             YSCacheSitemaps::listedCount( $sitemapPagesStored, [ 'exclude_paths' => '', 'preload_exclude' => "/author/alice/\n/events/caf%c3%a9/" ] ) ],
             'Count the sitemap pages with the current rules' );
-        expect_same( 1, substr_count( (string) file_get_contents( dirname( __DIR__ ) . '/templates/admin/settings.php' ),
-            "YSCacheSitemaps::listedCount( \$sitemapStatus['pages'], \$settings )" ), 'The settings page counts the sitemap pages with the current rules' );
+        $settingsTemplate = (string) file_get_contents( dirname( __DIR__ ) . '/templates/admin/settings.php' );
+        expect_same( 1, substr_count( $settingsTemplate, "YSCacheSitemaps::listedCount( \$sitemapStatus['pages'], \$settings )" ),
+            'The settings page counts the sitemap pages with the current rules' );
+        // 上次整批預載沒有排進任何 sitemap 頁面時的說明依頁數用單數或複數（只有一頁時不說 these pages）。
+        expect_same( 1, substr_count( $settingsTemplate, "_n( 'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so this page was not preloaded.', "
+            . "'Preload lists at most 2,000 addresses, translations included, and the groups above filled them in the last full preload, so these pages were not preloaded.', \$sitemapPages, 'ys-cache' )" ),
+            'The note that no sitemap page was preloaded uses the page count for its plural form' );
         YSCacheSitemaps::forget();
         unset( $GLOBALS['sitemap_files'], $GLOBALS['sitemap_requests'], $GLOBALS['sitemap_args'] );
         $GLOBALS['doing_cron'] = false;

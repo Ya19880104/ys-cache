@@ -151,7 +151,7 @@ Both ways skip links to other sites, links with a query string, `rel="nofollow"`
 
 Saving a product or post clears these pages:
 
-- Its URL and its previous URL, including the URL before a category change when the permalink contains the category
+- Its URL and its previous URL, including the URL before a category change when the permalink contains the category, and the URL and archives of its old post type after a post type change. Code that changes the type with `set_post_type()` skips the save hooks, so clear those pages afterwards.
 - The front page and the shop or blog page
 - Its public categories and their parent categories
 - Its author and date archives
@@ -201,7 +201,7 @@ Early hits also send `X-Accel-Expires: 0`, so an Nginx FastCGI cache does not st
 YS CACHE caches pages with PixelYourSite output like any other page, as WP Rocket does, and works with PixelYourSite's existing settings. Nothing in PixelYourSite needs to change.
 
 - PixelYourSite cookies, including `PHPSESSID`, are ignored when serving, so visitors keep receiving cached pages.
-- The render that fills the cache asks PixelYourSite not to open a PHP session for that one request (the `pys_skip_session` filter). Early hits run no PHP at all, so this matches every cached page view. The cache inside WordPress does the same for every page it can store or serve, also when the HTML goes to a CDN, a server cache or LiteSpeed: a session makes PHP send `no-store`, and no page could be cached.
+- The render that fills the cache asks PixelYourSite not to open a PHP session for that one request (the `pys_skip_session` filter). Older versions that do not read the filter, such as 11.2, have the step that opens the session skipped for that request instead. Early hits run no PHP at all, so this matches every cached page view. The cache inside WordPress does the same for every page it can store or serve, also when the HTML goes to a CDN, a server cache or LiteSpeed: a session makes PHP send `no-store`, and no page could be cached. Requests that are never stored, such as cart pages, or every page when languages are detected from the browser, keep the session, so PixelYourSite still records the landing page.
 - Visitors who already have `PHPSESSID`, which PixelYourSite sets on a request that is not cached, such as a search or adding to the cart, can fill the cache too, because their render does not open the session either.
 - When PixelYourSite sends its server events through AJAX, its browser script creates new event IDs for every page view. Visitors who receive the same cached HTML still send their own paired browser and server events.
 - When PixelYourSite instead sends server events while WordPress renders a page, the preloader pauses, so it does not record fake visits. Visitor renders still fill the cache.
@@ -404,7 +404,7 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 
 儲存商品或文章時，會清除下列頁面：
 
-- 該頁網址與變更前的舊網址，包括固定網址含分類時、改分類之前的網址
+- 該頁網址與變更前的舊網址，包括固定網址含分類時、改分類之前的網址，以及改文章類型時舊類型的網址與彙整頁。程式以 `set_post_type()` 改類型不會經過儲存的掛鉤，事後請手動清除這些頁面。
 - 首頁，以及商店頁或文章列表頁
 - 所屬的公開分類及其上層分類
 - 作者與日期彙整頁
@@ -454,7 +454,7 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 YS CACHE 和 WP Rocket 一樣，把含 PixelYourSite 輸出的頁面當成一般頁面快取，沿用 PixelYourSite 現有的設定，不需要更改任何選項。
 
 - 送出快取時忽略 PixelYourSite 的 Cookie（包含 `PHPSESSID`），訪客會持續收到快取頁面。
-- 產生快取的那一次渲染，會請 PixelYourSite 不要為這個請求開啟 PHP session（`pys_skip_session` 篩選器）。提前命中完全不執行 PHP，所以這與每一次快取命中的行為相同。WordPress 內的快取對每個能寫入或送出的頁面也這樣做，HTML 交給 CDN、伺服器快取或 LiteSpeed 時也一樣：開了 session，PHP 會送出 `no-store`，任何頁面都快取不了。
+- 產生快取的那一次渲染，會請 PixelYourSite 不要為這個請求開啟 PHP session（`pys_skip_session` 篩選器）。不讀這個篩選器的舊版（例如 11.2）改為在這次請求略過它開啟 session 的步驟。提前命中完全不執行 PHP，所以這與每一次快取命中的行為相同。WordPress 內的快取對每個能寫入或送出的頁面也這樣做，HTML 交給 CDN、伺服器快取或 LiteSpeed 時也一樣：開了 session，PHP 會送出 `no-store`，任何頁面都快取不了。不會寫入的請求（例如購物車頁，或依瀏覽器自動切換語言時的所有頁面）照常開啟 session，PixelYourSite 仍記得到著陸頁。
 - 已經帶有 `PHPSESSID` 的訪客（PixelYourSite 在搜尋、加入購物車這類不會快取的請求設定）也能產生快取，因為他們的渲染同樣不會開啟 session。
 - PixelYourSite 以 AJAX 傳送伺服器事件時，它的瀏覽器指令碼每次瀏覽都會產生新的事件 ID；拿到同一份快取 HTML 的訪客，仍會送出各自配對的瀏覽器與伺服器事件。
 - 若 PixelYourSite 設定為在 WordPress 渲染頁面時直接送出伺服器事件，預載會自動暫停，避免記錄假的造訪；一般訪客的渲染仍會寫入快取。
