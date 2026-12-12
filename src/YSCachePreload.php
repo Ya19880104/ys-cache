@@ -512,7 +512,9 @@ final class YSCachePreload {
      * 渲染時送出要同時符合兩個條件：兩個 Ajax 伺服器事件選項沒有同時開啟（同時開啟時改由瀏覽器另外送出），而且至少有一個已註冊、
      * 啟用中的像素開了伺服器 API（例如填了存取權杖的 Meta 轉換 API）。只用瀏覽器端像素的網站不送任何伺服器事件，照常預載。
      * Pro 版 GA 的伺服器 API（GA4 Measurement Protocol）只送訂單事件（購買、POAS、訂閱），不在渲染時送出，不算在內。
-     * 像素在 init（優先序 9）註冊，WP-Cron 與命令列都在 init 之後執行；前台關閉「啟用所有追蹤」時只註冊 GTM，這裡看到的也一樣。
+     * 像素在 init（優先序 9）註冊，WP-Cron 與命令列都在 init 之後執行。「Pixel IDs」總開關（enable_all_tracking_ids）關閉時，
+     * PixelYourSite 在前台只註冊 GTM，後台（is_admin()）則註冊所有像素；ALTERNATE_WP_CRON 會在後台頁面的 GET 裡執行 WP-Cron，
+     * 所以這裡自己套用總開關，與前台渲染看到的相同。選項不存在（getOption() 傳回 null）時不套用：沒有總開關的版本前台註冊所有像素。
      * 免費版只定義 PYS_FREE_VERSION、不定義 PYS_VERSION，與 Pro 版共用 PixelYourSite\PYS()，所以只看這個函式是否存在。
      * 讀不到像素清單時（沒有 getRegisteredPixels()，或傳回的不是清單）保守暫停。
      */
@@ -529,8 +531,10 @@ final class YSCachePreload {
         if ( ! is_iterable( $pixels ) ) {
             return true;
         }
+        $allIds = $plugin->getOption( 'enable_all_tracking_ids' );
+        $gtmOnly = $allIds !== null && ! $allIds;
         foreach ( $pixels as $slug => $pixel ) {
-            if ( $slug === 'ga' || ! is_object( $pixel ) ) {
+            if ( $slug === 'ga' || ( $gtmOnly && $slug !== 'gtm' ) || ! is_object( $pixel ) ) {
                 continue;
             }
             if ( ( ! is_callable( [ $pixel, 'enabled' ] ) || $pixel->enabled() )

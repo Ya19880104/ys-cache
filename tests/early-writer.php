@@ -399,6 +399,10 @@ namespace {
             return;
         }
         if ( $path === '/__speculation-config/' ) {
+            // 外掛讓每位未登入訪客有自己的 nonce 身分：整站不寫入。依訪客所在地計價由 X-Fixture-Varies-By-Location 經篩選器宣告。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_GUEST_NONCE'] ) ) {
+                $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
+            }
             if ( isset( $_SERVER['HTTP_X_FORWARDED_HOST'] ) ) {
                 // 代理以網站主機的 Host 轉送、語言網域放在 X-Forwarded-Host：TranslatePress 依轉送的主機把 home_url() 換成語言網域，home 選項不變。
                 $GLOBALS['fixture_options']['home'] = 'https://' . FIXTURE_HOST;
@@ -1592,6 +1596,14 @@ namespace {
             'prerender' => [ 'mode' => 'prerender', 'eagerness' => 'auto' ], 'conservative' => [ 'mode' => 'auto', 'eagerness' => 'conservative' ],
             'explicit' => [ 'mode' => 'prefetch', 'eagerness' => 'eager' ], 'missing' => [ 'mode' => 'bogus' ] ],
             json_decode( $fetch( '/__speculation-config/', [ 'X-Forwarded-Host: de.example.test' ] )['body'], true ), 'Keep the WordPress default when a proxy forwards a language domain under the site host' );
+        // 整站都不寫入的網站同樣維持 WordPress 的預設：依訪客所在地計價的商店，以及讓每位未登入訪客各有自己 nonce 的網站。
+        foreach ( [ 'X-Fixture-Varies-By-Location: 1' => 'Keep the WordPress default on a store that prices by the visitor\'s location',
+            'X-Fixture-Guest-Nonce: 1' => 'Keep the WordPress default on a site that gives each guest their own nonce' ] as $flag => $label ) {
+            expect_same( [ 'guest' => [ 'mode' => 'auto', 'eagerness' => 'auto' ], 'disabled' => null,
+                'prerender' => [ 'mode' => 'prerender', 'eagerness' => 'auto' ], 'conservative' => [ 'mode' => 'auto', 'eagerness' => 'conservative' ],
+                'explicit' => [ 'mode' => 'prefetch', 'eagerness' => 'eager' ], 'missing' => [ 'mode' => 'bogus' ] ],
+                json_decode( $fetch( '/__speculation-config/', [ $flag ] )['body'], true ), $label );
+        }
 
         // 設定：新欄位、停用的舊欄位，以及儲存後同步讀取器設定。
         expect_same( [ 'saved' => true, 'early' => true, 'serve_cart_visitors' => false, 'preload' => false, 'ignore_params' => "campaign_ref\npartner",

@@ -1554,6 +1554,46 @@ namespace {
         expect_same( [ [ 'https://store.example.test/', 'https://store.example.test/' ], 0, '', null ],
             [ array_column( $GLOBALS['remote'], 0 ), Preload::status()['pending'], Preload::status()['last_error'], Preload::status()['last_failure'] ],
             'Preload while no enabled pixel has a server API' );
+        // 「Pixel IDs」總開關關閉時，前台只註冊 GTM，不送任何伺服器事件。ALTERNATE_WP_CRON 在後台頁面的 GET 裡執行 WP-Cron 時
+        // PixelYourSite 仍註冊所有像素（is_admin() 為真），所以要自己套用總開關，照常預載。值與 PixelYourSite 的判斷相同，以真假值看待。
+        $GLOBALS['pys_pixels'] = [ 'facebook' => $pixel( true, true ), 'gtm' => new class {} ];
+        foreach ( [ false, '0' ] as $off ) {
+            $GLOBALS['pys_options']['enable_all_tracking_ids'] = $off;
+            $GLOBALS['remote'] = [];
+            Store::invalidatePath( $directory, '/' );
+            Preload::enqueuePaths( [ '/' ] );
+            Preload::persist();
+            Preload::run();
+            expect_same( [ [ 'https://store.example.test/', 'https://store.example.test/' ], 0, null ],
+                [ array_column( $GLOBALS['remote'], 0 ), Preload::status()['pending'], Preload::status()['last_failure'] ],
+                'Preload while the PixelYourSite master switch is off, even with every pixel registered' );
+        }
+        // 總開關開著時，同一份像素清單照樣暫停。
+        $GLOBALS['pys_options']['enable_all_tracking_ids'] = true;
+        $GLOBALS['remote'] = [];
+        Store::invalidatePath( $directory, '/' );
+        Preload::enqueuePaths( [ '/' ] );
+        Preload::persist();
+        Preload::run();
+        expect_same( [ [], 1, [ 'reason' => 'pixelyoursite' ] ], [ $GLOBALS['remote'], Preload::status()['pending'], Preload::status()['last_failure'] ],
+            'Pause with the same pixels while the master switch is on' );
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = true;
+        Preload::run();
+        // 總開關關閉時前台仍註冊 GTM：它若開了伺服器 API（目前的版本都沒有），照樣算在內。
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = false;
+        $GLOBALS['pys_options']['enable_all_tracking_ids'] = false;
+        $GLOBALS['pys_pixels'] = [ 'facebook' => $pixel( true, false ), 'gtm' => $pixel( true, true ) ];
+        $GLOBALS['remote'] = [];
+        Store::invalidatePath( $directory, '/' );
+        Preload::enqueuePaths( [ '/' ] );
+        Preload::persist();
+        Preload::run();
+        expect_same( [ [], 1, [ 'reason' => 'pixelyoursite' ] ], [ $GLOBALS['remote'], Preload::status()['pending'], Preload::status()['last_failure'] ],
+            'Count GTM, which stays registered with the master switch off, when it has a server API' );
+        unset( $GLOBALS['pys_options']['enable_all_tracking_ids'] );
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = true;
+        Preload::run();
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = false;
         // 讀不到像素清單時保守暫停：沒有 getRegisteredPixels() 的版本，或傳回的不是清單。
         $withPixels = $GLOBALS['fixture_pys'];
         $GLOBALS['fixture_pys'] = new class {

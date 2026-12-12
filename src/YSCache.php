@@ -139,11 +139,13 @@ final class YSCache {
 
     /**
      * 「滑鼠停留時預先抓取連結」在這次請求是否適用：設定開啟，而且提前快取在運作（預先抓取的頁面由快取送出）。
-     * 語言網域的頁面在提前快取開啟時一律由 WordPress 產生：維持 WordPress 的預設，不讓滑鼠停留多一次未快取的渲染。
+     * 一律由 WordPress 產生的頁面維持 WordPress 的預設，不讓滑鼠停留多一次未快取的渲染：提前快取開啟時語言網域的頁面，以及
+     * 整站都不寫入的網站，也就是依訪客所在地改變價格或幣別的商店、外掛讓每位未登入訪客各有自己 nonce 的網站（見 earlyRequestEligible()）。
      * 代理以網站主機的 Host 轉送、把語言網域放在 X-Forwarded-Host 時，請求的主機不是語言網域，home_url() 卻是。
      */
     public static function prefetchWanted( array $settings ): bool {
-        return ! empty( $settings['prefetch'] ) && YSCacheEarly::active( $settings ) && ! self::languageHostRequest() && ! YSCacheEarly::foreignHomeRequest();
+        return ! empty( $settings['prefetch'] ) && YSCacheEarly::active( $settings ) && ! self::languageHostRequest() && ! YSCacheEarly::foreignHomeRequest() &&
+            ! self::variesByLocation() && YSCacheIntegrations::nonceVariant() !== null;
     }
 
     public static function enable( ?array $settings = null, ?string $rocketMigrationId = null ): bool {
