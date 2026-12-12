@@ -302,6 +302,11 @@ final class YSCache {
             [ $kind, $rule ] = YSCachePreloadRules::convert( $line );
             if ( $kind === 'query' ) {
                 $query[ trim( $line ) ] = true;
+            } elseif ( $kind === 'syntax' && wp_strip_all_tags( $rule ) !== $rule ) {
+                // 轉換後 < 不再接空白（補上結尾斜線成為 </，或 < 成了最後一個字元）：下一次存檔時 lines() 會把它當成標籤刪掉，
+                // *</ 變成 *（整站都不預載），多行時連同後面的規則一起刪掉。網址不會有 <，這種規則本來就比對不到頁面：
+                // 不存下，只列在語法提醒裡。
+                $syntax[ $rule ] = true;
             } elseif ( $kind !== 'empty' ) {
                 $rules[ $rule ] = true;
                 if ( $kind === 'syntax' ) {

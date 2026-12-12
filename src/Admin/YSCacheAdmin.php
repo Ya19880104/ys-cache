@@ -103,6 +103,33 @@ final class YSCacheAdmin {
     }
 
     /**
+     * 設定頁的「上次預載錯誤」：依預載記下的欄位（YSCachePreload::status() 的 last_failure）組出翻譯後的說明，路徑解碼顯示，
+     * 裝置與原因都翻譯（原因與冷卻清單相同，見 preloadNote()）；PixelYourSite 讓預載暫停時說明原因。舊版只記下英文說明
+     * （last_error），照原樣顯示。沒有錯誤時回傳空字串。
+     */
+    public static function preloadError( array $status ): string {
+        $failure = is_array( $status['last_failure'] ?? null ) ? $status['last_failure'] : [];
+        if ( ( $failure['reason'] ?? '' ) === 'pixelyoursite' ) {
+            return __( 'Preload is paused: PixelYourSite sends server events while rendering, so preloading would record fake visits. Pages are still cached when visitors open them.', 'ys-cache' );
+        }
+        if ( ( $failure['reason'] ?? '' ) === 'request' && is_string( $failure['path'] ?? null ) ) {
+            $code = (int) ( $failure['status'] ?? 0 );
+            $error = is_string( $failure['error'] ?? null ) ? trim( $failure['error'] ) : '';
+            $path = self::displayPath( $failure['path'] );
+            $device = ( $failure['device'] ?? '' ) === 'm' ? _x( 'phone', 'preload device', 'ys-cache' ) : _x( 'desktop', 'preload device', 'ys-cache' );
+            if ( $code === 0 && $error !== '' ) {
+                /* translators: 1: page address, 2: "desktop" or "phone", 3: the connection error WordPress reported. */
+                return sprintf( __( 'Last preload error: %1$s (%2$s) did not respond: %3$s', 'ys-cache' ), $path, $device, $error );
+            }
+            /* translators: 1: page address, 2: "desktop" or "phone", 3: what happened, such as "answered HTTP 503". */
+            return sprintf( __( 'Last preload error: %1$s (%2$s) %3$s', 'ys-cache' ), $path, $device, self::preloadNote( [ 'status' => $code ] ) );
+        }
+        $error = is_string( $status['last_error'] ?? null ) ? trim( $status['last_error'] ) : '';
+        /* translators: %s: error message from the last preload run. */
+        return $error !== '' ? sprintf( __( 'Last preload error: %s', 'ys-cache' ), $error ) : '';
+    }
+
+    /**
      * 設定頁顯示的網址路徑：解碼成看得懂的文字。存下的網址可能截在 300 位元組，切在百分比編碼或中文字中間：去掉結尾殘缺的
      * 部分；解碼後中間仍有無效的位元組時改顯示原本的編碼（只留可見的 ASCII），整段說明才不會因為無效的 UTF-8 變成空白。
      * 不用 wp_check_invalid_utf8( $text, true )：WordPress 6.9 以前它以 iconv() 去除，遇到殘缺的位元組回傳 false 並發出 notice。

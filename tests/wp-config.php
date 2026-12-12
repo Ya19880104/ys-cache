@@ -87,6 +87,11 @@ namespace {
         return $text;
     }
 
+    /** 句子之間的分隔：zh_TW 翻成不加空白（與 languages/ys-cache-zh_TW.po 相同）。 */
+    function _x( string $text, string $context, string $domain = 'default' ): string {
+        return $context === 'join two sentences' && ( $GLOBALS['fixture_locale'] ?? '' ) === 'zh_TW' ? '%1$s%2$s' : $text;
+    }
+
     function esc_html( string $text ): string {
         return htmlspecialchars( $text, ENT_QUOTES, 'UTF-8' );
     }
@@ -155,6 +160,7 @@ namespace {
 
     try {
         require YS_CACHE_DIR . 'src/YSCacheWpConfig.php';
+        require YS_CACHE_DIR . 'src/Admin/YSCacheAdmin.php';
 
         if ( in_array( '--wp-cache-on', $argv, true ) ) {
             file_put_contents( ABSPATH . 'wp-config.php', "<?php\nrequire_once ABSPATH . 'wp-settings.php';\n" );
@@ -655,6 +661,15 @@ namespace {
         Config::notice();
         $notice = (string) ob_get_clean();
         expect_same( true, str_contains( $notice, 'notice-success' ) && str_contains( $notice, 'turned on WP_CACHE' ), 'The dashboard reports the change' );
+        // 訊息與設定頁連結之間的分隔可翻譯：英文是一個空白，中文的句號後面不加空白。
+        $link = '<a href="https://store.example.test/wp-admin/admin.php?page=ys-cache">Open YS CACHE settings</a>';
+        expect_same( '<div class="notice notice-success"><p>' . esc_html( Config::message( 'written' ) ) . ' ' . $link . '</p></div>', $notice, 'The link follows the message after a space' );
+        $GLOBALS['fixture_locale'] = 'zh_TW';
+        ob_start();
+        Config::notice();
+        $notice = (string) ob_get_clean();
+        unset( $GLOBALS['fixture_locale'] );
+        expect_same( '<div class="notice notice-success"><p>' . esc_html( Config::message( 'written' ) ) . $link . '</p></div>', $notice, 'Chinese joins the link without a space' );
         $GLOBALS['screen'] = 'edit-post';
         ob_start();
         Config::notice();

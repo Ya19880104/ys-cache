@@ -1027,7 +1027,7 @@ namespace {
             'ftp://a.test/blog/z.xml', 'https://user:pass@a.test/blog/w.xml', 'https://a.test/blog/?p=1', 'https://a.test:8443/blog/v.xml', 42 ], 'a.test', '/blog/' ), 'Keep same-site addresses under the site address' );
 
         // 佇列檔：位於早期儲存區（網站目錄外），0600，去除重複並依序排列。
-        expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'full' => false, 'last_full' => null, 'total' => 0,
+        expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'last_failure' => null, 'full' => false, 'last_full' => null, 'total' => 0,
             'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null, 'sitemap' => null ], Preload::status(), 'Start with an empty queue' );
         expect_same( true, Preload::writeQueue( $directory, [ '/a/', '/b/', '/a/', '/wp-admin/', 'https://store.example.test/c/' ], false ), 'Write the queue' );
         $state = Preload::readState( $directory );
@@ -1083,6 +1083,20 @@ namespace {
         file_put_contents( $directory . '/preload.json', '{"pending":{"/ok/":3,"/../x/":4,"/neg/":-1},"attempts":{"/ok/":[7,"x"]},"seq":3,"full":"yes","last_error":"bad\u0001byte"}' );
         $state = Preload::readState( $directory );
         expect_same( [ [ '/ok/' => 3 ], [ '/ok/' => [ 2, 0 ] ], false, 'bad byte' ], [ $state['pending'], $state['attempts'], $state['full'], $state['last_error'] ], 'Sanitize a damaged queue file' );
+        // 上次預載錯誤的欄位（設定頁以它組出翻譯後的說明）：只接受預載寫下的格式，損壞或沒有 last_error 時當成沒有。
+        $failure = [ 'reason' => 'request', 'path' => '/%e7%a6%ae/', 'device' => 'm', 'status' => 200, 'error' => '' ];
+        $paused = [ 'reason' => 'pixelyoursite' ];
+        $failureOf = static fn ( $value, string $error = 'x' ): ?array => Preload::normalize( [ 'last_error' => $error, 'last_failure' => $value ], time() )['last_failure'];
+        expect_same( [ $failure, $paused, null, null ], [ $failureOf( $failure ), $failureOf( $paused ), $failureOf( $failure, '' ), $failureOf( null ) ],
+            'Keep a clean failure record only next to an error message' );
+        expect_same( [ null, null, null, null, null, null ], [ $failureOf( 'bad' ), $failureOf( [ 'reason' => 'pixelyoursite', 'x' => 1 ] ), $failureOf( array_diff_key( $failure, [ 'error' => true ] ) ),
+            $failureOf( [ 'path' => 'https://x.test/' ] + $failure ), $failureOf( [ 'device' => 'tablet' ] + $failure ), $failureOf( [ 'status' => '200' ] + $failure ) ],
+            'Drop a damaged failure record' );
+        expect_same( [ 'status' => 999, 'error' => '' ], array_intersect_key( $failureOf( [ 'error' => 'only for connection failures', 'status' => 1200 ] + $failure ), [ 'error' => 1, 'status' => 1 ] ),
+            'Keep the error text only for connection failures and clamp the status' );
+        expect_same( 512, strlen( $failureOf( [ 'path' => '/' . str_repeat( 'a', 900 ) ] + $failure )['path'] ), 'Cap the stored path' );
+        file_put_contents( $directory . '/preload.json', '{"pending":{},"last_error":"old message"}' );
+        expect_same( [ 'old message', null ], [ Preload::status()['last_error'], Preload::status()['last_failure'] ], 'A queue file from an older version has no failure record' );
         file_put_contents( $directory . '/preload.json', '{not json' );
         expect_same( 0, Preload::status()['pending'], 'Treat an unreadable queue as empty' );
         YSCacheEarly::$directory = '';
@@ -1173,6 +1187,8 @@ namespace {
         expect_same( [ true, false ], [ isset( $state['cooldown']['/redirect/'] ), isset( $state['cooldown']['/uncacheable/'] ) ], 'Give up on redirects immediately' );
         $status = Preload::status();
         expect_same( [ 1, 4, '/uncacheable/ (phone): HTTP 200, not cached' ], [ $status['pending'], $status['last_rendered'], $status['last_error'] ], 'Record the run result' );
+        expect_same( [ 'reason' => 'request', 'path' => '/uncacheable/', 'device' => 'm', 'status' => 200, 'error' => '' ], $status['last_failure'],
+            'Record the fields of the last error for the settings page' );
         expect_same( [ 1, 301, 'https://jcsohp.org/' ], [ $status['skipped'], $status['notes']['/redirect/']['status'] ?? null, $status['notes']['/redirect/']['location'] ?? null ],
             'Show where a skipped page redirects instead of reporting an error' );
         expect_same( true, abs( $status['last_run'] - time() ) <= 2, 'Record the run time' );
@@ -1190,7 +1206,7 @@ namespace {
 
         $reset( [ '/redirect/' ] );
         $summary = Preload::process( $directory, $fetch, $fresh, 40.0 );
-        expect_same( [ '', 2, '' ], [ $summary['error'], $summary['skipped'], Preload::status()['last_error'] ], 'A redirect is not a preload error' );
+        expect_same( [ '', 2, '', null ], [ $summary['error'], $summary['skipped'], Preload::status()['last_error'], Preload::status()['last_failure'] ], 'A redirect is not a preload error' );
 
         $calls = [];
         $reset( [ '/fresh/', '/render/' ] );
@@ -1218,6 +1234,8 @@ namespace {
         $state = Preload::readState( $directory );
         expect_same( [ [ '/e1/ d' ], 'error', [ '/e2/', '/e1/' ], [ '/e1/' => [ 1, 0 ] ] ], [ $calls, $summary['stopped'], array_keys( $state['pending'] ), $state['attempts'] ], 'Stop at a connection failure and rotate the path' );
         expect_same( '/e1/ (desktop): cURL error 7: Failed to connect', $state['last_error'], 'Record a readable error' );
+        expect_same( [ 'reason' => 'request', 'path' => '/e1/', 'device' => 'd', 'status' => 0, 'error' => 'cURL error 7: Failed to connect' ], $state['last_failure'],
+            'Record the connection error for the settings page' );
 
         foreach ( [ 404 => '', 503 => 'error', 500 => '' ] as $code => $stopped ) {
             $calls = [];
@@ -1234,7 +1252,7 @@ namespace {
             $state = Preload::readState( $directory );
             if ( $code === 404 ) {
                 expect_same( [ [], true, 404 ], [ $state['pending'], isset( $state['cooldown']['/status/'] ), $state['notes']['/status/']['status'] ?? null ], 'Give up on missing pages at once' );
-                expect_same( '', $state['last_error'], 'A missing page is not a preload error' );
+                expect_same( [ '', null ], [ $state['last_error'], $state['last_failure'] ], 'A missing page is not a preload error' );
             } elseif ( $code === 503 ) {
                 expect_same( [ [ '/status/ d' ], [ '/next/', '/status/' ] ], [ $calls, array_keys( $state['pending'] ) ], 'Back off while the server is busy' );
             } else {
@@ -1496,11 +1514,19 @@ namespace {
         // 佇列另有先前被寫入端拒絕、尚未用完嘗試次數的 /product/soap/。
         expect_same( [ [], 2 ], [ $GLOBALS['remote'], $status['pending'] ], 'Pause while PixelYourSite sends server events during renders' );
         expect_same( true, str_starts_with( $status['last_error'], 'Paused: PixelYourSite sends server events while rendering' ), 'Explain the pause' );
+        expect_same( [ 'reason' => 'pixelyoursite' ], $status['last_failure'], 'Record the pause for the translated explanation' );
+        // 舊版寫下的暫停只有英文說明：下一次暫停補上欄位，設定頁就能顯示翻譯後的說明。
+        $saved = json_decode( (string) file_get_contents( $directory . '/preload.json' ), true );
+        unset( $saved['last_failure'] );
+        file_put_contents( $directory . '/preload.json', json_encode( $saved ) );
+        expect_same( null, Preload::status()['last_failure'], 'A pause written by an older version has no failure record' );
+        Preload::run();
+        expect_same( [ [], [ 'reason' => 'pixelyoursite' ] ], [ $GLOBALS['remote'], Preload::status()['last_failure'] ], 'The next paused run adds the failure record' );
         $GLOBALS['pys_options']['server_static_event_use_ajax'] = true;
         Preload::run();
         expect_same( [ 'https://store.example.test/', 'https://store.example.test/', 'https://store.example.test/product/soap/', 'https://store.example.test/product/soap/' ],
             array_column( $GLOBALS['remote'], 0 ), 'Resume once both Ajax options are on, purged page first' );
-        expect_same( [ 0, '' ], [ Preload::status()['pending'], Preload::status()['last_error'] ], 'Clear the pause message after a clean run' );
+        expect_same( [ 0, '', null ], [ Preload::status()['pending'], Preload::status()['last_error'], Preload::status()['last_failure'] ], 'Clear the pause message after a clean run' );
 
         // 主機安全政策改變後，讀取器拒送舊副本：預載把它們當成過期，依新政策重新產生，而不是等到快過期。
         $GLOBALS['remote'] = [];

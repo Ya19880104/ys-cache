@@ -706,12 +706,14 @@ final class YSCacheWpConfig {
         if ( $message === '' ) {
             return;
         }
+        // 訊息與連結之間的分隔可翻譯（與設定頁的句子相同，中文的句號後面不加空白）。
         printf(
-            '<div class="notice %1$s"><p>%2$s <a href="%3$s">%4$s</a></p></div>',
+            '<div class="notice %1$s"><p>%2$s</p></div>',
             in_array( $status, [ 'written', 'attach' ], true ) ? 'notice-success' : 'notice-warning',
-            esc_html( $message ),
-            esc_url( admin_url( 'admin.php?page=ys-cache' ) ),
-            esc_html__( 'Open YS CACHE settings', 'ys-cache' )
+            Admin\YSCacheAdmin::sentences( [
+                esc_html( $message ),
+                sprintf( '<a href="%1$s">%2$s</a>', esc_url( admin_url( 'admin.php?page=ys-cache' ) ), esc_html__( 'Open YS CACHE settings', 'ys-cache' ) ),
+            ] )
         );
     }
 }

@@ -52,6 +52,8 @@ final class YSCachePreload {
     private const MAX_PATH_LENGTH = 512;
     private const MAX_STATE_BYTES = 4194304;
     private const MAX_ERROR_LENGTH = 300;
+    /** 上次預載錯誤的欄位：PixelYourSite 讓預載暫停（其他錯誤見 failure()）。 */
+    private const PAUSED_PIXELYOURSITE = [ 'reason' => 'pixelyoursite' ];
     private const STATE = '/preload.json';
     private const LOCK = '/preload.lock';
     private const RUN_LOCK = '/preload-run.lock';
@@ -194,9 +196,10 @@ final class YSCachePreload {
      * skipped 為冷卻中（轉址、不存在或無法快取）的路徑數，notes 是其中最近的幾筆原因；
      * coverage 是上次整批預載完成後實際檢查的覆蓋率（pending 為 0 不代表每個網址都已快取）；
      * query 是整批預載時因為帶查詢字串而略過的本站網址數量與例子；sitemap 是清單滿 2,000 個、sitemap 裡的其他頁面沒有全部排入時，
-     * 實際排入（included）與可排入（available）的頁數（sitemapShare()）。
+     * 實際排入（included）與可排入（available）的頁數（sitemapShare()）。last_error 是上次預載錯誤的英文說明，
+     * last_failure 是同一個錯誤的欄位（failure()），設定頁以它組出翻譯後的說明（YSCacheAdmin::preloadError()）。
      *
-     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array,sitemap:?array}
+     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,last_failure:?array,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array,sitemap:?array}
      */
     public static function status(): array {
         $state = self::readState( YSCacheEarly::directory() );
@@ -215,6 +218,7 @@ final class YSCachePreload {
             'last_run'      => $state['last_run'] > 0 ? $state['last_run'] : null,
             'last_rendered' => $state['last_rendered'],
             'last_error'    => $state['last_error'],
+            'last_failure'  => $state['last_failure'] ?? null,
             'full'          => $state['full'],
             'last_full'     => $state['last_full'] > 0 ? $state['last_full'] : null,
             'total'         => $state['total'],
@@ -405,10 +409,13 @@ final class YSCachePreload {
             }
             if ( self::trackingRendersServerEvents() ) {
                 // 寫入端不會共用這類頁面，每次渲染卻會替 PixelYourSite 送出一筆伺服器端瀏覽事件。
+                // last_error 是英文說明，設定頁依 last_failure 改顯示翻譯後的說明（YSCacheAdmin::preloadError()）。
                 $paused = 'Paused: PixelYourSite sends server events while rendering, so preloading would record fake visits. Pages are still cached from visitor renders.';
-                if ( self::readState( $directory )['last_error'] !== $paused ) {
+                $previous = self::readState( $directory );
+                if ( $previous['last_error'] !== $paused || $previous['last_failure'] !== self::PAUSED_PIXELYOURSITE ) {
                     self::mutate( $directory, static function ( array $state ) use ( $paused ): array {
                         $state['last_error'] = $paused;
+                        $state['last_failure'] = self::PAUSED_PIXELYOURSITE;
                         return $state;
                     } );
                 }
@@ -573,6 +580,7 @@ final class YSCachePreload {
         $started = microtime( true );
         $state = self::readState( $directory );
         $summary = [ 'checked' => 0, 'requests' => 0, 'rendered' => 0, 'skipped' => 0, 'error' => '', 'stopped' => '' ];
+        $failure = null;
         $results = [];
         $slow = 0;
         $pages = 0;
@@ -646,6 +654,7 @@ final class YSCachePreload {
                 } else {
                     $failed = true;
                     $summary['error'] = self::describe( $path, $device, $status, (string) ( $response['error'] ?? '' ) );
+                    $failure = self::failure( $path, $device, $status, (string) ( $response['error'] ?? '' ) );
                     $note = self::note( $status, '' );
                     if ( $status === 0 || in_array( $status, [ 401, 403, 429, 502, 503, 504 ], true ) ) {
                         $stop = $stop !== '' ? $stop : 'error';
@@ -662,15 +671,16 @@ final class YSCachePreload {
                 break;
             }
         }
-        self::applyResults( $directory, $results, $summary['checked'] > 0 ? $summary : null );
+        self::applyResults( $directory, $results, $summary['checked'] > 0 ? $summary : null, $failure );
         return $summary;
     }
 
-    private static function applyResults( string $directory, array $results, ?array $summary = null ): void {
+    /** $failure 是這一輪最後一個錯誤的欄位（failure()），與 $summary['error'] 一起記下；只在有 $summary 時使用。 */
+    private static function applyResults( string $directory, array $results, ?array $summary = null, ?array $failure = null ): void {
         if ( $results === [] && $summary === null ) {
             return;
         }
-        self::mutate( $directory, static function ( array $state ) use ( $results, $summary ): array {
+        self::mutate( $directory, static function ( array $state ) use ( $results, $summary, $failure ): array {
             $now = time();
             foreach ( $results as [ $path, $seq, $attempts, $finished, $gaveUp, $failed, $note ] ) {
                 $state = self::withResult( $state, $path, $seq, $attempts, $finished, $gaveUp, $failed, $now, $note );
@@ -679,14 +689,44 @@ final class YSCachePreload {
                 $state['last_run'] = $now;
                 $state['last_rendered'] = $summary['rendered'];
                 $state['last_error'] = self::message( $summary['error'] );
+                $state['last_failure'] = $state['last_error'] !== '' ? $failure : null;
             }
             return $state;
         } );
     }
 
+    /** 上次預載錯誤的英文說明（記在 last_error；設定頁改以 failure() 的欄位顯示翻譯後的說明）。 */
     private static function describe( string $path, string $device, int $status, string $error ): string {
         $reason = $status === 0 ? ( $error !== '' ? $error : 'request failed' ) : 'HTTP ' . $status . ( $status === 200 ? ', not cached' : '' );
         return self::message( $path . ' (' . ( $device === 'm' ? 'phone' : 'desktop' ) . '): ' . $reason );
+    }
+
+    /**
+     * 上次預載錯誤的欄位，設定頁據此組出翻譯後的說明（YSCacheAdmin::preloadError()）：網址路徑（顯示時解碼）、裝置（d 是桌機、
+     * m 是手機）與 HTTP 狀態；連線失敗（狀態 0）時另記 WordPress 回報的原因。
+     *
+     * @return array{reason:string,path:string,device:string,status:int,error:string}
+     */
+    private static function failure( string $path, string $device, int $status, string $error ): array {
+        return [
+            'reason' => 'request',
+            'path'   => self::cut( $path, self::MAX_PATH_LENGTH ),
+            'device' => $device === 'm' ? 'm' : 'd',
+            'status' => max( 0, min( 999, $status ) ),
+            'error'  => $status === 0 ? self::message( $error ) : '',
+        ];
+    }
+
+    /** 佇列檔裡的上次預載錯誤欄位：只接受 failure() 的格式或 PixelYourSite 暫停，其他（損壞、舊版）當成沒有，設定頁改顯示 last_error。 */
+    private static function failureValue( $value ): ?array {
+        if ( $value === self::PAUSED_PIXELYOURSITE ) {
+            return $value;
+        }
+        if ( ! is_array( $value ) || ( $value['reason'] ?? null ) !== 'request' || ! is_string( $value['path'] ?? null ) || ! str_starts_with( $value['path'], '/' )
+            || ! in_array( $value['device'] ?? null, self::DEVICES, true ) || ! is_int( $value['status'] ?? null ) || ! is_string( $value['error'] ?? null ) ) {
+            return null;
+        }
+        return self::failure( $value['path'], $value['device'], $value['status'], $value['error'] );
     }
 
     /**
@@ -1519,6 +1559,7 @@ final class YSCachePreload {
         $data = is_array( $data ) ? $data : [];
         $version ??= defined( 'YS_CACHE_VERSION' ) ? (string) YS_CACHE_VERSION : '';
         $verdicts = ( $data['version'] ?? '' ) === $version;
+        $lastError = is_string( $data['last_error'] ?? null ) ? self::message( $data['last_error'] ) : '';
         $state = [
             'pending'       => [],
             'attempts'      => [],
@@ -1528,7 +1569,9 @@ final class YSCachePreload {
             'last_full'     => self::number( $data['last_full'] ?? 0 ),
             'last_run'      => self::number( $data['last_run'] ?? 0 ),
             'last_rendered' => self::number( $data['last_rendered'] ?? 0 ),
-            'last_error'    => is_string( $data['last_error'] ?? null ) ? self::message( $data['last_error'] ) : '',
+            'last_error'    => $lastError,
+            // 錯誤的欄位跟著 last_error：沒有錯誤時不留；舊版的佇列檔沒有這一欄。
+            'last_failure'  => $lastError !== '' ? self::failureValue( $data['last_failure'] ?? null ) : null,
             'total'         => self::number( $data['total'] ?? 0 ),
             'epoch'         => is_string( $data['epoch'] ?? null ) && preg_match( '~\A[a-f0-9]{32}\z~', $data['epoch'] ) ? $data['epoch'] : '',
             'version'       => $version,

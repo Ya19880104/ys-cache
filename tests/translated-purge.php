@@ -271,6 +271,35 @@ namespace {
         }
     }
     expect_same( [], array_slice( $unstable, 0, 10 ), 'Every stored rule built from up to four pieces converts to itself again' );
+    // 整條存檔流程（lines() 的 wp_strip_all_tags() 加上轉換）再存一次也不變。轉換後 < 不再接空白的規則（補上結尾斜線成為 </，
+    // 或 < 成了最後一個字元）不存下，只列在語法提醒裡：否則下一次存檔 *</ 變成 *（整站都不預載），多行時連同後面的規則一起刪掉。
+    $GLOBALS['trailing_slashes'] = true;
+    expect_same( [ 'rules' => [ '/members/*/', '/other/' ], 'query' => [], 'syntax' => [ '/blog/*</' ] ], $preloadRules( "/members/(.*)\n/blog/(.*)<\n/other/" ),
+        'Skip a rule that the next save would cut as a tag, and keep the rules after it' );
+    expect_same( [ [ [], [ '*</' ] ], [ [], [ '/<' ] ], [ [], [ '/blog/<' ] ] ],
+        array_map( static fn ( string $line ): array => [ $preloadRules( $line )['rules'], $preloadRules( $line )['syntax'] ], [ '(.*)< ', '< ', '/blog/< $' ] ),
+        'Do not store rules that the next save would turn into *, / or /blog/' );
+    expect_same( [ [ '/a< b/' ], [ '/a< b/' ] ], [ $preloadRules( '/a< b/' )['rules'], $preloadRules( '/a< b/' )['syntax'] ], 'Keep a rule whose < is followed by a space, with a warning' );
+    $pieces = [ '/', '?', '$', '(.*)', '.*', '*', '<', '>', '< ', "<\n", "\n", ' ', 'a', '#', '(' ];
+    $unstable = [];
+    foreach ( [ true, false ] as $trailing ) {
+        $GLOBALS['trailing_slashes'] = $trailing;
+        $level = [ '' ];
+        for ( $length = 1; $length <= 4; $length++ ) {
+            $next = [];
+            foreach ( $level as $prefix ) {
+                foreach ( $pieces as $piece ) {
+                    $sample = $next[] = $prefix . $piece;
+                    $stored = $preloadRules( $sample )['rules'];
+                    if ( $preloadRules( implode( "\n", $stored ) )['rules'] !== $stored ) {
+                        $unstable[] = json_encode( $sample ) . ( $trailing ? '' : ' without trailing slashes' );
+                    }
+                }
+            }
+            $level = $next;
+        }
+    }
+    expect_same( [], array_slice( $unstable, 0, 10 ), 'Saving the stored preload exclusions again changes nothing' );
     // 結尾不帶斜線的固定網址：user_trailingslashit() 不加斜線，/shop/(.*) 照舊是 /shop/*。
     $GLOBALS['trailing_slashes'] = false;
     expect_same( [ '/shop/*', '*/feed', '/shop*', '/blog' ], $preloadRules( "/shop/(.*)\n(.*)/feed/\n/shop/?(.*)\n/blog/?$" )['rules'],
@@ -330,9 +359,20 @@ namespace {
     // 才不會多一個空格。
     expect_same( [ 0, 3 ], [ preg_match_all( "~echo\s+'\s+'|,\s*'\s+',|\?\s*'\s+'\s*:~", $template ), substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::sentences( ' ) ],
         'The settings page joins sentences with the translatable separator' );
+    // 中文以 languages/ys-cache-zh_TW.po 的譯文檢查（只讀單行的條目，夠這裡用）。
+    preg_match_all( '~^(?:msgctxt "((?:[^"\\\\]|\\\\.)*)"\n)?msgid "((?:[^"\\\\]|\\\\.)+)"\nmsgstr "((?:[^"\\\\]|\\\\.)*)"$~m',
+        (string) file_get_contents( dirname( __DIR__ ) . '/languages/ys-cache-zh_TW.po' ), $poEntries, PREG_SET_ORDER );
+    foreach ( $poEntries as $poEntry ) {
+        $GLOBALS['fixture_po'][ $poEntry[1] . "\x04" . stripcslashes( $poEntry[2] ) ] = stripcslashes( $poEntry[3] );
+    }
     if ( ! function_exists( '_x' ) ) {
         function _x( $text, $context, $domain = 'default' ) {
-            return $context === 'join two sentences' && ( $GLOBALS['fixture_locale'] ?? '' ) === 'zh_TW' ? '%1$s%2$s' : $text;
+            return ( $GLOBALS['fixture_locale'] ?? '' ) === 'zh_TW' ? ( $GLOBALS['fixture_po'][ $context . "\x04" . $text ] ?? $text ) : $text;
+        }
+    }
+    if ( ! function_exists( '__' ) ) {
+        function __( $text, $domain = 'default' ) {
+            return _x( $text, '' );
         }
     }
     $GLOBALS['fixture_locale'] = 'zh_TW';
@@ -340,6 +380,44 @@ namespace {
         'Chinese sentences are joined without a space' );
     unset( $GLOBALS['fixture_locale'] );
     expect_same( 'One. Two. Three.', YangSheep\Cache\Admin\YSCacheAdmin::sentences( [ 'One.', 'Two.', 'Three.' ] ), 'English sentences are joined with a space' );
+
+    // 設定頁的「上次預載錯誤」（YSCacheAdmin::preloadError()）：依預載記下的欄位組出翻譯後的說明，路徑解碼、裝置與原因都翻譯，
+    // 原因與冷卻清單相同；PixelYourSite 讓預載暫停時說明原因；舊版只記下英文說明時照原樣顯示。
+    expect_same( 0, substr_count( $template, "preloadStatus['last_error']" ), 'The settings page does not print the English error itself' );
+    expect_same( 1, substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::preloadError( $preloadStatus )' ), 'The settings page shows the translated error' );
+    $preloadError = [ YangSheep\Cache\Admin\YSCacheAdmin::class, 'preloadError' ];
+    $refused = [ 'last_error' => '/tag/%e7%a6%ae%e7%9b%92/ (phone): HTTP 200, not cached',
+        'last_failure' => [ 'reason' => 'request', 'path' => '/tag/%e7%a6%ae%e7%9b%92/', 'device' => 'm', 'status' => 200, 'error' => '' ] ];
+    $offline = [ 'last_error' => '/e1/ (desktop): cURL error 7: Failed to connect',
+        'last_failure' => [ 'reason' => 'request', 'path' => '/e1/', 'device' => 'd', 'status' => 0, 'error' => 'cURL error 7: Failed to connect' ] ];
+    $busy = [ 'last_error' => '/x/ (desktop): HTTP 503', 'last_failure' => [ 'reason' => 'request', 'path' => '/x/', 'device' => 'd', 'status' => 503, 'error' => '' ] ];
+    $silent = [ 'last_error' => '/x/ (phone): request failed', 'last_failure' => [ 'reason' => 'request', 'path' => '/x/', 'device' => 'm', 'status' => 0, 'error' => '' ] ];
+    $paused = [ 'last_error' => 'Paused: PixelYourSite sends server events while rendering', 'last_failure' => [ 'reason' => 'pixelyoursite' ] ];
+    $legacy = [ 'last_error' => '/x/ (phone): HTTP 200, not cached', 'last_failure' => null ];
+    $cases = [ $refused, $offline, $busy, $silent, $paused, $legacy, [ 'last_error' => '', 'last_failure' => null ], [] ];
+    expect_same( [
+        'Last preload error: /tag/禮盒/ (phone) was rendered but not cached: it is excluded, or the page carries visitor-specific content',
+        'Last preload error: /e1/ (desktop) did not respond: cURL error 7: Failed to connect',
+        'Last preload error: /x/ (desktop) answered HTTP 503',
+        'Last preload error: /x/ (phone) did not respond',
+        'Preload is paused: PixelYourSite sends server events while rendering, so preloading would record fake visits. Pages are still cached when visitors open them.',
+        'Last preload error: /x/ (phone): HTTP 200, not cached',
+        '',
+        '',
+    ], array_map( $preloadError, $cases ), 'Describe the last preload error in English' );
+    $GLOBALS['fixture_locale'] = 'zh_TW';
+    $zh = array_map( $preloadError, $cases );
+    unset( $GLOBALS['fixture_locale'] );
+    expect_same( [
+        '上次預載錯誤：/tag/禮盒/（手機）有回應但未寫入快取：被排除，或頁面含有訪客專屬的內容',
+        '上次預載錯誤：/e1/（桌機）沒有回應：cURL error 7: Failed to connect',
+        '上次預載錯誤：/x/（桌機）回應 HTTP 503',
+        '上次預載錯誤：/x/（手機）沒有回應',
+        '預載已暫停：PixelYourSite 會在產生頁面時送出伺服器事件，預載會因此記下假的造訪。訪客開啟的頁面仍會照常快取。',
+        '上次預載錯誤：/x/ (phone): HTTP 200, not cached',
+        '',
+        '',
+    ], $zh, 'Describe the last preload error in Chinese' );
 
     echo "Translated purge checks passed.\n";
 }

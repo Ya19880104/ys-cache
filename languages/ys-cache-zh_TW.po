@@ -1262,6 +1262,27 @@ msgstr "預載佇列：%s 個待處理。尚未執行預載。"
 msgid "Last preload error: %s"
 msgstr "上次預載錯誤：%s"
 
+#. translators: 1: page address, 2: "desktop" or "phone", 3: what happened, such as "answered HTTP 503".
+#, php-format
+msgid "Last preload error: %1$s (%2$s) %3$s"
+msgstr "上次預載錯誤：%1$s（%2$s）%3$s"
+
+#. translators: 1: page address, 2: "desktop" or "phone", 3: the connection error WordPress reported.
+#, php-format
+msgid "Last preload error: %1$s (%2$s) did not respond: %3$s"
+msgstr "上次預載錯誤：%1$s（%2$s）沒有回應：%3$s"
+
+msgctxt "preload device"
+msgid "desktop"
+msgstr "桌機"
+
+msgctxt "preload device"
+msgid "phone"
+msgstr "手機"
+
+msgid "Preload is paused: PixelYourSite sends server events while rendering, so preloading would record fake visits. Pages are still cached when visitors open them."
+msgstr "預載已暫停：PixelYourSite 會在產生頁面時送出伺服器事件，預載會因此記下假的造訪。訪客開啟的頁面仍會照常快取。"
+
 msgid "A full preload of all public pages starts on the next run."
 msgstr "下一次執行時會預載所有公開頁面。"
 

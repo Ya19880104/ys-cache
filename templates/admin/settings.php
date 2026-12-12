@@ -442,7 +442,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                         $preloadPending = number_format_i18n( max( 0, (int) ( $preloadStatus['pending'] ?? 0 ) ) );
                         $preloadLastRun = (int) ( $preloadStatus['last_run'] ?? 0 );
                         $preloadRendered = max( 0, (int) ( $preloadStatus['last_rendered'] ?? 0 ) );
-                        $preloadError = is_string( $preloadStatus['last_error'] ?? null ) ? trim( $preloadStatus['last_error'] ) : '';
+                        // 上次預載錯誤：路徑解碼、裝置與原因翻譯後的說明（舊版只記下英文說明時照原樣顯示）。
+                        $preloadError = YangSheep\Cache\Admin\YSCacheAdmin::preloadError( $preloadStatus );
                         ?>
                         <p class="description"><?php
                             if ( $preloadLastRun > 0 ) {
@@ -462,10 +463,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                             <p class="description"><?php esc_html_e( 'A full preload of all public pages starts on the next run.', 'ys-cache' ); ?></p>
                         <?php endif; ?>
                         <?php if ( $preloadError !== '' ) : ?>
-                            <p class="description" data-preload-error><?php
-                                /* translators: %s: error message from the last preload run. */
-                                echo esc_html( sprintf( __( 'Last preload error: %s', 'ys-cache' ), $preloadError ) );
-                            ?></p>
+                            <p class="description" data-preload-error><?php echo esc_html( $preloadError ); ?></p>
                         <?php endif; ?>
                         <?php
                         $preloadCoverage = is_array( $preloadStatus['coverage'] ?? null ) ? $preloadStatus['coverage'] : null;
