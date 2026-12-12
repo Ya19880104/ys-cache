@@ -10,6 +10,8 @@ final class YSCacheIntegrations {
 	public const YS_CART_PAGES = [ 'cart', 'checkout', 'thankyou', 'dashboard', 'login', 'register', 'order_lookup', 'coupon_center' ];
 	/** urlForLanguage() 轉換期間掛上的篩選器（自己的閉包，移除時不會拿掉 TranslatePress 或其他外掛掛上的同名篩選器）。 */
 	private static ?\Closure $frontEndHomeUrls = null;
+	/** 這次請求在 wp 階段比對過的 ?v= 值 => 是否就是 WooCommerce 算出的所在地雜湊（geolocationHashAccepted()）。 */
+	private static array $geolocationHashes = [];
 	/** Meta 進階比對會帶入的個人資料欄位。 */
 	/** 真正的個人資料欄位。external_id 是 PixelYourSite 以 cookie 產生的識別碼，瀏覽器端會換成訪客自己的值，不在此列。 */
 	private const PERSONAL_MATCHING_KEYS = [ 'em', 'ph', 'fn', 'ln', 'ct', 'st', 'zp', 'db', 'ge', 'country' ];
@@ -987,7 +989,7 @@ final class YSCacheIntegrations {
 	 * - ys_ec_cat：單獨出現或搭配 ys_ec_page，值與 YSPageResolver::category_url() 產生的 ?ys_ec_cat= 相同（可直達的分類）；
 	 *   這兩個參數只接受 YS CART 商店頁，而且不是友善網址的商品或分類頁（YS CART 在那裡以網址裡的 slug 為準）；
 	 * - ys_ec_page：頁面上 YS CART 的分頁把這一頁標示為目前頁（包含第 1 頁）。比對完整的分頁標記（含 class），訪客留言無法偽造。
-	 * WooCommerce「地理位置（支援頁面快取）」自動列入的 v 只接受 WooCommerce 這次接受的所在地雜湊本身（geolocationHashAccepted()）。
+	 * WooCommerce「地理位置（支援頁面快取）」自動列入的 v 只接受 WooCommerce 替這位訪客算出的所在地雜湊本身（geolocationHashAccepted()）。
 	 * YS CART 啟用時，帶參數的頁面若是 YS CART 的限流訊息（操作太頻繁）一律不寫入，只有設定參數的頁面也一樣。
 	 * 沒有傳入 $html 時只檢查不必看頁面內容的條件：寫入端在渲染前先排除不會寫入的請求，寫入前再以完整頁面檢查一次。
 	 */
@@ -1003,7 +1005,7 @@ final class YSCacheIntegrations {
 			[ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
 			$values[ $name ] = rawurldecode( $value );
 		}
-		// WooCommerce「地理位置（支援頁面快取）」的 v 只寫入 WooCommerce 這次接受的所在地雜湊本身（見 geolocationHashAccepted()）。
+		// WooCommerce「地理位置（支援頁面快取）」的 v 只寫入 WooCommerce 替這位訪客算出的所在地雜湊本身（見 geolocationHashAccepted()）。
 		if ( isset( $values['v'] ) && YSCacheEarly::geolocationHashes() && ! self::geolocationHashAccepted( $values['v'], $html !== null ) ) {
 			return false;
 		}
@@ -1030,15 +1032,22 @@ final class YSCacheIntegrations {
 	}
 
 	/**
-	 * ?v= 的值就是 WooCommerce 這次接受的所在地雜湊本身。WooCommerce 在 template_redirect 拿 wc_clean() 清理後的值比對
-	 * （去掉標籤、多餘空白與百分比編碼），帶這些字元的別名同樣會渲染，卻各是一個快取鍵，外人可以無限增加副本；值與清理結果
-	 * 相同時，能渲染就表示它與雜湊完全相同。WooCommerce 的轉址不在 template_redirect 上（被其他外掛移除）時任何值都渲染
-	 * 同一頁，不寫入。渲染後的檢查另外確認 template_redirect 已執行（在那之前就輸出結束的頁面沒有經過比對）。
+	 * ?v= 的值就是 WooCommerce 替這位訪客算出的所在地雜湊本身（WC_Cache_Helper::geolocation_ajax_get_location_hash()，
+	 * 與它在 template_redirect 比對的是同一個值）。WooCommerce 比對前先以 wc_clean() 清理，加了空白、標籤或百分比編碼的別名
+	 * 同樣會渲染，卻各是一個快取鍵；轉址被其他外掛移除時任何值都會渲染。只寫入雜湊本身，每個所在地只有一份。
+	 * 在 wp 階段（reviewSharedRender()）算一次，寫入前（輸出緩衝的回呼裡）只沿用結果，不在那裡建立 WC_Customer；
+	 * 沒有經過 wp 的請求不寫入。
 	 */
 	private static function geolocationHashAccepted( string $value, bool $rendered ): bool {
-		return $value !== '' && function_exists( 'wc_clean' ) && wc_clean( $value ) === $value &&
-			has_action( 'template_redirect', [ 'WC_Cache_Helper', 'geolocation_ajax_redirect' ] ) !== false &&
-			( ! $rendered || did_action( 'template_redirect' ) > 0 );
+		if ( $rendered || did_action( 'wp' ) === 0 ) {
+			return self::$geolocationHashes[ $value ] ?? false;
+		}
+		try {
+			$hash = is_callable( [ '\WC_Cache_Helper', 'geolocation_ajax_get_location_hash' ] ) ? \WC_Cache_Helper::geolocation_ajax_get_location_hash() : null;
+		} catch ( \Throwable $failure ) {
+			$hash = null;
+		}
+		return self::$geolocationHashes[ $value ] = is_string( $hash ) && $hash !== '' && $hash === $value;
 	}
 
 	/** 正整數的十進位寫法（沒有前置 0、正負號或空白）。 */
