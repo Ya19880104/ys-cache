@@ -153,6 +153,7 @@ expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/sale/' ), 
 expect_same( true, Request::strippable( $tracked, [ '_ga' => 'GA1.1.1.1', '_fbp' => 'fb.1', Request::EMPTY_CART_COOKIE => str_repeat( 'a', 32 ) ], $stripConfig, '/sale/' ), 'Strip with analytics cookies only' );
 // PHP session cookie 的訪客也可能寫入（寫入端在輸出時確認渲染沒有開啟這個 session）。
 expect_same( true, Request::strippable( $tracked, [ (string) ini_get( 'session.name' ) => 'abc', '_ga' => 'GA1.1.1.1' ], $stripConfig, '/sale/' ), 'Strip for a PHP session visitor' );
+expect_same( true, Request::strippable( $tracked, [ 'woocommerce_geo_hash' => '84de8e2b14bb' ], $stripConfig, '/sale/' ), 'Strip for a visitor with the WooCommerce geolocation cookie' );
 foreach ( [
     'a consent cookie' => [ [ 'cookielawinfo-checkbox-analytics' => 'yes' ], '/sale/' ],
     'a PHP session cookie with another name' => [ [ 'MYSESSID' => 'abc' ], '/sale/' ],
@@ -424,6 +425,11 @@ expect_same( [ 'path' => '/product-category/soap/', 'variant' => 'd' ], Request:
 expect_same( 'm', Request::writerPath( array_replace( $request, [ 'HTTP_USER_AGENT' => $iphone ] ), [ '_ga' => '1', '_fbp' => '1', 'pys_landing_page' => 'x' ], $config )['variant'] ?? null, 'Write with analytics cookies only' );
 // PHP session cookie 是寫入候選（與 WP Rocket 相同）；渲染時有程式開啟這個 session 時，寫入端在輸出時放棄。
 expect_same( 'd', Request::writerPath( $request, [ 'PHPSESSID' => 'abc', '_ga' => '1' ], $config )['variant'] ?? null, 'A PHP session cookie is a writer candidate' );
+// WooCommerce「地理位置（支援頁面快取）」：所在地雜湊 cookie 只給 geolocation.js 讀，帶著它的訪客照常寫入 ?v= 的副本。
+$geoRequest = array_replace( $request, [ 'REQUEST_URI' => '/shop/?v=84de8e2b14bb', 'QUERY_STRING' => 'v=84de8e2b14bb' ] );
+expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'v=84de8e2b14bb' ], Request::writerPath( $geoRequest, [ 'woocommerce_geo_hash' => '84de8e2b14bb', '_ga' => '1' ], $config + [ 'cache_query' => [ 'v' ] ] ),
+    'Write the location copy for a visitor with the WooCommerce geolocation cookie' );
+expect_same( null, Request::writerPath( $geoRequest, [ 'woocommerce_geo_hash' => '84de8e2b14bb' ], $config ), 'Never write v where it is not cached' );
 expect_same( null, Request::writerPath( $request, [ 'PHPSESSID' => 'abc' ], $config + [ 'session_name' => 'MYSESSID' ] ), 'Only the PHP session cookie name counts' );
 expect_same( null, Request::writerPath( $request, [ 'woocommerce_recently_viewed' => '12' ], $config ), 'Never write with visitor history' );
 expect_same( null, Request::writerPath( $request, [ 'woocommerce_items_in_cart' => '1' ], $cartAllowed ), 'Never write with a cart even when serving cart visitors' );

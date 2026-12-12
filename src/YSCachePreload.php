@@ -1175,17 +1175,28 @@ final class YSCachePreload {
     /**
      * TranslatePress 的翻譯網址緊跟在原網址後面：重要頁面的各語言版本先排入，一起受 2,000 個上限限制。
      * 預載以頁面自己的語言送出 Accept-Language（pathLocale()），寫入的是各語言的基本版本。
+     * 轉換器替每個發布語言都換出與原網址不同的網址時，原網址不是任何語言的正式網址，只會轉址到它們，所以只排入轉換結果：
+     * 「預設語言也使用子目錄」時 WP-Cron 與 WP-CLI 列出的沒有前綴的網址，以及 ALTERNATE_WP_CRON 讓預載在 /de/ 這類前台請求裡執行時，
+     * 帶語言前綴、slug 卻是原文的網址（SEO Pack 轉址到翻譯後的 slug）。否則它們會占掉名額、每次冷卻到期都再送一次，設定頁也列成轉址頁。
      */
     private static function withTranslations( array $paths, string $host, string $exclude ): array {
         // 逐一轉換，清單滿了就停，不替注定被截掉的網址查翻譯（沒有 TranslatePress 時每次呼叫都立即回傳空陣列）。
         // 原網址與它的翻譯一起過濾後才計算名額：在別的網域、被排除、過長或重複的翻譯不占名額，放得下的原網址照常列入。
         $accepted = [];
+        $languages = null;
         foreach ( $paths as $path ) {
             if ( count( $accepted ) >= self::MAX_PATHS ) {
                 break;
             }
             $url = 'https://' . $host . $path;
-            $group = [ $path, ...( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) ];
+            $translations = YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [];
+            $group = [ $path, ...$translations ];
+            if ( $translations !== [] ) {
+                $languages ??= count( YSCacheIntegrations::publishedLanguages() );
+                if ( count( array_unique( $translations ) ) >= $languages ) {
+                    $group = $translations;
+                }
+            }
             foreach ( self::sitePaths( $group, $host, $exclude, PHP_INT_MAX ) as $item ) {
                 $accepted[ $item ] = true;
             }
@@ -1212,6 +1223,8 @@ final class YSCachePreload {
     /**
      * 某種內容已發布、未設密碼的網址，依指定順序每批查詢 200 篇，最多 $limit 篇（同時間或同排序值時再依 ID，分批的邊界才固定）。
      * 頁面另外排除寫入端不會共用的私有頁（YS CART 頁面、WooCommerce 購物車與結帳區塊），避免每次預載都被拒絕。
+     * lang 是空字串：Polylang 不依目前的語言篩選（ALTERNATE_WP_CRON 讓預載在某個語言的前台請求，或開了「依語言篩選內容」的後台
+     * 請求裡執行時，清單會只剩那個語言）。沒有 Polylang 時 WordPress 不認得這個參數，不影響查詢。
      */
     private static function permalinks( string $type, array $exclude, string $orderby, string $order, int $limit, bool $skipPrivate = false ): array {
         if ( $limit <= 0 || ! post_type_exists( $type ) ) {
@@ -1228,6 +1241,7 @@ final class YSCachePreload {
                 'exclude'                => $exclude,
                 'orderby'                => [ $orderby => $order, 'ID' => $order ],
                 'update_post_meta_cache' => false,
+                'lang'                   => '',
             ] );
             $posts = is_array( $posts ) ? $posts : [];
             foreach ( $posts as $post ) {
@@ -1258,7 +1272,7 @@ final class YSCachePreload {
         return $groups;
     }
 
-    /** 這些分類法中有內容的分類，依文章數由多到少，最多 $limit 個。 */
+    /** 這些分類法中有內容的分類，依文章數由多到少，最多 $limit 個。lang 是空字串：Polylang 列出所有語言（見 permalinks()）。 */
     private static function termLinks( array $taxonomies, int $limit ): array {
         $urls = [];
         foreach ( $taxonomies as $taxonomy ) {
@@ -1272,6 +1286,7 @@ final class YSCachePreload {
                 'orderby'                => 'count',
                 'order'                  => 'DESC',
                 'update_term_meta_cache' => false,
+                'lang'                   => '',
             ] );
             foreach ( is_array( $terms ) ? $terms : [] as $term ) {
                 if ( $term instanceof \WP_Term ) {

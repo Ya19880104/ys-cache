@@ -53,10 +53,15 @@ final class YSCacheEarlyRequest {
      */
     public const CART_COOKIES = [ 'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'wp_woocommerce_session_' ];
 
-    /** 寫入端可接受的分析 cookie：只供 JavaScript 或伺服器事件讀取，渲染頁面時不會用到。 */
+    /**
+     * 寫入端可接受的分析 cookie：只供 JavaScript 或伺服器事件讀取，渲染頁面時不會用到。
+     * woocommerce_geo_hash 是 WooCommerce「地理位置（支援頁面快取）」的 geolocation.js 記下的所在地雜湊，只有這支腳本讀取
+     * （WooCommerce 的 PHP 只在結帳更新時設定它）；頁面依網址的 ?v= 渲染，所以帶著它的訪客照常能寫入。
+     */
     public const ANALYTICS_COOKIES = [
         '_ga', '_gid', '_gat', '_gcl_', '_fbp', '_fbc', '_ttp', '_clck', '_clsk', '_uet', '_pin_', 'sbjs_',
         'pys_', 'last_pys', 'pysTrafficSource', 'last_pysTrafficSource', 'pbid', 'select_prod_list', 'productlist',
+        'woocommerce_geo_hash',
     ];
 
     /**

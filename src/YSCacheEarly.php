@@ -636,9 +636,13 @@ final class YSCacheEarly {
     /**
      * 另外快取的參數：YS CART 啟用時固定的三個，加上設定的參數，依參數值各存一份（比照 WP Rocket 的 cache_query_strings），
      * 副本與路徑在同一個清除群組。只依設定與未經篩選的外掛清單決定，drop-in 內容不隨請求改變。
+     * WooCommerce「地理位置（支援頁面快取）」的 v 也列入（見 geolocationHashes()）。
      */
     public static function cacheQueryKeys( array $settings ): array {
         $keys = self::ysCartActive() ? YSCacheEarlyRequest::YS_CART_QUERY_KEYS : [];
+        if ( self::geolocationHashes() ) {
+            $keys[] = 'v';
+        }
         foreach ( self::lines( $settings['cache_query_params'] ?? '' ) as $name ) {
             // wc-ajax 保留給迷你購物車片段的 JSON 項目，不能當成頁面的參數另存。
             if ( preg_match( '~\A[a-z0-9_-]{1,64}\z~', $name ) && $name !== 'wc-ajax' ) {
@@ -657,6 +661,17 @@ final class YSCacheEarly {
      */
     public static function ysCartActive(): bool {
         return self::pluginListed( '~(?:\A|/)ys-cart\.php\z~' );
+    }
+
+    /**
+     * WooCommerce 的「預設顧客位置」是「地理位置（支援頁面快取）」（geolocation_ajax）：WooCommerce 把每個前台網址 307 轉到
+     * ?v=<所在地雜湊>，只在雜湊與這位訪客的所在地相符時渲染，所以 ?v= 的每個值就是那個所在地的頁面，與 WP Rocket 相同依值各存一份；
+     * 亂填或別人的值只會被轉址，不會寫入。WooCommerce 的 geolocation.js 之後替站內連結補上 ?v=。
+     * 只依未經篩選的外掛清單與已存的選項決定，drop-in 內容不隨請求改變；這個選項改變時 observeChanges() 清除全站，
+     * 下一個請求就同步 drop-in。
+     */
+    public static function geolocationHashes(): bool {
+        return self::pluginListed( '~(?:\A|/)woocommerce\.php\z~' ) && self::storedOption( 'woocommerce_default_customer_address' ) === 'geolocation_ajax';
     }
 
     /** 外掛列在未經篩選的 active_plugins（逐頁停用外掛的工具只篩選 get_option() 的結果）；無法判斷時視為列在清單裡。 */

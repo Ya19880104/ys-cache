@@ -127,7 +127,10 @@ namespace YangSheep\Ecommerce\Services {
 }
 
 namespace {
-    /** 測試用的 TranslatePress：開啟時把英文網址放在 /en/ 底下，預設語言維持原網址。 */
+    /**
+     * 測試用的 TranslatePress：開啟時把英文網址放在 /en/ 底下，預設語言維持原網址。
+     * $GLOBALS['trp_default_prefix'] 模擬「預設語言也使用子目錄」：預設語言也換到 /zh/ 底下。
+     */
     final class TRP_Translate_Press {
         public static function get_trp_instance(): self {
             return new self();
@@ -145,6 +148,9 @@ namespace {
                     }
                     if ( $language === 'en_US' && ! empty( $GLOBALS['trp_other_domain'] ) ) {
                         return (string) preg_replace( '~\Ahttps://[^/]+/~', 'https://en.example.test/', $url );
+                    }
+                    if ( $language === 'zh_HK' && ! empty( $GLOBALS['trp_default_prefix'] ) ) {
+                        return (string) preg_replace( '~\A(https://[^/]+)/~', '$1/zh/', $url );
                     }
                     return $language === 'en_US' ? (string) preg_replace( '~\A(https://[^/]+)/~', '$1/en/', $url ) : $url;
                 }
@@ -265,9 +271,10 @@ namespace {
     /**
      * $GLOBALS['home_host'] 模擬多語外掛把 home_url() 換成語言網域的請求（例如 WP-Cron 在語言網域執行）；
      * $GLOBALS['home_scheme'] = 'http' 模擬存成 http:// 的語言網域，或只有 HTTP 的網站位址。
+     * $GLOBALS['home_prefix'] = '/de' 模擬 TranslatePress 在語言前綴的前台請求裡把 home_url() 換成語言首頁（home 選項不變）。
      */
     function home_url( string $path = '' ): string {
-        return ( $GLOBALS['home_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['home_host'] ?? 'store.example.test' ) . $path;
+        return ( $GLOBALS['home_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['home_host'] ?? 'store.example.test' ) . ( $GLOBALS['home_prefix'] ?? '' ) . $path;
     }
 
     function wc_get_page_permalink( string $page ): string {
@@ -627,6 +634,8 @@ namespace {
         expect_same( [ [ 'public' => true, 'publicly_queryable' => true ], 'objects' ], $GLOBALS['taxonomy_query'], 'Look up every public taxonomy' );
         expect_same( [ 'category', 'product_cat', 'post_tag', 'product_tag' ], array_column( $GLOBALS['term_queries'], 'taxonomy' ), 'Warm categories before tags and skip post formats' );
         expect_same( [ true ], array_values( array_unique( array_column( $GLOBALS['term_queries'], 'hide_empty' ) ) ), 'Warm only non-empty terms' );
+        expect_same( [ [ '' ], [ '' ] ], [ array_values( array_unique( array_column( $GLOBALS['post_queries'], 'lang' ) ) ), array_values( array_unique( array_column( $GLOBALS['term_queries'], 'lang' ) ) ) ],
+            'Ask Polylang for every language, not only the language of the current request' );
         expect_same( [ true, false ], $GLOBALS['ys_category_query'], 'List only visible YS CART categories' );
         $sitemapHooks = array_values( array_filter( $GLOBALS['hooks'], static fn ( array $hook ): bool => $hook[1] === 'ys_ec_product_sitemap_limit' ) );
         expect_same( [ 'filter', 'remove_filter' ], array_column( $sitemapHooks, 0 ), 'Cap the YS CART product sitemap only while reading it' );
@@ -664,6 +673,13 @@ namespace {
         $translated = Preload::paths();
         expect_same( [ '/', '/en/', '/shop/', '/en/shop/', '/store/', '/en/store/' ], array_slice( $translated, 0, 6 ), 'Interleave translated addresses after each page' );
         expect_same( count( $sitePaths ) * 2, count( $translated ), 'Preload every page in every published language' );
+        // 「預設語言也使用子目錄」：每個發布語言都換出與原網址不同的網址，原網址只會轉址到它們，只排入轉換結果。
+        $GLOBALS['trp_default_prefix'] = true;
+        $prefixed = Preload::paths();
+        expect_same( [ [ '/zh/', '/en/', '/zh/shop/', '/en/shop/' ], count( $sitePaths ) * 2, false, false ],
+            [ array_slice( $prefixed, 0, 4 ), count( $prefixed ), in_array( '/', $prefixed, true ), in_array( '/shop/', $prefixed, true ) ],
+            'Leave out the original address when every published language has its own address' );
+        unset( $GLOBALS['trp_default_prefix'] );
         // 轉換器對某個網址出錯時只略過那個網址的翻譯；清單滿了就不再轉換。
         $GLOBALS['trp_throw'] = 'https://store.example.test/shop/';
         $broken = Preload::paths();
@@ -874,6 +890,16 @@ namespace {
         $GLOBALS['sitemap_requests'] = [];
         expect_same( $withSitemaps, Preload::paths(), 'Reuse the sitemap result within the run' );
         expect_same( [], $GLOBALS['sitemap_requests'], 'Read the sitemaps once per run' );
+        // ALTERNATE_WP_CRON 讓整批預載在 /de/ 這類語言前綴的前台請求裡執行（home_url() 是語言首頁）：網站的 sitemap 照常讀到。
+        YSCacheSitemaps::forget();
+        $GLOBALS['home_prefix'] = '/de';
+        $GLOBALS['sitemap_requests'] = [];
+        YSCacheSitemaps::pages( $host, 10, array_fill_keys( $sitePaths, true ) );
+        $languageState = YSCacheSitemaps::status();
+        expect_same( [ $sitemapState['sitemaps'], $sitemapState['pages'], '', [ 'https://store.example.test/robots.txt', 'https://store.example.test/sitemap_index.xml',
+            'https://store.example.test/author-sitemap.xml', 'https://store.example.test/event-sitemap.xml' ] ],
+            [ $languageState['sitemaps'], $languageState['pages'], $languageState['error'], $GLOBALS['sitemap_requests'] ], 'Read the site sitemaps from a request under a language prefix' );
+        unset( $GLOBALS['home_prefix'] );
         // 存下的結果在網頁請求也能用（不重新讀取）；「不預載這些頁面」與排除路徑的網址不占名額。
         $GLOBALS['doing_cron'] = false;
         YSCache::$settings['preload_exclude'] = '/author/*';

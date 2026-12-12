@@ -90,6 +90,7 @@ namespace YangSheep\Cache\Database {
 namespace {
     use YangSheep\Cache\YSCacheEarly as Early;
     use YangSheep\Cache\YSCacheEarlyStore as Store;
+    use YangSheep\Cache\YSCacheIntegrations as Integrations;
 
     if ( PHP_SAPI !== 'cli' ) {
         exit;
@@ -269,6 +270,21 @@ namespace {
         return true;
     }
 
+    /** 測試替身：$GLOBALS['action_priorities'] 是「動作 => [ 回呼（類別::方法）=> 優先序 ]」，$GLOBALS['did_actions'] 是動作已執行的次數。 */
+    function has_action( string $hook, $callback = false ) {
+        return $GLOBALS['action_priorities'][ $hook ][ is_array( $callback ) ? implode( '::', $callback ) : (string) $callback ] ?? false;
+    }
+
+    function did_action( string $hook ): int {
+        return $GLOBALS['did_actions'][ $hook ] ?? 0;
+    }
+
+    /** WooCommerce 的 wc_clean()（sanitize_text_field()）：去掉標籤，合併空白並去頭尾，拿掉百分比編碼。 */
+    function wc_clean( $value ) {
+        $value = trim( (string) preg_replace( '/[\r\n\t ]+/', ' ', strip_tags( (string) $value ) ) );
+        return trim( (string) preg_replace( '/ +/', ' ', (string) preg_replace( '/%[a-f0-9]{2}/i', '', $value ) ) );
+    }
+
     function run_hook( string $hook, array $args ): void {
         foreach ( $GLOBALS['hooks'][ $hook ] ?? [] as [ $callback, $accepted ] ) {
             $callback( ...array_slice( $args, 0, $accepted ) );
@@ -348,7 +364,34 @@ namespace {
         $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php' ] ) ];
         expect_same( [ [ 'product' ], false ], [ Early::config( array_replace( $settings, [ 'cache_query_params' => 'product' ] ), true )['cache_query'], Early::ysCartActive() ],
             'Without YS CART a product parameter listed by the administrator is cached like any other' );
-        unset( $GLOBALS['alloptions'] );
+        // WooCommerce「地理位置（支援頁面快取）」把每個網址轉到 ?v=<所在地雜湊>：依已存的選項列入 v（與 WP Rocket 相同），
+        // 管理員自己也列了 v 時不重複；其他預設位置、或 WooCommerce 沒有列在未經篩選的外掛清單時不列入。
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php' ] ), 'woocommerce_default_customer_address' => 'geolocation_ajax' ];
+        expect_same( [ [ 'v', 'color' ], true ], [ Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nv" ] ), true )['cache_query'], Early::geolocationHashes() ],
+            'Cache WooCommerce location hashes when it geolocates with page caching support' );
+        $GLOBALS['alloptions']['woocommerce_default_customer_address'] = 'geolocation';
+        expect_same( [], Early::config( $settings, true )['cache_query'], 'Geolocation without page caching support adds no parameter' );
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'ys-cache/ys-cache.php' ] ), 'woocommerce_default_customer_address' => 'geolocation_ajax' ];
+        expect_same( [], Early::config( $settings, true )['cache_query'], 'A stored geolocation setting without WooCommerce adds no parameter' );
+        // 寫入端只存 WooCommerce 這次接受的所在地雜湊本身：wc_clean() 清得掉的空白、標籤與百分比編碼別名不寫入。WooCommerce 的轉址
+        // 沒有掛在 template_redirect 上時任何值都渲染同一頁，不寫入；渲染後還要確認 template_redirect 已執行（WooCommerce 在那裡比對）。
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php' ] ), 'woocommerce_default_customer_address' => 'geolocation_ajax' ];
+        $GLOBALS['action_priorities'] = [ 'template_redirect' => [ 'WC_Cache_Helper::geolocation_ajax_redirect' => 10 ] ];
+        $GLOBALS['did_actions'] = [ 'template_redirect' => 1 ];
+        $page = '<!doctype html><html><body>Shop</body></html>';
+        expect_same( [ true, true, false, false, false, false, true ], [ Integrations::queryVariantAllowed( 'v=84de8e2b14bb' ), Integrations::queryVariantAllowed( 'v=84de8e2b14bb', $page ),
+            Integrations::queryVariantAllowed( 'v=84de8e2b14bb%20' ), Integrations::queryVariantAllowed( 'v=%3Cb%3E84de8e2b14bb', $page ),
+            Integrations::queryVariantAllowed( 'v=84de8e2b14bb%2541', $page ), Integrations::queryVariantAllowed( 'v=', $page ), Integrations::queryVariantAllowed( 'color=red', $page ) ],
+            'Store only the location hash that WooCommerce accepted, not the aliases that wc_clean() reduces to it' );
+        $GLOBALS['did_actions'] = [];
+        expect_same( [ true, false ], [ Integrations::queryVariantAllowed( 'v=84de8e2b14bb' ), Integrations::queryVariantAllowed( 'v=84de8e2b14bb', $page ) ],
+            'Store a location copy only after WooCommerce compared the hash on template_redirect' );
+        $GLOBALS['did_actions'] = [ 'template_redirect' => 1 ];
+        $GLOBALS['action_priorities'] = [];
+        expect_same( false, Integrations::queryVariantAllowed( 'v=84de8e2b14bb', $page ), 'Store no location copy when the WooCommerce redirect was removed' );
+        $GLOBALS['alloptions']['woocommerce_default_customer_address'] = 'geolocation';
+        expect_same( true, Integrations::queryVariantAllowed( 'v=any%20value', $page ), 'A v parameter that the administrator listed is cached like any other' );
+        unset( $GLOBALS['alloptions'], $GLOBALS['action_priorities'], $GLOBALS['did_actions'] );
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
         // 直接輸入中文的規則：「全」（E5 85 A8）、「公」（E5 85 AC）這類含 0x85 位元組的字不會把一條規則切成兩段。

@@ -142,10 +142,17 @@ final class YSCache {
      * 一律由 WordPress 產生的頁面維持 WordPress 的預設，不讓滑鼠停留多一次未快取的渲染：提前快取開啟時語言網域的頁面，以及
      * 整站都不寫入的網站，也就是依訪客所在地改變價格或幣別的商店、外掛讓每位未登入訪客各有自己 nonce 的網站（見 earlyRequestEligible()）。
      * 代理以網站主機的 Host 轉送、把語言網域放在 X-Forwarded-Host 時，請求的主機不是語言網域，home_url() 卻是。
+     * WooCommerce「地理位置（支援頁面快取）」的商店也維持預設：頁面裡的連結沒有 ?v=，WooCommerce 每次都先由 WordPress 307 轉址，
+     * 這一步無法快取；geolocation.js 補上 ?v= 之後連結帶查詢字串，WordPress 本來就不預先抓取。
      */
     public static function prefetchWanted( array $settings ): bool {
         return ! empty( $settings['prefetch'] ) && YSCacheEarly::active( $settings ) && ! self::languageHostRequest() && ! YSCacheEarly::foreignHomeRequest() &&
-            ! self::variesByLocation() && YSCacheIntegrations::nonceVariant() !== null;
+            ! self::variesByLocation() && YSCacheIntegrations::nonceVariant() !== null && ! self::geolocationRedirects();
+    }
+
+    /** WooCommerce 的「預設顧客位置」是「地理位置（支援頁面快取）」：沒有 ?v= 的前台網址都先 307 轉到 ?v=<所在地雜湊>。 */
+    private static function geolocationRedirects(): bool {
+        return function_exists( 'WC' ) && get_option( 'woocommerce_default_customer_address' ) === 'geolocation_ajax';
     }
 
     public static function enable( ?array $settings = null, ?string $rocketMigrationId = null ): bool {
@@ -1543,12 +1550,13 @@ final class YSCache {
     /**
      * 依訪客所在地改變價格或幣別時，沒有 cookie 的渲染也會因訪客而不同，不能共用：
      * WooCommerce 依地理定位計稅，或啟用了依國家定價／自動切換幣別的外掛。
+     * WooCommerce「地理位置（支援頁面快取）」不算：所在地寫在網址的 ?v=，WooCommerce 只渲染雜湊與訪客所在地相符的網址，
+     * 其他一律轉址，所以每個 ?v= 值的頁面人人相同，依值各存一份（YSCacheEarly::geolocationHashes()）。
      */
     private static function variesByLocation(): bool {
         $varies = false;
         if ( function_exists( 'WC' ) ) {
-            $varies = get_option( 'woocommerce_calc_taxes' ) === 'yes' &&
-                in_array( get_option( 'woocommerce_default_customer_address' ), [ 'geolocation', 'geolocation_ajax' ], true );
+            $varies = get_option( 'woocommerce_calc_taxes' ) === 'yes' && get_option( 'woocommerce_default_customer_address' ) === 'geolocation';
             foreach ( [ 'WOOCS', 'WOOMULTI_CURRENCY', 'WOOMULTI_CURRENCY_F', 'WC_Aelia_CurrencySwitcher', 'WCPBC_Pricing_Zones', 'WC_Product_Price_Based_Country' ] as $class ) {
                 $varies = $varies || class_exists( $class, false );
             }

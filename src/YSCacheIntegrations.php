@@ -63,9 +63,7 @@ final class YSCacheIntegrations {
 		if ( ! is_object( $converter ) || ! is_callable( [ $converter, 'get_url_for_language' ] ) ) {
 			return [];
 		}
-		$settings = (array) get_option( 'trp_settings', [] );
-		$languages = array_filter( (array) ( $settings['publish-languages'] ?? [] ),
-			static fn ( $language ): bool => is_string( $language ) && preg_match( '/\A[a-zA-Z0-9_-]{1,32}\z/', $language ) === 1 );
+		$languages = self::publishedLanguages();
 		$translated = [];
 		foreach ( $urls as $url ) {
 			if ( ! is_string( $url ) ) {
@@ -84,6 +82,13 @@ final class YSCacheIntegrations {
 			}
 		}
 		return $translated;
+	}
+
+	/** TranslatePress 已發布的語言代碼（設定值裡格式正確的）。 */
+	public static function publishedLanguages(): array {
+		$settings = (array) get_option( 'trp_settings', [] );
+		return array_values( array_filter( (array) ( $settings['publish-languages'] ?? [] ),
+			static fn ( $language ): bool => is_string( $language ) && preg_match( '/\A[a-zA-Z0-9_-]{1,32}\z/', $language ) === 1 ) );
 	}
 
 	/**
@@ -854,8 +859,12 @@ final class YSCacheIntegrations {
 			&& preg_match( '~<input\b[^>]*\bname\s*=\s*["\']?_jfb_csrf_token\b~i', $html ) !== 1;
 	}
 
-	/** PixelYourSite 的瀏覽器識別碼與造訪資料 cookie：瀏覽器端會換成訪客自己的值，或本來就是頁面網址與來源網域。 */
-	private const NON_IDENTITY_REQUEST_COOKIES = [ 'pbid', 'pys_', 'last_pys', 'pysTrafficSource', 'last_pysTrafficSource' ];
+	/**
+	 * PixelYourSite 的瀏覽器識別碼與造訪資料 cookie：瀏覽器端會換成訪客自己的值，或本來就是頁面網址與來源網域。
+	 * WooCommerce 的 woocommerce_geo_hash 是所在地雜湊：寫入的頁面只會印出網址裡 ?v= 的值（例如商店頁排序表單的隱藏欄位、
+	 * 語言切換連結），那是這一份快取的鍵，不是訪客身分。
+	 */
+	private const NON_IDENTITY_REQUEST_COOKIES = [ 'pbid', 'pys_', 'last_pys', 'pysTrafficSource', 'last_pysTrafficSource', 'woocommerce_geo_hash' ];
 	/** 外掛判斷訪客 IP 時會讀的標頭（WPForms、Fluent Forms 等）。 */
 	private const CLIENT_IP_HEADERS = [
 		'REMOTE_ADDR', 'HTTP_CF_CONNECTING_IP', 'HTTP_TRUE_CLIENT_IP', 'HTTP_X_REAL_IP', 'HTTP_CLIENT_IP',
@@ -978,6 +987,7 @@ final class YSCacheIntegrations {
 	 * - ys_ec_cat：單獨出現或搭配 ys_ec_page，值與 YSPageResolver::category_url() 產生的 ?ys_ec_cat= 相同（可直達的分類）；
 	 *   這兩個參數只接受 YS CART 商店頁，而且不是友善網址的商品或分類頁（YS CART 在那裡以網址裡的 slug 為準）；
 	 * - ys_ec_page：頁面上 YS CART 的分頁把這一頁標示為目前頁（包含第 1 頁）。比對完整的分頁標記（含 class），訪客留言無法偽造。
+	 * WooCommerce「地理位置（支援頁面快取）」自動列入的 v 只接受 WooCommerce 這次接受的所在地雜湊本身（geolocationHashAccepted()）。
 	 * YS CART 啟用時，帶參數的頁面若是 YS CART 的限流訊息（操作太頻繁）一律不寫入，只有設定參數的頁面也一樣。
 	 * 沒有傳入 $html 時只檢查不必看頁面內容的條件：寫入端在渲染前先排除不會寫入的請求，寫入前再以完整頁面檢查一次。
 	 */
@@ -992,6 +1002,10 @@ final class YSCacheIntegrations {
 		foreach ( explode( '&', $query ) as $pair ) {
 			[ $name, $value ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
 			$values[ $name ] = rawurldecode( $value );
+		}
+		// WooCommerce「地理位置（支援頁面快取）」的 v 只寫入 WooCommerce 這次接受的所在地雜湊本身（見 geolocationHashAccepted()）。
+		if ( isset( $values['v'] ) && YSCacheEarly::geolocationHashes() && ! self::geolocationHashAccepted( $values['v'], $html !== null ) ) {
+			return false;
 		}
 		$cart = array_intersect_key( $values, array_flip( YSCacheEarlyRequest::YS_CART_QUERY_KEYS ) );
 		if ( $cart === [] ) {
@@ -1013,6 +1027,18 @@ final class YSCacheIntegrations {
 		}
 		return ! isset( $cart['ys_ec_page'] ) || ( self::canonicalId( $cart['ys_ec_page'] )
 			&& ( $html === null || str_contains( $html, '<span class="ys-ec-page-link ys-ec-page-current">' . $cart['ys_ec_page'] . '</span>' ) ) );
+	}
+
+	/**
+	 * ?v= 的值就是 WooCommerce 這次接受的所在地雜湊本身。WooCommerce 在 template_redirect 拿 wc_clean() 清理後的值比對
+	 * （去掉標籤、多餘空白與百分比編碼），帶這些字元的別名同樣會渲染，卻各是一個快取鍵，外人可以無限增加副本；值與清理結果
+	 * 相同時，能渲染就表示它與雜湊完全相同。WooCommerce 的轉址不在 template_redirect 上（被其他外掛移除）時任何值都渲染
+	 * 同一頁，不寫入。渲染後的檢查另外確認 template_redirect 已執行（在那之前就輸出結束的頁面沒有經過比對）。
+	 */
+	private static function geolocationHashAccepted( string $value, bool $rendered ): bool {
+		return $value !== '' && function_exists( 'wc_clean' ) && wc_clean( $value ) === $value &&
+			has_action( 'template_redirect', [ 'WC_Cache_Helper', 'geolocation_ajax_redirect' ] ) !== false &&
+			( ! $rendered || did_action( 'template_redirect' ) > 0 );
 	}
 
 	/** 正整數的十進位寫法（沒有前置 0、正負號或空白）。 */

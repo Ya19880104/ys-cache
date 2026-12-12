@@ -408,6 +408,17 @@ namespace {
                 $GLOBALS['fixture_options']['home'] = 'https://' . FIXTURE_HOST;
                 $GLOBALS['fixture_home_host'] = (string) $_SERVER['HTTP_X_FORWARDED_HOST'];
             }
+            // WooCommerce 的「預設顧客位置」（X-Fixture-Customer-Address，值後面加 +tax 表示計稅）。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_CUSTOMER_ADDRESS'] ) ) {
+                function WC() { return (object) [ 'cart' => null, 'session' => null ]; }
+                [ $customerAddress, $tax ] = array_pad( explode( '+', (string) $_SERVER['HTTP_X_FIXTURE_CUSTOMER_ADDRESS'], 2 ), 2, '' );
+                $GLOBALS['fixture_options']['woocommerce_default_customer_address'] = $customerAddress;
+                $GLOBALS['fixture_options']['woocommerce_calc_taxes'] = $tax === 'tax' ? 'yes' : 'no';
+            }
+            // WooCommerce 停用後留下的「預設顧客位置」選項（沒有 WC()）。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_STALE_ADDRESS'] ) ) {
+                $GLOBALS['fixture_options']['woocommerce_default_customer_address'] = (string) $_SERVER['HTTP_X_FIXTURE_STALE_ADDRESS'];
+            }
             header( 'Content-Type: application/json' );
             $cache = YangSheep\Cache\YSCache::instance();
             echo json_encode( [
@@ -453,6 +464,11 @@ namespace {
             if ( str_starts_with( $path, '/coming-soon' ) ) {
                 $GLOBALS['fixture_options']['woocommerce_coming_soon'] = 'yes';
                 $GLOBALS['fixture_options']['woocommerce_store_pages_only'] = $path === '/coming-soon/' ? 'no' : 'yes';
+            }
+            // 依地理定位計稅的商店：X-Fixture-Customer-Address 是「預設顧客位置」（geolocation 或 geolocation_ajax）。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_CUSTOMER_ADDRESS'] ) ) {
+                $GLOBALS['fixture_options']['woocommerce_calc_taxes'] = 'yes';
+                $GLOBALS['fixture_options']['woocommerce_default_customer_address'] = (string) $_SERVER['HTTP_X_FIXTURE_CUSTOMER_ADDRESS'];
             }
         }
         if ( ( $_GET['wc-ajax'] ?? '' ) === 'get_refreshed_fragments' ) {
@@ -958,6 +974,9 @@ namespace {
     expect_same( true, $identity( '<input type="hidden" name="ga" value="GA1.1.111111111.1700000000">', $ga ), 'An analytics cookie printed by a form is that visitor\'s identity' );
     expect_same( false, $identity( '<p>No visitor values</p>', $ga ), 'Analytics cookies that are not printed do not matter' );
     expect_same( false, $identity( '<script>var external_id = "0123456789abcdef0123";</script>', [ 'pbid' => '0123456789abcdef0123' ] ), 'PixelYourSite swaps its browser id on the client, so it is not a shared identity' );
+    // WooCommerce「地理位置（支援頁面快取）」的所在地雜湊就是網址 ?v= 的值：商店頁的排序表單、語言切換連結會印出它，那是這一份副本的鍵。
+    expect_same( false, $identity( '<form class="woocommerce-ordering" method="get"><input type="hidden" name="v" value="84de8e2b14bb"></form>', [ 'woocommerce_geo_hash' => '84de8e2b14bb' ] ),
+        'The WooCommerce location hash printed from the address is not a visitor identity' );
     expect_same( true, $identity( '<p>fb.1.1700&amp;click=x1y2z3</p>', [ '_fbc' => 'fb.1.1700&click=x1y2z3' ] ), 'Escaped cookie values are matched too' );
     expect_same( true, $identity( '<input type="hidden" name="ip" value="198.51.100.23">', [], [ 'HTTP_CF_CONNECTING_IP' => '198.51.100.23' ] ), 'A client IP printed in the page is that visitor\'s identity' );
     expect_same( true, $identity( '<script>var visitor = {"ip":"198.51.100.23"};</script>', [], [ 'HTTP_X_FORWARDED_FOR' => '198.51.100.23, 10.0.0.1' ] ), 'The first forwarded address counts' );
@@ -1503,6 +1522,11 @@ namespace {
             $bypassed( $response, $label );
             expect_same( null, $stored( $path ), $label . ' is not stored' );
         }
+        // 依訪客所在地計稅的商店不寫入。「地理位置（支援頁面快取）」把所在地寫在網址的 ?v=，WooCommerce 只渲染雜湊相符的網址，照常寫入。
+        $bypassed( $fetch( '/woo-geo/', [ 'X-Fixture-Customer-Address: geolocation' ] ), 'A store that taxes by the visitor\'s location' );
+        expect_same( null, $stored( '/woo-geo/' ), 'A store that taxes by the visitor\'s location is not stored' );
+        expect_same( 'MISS', $header( $fetch( '/woo-geo-hash/', [ 'X-Fixture-Customer-Address: geolocation_ajax' ] ), 'x-ys-cache' ), 'A taxed store that keeps the location in ?v= is a candidate' );
+        expect_same( true, is_array( $stored( '/woo-geo-hash/' ) ), 'A taxed store that keeps the location in ?v= is stored' );
         expect_same( 404, $fetch( '/missing/' )['status'], 'The 404 status is preserved' );
         foreach ( [ '/woo-clean/' => 'An empty WooCommerce cart', '/coming-soon-blog/' => 'A non-store page in store-only coming-soon mode',
             '/pixel-bot-tracked/' => 'A crawler render that kept the tracking code' ] as $path => $label ) {
@@ -1597,12 +1621,21 @@ namespace {
             'explicit' => [ 'mode' => 'prefetch', 'eagerness' => 'eager' ], 'missing' => [ 'mode' => 'bogus' ] ],
             json_decode( $fetch( '/__speculation-config/', [ 'X-Forwarded-Host: de.example.test' ] )['body'], true ), 'Keep the WordPress default when a proxy forwards a language domain under the site host' );
         // 整站都不寫入的網站同樣維持 WordPress 的預設：依訪客所在地計價的商店，以及讓每位未登入訪客各有自己 nonce 的網站。
+        // WooCommerce「地理位置（支援頁面快取）」的商店也維持預設（計不計稅都一樣）：頁面裡的連結沒有 ?v=，每次都先由 WordPress 轉址。
         foreach ( [ 'X-Fixture-Varies-By-Location: 1' => 'Keep the WordPress default on a store that prices by the visitor\'s location',
-            'X-Fixture-Guest-Nonce: 1' => 'Keep the WordPress default on a site that gives each guest their own nonce' ] as $flag => $label ) {
+            'X-Fixture-Guest-Nonce: 1' => 'Keep the WordPress default on a site that gives each guest their own nonce',
+            'X-Fixture-Customer-Address: geolocation+tax' => 'Keep the WordPress default on a store that taxes by the visitor\'s location',
+            'X-Fixture-Customer-Address: geolocation_ajax' => 'Keep the WordPress default on a store that redirects bare links to its location hash',
+            'X-Fixture-Customer-Address: geolocation_ajax+tax' => 'Keep the WordPress default on a taxed store that redirects bare links to its location hash' ] as $flag => $label ) {
             expect_same( [ 'guest' => [ 'mode' => 'auto', 'eagerness' => 'auto' ], 'disabled' => null,
                 'prerender' => [ 'mode' => 'prerender', 'eagerness' => 'auto' ], 'conservative' => [ 'mode' => 'auto', 'eagerness' => 'conservative' ],
                 'explicit' => [ 'mode' => 'prefetch', 'eagerness' => 'eager' ], 'missing' => [ 'mode' => 'bogus' ] ],
                 json_decode( $fetch( '/__speculation-config/', [ $flag ] )['body'], true ), $label );
+        }
+        // 依商店地址計稅、或地理定位但不計稅的商店：頁面照常寫入，照常預先抓取。WooCommerce 停用後留下的選項也不影響。
+        foreach ( [ 'X-Fixture-Customer-Address: base+tax', 'X-Fixture-Customer-Address: geolocation', 'X-Fixture-Stale-Address: geolocation_ajax' ] as $flag ) {
+            expect_same( [ 'mode' => 'prefetch', 'eagerness' => 'moderate' ], json_decode( $fetch( '/__speculation-config/', [ $flag ] )['body'], true )['guest'] ?? null,
+                'Prefetch on hover with ' . $flag );
         }
 
         // 設定：新欄位、停用的舊欄位，以及儲存後同步讀取器設定。

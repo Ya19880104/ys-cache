@@ -234,7 +234,10 @@ final class YSCacheSitemaps {
      */
     private static function refresh( string $host, array $known ): array {
         $started = microtime( true );
-        $home = (string) ( parse_url( home_url( '/' ), PHP_URL_PATH ) ?: '/' );
+        // 網站位址的路徑讀 home 選項（與 drop-in 的 home_path 相同），不經 home_url 篩選器：ALTERNATE_WP_CRON 讓 WP-Cron 在
+        // /de/ 這類語言前綴的前台請求裡執行時，TranslatePress 把 home_url() 換成語言首頁，網站的 sitemap 會被當成網站外的網址丟掉，
+        // 改試的 /de/sitemap.xml 等全部 404，「沒有找到」還會存 12 小時，之後在 wp-cron.php 與 WP-CLI 的整批預載也沿用。
+        $home = rtrim( (string) parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/';
         $result = [ 'host' => $host, 'at' => time(), 'sitemaps' => [], 'pages' => [], 'error' => '' ];
         $robots = self::fetch( 'https://' . $host . '/robots.txt' );
         if ( $robots['status'] === 0 ) {
