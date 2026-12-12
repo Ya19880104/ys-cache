@@ -235,9 +235,24 @@ expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc'
     'Do not store a render for a WooCommerce session when cart visitors are served' );
 foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc', 'comment_author_abc', 'comment_author_email_abc',
     'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session', 'ys_ec_tks_x',
-    'blc_products_wish_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share' ] as $name ) {
+    'blc_products_wish_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share',
+    // Weglot 的未公開語言：開過私人連結的訪客看得到它，頁面與一般訪客不同。
+    'weglot_allow_private' ] as $name ) {
     expect_same( 'cookie', $hit( $request, $analytics + [ $name => '1' ] ), 'Bypass state cookie ' . $name );
 }
+// WooCommerce「地理位置（支援頁面快取）」：瀏覽器已記下訪客的所在地（woocommerce_geo_hash）、網址的 ?v= 卻是別處的（例如別國朋友
+// 分享的連結）時交給 WordPress，由 WooCommerce 轉到訪客自己的所在地：geolocation.js 問到的所在地與 cookie 相同時不轉址。
+$geo = static fn ( string $query, array $cookies ) => $hit( array_replace( $request, [ 'REQUEST_URI' => '/shop/?' . $query ] ), $cookies, $config + [ 'cache_query' => [ 'v', 'color', 'rev', 'view' ] ] );
+foreach ( [ 'v=84de8e2b14bb', 'color=red&v=84de8e2b14bb', 'v=84de8e2b14bb&view=grid', 'rev=2&v=84de8e2b14bb', 'v=84de8e2b14bb&utm_source=x' ] as $query ) {
+    expect_same( 'cookie', $geo( $query, [ 'woocommerce_geo_hash' => '0b3b97fa6688' ] ), 'Leave the copy of another location to WooCommerce: ' . $query );
+    expect_same( 'd', $geo( $query, [ 'woocommerce_geo_hash' => '84de8e2b14bb' ] )['variant'] ?? null, 'Serve the copy of the remembered location: ' . $query );
+    expect_same( 'd', $geo( $query, [ '_ga' => '1' ] )['variant'] ?? null, 'Serve a visitor without a remembered location: ' . $query );
+}
+expect_same( [ 'd', 'd', 'd', 'd' ], [ $geo( 'color=red', [ 'woocommerce_geo_hash' => '0b3b97fa6688' ] )['variant'] ?? null, $geo( 'rev=2', [ 'woocommerce_geo_hash' => '0b3b97fa6688' ] )['variant'] ?? null,
+    $geo( 'v=84de8e2b14bb', [ 'woocommerce_geo_hash' => '' ] )['variant'] ?? null, $geo( 'v=84de8e2b14bb', [ 'woocommerce_geo_hash' => [ 'x' ] ] )['variant'] ?? null ],
+    'Compare only a remembered location with an address that names one' );
+expect_same( [ 'cookie', 'cookie' ], [ $geo( 'rev=0b3b97fa6688&v=84de8e2b14bb', [ 'woocommerce_geo_hash' => '0b3b97fa6688' ] ), $geo( 'v=84de8e2b14bb', [ 'woocommerce_geo_hash' => '84de8e2b' ] ) ],
+    'Compare the whole value of v' );
 // WooCommerce 迷你購物車片段（cart-fragments.js 在每個分頁的第一頁 POST 到首頁的 ?wc-ajax=get_refreshed_fragments）：
 // 購物車是空的訪客由讀取器送出；購物車有商品時不論「對購物車內有商品的顧客也送出快取頁面」設定都交給 WordPress。
 $fragmentsConfig = $config + [ 'woo_fragments' => true, 'home_path' => '/', 'fragments_homes' => [ '/', '/en/' ] ];
@@ -325,6 +340,7 @@ foreach ( [
     'header      ' => [ 'HTTP_X_WC_STORE_API_NONCE' => 'x' ],
     'header       ' => [ 'HTTP_X_ORIGINAL_URL' => '/other/' ],
     'header        ' => [ 'HTTP_ORIGIN' => 'https://evil.example' ],
+    'header         ' => [ 'HTTP_WEGLOT_PRIVATE' => '1' ],
 ] as $reason => $override ) {
     expect_same( trim( $reason ), $hit( array_replace( $request, $override ) ), 'Bypass with reason ' . trim( $reason ) . ': ' . json_encode( $override ) );
 }
@@ -419,6 +435,29 @@ expect_same( 'd', $page( $desktop, 'ja-JP', '/zh-tw/' ), 'No suggestion for unpu
 expect_same( 'zh_TW', Request::pageLanguage( '/ZH-TW/product/x/?utm_source=a', $tp ), 'Language prefixes are case-insensitive and ignore the query' );
 expect_same( 'en_US', Request::pageLanguage( '/zh-twx/', $tp ), 'Only exact prefixes select a language' );
 expect_same( '', Request::pageLanguage( '/zh-tw/', [] ), 'Sites without TranslatePress have no page language' );
+
+// 翻譯服務替某個語言抓原文頁來翻譯（Linguise 的 Linguise-Original-Language、GTranslate 的 X-GT-Lang）：外掛依這個標頭改變頁面
+// （文字方向、AJAX 網址）。網站啟用的語言各存一份；其他值（任何人都能送這個標頭）交給 WordPress，不讀也不寫。
+$proxyConfig = $config + [ 'translation_headers' => [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => [ 'fr', 'ar' ], 'HTTP_X_GT_LANG' => [ 'zh-CN' ] ] ];
+foreach ( [
+    'd--fr' => [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'fr' ],
+    'm--ar' => [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'ar', 'HTTP_USER_AGENT' => $iphone ],
+    'd--zh-cn' => [ 'HTTP_X_GT_LANG' => 'zh-CN' ],
+] as $expected => $override ) {
+    expect_same( [ 'path' => '/product-category/soap/', 'variant' => $expected ], $hit( array_replace( $request, $override ), [], $proxyConfig ), 'Serve a translation proxy its own copy: ' . $expected );
+    expect_same( $expected, Request::writerPath( array_replace( $request, $override ), [], $proxyConfig )['variant'] ?? null, 'Store the render for a translation proxy apart: ' . $expected );
+    expect_same( 'header', $hit( array_replace( $request, $override ) ), 'Without that plugin the request goes to WordPress: ' . $expected );
+}
+foreach ( [ [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'de' ], [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'FR' ], [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'zh-CN' ], [ 'HTTP_X_GT_LANG' => 'fr' ],
+    // 空的標頭也算：GTranslate 以 isset() 判斷，由右至左的網站會變成由左至右。
+    [ 'HTTP_X_GT_LANG' => '' ] ] as $override ) {
+    expect_same( 'header', $hit( array_replace( $request, $override ), [], $proxyConfig ), 'Leave any other language to WordPress: ' . json_encode( $override ) );
+    expect_same( null, Request::writerPath( array_replace( $request, $override ), [], $proxyConfig ), 'Never store it: ' . json_encode( $override ) );
+}
+expect_same( 'd-zh_tw--fr', Request::variant( [ 'HTTP_USER_AGENT' => $desktop, 'HTTP_ACCEPT_LANGUAGE' => 'zh-TW', 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'fr' ], $languages + $proxyConfig ),
+    'The proxy language comes after the language suggestion' );
+expect_same( [ 'd--zh-cn', 'header' ], [ Request::fragmentsRequest( $fragmentsServer + [ 'HTTP_X_GT_LANG' => 'zh-CN' ], [], $fragmentsConfig + $proxyConfig )['variant'] ?? null,
+    Request::fragmentsRequest( $fragmentsServer + [ 'HTTP_X_GT_LANG' => 'fr' ], [], $fragmentsConfig + $proxyConfig ) ], 'The mini-cart fragments follow the same rule' );
 
 // 寫入端只接受乾淨請求。
 expect_same( [ 'path' => '/product-category/soap/', 'variant' => 'd' ], Request::writerPath( $request, [], $config ), 'Write from a cookieless request' );

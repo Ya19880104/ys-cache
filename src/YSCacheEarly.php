@@ -241,12 +241,13 @@ final class YSCacheEarly {
      * - 友善網址（沒有查詢字串）是這個商品或分類自己的路徑群組：一律清除，連同它的分頁與參數副本，也讓正在渲染的舊內容寫不進去；
      * - 商店頁上的 ?ys_ec_cat=：清除商店頁的路徑群組（分類的分頁副本都在這裡；停用分類很少發生）；
      * - 商店頁上的 ?product=：確實有副本才清除商店頁的路徑群組（寫入端寫入前會重新確認商品可購買，正在渲染的舊內容寫不進去）。
-     * YS CART 沒有設定商店頁時，任何嵌入商品列表的頁面都可能有 ?product= 或 ?ys_ec_cat= 副本，改為清除全站。
+     * YS CART 沒有設定商店頁時，任何嵌入商品列表的頁面都可能有 ?product= 或 ?ys_ec_cat= 副本，改為清除全站；
+     * 翻譯頁的網址換算不出來時（YSCacheIntegrations::hasUnmappedTranslations()）也一樣。
      */
     private static function invalidateYsCartUrls( array $urls, bool $category ): void {
         $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
         $hasQuery = array_filter( $urls, static fn ( string $url ): bool => (string) parse_url( $url, PHP_URL_QUERY ) !== '' ) !== [];
-        if ( $hasQuery && ( ! is_callable( [ $resolver, 'page_id' ] ) || (int) $resolver::page_id( 'shop' ) <= 0 ) ) {
+        if ( ( $hasQuery && ( ! is_callable( [ $resolver, 'page_id' ] ) || (int) $resolver::page_id( 'shop' ) <= 0 ) ) || self::hasUnmappedTranslations() ) {
             self::invalidate();
             return;
         }
@@ -306,12 +307,16 @@ final class YSCacheEarly {
      */
     /**
      * 清除網址與它的各語言網址（含翻譯分頁前綴後的分頁）。$known 是狀態改變之前先算好的各語言網址（translatedTargets()），
-     * 與現在算出的一起清除。
+     * 與現在算出的一起清除。翻譯頁的網址換算不出來時清除整個提前快取。
      *
      * @param array{urls:string[],paths:string[]}|null $known
      */
     private static function invalidateTranslatedUrl( $url, ?array $known = null ): void {
         if ( ! is_string( $url ) || $url === '' ) {
+            return;
+        }
+        if ( self::hasUnmappedTranslations() ) {
+            self::invalidate();
             return;
         }
         $targets = self::translatedTargets( $url );
@@ -323,6 +328,11 @@ final class YSCacheEarly {
         foreach ( array_unique( $paths ) as $path ) {
             self::invalidate( $path );
         }
+    }
+
+    /** 見 YSCacheIntegrations::hasUnmappedTranslations()。 */
+    private static function hasUnmappedTranslations(): bool {
+        return class_exists( YSCacheIntegrations::class ) && YSCacheIntegrations::hasUnmappedTranslations();
     }
 
     /**
@@ -442,7 +452,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,never_store_paths:array,languages:array,language_hosts:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,never_store_paths:array,languages:array,language_hosts:array,translation_headers:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -502,6 +512,8 @@ final class YSCacheEarly {
             'default_language' => $default,
             // TranslatePress Multiple Domains 的語言網域（已存的設定，不套用篩選器）：轉送主機的標頭指向它們時，讀取器交給 WordPress。
             'language_hosts'   => class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::languageHostsFrom( self::storedOption( 'trp_settings' ) ) : [],
+            // 翻譯服務抓原文頁時帶的標頭與網站啟用的語言：每個語言各存一份（YSCacheEarlyRequest::variant()）。
+            'translation_headers' => self::translationHeaders(),
             'writer_cookies'   => array_values( array_filter( $writer, static fn ( $prefix ): bool => is_string( $prefix ) && $prefix !== '' ) ),
             'session_name'     => $session !== '' ? $session : 'PHPSESSID',
             // YS CART 的空購物車工作階段：YSCacheEmptyCart 確認購物車是空的才發出標記，讀取器看到相符的標記就送出快取。
@@ -522,7 +534,9 @@ final class YSCacheEarly {
      * 可以共用；每個語言一個網域時，網站網域就是預設語言的網域，也一樣。語言由內容決定，或預設語言也帶前綴、也放在子網域時，
      * 網站網域上的這個網址不屬於任何語言，Polylang 依訪客的 pll_language cookie 或瀏覽器語言決定，整個不快取。
      * 其他語言的子網域或網域不是網站主機，讀取器本來就交給 WordPress。
-     * 只依已存的 home、trp_settings、polylang 選項與外掛清單決定，drop-in 內容不隨請求改變。
+     * Weglot、Linguise：各語言的頁面可能向同一個 /?wc-ajax=… 要片段，它們依 Referer 的語言翻譯回應，整個不快取（weglot_version 在
+     * Weglot 啟用時寫入，linguise_options 在 Linguise 存過設定後才有）。ConveyThis 不翻譯這種請求。
+     * 只依已存的 home、trp_settings、polylang、weglot_version、linguise_options 選項與外掛清單決定，drop-in 內容不隨請求改變。
      */
     private static function fragmentsHomes(): array {
         $trp = self::storedOption( 'trp_settings' );
@@ -537,7 +551,34 @@ final class YSCacheEarly {
                 return [];
             }
         }
+        foreach ( [ 'weglot' => 'weglot_version', 'linguise' => 'linguise_options' ] as $plugin => $option ) {
+            if ( self::pluginListed( '~(?:\A|/)' . $plugin . '\.php\z~' ) && self::storedOption( $option ) !== null ) {
+                return [];
+            }
+        }
         return [ rtrim( (string) wp_parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' ) . '/' ];
+    }
+
+    /**
+     * 翻譯服務替某個語言抓原文頁時帶的標頭 => 網站啟用的語言（預設語言不會有人來抓），見 YSCacheEarlyRequest::TRANSLATION_HEADERS。
+     * GTranslate 只有付費版（子目錄 pro_version、子網域 enterprise_version）經過翻譯網路；免費版在瀏覽器裡翻譯。
+     * 只依外掛清單與已存的設定決定，drop-in 內容不隨請求改變。
+     *
+     * @return array<string,string[]>
+     */
+    private static function translationHeaders(): array {
+        $languages = static fn ( array $codes, $default ): array => array_values( array_unique( array_filter( $codes,
+            static fn ( $code ): bool => is_string( $code ) && $code !== $default && preg_match( '~\A[a-z]{2,3}(?:-[a-zA-Z]{2,4})?\z~', $code ) === 1 ) ) );
+        $headers = [];
+        $linguise = self::pluginListed( '~(?:\A|/)linguise\.php\z~' ) ? self::storedOption( 'linguise_options' ) : null;
+        if ( is_array( $linguise ) ) {
+            $headers['HTTP_LINGUISE_ORIGINAL_LANGUAGE'] = $languages( (array) ( $linguise['enabled_languages'] ?? [] ), $linguise['default_language'] ?? '' );
+        }
+        $gtranslate = self::pluginListed( '~(?:\A|/)gtranslate\.php\z~' ) ? self::storedOption( 'GTranslate' ) : null;
+        if ( is_array( $gtranslate ) && ( ! empty( $gtranslate['pro_version'] ) || ! empty( $gtranslate['enterprise_version'] ) ) ) {
+            $headers['HTTP_X_GT_LANG'] = $languages( array_merge( (array) ( $gtranslate['incl_langs'] ?? [] ), (array) ( $gtranslate['fincl_langs'] ?? [] ) ), $gtranslate['default_language'] ?? '' );
+        }
+        return $headers;
     }
 
     /**
@@ -822,6 +863,8 @@ final class YSCacheEarly {
             'default_language' => $config['default_language'],
             // 轉送主機的標頭指向語言網域時，讀取器交給 WordPress（YSCacheEarlyRequest::forwardedLanguageHost()）。
             'language_hosts'   => $config['language_hosts'],
+            // 翻譯服務抓原文頁時，每個啟用的語言各存一份（YSCacheEarlyRequest::variant()）。
+            'translation_headers' => $config['translation_headers'],
             'policy_file'      => self::policyFile(),
             'empty_cart_sessions' => $config['empty_cart_sessions'],
             // 空購物車的迷你購物車片段由讀取器送出（YSCacheEarlyRequest::fragmentsRequest()）。

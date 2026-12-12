@@ -86,6 +86,15 @@ final class YSCacheIntegrations {
 		return $translated;
 	}
 
+	/**
+	 * 啟用了 Weglot 或 ConveyThis：翻譯頁有自己的網址，翻譯過的 slug 存在它們的服務（/product/soap/ 的法文頁可能是
+	 * /fr/product/savon/），translatedUrls() 換算不出來。內容變更或隱藏內容時無法逐頁清除這些翻譯頁，改為清除全站；
+	 * 只有庫存變更時照舊只清相關頁面，翻譯頁到期後更新。
+	 */
+	public static function hasUnmappedTranslations(): bool {
+		return defined( 'WEGLOT_VERSION' ) || class_exists( '\ConveyThis', false );
+	}
+
 	/** TranslatePress 已發布的語言代碼（設定值裡格式正確的）。 */
 	public static function publishedLanguages(): array {
 		$settings = (array) get_option( 'trp_settings', [] );
@@ -150,6 +159,28 @@ final class YSCacheIntegrations {
 	}
 
 	/**
+	 * TranslatePress 進階設定「不翻譯某些路徑」（translateable_content）之下，頁面沒有語言前綴的網址（路徑與查詢字串）：
+	 * - 不翻譯的頁面只有這個網址能看，每種語言的網址（包括預設語言的子目錄）都轉址到它。
+	 * - 「只翻譯某些路徑」時，有翻譯的頁面也能在這個網址看（預設語言使用子目錄時，反而是子目錄轉址到它）。
+	 * 沒有這個設定，或頁面照一般規則處理時回傳 null。是否翻譯由 TranslatePress 自己的函式判斷：它先從網址開頭拿掉 home_url()。
+	 *
+	 * @return array{path:string,translated:bool}|null
+	 */
+	public static function plainAddress( string $url ): ?array {
+		$rules = get_option( 'trp_advanced_settings', [] )['translateable_content'] ?? [];
+		$check = 'trp_exclude_include_do_not_redirect_on_excluded_pages';
+		if ( empty( $rules['paths'] ) || ! function_exists( $check ) ) {
+			return null;
+		}
+		$default = get_option( 'trp_settings', [] )['default-language'] ?? '';
+		$parts = parse_url( self::defaultLanguageUrl( $url ) ?? $url );
+		$path = self::withoutDefaultLanguagePrefix( (string) ( $parts['path'] ?? '/' ) ) . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' );
+		$home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+		$translated = $check( true, $default, home_url( substr( $path, strlen( $home ) ) ) ) !== false;
+		return ! $translated || ( $rules['option'] ?? '' ) === 'include' ? [ 'path' => $path, 'translated' => $translated ] : null;
+	}
+
+	/**
 	 * 多語外掛的語言網域：TranslatePress Multiple Domains 啟用的網域（小寫主機名稱）。drop-in 只服務網站本身的網域；
 	 * 關閉提前快取時這些網域的頁面由 WordPress 內的本機快取送出，清除時以路徑清除它們的本機副本（不送 CDN、不預載）。
 	 * 其他把頁面放在別的網域、而且 WordPress 以該網域為 home_url() 的外掛，可以用 ys_cache_language_hosts 篩選器加入，
@@ -194,29 +225,36 @@ final class YSCacheIntegrations {
 	 * 儲存）不替 home_url() 加語言前綴；舊版 SEO Pack 的相容轉換以 get_permalink() 產生各語言網址，在後台就會少了語言前綴
 	 * （/de/hallo/ 變成 /hallo/），清除時清不到。TranslatePress 自己在後台取得語言網址時，也以 trp_add_language_to_home_url_check_for_admin
 	 * 暫時關掉這個檢查（只在這次轉換期間，不影響其他程式）。
+	 * 另外補上這次請求裡 TranslatePress 沒有掛的篩選器，轉換後只移除自己掛上的：
+	 * - WP-Cron 與命令列：前台的 home_url 篩選器（define_frontend_hooks() 直接返回）。
+	 * - 「只翻譯某些路徑」時，TranslatePress 在沒有列出的路徑上不執行，包括 REST 請求（區塊編輯器儲存）、WP-Cron 與命令列：
+	 *   SEO Pack 換成翻譯後 slug 的篩選器。少了它只換得出原文的 slug，清除時清不到翻譯頁，預載也只排入會轉址的網址。
 	 *
 	 * @return mixed TranslatePress 回傳的網址。
 	 */
 	public static function urlForLanguage( object $converter, string $language, string $url ) {
 		self::$frontEndHomeUrls ??= static fn (): bool => false;
-		$wrap = function_exists( 'add_filter' ) && function_exists( 'remove_filter' );
-		// WP-Cron 與命令列裡 TranslatePress 不掛前台的 home_url 篩選器（define_frontend_hooks() 直接返回）：轉換期間暫時掛上。
-		$homeFilter = [ $converter, 'add_language_to_home_url' ];
-		$hookHome = $wrap && function_exists( 'has_filter' ) && is_callable( $homeFilter ) && has_filter( 'home_url', $homeFilter ) === false;
-		if ( $wrap ) {
-			add_filter( 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99 );
+		$hooks = [];
+		if ( function_exists( 'add_filter' ) && function_exists( 'remove_filter' ) ) {
+			$hooks[] = [ 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99, 1 ];
+			$seoPack = [ '\TRP_IN_Seo_Pack', 'get_seo_pack_instance' ];
+			foreach ( function_exists( 'has_filter' ) ? [
+				[ 'home_url', [ $converter, 'add_language_to_home_url' ], 1, 4 ],
+				[ 'trp_get_url_for_language', [ is_callable( $seoPack ) ? ( $seoPack()->slug_manager ?? null ) : null, 'get_slug_translated_url_for_language' ], 10, 3 ],
+			] : [] as $hook ) {
+				if ( is_callable( $hook[1] ) && has_filter( $hook[0], $hook[1] ) === false ) {
+					$hooks[] = $hook;
+				}
+			}
 		}
-		if ( $hookHome ) {
-			add_filter( 'home_url', $homeFilter, 1, 4 );
+		foreach ( $hooks as $hook ) {
+			add_filter( ...$hook );
 		}
 		try {
 			$variant = $converter->get_url_for_language( $language, $url, '' );
 		} finally {
-			if ( $hookHome ) {
-				remove_filter( 'home_url', $homeFilter, 1 );
-			}
-			if ( $wrap ) {
-				remove_filter( 'trp_add_language_to_home_url_check_for_admin', self::$frontEndHomeUrls, 99 );
+			foreach ( $hooks as $hook ) {
+				remove_filter( $hook[0], $hook[1], $hook[2] );
 			}
 		}
 		// 命令列沒有 HTTPS 時 TranslatePress 以 http:// 產生同主機、同連接埠的網址：沿用原網址的 scheme。
@@ -296,6 +334,12 @@ final class YSCacheIntegrations {
 		// YS CART localizes this header's value into storefront scripts during an HTML render.
 		if ( ! empty( $_SERVER['HTTP_X_YS_GUEST_TOKEN'] )
 			|| ! empty( $_SERVER['HTTP_X_WP_NONCE'] ) || ! empty( $_SERVER['HTTP_CART_TOKEN'] ) ) {
+			return true;
+		}
+
+		// 翻譯服務替某個語言抓原文頁，或請求看得到 Weglot 的未公開語言：頁面依這些標頭改變。提前快取的讀取器已依標頭分開存放或略過
+		// （YSCacheEarlyRequest），其他快取層只看網址，不能共用。
+		if ( ! $cacheFirst && array_intersect_key( $_SERVER, array_flip( [ ...YSCacheEarlyRequest::TRANSLATION_HEADERS, 'HTTP_WEGLOT_PRIVATE' ] ) ) ) {
 			return true;
 		}
 
@@ -1037,13 +1081,17 @@ final class YSCacheIntegrations {
 	 * 同樣會渲染，卻各是一個快取鍵；轉址被其他外掛移除時任何值都會渲染。只寫入雜湊本身，每個所在地只有一份。
 	 * 在 wp 階段（reviewSharedRender()）算一次，寫入前（輸出緩衝的回呼裡）只沿用結果，不在那裡建立 WC_Customer；
 	 * 沒有經過 wp 的請求不寫入。
+	 * User-Agent 含 bot、spider、crawl 的請求也不寫入：WooCommerce 一律當成商店所在地，而且不載入 geolocation.js。給一般訪客共用的話，
+	 * 別處的訪客不會被轉到自己的所在地，站內連結也不會補上 ?v=（每次點擊都要再轉址一次）。它們照常收到一般訪客寫入的副本。
 	 */
 	private static function geolocationHashAccepted( string $value, bool $rendered ): bool {
 		if ( $rendered || did_action( 'wp' ) === 0 ) {
 			return self::$geolocationHashes[ $value ] ?? false;
 		}
 		try {
-			$hash = is_callable( [ '\WC_Cache_Helper', 'geolocation_ajax_get_location_hash' ] ) ? \WC_Cache_Helper::geolocation_ajax_get_location_hash() : null;
+			// 與 WooCommerce 相同，比對它清理過的 User-Agent（夾在 HTML 標籤裡的 bot 也算）。
+			$hash = is_callable( [ '\WC_Cache_Helper', 'geolocation_ajax_get_location_hash' ] ) && ! preg_match( '~bot|spider|crawl~i', wc_get_user_agent() )
+				? \WC_Cache_Helper::geolocation_ajax_get_location_hash() : null;
 		} catch ( \Throwable $failure ) {
 			$hash = null;
 		}

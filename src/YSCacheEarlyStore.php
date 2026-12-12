@@ -22,7 +22,8 @@ final class YSCacheEarlyStore {
     /** 另外快取參數正規化後的長度上限（見 YSCacheEarlyRequest::queryParts()）。 */
     public const MAX_QUERY_LENGTH = 1024;
     private const FORMAT = 4;
-    private const MAX_HTML = 2097152;
+    /** 可存的頁面大小上限（壓縮前）。 */
+    public const MAX_HTML = 2097152;
     private const MAX_STORED = 1048576;
     private const MAX_METADATA = 16384;
     private const MAX_PAGES_PER_BUCKET = 32;

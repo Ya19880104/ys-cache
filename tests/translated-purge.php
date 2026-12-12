@@ -40,6 +40,9 @@ namespace {
         if ( $name === 'home' ) {
             return $GLOBALS['home_option'] ?? $default; // 網站位址（home 選項）：只有 siteBase() 的測試設定，其餘沿用 home_url()。
         }
+        if ( $name === 'trp_advanced_settings' ) {
+            return $GLOBALS['trp_advanced'] ?? $default;
+        }
         return $name === 'trp_settings' ? [ 'publish-languages' => [ 'zh_TW', 'de_DE', 'fr_FR' ], 'trp-multiple-domains' => $GLOBALS['language_domains'] ?? [] ] : $default;
     }
 
@@ -82,6 +85,11 @@ namespace {
     };
     expect_same( 'https://store.example.test:8443/de/hallo/', YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $port, 'de_DE', 'https://store.example.test:8443/hello/' ),
         'Keep the scheme of the same host and port' );
+
+    // TranslatePress 停用後「不翻譯某些路徑」的設定仍留在資料庫，判斷它的函式已經不在：當成沒有這項設定。
+    $GLOBALS['trp_advanced'] = [ 'translateable_content' => [ 'option' => 'include', 'paths' => '/about/' ] ];
+    expect_same( null, YangSheep\Cache\YSCacheIntegrations::plainAddress( 'https://store.example.test/hello/' ), 'Ignore path rules left behind by a deactivated TranslatePress' );
+    unset( $GLOBALS['trp_advanced'] );
 
     // TranslatePress Multiple Domains：啟用的語言網域（小寫主機名稱），停用或空白的不列入。
     expect_same( [], YangSheep\Cache\YSCacheIntegrations::languageHosts(), 'Without Multiple Domains there are no language hosts' );
@@ -428,6 +436,76 @@ namespace {
     expect_same( 1, substr_count( $template, 'if ( ! empty( $preloadStatus[\'full\'] ) && ! YangSheep\Cache\Admin\YSCacheAdmin::preloadPaused( $preloadStatus ) )' ),
         'Hide the full-preload line while preload is paused' );
     expect_same( 1, substr_count( $template, "'A full preload of all public pages starts on the next run.'" ), 'The full-preload line is printed in one place' );
+
+    // TranslatePress 在某些請求裡不執行（「只翻譯某些路徑」時，區塊編輯器的 REST 請求與 WP-Cron 都不在指定的路徑裡）：SEO Pack 的 slug
+    // 翻譯沒有掛上。轉換期間暫時掛上，否則清除與預載的是 /de/hello-world/，訪客看到的 /de/hallo-welt/ 會留下舊內容。
+    if ( ! function_exists( 'add_filter' ) ) {
+        function add_filter( $hook, $callback, $priority = 10, $args = 1 ) {
+            $GLOBALS['filters'][ $hook ][ $priority ][] = $callback;
+            $GLOBALS['filter_args'][ $hook ] = $args;
+            return true;
+        }
+
+        function has_filter( $hook, $callback = false ) {
+            foreach ( $GLOBALS['filters'][ $hook ] ?? [] as $priority => $callbacks ) {
+                if ( in_array( $callback, $callbacks, true ) ) {
+                    return $priority;
+                }
+            }
+            return false;
+        }
+
+        function remove_filter( $hook, $callback, $priority = 10 ) {
+            $GLOBALS['filters'][ $hook ][ $priority ] = array_filter( $GLOBALS['filters'][ $hook ][ $priority ] ?? [], static fn ( $one ): bool => $one !== $callback );
+            return true;
+        }
+    }
+    /** 掛著的回呼數量：[ home_url 的語言前綴, 後台檢查, slug 翻譯 ]。 */
+    $hooked = static fn (): array => array_map( static fn ( string $hook ): int => array_sum( array_map( 'count', $GLOBALS['filters'][ $hook ] ?? [] ) ),
+        [ 'home_url', 'trp_add_language_to_home_url_check_for_admin', 'trp_get_url_for_language' ] );
+    $running = new class {
+        public array $during = [];
+        public function add_language_to_home_url( $url ) {
+            return $url;
+        }
+        public function get_url_for_language( $language, $url, $tag ) {
+            $this->during = ( $GLOBALS['hooked'] )();
+            $new = str_replace( '.test/', '.test/de/', $url );
+            foreach ( $GLOBALS['filters']['trp_get_url_for_language'] ?? [] as $callbacks ) {
+                foreach ( $callbacks as $callback ) {
+                    $new = $callback( ...array_slice( [ $new, $url, $language ], 0, $GLOBALS['filter_args']['trp_get_url_for_language'] ) );
+                }
+            }
+            return $new;
+        }
+    };
+    $convert = static fn (): array => [ YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $running, 'de_DE', 'https://store.example.test/hello-world/' ), $running->during, $hooked() ];
+    expect_same( [ 'https://store.example.test/de/hello-world/', [ 1, 1, 0 ], [ 0, 0, 0 ] ], $convert(), 'Without SEO Pack only the front-end home URL is hooked during the conversion' );
+    // 舊版 SEO Pack 同名的類別沒有 get_seo_pack_instance()；新版以它取得掛 slug 翻譯的物件。
+    if ( ! class_exists( 'TRP_IN_Seo_Pack' ) ) {
+        final class TRP_IN_Seo_Pack {
+            public static ?self $pack = null;
+            public ?object $slug_manager = null;
+            public static function get_seo_pack_instance(): self {
+                return self::$pack ??= new self();
+            }
+        }
+    }
+    expect_same( [ 'https://store.example.test/de/hello-world/', [ 1, 1, 0 ], [ 0, 0, 0 ] ], $convert(), 'Skip a SEO Pack without a slug manager' );
+    TRP_IN_Seo_Pack::get_seo_pack_instance()->slug_manager = new class {
+        public int $calls = 0;
+        public function get_slug_translated_url_for_language( $url, $original, $language ) {
+            $this->calls++;
+            return $original === 'https://store.example.test/hello-world/' && $language === 'de_DE' ? str_replace( '/hello-world/', '/hallo-welt/', $url ) : $url;
+        }
+    };
+    $slugs = TRP_IN_Seo_Pack::get_seo_pack_instance()->slug_manager;
+    expect_same( [ 'https://store.example.test/de/hallo-welt/', [ 1, 1, 1 ], [ 0, 0, 0 ] ], $convert(), 'Translate slugs where TranslatePress does not run, and leave no filter behind' );
+    // TranslatePress 照常執行的請求：它自己掛上的篩選器只套用一次，轉換後仍然掛著。
+    add_filter( 'trp_get_url_for_language', [ $slugs, 'get_slug_translated_url_for_language' ], 10, 3 );
+    add_filter( 'home_url', [ $running, 'add_language_to_home_url' ], 1, 4 );
+    $slugs->calls = 0;
+    expect_same( [ [ 'https://store.example.test/de/hallo-welt/', [ 1, 1, 1 ], [ 1, 0, 1 ] ], 1 ], [ $convert(), $slugs->calls ], 'Leave the filters TranslatePress hooked itself alone' );
 
     echo "Translated purge checks passed.\n";
 }

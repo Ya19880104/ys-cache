@@ -45,7 +45,7 @@ final class YSCachePreload {
     private const FRESH_SECONDS = 5400;
     private const REFRESH_SECONDS = 3600;
     private const MIN_REFRESH_SECONDS = 300;
-    /** 兩個裝置都無法寫入（排除、不可快取、轉址）的路徑，這段時間內不再由整批預載排入。 */
+    /** 兩個裝置都無法寫入（排除、不可快取、轉址）的路徑，這段時間內不再由整批預載排入（清除全站後除外，見 withFull()）。 */
     private const COOLDOWN_SECONDS = 21600;
     private const TOKEN_WINDOW = 300;
     private const MAX_ATTEMPTS = 2;
@@ -398,6 +398,11 @@ final class YSCachePreload {
         if ( $runLock === null ) {
             return;
         }
+        // ALTERNATE_WP_CRON 讓 WP-Cron 在訪客的請求裡執行：在 /de/ 這類請求裡 TranslatePress 替 home_url() 加上語言前綴，WordPress
+        // 就認不出 sitemap 與佇列裡的網址是哪一頁，購物車等私有頁與取消的預載對象會混進清單。執行期間請它不要加（它自己提供的篩選器），
+        // 清單才與 wp-cron.php 裡算出的相同；換算各語言網址時 YSCacheIntegrations::urlForLanguage() 另外跳過整個檢查，不受影響。
+        $plainHome = static fn (): bool => true;
+        add_filter( 'trp_skip_add_language_to_home_url', $plainHome, 99 );
         try {
             if ( ! flock( $runLock, LOCK_EX | LOCK_NB ) ) {
                 return;
@@ -437,7 +442,7 @@ final class YSCachePreload {
                 $excluded = $skipping ? array_values( array_diff( $everything, $paths ) ) : [];
                 $sitemap = self::sitemapShare( $paths, $settings );
                 self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch, $skipping, $excluded, $sitemap ): array {
-                    $state = self::withFull( $state, $paths, time(), $epoch );
+                    $state = self::withFull( $state, $paths, time(), $epoch, ! YSCache::geolocationRedirects() );
                     $state['query'] = [ 'count' => count( $query ), 'examples' => array_slice( $query, 0, 5 ) ];
                     $state['sitemap'] = $sitemap;
                     // 帶另外快取參數的項目（例如 YS CART 的 ?product=）：清除它們所在的路徑群組時一起重新排入。
@@ -495,6 +500,7 @@ final class YSCachePreload {
                 } );
             }
         } finally {
+            remove_filter( 'trp_skip_add_language_to_home_url', $plainHome, 99 );
             flock( $runLock, LOCK_UN );
             fclose( $runLock );
         }
@@ -1032,7 +1038,7 @@ final class YSCachePreload {
 
     /**
      * 要預載的網站路徑，依重要性排列（超過 2,000 個時保留前面的）：
-     * 首頁、商店頁（WooCommerce 與 YS CART）、文章列表頁 → 頁面（排除購物車、結帳、帳戶與 YS CART 私有頁）
+     * 首頁（Polylang 的每種語言）、商店頁（WooCommerce 與 YS CART）、文章列表頁 → 頁面（排除購物車、結帳、帳戶與 YS CART 私有頁）
      * → 分類（商品分類、文章分類、YS CART 分類等階層分類）→ 商品（WooCommerce 與 YS CART）
      * → 全部文章與其他可公開瀏覽的內容類型 → 標籤等非階層分類 → sitemap 裡其他分組沒有涵蓋的網址（YSCacheSitemaps）。
      * 設定「預載對象」取消的分組不列入（首頁、文章列表頁與商店頁本身也是頁面，取消它們時也從頁面裡拿掉）。
@@ -1053,8 +1059,7 @@ final class YSCachePreload {
         $special = [];
         $kept = [];
         if ( ! isset( $skip['home'] ) ) {
-            $urls[] = home_url( '/' );
-            $kept[] = get_option( 'show_on_front' ) === 'page' ? (int) get_option( 'page_on_front' ) : 0;
+            array_push( $urls, ...self::homeUrls() );
         } elseif ( get_option( 'show_on_front' ) === 'page' ) {
             $special[] = (int) get_option( 'page_on_front' );
         }
@@ -1087,15 +1092,13 @@ final class YSCachePreload {
                 }
             }
         }
-        // 反過來：取消「頁面」而保留首頁、商店頁或文章列表頁時，它們已發布、沒有密碼的各語言版本（Polylang）也照常預載
-        // （草稿、私人與密碼保護的翻譯不能共用快取）。
+        // 反過來：取消「頁面」而保留商店頁或文章列表頁時，它們已發布、沒有密碼的各語言版本（Polylang）也照常預載
+        // （首頁的各語言版本已由 homeUrls() 列入）。
         if ( isset( $skip['pages'] ) && function_exists( 'pll_get_post_translations' ) ) {
             foreach ( array_filter( $kept, static fn ( int $id ): bool => $id > 0 ) as $id ) {
                 foreach ( (array) pll_get_post_translations( $id ) as $translation ) {
                     $translation = (int) $translation;
-                    $post = $translation !== $id && function_exists( 'get_post' ) ? get_post( $translation ) : null;
-                    if ( is_object( $post ) && ( $post->post_status ?? '' ) === 'publish' && (string) ( $post->post_password ?? '' ) === ''
-                        && is_string( $link = get_permalink( $translation ) ) ) {
+                    if ( $translation !== $id && self::published( $translation ) && is_string( $link = get_permalink( $translation ) ) ) {
                         $urls[] = $link;
                     }
                 }
@@ -1148,6 +1151,33 @@ final class YSCachePreload {
     }
 
     /**
+     * 首頁的網址。Polylang 每種語言有自己的首頁，網址由它提供：/en/，或首頁翻譯自己的網址（/en/home-en/）；預設語言也帶前綴時
+     * / 只會轉址，不列入。其他網域的首頁由 sitePaths() 略過。首頁是靜態頁面時，翻譯還沒發布或有密碼的語言不列入
+     * （pll_home_url() 仍傳回網址，但打開不是能共用的頁面）；完全沒有翻譯的語言照常列入，首頁顯示它的文章。
+     *
+     * @return string[]
+     */
+    private static function homeUrls(): array {
+        $urls = [];
+        if ( function_exists( 'pll_languages_list' ) && function_exists( 'pll_home_url' ) ) {
+            $front = get_option( 'show_on_front' ) === 'page' ? (int) get_option( 'page_on_front' ) : 0;
+            $pages = $front > 0 && function_exists( 'pll_get_post_translations' ) ? (array) pll_get_post_translations( $front ) : [];
+            foreach ( (array) pll_languages_list( [ 'fields' => 'slug' ] ) as $slug ) {
+                if ( ! isset( $pages[ $slug ] ) || self::published( (int) $pages[ $slug ] ) ) {
+                    $urls[] = pll_home_url( $slug );
+                }
+            }
+        }
+        return $urls !== [] ? $urls : [ home_url( '/' ) ];
+    }
+
+    /** 已發布、沒有密碼的內容。草稿、私人與密碼保護的頁面不能共用快取。 */
+    private static function published( int $id ): bool {
+        $post = function_exists( 'get_post' ) ? get_post( $id ) : null;
+        return is_object( $post ) && ( $post->post_status ?? '' ) === 'publish' && (string) ( $post->post_password ?? '' ) === '';
+    }
+
+    /**
      * 帶查詢字串、但不是只有另外快取參數的本站網址（例如 ?p=12，或 YS CART 商品網址多帶了其他參數）。提前快取不能送出這種網址，
      * 預載也略過；整批預載時記下數量與幾個例子，設定頁據此說明，而不是默默少掉這些頁面。
      *
@@ -1178,6 +1208,8 @@ final class YSCachePreload {
      * 轉換器替每個發布語言都換出與原網址不同的網址時，原網址不是任何語言的正式網址，只會轉址到它們，所以只排入轉換結果：
      * 「預設語言也使用子目錄」時 WP-Cron 與 WP-CLI 列出的沒有前綴的網址，以及 ALTERNATE_WP_CRON 讓預載在 /de/ 這類前台請求裡執行時，
      * 帶語言前綴、slug 卻是原文的網址（SEO Pack 轉址到翻譯後的 slug）。否則它們會占掉名額、每次冷卻到期都再送一次，設定頁也列成轉址頁。
+     * 「不翻譯某些路徑」設定例外（YSCacheIntegrations::plainAddress()）：不翻譯的頁面只排入沒有前綴的網址；只翻譯某些路徑時，有翻譯的
+     * 頁面也排入沒有前綴的網址（預設語言的子目錄仍一起排入：目前的版本轉址到沒有前綴的網址，轉址方向改變時才不會漏掉）。
      */
     private static function withTranslations( array $paths, string $host, string $exclude ): array {
         // 逐一轉換，清單滿了就停，不替注定被截掉的網址查翻譯（沒有 TranslatePress 時每次呼叫都立即回傳空陣列）。
@@ -1188,10 +1220,12 @@ final class YSCachePreload {
             if ( count( $accepted ) >= self::MAX_PATHS ) {
                 break;
             }
+            $plain = YSCacheIntegrations::plainAddress( 'https://' . $host . $path );
+            $path = $plain['path'] ?? $path;
             $url = 'https://' . $host . $path;
-            $translations = YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [];
+            $translations = $plain['translated'] ?? true ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
             $group = [ $path, ...$translations ];
-            if ( $translations !== [] ) {
+            if ( $plain === null && $translations !== [] ) {
                 $languages ??= count( YSCacheIntegrations::publishedLanguages() );
                 if ( count( array_unique( $translations ) ) >= $languages ) {
                     $group = $translations;
@@ -1512,16 +1546,35 @@ final class YSCachePreload {
         return $state;
     }
 
-    /** 整批預載：把尚未排入、且不在冷卻期的路徑接在佇列後面。 */
-    public static function withFull( array $state, array $paths, int $now, string $epoch ): array {
+    /**
+     * 整批預載：把尚未排入、且不在冷卻期的路徑接在佇列後面。上次整批之後清除過全站（儲存區換代）時，冷卻中的路徑也解除冷卻、
+     * 接在最後重新檢查：整站的轉址剛結束（例如 WooCommerce 不再用「地理位置（支援頁面快取）」、停用了要求登入的外掛），或站方修好
+     * 頁面後清除全站，都不必再等 6 小時；仍然轉址或無法快取的頁面也不會擋在其他頁面前面。$recheck 是 false 時（WooCommerce 仍把每個
+     * 網址轉到 ?v=，見 YSCache::geolocationRedirects()）照常冷卻：再請求一次只會得到同一個轉址。
+     */
+    public static function withFull( array $state, array $paths, int $now, string $epoch, bool $recheck = true ): array {
         $seq = ++$state['seq'];
+        $purged = $recheck && $epoch !== '' && $state['epoch'] !== '' && $epoch !== $state['epoch'];
+        $cooled = [];
         foreach ( $paths as $path ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
                 break;
             }
-            if ( is_string( $path ) && self::validPath( $path ) && ! isset( $state['pending'][ $path ] ) && ( $state['cooldown'][ $path ] ?? 0 ) <= $now ) {
-                $state['pending'][ $path ] = $seq;
+            if ( ! is_string( $path ) || ! self::validPath( $path ) || isset( $state['pending'][ $path ] ) ) {
+                continue;
             }
+            if ( ( $state['cooldown'][ $path ] ?? 0 ) <= $now ) {
+                $state['pending'][ $path ] = $seq;
+            } elseif ( $purged ) {
+                $cooled[] = $path;
+            }
+        }
+        foreach ( $cooled as $path ) {
+            if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
+                break;
+            }
+            unset( $state['cooldown'][ $path ], $state['notes'][ $path ] );
+            $state['pending'][ $path ] = $seq;
         }
         $state['full'] = false;
         $state['last_full'] = $now;

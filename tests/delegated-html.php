@@ -136,7 +136,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         public function query( string $query ): int { return 0; }
     };
 
-    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage' ] as $class ) {
+    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage' ] as $class ) {
         require ABSPATH . 'src/' . $class . '.php';
     }
     $cache = YangSheep\Cache\YSCache::instance();
@@ -213,6 +213,26 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         function WC() {}
         function is_cart() { return true; }
         function is_checkout() { return false; }
+    }
+    if ( str_starts_with( $path, '/translated-' ) ) {
+        // TranslatePress 的非預設語言：translate_page() 是 init 開始的輸出緩衝，翻譯整頁時先以同一個方法翻譯頁面裡的 HTML 片段，
+        // 每一次都以 trp_translated_html 結束。/translated-token/ 的訪客權杖只出現在翻譯後的整頁。/translated-snippet/ 的篩選器不是從
+        // translate_page() 套用的，不能確定拿到的是整頁。
+        class TRP_Translate_Press {}
+        $TRP_LANGUAGE = 'de_DE';
+        ob_start( [ new class( $cache ) {
+            public function __construct( private YangSheep\Cache\YSCache $cache ) {}
+            public function translate_snippet( string $output ): string {
+                return $this->cache->rewriteTranslatedHtml( str_replace( '<p>fixture</p>', '<p>Vorlage</p>', $output ), 'de_DE', 'en_US', false );
+            }
+            public function translate_page( string $output ): string {
+                if ( str_contains( $output, '<p>fixture</p>' ) ) {
+                    $output = str_replace( '<p>fixture</p>', $this->translate_page( '<p>Vorlage</p>' )
+                        . ( $GLOBALS['path'] === '/translated-token/' ? '<script>example = {"guestToken":"fixture"};</script>' : '' ), $output );
+                }
+                return $this->cache->rewriteTranslatedHtml( $output, 'de_DE', 'en_US', false );
+            }
+        }, $path === '/translated-snippet/' ? 'translate_snippet' : 'translate_page' ] );
     }
     $cache->holdExternalHtml();
     $cache->captureGeneration();
@@ -380,6 +400,12 @@ try {
     check( $headers['cross-origin-embedder-policy'] ?? '', 'unsafe-none', 'COEP remains' );
     check( $headers['cross-origin-opener-policy'] ?? '', 'unsafe-none', 'COOP remains' );
     check( $headers['cross-origin-resource-policy'] ?? '', 'cross-origin', 'CORP remains' );
+    // TranslatePress 的翻譯頁以翻譯後的整頁判斷能不能交給外層快取，不是先翻譯完的片段。
+    foreach ( [ '/translated-page/' => [ 'DELEGATED', false ], '/translated-token/' => [ 'BYPASS', true ], '/translated-snippet/' => [ 'BYPASS', true ] ] as $path => $expected ) {
+        [ $body, $headers ] = request( $address, $path );
+        check( str_contains( (string) $body, '<p>Vorlage</p>' ), true, 'The visitor receives the translation of ' . $path );
+        check( [ $headers['x-ys-cache'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], $expected, 'The whole translated page decides for ' . $path );
+    }
 
     foreach ( [
         [ '/guest/', [ 'Cookie: wordpress_logged_in_mock=fixture' ] ],

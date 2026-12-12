@@ -1,5 +1,6 @@
 <?php
 
+use YangSheep\Cache\YSCacheEarlyOutput;
 use YangSheep\Cache\YSCacheEarlyRequest;
 use YangSheep\Cache\YSCacheEarlyStore;
 
@@ -9,6 +10,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 require_once dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
 require_once dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
+require_once dirname( __DIR__ ) . '/src/YSCacheEarlyOutput.php';
 
 /**
  * WordPress 載入前執行的整頁快取讀取器（由 wp-content/advanced-cache.php 呼叫）。
@@ -42,6 +44,7 @@ return static function ( $config = null ): void {
     if ( array_key_exists( YSCacheEarlyRequest::PRELOAD_HEADER, $_SERVER ) ) {
         $quietSession();
         $remember();
+        YSCacheEarlyOutput::open();
         return;
     }
     if ( ( defined( 'WP_ADMIN' ) && WP_ADMIN ) || ( defined( 'DOING_AJAX' ) && DOING_AJAX ) ||
@@ -114,6 +117,8 @@ return static function ( $config = null ): void {
             define( 'YS_CACHE_STRIPPED_QUERY', $stripped );
         }
         header( 'X-YS-Cache-Early: ' . $reason );
+        // 比所有外掛更早開啟輸出緩衝：寫入端存下的是其他外掛都處理完、訪客實際收到的頁面。
+        YSCacheEarlyOutput::open();
     };
     $entry = YSCacheEarlyStore::read( (string) ( $config['directory'] ?? '' ), (string) $config['host'], $request['path'], $request['variant'], (string) ( $request['query'] ?? '' ) );
     if ( $entry === null ) {

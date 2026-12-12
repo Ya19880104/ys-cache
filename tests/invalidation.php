@@ -270,6 +270,10 @@ function current_user_can( string $capability ): bool {
     return ( $capability === 'manage_woocommerce' && $GLOBALS['can_manage'] ) || ( $capability === 'manage_options' && ! empty( $GLOBALS['can_translate'] ) );
 }
 
+function wp_unslash( $value ) {
+    return is_array( $value ) ? array_map( 'wp_unslash', $value ) : ( is_string( $value ) ? stripslashes( $value ) : $value );
+}
+
 /** 測試替身：nonce 的值是「nonce-動作名稱」。 */
 function wp_verify_nonce( $nonce, $action ) {
     return is_string( $nonce ) && $nonce === 'nonce-' . $action ? 1 : false;
@@ -478,12 +482,54 @@ expect_global( 'advanced_woo_discount_rules_after_save_rule', 3, [] );
 expect_global( 'advanced_woo_discount_rules_after_delete_rule', 3 );
 expect_global( 'advanced_woo_discount_rules_after_delete_rules' );
 expect_global( 'elementor/core/files/clear_cache' );
+// Autoptimize 清掉自己合併出來的 CSS 與 JS 之後，在 shutdown 優先序 11 通知頁面快取：存下的頁面引用的正是那些檔案。
+request();
+add_action( 'shutdown', static fn () => fire( 'autoptimize_action_cachepurged' ), 11, 0 );
+fire( 'shutdown' );
+assert_count( 1, 'Autoptimize deleted the files that cached pages refer to' );
+assert_scoped( [], 'Autoptimize deleted the files that cached pages refer to' );
 // 刪除圖片時核心以 object_id 0 一次移除所有使用它的精選圖片。
 expect_global( 'deleted_post_meta', [ 81, 82 ], 0, '_thumbnail_id', 20 );
 expect_nothing( 'deleted_post_meta', [ 83 ], 0, '_product_image_gallery', 20 );
 
 // WooCommerce 設定頁儲存、商品拖曳排序與影響所有商店頁面的選項：清除全站。
 expect_global( 'woocommerce_settings_saved' );
+// 稅率存在自己的資料表：REST API（含 wp wc tax）新增、修改、刪除，與匯入稅率 CSV。
+expect_global( 'woocommerce_rest_insert_tax', (object) [ 'tax_rate_id' => 3 ], [], true );
+expect_global( 'woocommerce_rest_insert_tax', (object) [ 'tax_rate_id' => 3 ], [], false );
+expect_global( 'woocommerce_rest_delete_tax', (object) [ 'tax_rate_id' => 3 ], [], [] );
+expect_global( 'import_end' );
+// WooCommerce Tax、TaxJar 等自動計稅外掛在顧客的購物車算稅時新增或更新稅率：不清除任何頁面。
+expect_nothing( 'woocommerce_tax_rate_added', 3, [ 'tax_rate' => '5.0000' ] );
+expect_nothing( 'woocommerce_tax_rate_updated', 3, [ 'tax_rate' => '5.0000' ] );
+// 後台的稅率表以 AJAX 儲存（只改郵遞區號或城市時沒有任何掛鉤）：只在權限與 WooCommerce 自己的 nonce（依稅率類別）都通過時清除。
+$taxRequest = static function ( array $post, bool $manager = true ): void {
+    request();
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+    $_POST = [ 'action' => 'woocommerce_tax_rates_save_changes', 'changes' => [ 3 => [ 'postcode' => [ '10001' ] ] ] ] + $post;
+    $GLOBALS['can_manage'] = $manager;
+    fire( 'wp_ajax_woocommerce_tax_rates_save_changes' );
+    assert_count( 0, 'Tax rate table before shutdown' );
+    fire( 'shutdown' );
+};
+foreach ( [
+    'standard rates' => [ 'wc_tax_nonce' => 'nonce-wc_tax_nonce-class:', 'current_class' => '' ],
+    'standard rates without a class' => [ 'wc_tax_nonce' => 'nonce-wc_tax_nonce-class:' ],
+    'a tax class' => [ 'wc_tax_nonce' => 'nonce-wc_tax_nonce-class:reduced-rate', 'current_class' => 'reduced-rate' ],
+] as $label => $post ) {
+    $taxRequest( $post );
+    assert_count( 1, 'Saving the tax rate table of ' . $label );
+}
+foreach ( [
+    'another class' => [ [ 'wc_tax_nonce' => 'nonce-wc_tax_nonce-class:', 'current_class' => 'reduced-rate' ], true ],
+    'a forged nonce' => [ [ 'wc_tax_nonce' => 'forged', 'current_class' => '' ], true ],
+    'no nonce' => [ [ 'current_class' => '' ], true ],
+    'a nonce list' => [ [ 'wc_tax_nonce' => [ 'nonce-wc_tax_nonce-class:' ], 'current_class' => '' ], true ],
+    'a user who cannot manage the store' => [ [ 'wc_tax_nonce' => 'nonce-wc_tax_nonce-class:', 'current_class' => '' ], false ],
+] as $label => [ $post, $manager ] ) {
+    $taxRequest( $post, $manager );
+    assert_count( 0, 'Ignore a tax rate request with ' . $label );
+}
 expect_global( 'woocommerce_after_product_ordering', $product->ID, [ $product->ID => 2 ] );
 expect_global( 'woocommerce_after_single_product_ordering', $product->ID, 2 );
 foreach ( [

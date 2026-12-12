@@ -170,11 +170,19 @@ final class YSCacheInvalidation {
             'ys_ec_product_auto_unpublished', 'ys_ec_category_saved', 'ys_ec_category_deleted',
             'advanced_woo_discount_rules_after_save_rule', 'advanced_woo_discount_rules_after_delete_rule',
             'advanced_woo_discount_rules_after_delete_rules', 'elementor/core/files/clear_cache',
+            // Autoptimize 清掉自己合併出來的 CSS 與 JS（儲存設定、工具列、WP-CLI、更新）：存下的頁面引用的正是那些檔案。
+            'autoptimize_action_cachepurged',
             // WooCommerce 設定頁儲存、商品拖曳排序（直接改 menu_order，不經文章 hook）。
             'woocommerce_settings_saved', 'woocommerce_after_product_ordering', 'woocommerce_after_single_product_ordering',
+            // 稅率存在自己的資料表：REST API（含 wp wc tax）的變更，以及匯入完成（稅率 CSV、WordPress 匯入工具）。後台的稅率表見
+            // taxRatesRequest()。不用 woocommerce_tax_rate_added／updated：WooCommerce Tax、TaxJar 等自動計稅外掛在顧客的購物車算稅時
+            // 就會新增或更新稅率，每個新地址都會清除全站。
+            'woocommerce_rest_insert_tax', 'woocommerce_rest_delete_tax', 'import_end',
         ] as $hook ) {
             add_action( $hook, [ $this, 'mark' ], 10, 0 );
         }
+        // 在 WooCommerce 的處理器之前執行（處理器最後會 wp_die()，shutdown 的清除照常送出）。
+        add_action( 'wp_ajax_woocommerce_tax_rates_save_changes', [ $this, 'taxRatesRequest' ], 1, 0 );
         // Woo Discount Rules 可以只切換規則狀態而不觸發儲存 hook，從後台 AJAX 請求判斷。
         add_action( 'admin_init', [ $this, 'discountRulesRequest' ], 10, 0 );
         // SEO Pack 清空 slug 翻譯時刪掉資料後就略過 trp_update_*_slug，String Translation 的刪除鈕也沒有任何掛鉤：
@@ -829,6 +837,20 @@ final class YSCacheInvalidation {
         // phpcs:enable
         if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' && $action === 'wdr_ajax' && is_string( $method )
             && preg_match( self::DISCOUNT_RULE_METHODS, $method ) && current_user_can( 'manage_woocommerce' ) ) {
+            $this->mark();
+        }
+    }
+
+    /**
+     * WooCommerce 後台的稅率表以 AJAX 儲存，不經過 woocommerce_settings_saved，只改郵遞區號或城市時也沒有任何掛鉤。與它的處理器相同，
+     * 權限與它自己的 nonce（依稅率類別）都通過時清除全站，外站偽造的請求不會觸發清除。
+     */
+    public function taxRatesRequest(): void {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- 下面以 wp_verify_nonce() 驗證。
+        $nonce = isset( $_POST['wc_tax_nonce'] ) && is_string( $_POST['wc_tax_nonce'] ) ? wp_unslash( $_POST['wc_tax_nonce'] ) : '';
+        $class = isset( $_POST['current_class'] ) && is_string( $_POST['current_class'] ) ? wp_unslash( $_POST['current_class'] ) : '';
+        // phpcs:enable
+        if ( $nonce !== '' && wp_verify_nonce( $nonce, 'wc_tax_nonce-class:' . $class ) && current_user_can( 'manage_woocommerce' ) ) {
             $this->mark();
         }
     }

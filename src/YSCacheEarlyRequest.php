@@ -43,6 +43,8 @@ final class YSCacheEarlyRequest {
         'blc_products_wish_list', 'yith_wcwl_session_', 'tinv_wishlistkey',
         'woocommerce_current_currency', 'wmc_current_currency', 'woocs_current_currency', 'aelia_cs_selected_currency',
         'wcml_client_currency', 'trp_language', 'woo-share',
+        // Weglot 的未公開語言：開過私人連結的訪客在語言切換選單看得到它。
+        'weglot_allow_private',
     ];
     /**
      * 購物車可能有商品：WooCommerce（傳統流程與區塊的 Store API）加入商品時設定前兩個 cookie，購物車清空時刪掉；它們在瀏覽器關閉時
@@ -56,7 +58,7 @@ final class YSCacheEarlyRequest {
     /**
      * 寫入端可接受的分析 cookie：只供 JavaScript 或伺服器事件讀取，渲染頁面時不會用到。
      * woocommerce_geo_hash 是 WooCommerce「地理位置（支援頁面快取）」的 geolocation.js 記下的所在地雜湊，只有這支腳本讀取
-     * （WooCommerce 的 PHP 只在結帳更新時設定它）；頁面依網址的 ?v= 渲染，所以帶著它的訪客照常能寫入。
+     * （WooCommerce 的 PHP 只在結帳更新時設定它）；頁面依網址的 ?v= 渲染，所以它與 ?v= 相同時照常能寫入（不同時見 evaluate()）。
      */
     public const ANALYTICS_COOKIES = [
         '_ga', '_gid', '_gat', '_gcl_', '_fbp', '_fbc', '_ttp', '_clck', '_clsk', '_uet', '_pin_', 'sbjs_',
@@ -89,7 +91,17 @@ final class YSCacheEarlyRequest {
         'HTTP_X_WP_LOCALE', 'HTTP_X_WP_LANGUAGE', 'HTTP_X_LANGUAGE', 'HTTP_X_LOCALE', 'HTTP_X_OVERRIDE_LOCALE',
         'HTTP_X_TRP_LANGUAGE', 'HTTP_X_TRANSLATEPRESS_LANGUAGE', 'HTTP_X_WPML_LANGUAGE', 'HTTP_X_FORWARDED_LANGUAGE',
         'HTTP_X_ORIGINAL_URL', 'HTTP_X_ORIGINAL_URI', 'HTTP_X_REWRITE_URL',
+        // 看得到 Weglot 的未公開語言：任何人都能送。
+        'HTTP_WEGLOT_PRIVATE',
     ];
+
+    /**
+     * 翻譯服務替某個語言抓原文頁來翻譯時帶的標頭，值是語言代碼：Linguise 向網站自己抓，GTranslate 付費版由它的翻譯網路抓。
+     * 外掛依這個標頭改變頁面：兩者都換文字方向，Linguise 另外在 WooCommerce 的 AJAX 網址加上語言。網站啟用的語言（設定的
+     * translation_headers，見 YSCacheEarly::translationHeaders()）各存一份；其他值交給 WordPress，因為任何人都能送這個標頭，
+     * 不能讓它改到共用的副本。
+     */
+    public const TRANSLATION_HEADERS = [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE', 'HTTP_X_GT_LANG' ];
 
     /** 同步時未提供清單的預設排除 cookie（包含購物車）。 */
     public static function defaultDenyCookies(): array {
@@ -109,6 +121,14 @@ final class YSCacheEarlyRequest {
         $cookie = self::cookieReason( $server, $cookies, $config );
         if ( $cookie !== null ) {
             return $cookie;
+        }
+        // WooCommerce「地理位置（支援頁面快取）」：訪客的所在地已記在 woocommerce_geo_hash，網址的 ?v= 卻是別處的（例如別國朋友分享的
+        // 連結）。交給 WordPress，由 WooCommerce 轉到訪客自己的所在地；送出副本就不會被修正，因為 geolocation.js 問到的所在地與 cookie
+        // 相同時不轉址。還沒有這個 cookie 的訪客由那支腳本轉址，照常送出。
+        $location = $cookies['woocommerce_geo_hash'] ?? '';
+        $query = '&' . ( $path['query'] ?? '' ) . '&';
+        if ( is_string( $location ) && $location !== '' && str_contains( $query, '&v=' ) && ! str_contains( $query, '&v=' . $location . '&' ) ) {
+            return 'cookie';
         }
         $variant = self::variant( $server, $config );
         if ( $variant === null ) {
@@ -704,7 +724,7 @@ final class YSCacheEarlyRequest {
         return true;
     }
 
-    /** 變體只分裝置（與 wp_is_mobile() 一致），加上可選的語言建議。 */
+    /** 變體只分裝置（與 wp_is_mobile() 一致），加上可選的語言建議，以及翻譯服務抓原文頁時的語言（TRANSLATION_HEADERS）。 */
     public static function variant( array $server, array $config ): ?string {
         $agent = (string) ( $server['HTTP_USER_AGENT'] ?? '' );
         $hint = (string) ( $server['HTTP_SEC_CH_UA_MOBILE'] ?? '' );
@@ -722,6 +742,16 @@ final class YSCacheEarlyRequest {
             if ( $suggested !== '' && strcasecmp( $suggested, self::pageLanguage( (string) ( $server['REQUEST_URI'] ?? '' ), $config ) ) !== 0 ) {
                 $variant .= '-' . strtolower( $suggested );
             }
+        }
+        foreach ( self::TRANSLATION_HEADERS as $header ) {
+            // 空的標頭也算有帶：GTranslate 以 isset() 判斷。
+            if ( ! isset( $server[ $header ] ) ) {
+                continue;
+            }
+            if ( ! in_array( $server[ $header ], (array) ( $config['translation_headers'][ $header ] ?? [] ), true ) ) {
+                return null;
+            }
+            $variant .= '--' . strtolower( $server[ $header ] );
         }
         return $variant;
     }

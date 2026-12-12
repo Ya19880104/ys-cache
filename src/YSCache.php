@@ -48,8 +48,8 @@ final class YSCache {
     private ?array $fragmentsSnapshot = null;
     /** 渲染開始時的主機安全政策檔雜湊（寫入早期快取時一併記錄）。 */
     private string $earlyPolicy = '';
-    /** TranslatePress 非預設語言：等 trp_translated_html 輸出翻譯結果後再寫入。 */
-    private ?array $pendingEarly = null;
+    /** 這次渲染由最外層的輸出緩衝寫入提前快取（captureEarly()）。 */
+    private bool $earlyCapture = false;
     /** wp 階段已檢查過別名與 YS CART 參數形狀（reviewSharedRender()）。 */
     private bool $sharedRenderReviewed = false;
 
@@ -150,8 +150,11 @@ final class YSCache {
             ! self::variesByLocation() && YSCacheIntegrations::nonceVariant() !== null && ! self::geolocationRedirects();
     }
 
-    /** WooCommerce 的「預設顧客位置」是「地理位置（支援頁面快取）」：沒有 ?v= 的前台網址都先 307 轉到 ?v=<所在地雜湊>。 */
-    private static function geolocationRedirects(): bool {
+    /**
+     * WooCommerce 的「預設顧客位置」是「地理位置（支援頁面快取）」：沒有 ?v= 的前台網址都先 307 轉到 ?v=<所在地雜湊>。
+     * 預載請求的網址都沒有 ?v=，也只會得到這個轉址（YSCachePreload::withFull()）。
+     */
+    public static function geolocationRedirects(): bool {
         return function_exists( 'WC' ) && get_option( 'woocommerce_default_customer_address' ) === 'geolocation_ajax';
     }
 
@@ -465,14 +468,14 @@ final class YSCache {
 
     /**
      * 立即清除這些頁面：本機快取同步清除（同時通知預載重新產生），CDN 與主機層照舊排入背景佇列。
-     * $content 為 true 表示包含庫存以外的內容變更；YS CLOUD 只能整站清除，這時改清全站。
+     * $content 為 true 表示包含庫存以外的內容變更：YS CLOUD 只能整站清除，Weglot、ConveyThis 的翻譯頁網址換算不出來，這時改清全站。
      */
     public function invalidateStockOnChange( array $urls, bool $content = false ): void {
         $settings = self::settings();
         if ( empty( $settings['auto_purge'] ) ) {
             return;
         }
-        if ( $content && self::delegatesToCloud( $settings ) ) {
+        if ( $content && ( self::delegatesToCloud( $settings ) || YSCacheIntegrations::hasUnmappedTranslations() ) ) {
             $this->invalidateOnChange();
             return;
         }
@@ -1348,9 +1351,7 @@ final class YSCache {
         $this->frontendTemplate = true;
         if ( YSCacheEarly::active( $settings ) ) {
             // 早期讀取器啟用時不讀寫舊的本機快取：只有符合條件的乾淨渲染會寫入早期儲存區。
-            if ( $this->earlyEligible( $settings ) ) {
-                header( 'X-YS-Cache: MISS', true );
-                $this->captureEarly( $settings );
+            if ( $this->earlyEligible( $settings ) && $this->captureEarly( $settings ) ) {
                 return $template;
             }
             $this->releaseEarlyHold();
@@ -1526,11 +1527,13 @@ final class YSCache {
             return false;
         }
         $forms = (string) $settings['public_cf7_paths'];
+        // 快取鍵裡有 v 時，這次渲染的所在地就寫在網址（queryVariantAllowed() 已確認是這位訪客的雜湊）。
+        $located = str_contains( '&' . ( $this->earlyRequest['query'] ?? '' ), '&v=' );
         // 公開表單頁需要每位訪客各自的表單權杖，不放進早期快取。
         if ( self::excludedPath( $settings, $path ) ||
             ( $forms !== '' && ( self::match( $forms, $path, 'path' ) || self::match( $forms, $decoded, 'path' ) ) ) ||
             YSCacheIntegrations::bypass( false, false, true ) || ! apply_filters( 'ys_cache_allow_request', true, $path ) || self::comingSoon() ||
-            self::variesByLocation() ) {
+            self::variesByLocation( $located ) ) {
             return false;
         }
         return YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::languageVariant() !== null &&
@@ -1552,11 +1555,14 @@ final class YSCache {
      * WooCommerce 依地理定位計稅，或啟用了依國家定價／自動切換幣別的外掛。
      * WooCommerce「地理位置（支援頁面快取）」不算：所在地寫在網址的 ?v=，WooCommerce 只渲染雜湊與訪客所在地相符的網址，
      * 其他一律轉址，所以每個 ?v= 值的頁面人人相同，依值各存一份（YSCacheEarly::geolocationHashes()）。
+     * $located 是 false 表示這一頁的網址沒有 ?v=：WooCommerce 沒有轉址（網站的程式移除了它），含稅價依訪客所在地而不同，網址卻看不出
+     * 是哪裡。不針對單一頁面的判斷（預先抓取、迷你購物車片段）維持 true。
      */
-    private static function variesByLocation(): bool {
+    private static function variesByLocation( bool $located = true ): bool {
         $varies = false;
         if ( function_exists( 'WC' ) ) {
-            $varies = get_option( 'woocommerce_calc_taxes' ) === 'yes' && get_option( 'woocommerce_default_customer_address' ) === 'geolocation';
+            $address = get_option( 'woocommerce_default_customer_address' );
+            $varies = get_option( 'woocommerce_calc_taxes' ) === 'yes' && ( $address === 'geolocation' || ( ! $located && $address === 'geolocation_ajax' ) );
             foreach ( [ 'WOOCS', 'WOOMULTI_CURRENCY', 'WOOMULTI_CURRENCY_F', 'WC_Aelia_CurrencySwitcher', 'WCPBC_Pricing_Zones', 'WC_Product_Price_Based_Country' ] as $class ) {
                 $varies = $varies || class_exists( $class, false );
             }
@@ -1581,38 +1587,60 @@ final class YSCache {
         return false;
     }
 
-    /** 早期快取 MISS：最終輸出時確認是完整、未個人化的公開回應，才寫入共用儲存區。 */
-    private function captureEarly( array $settings ): void {
+    /**
+     * 早期快取 MISS：由讀取器開啟的最外層輸出緩衝（YSCacheEarlyOutput）在其他外掛都處理完之後寫入（finishEarly()）。
+     * 回傳 false 表示看不到最後送給訪客的版本（別的外掛關掉了最外層的緩衝，又開了自己的），這次不寫入。
+     */
+    private function captureEarly( array $settings ): bool {
+        $baseline = [];
+        if ( ! YSCacheEarlyOutput::capture( function ( ?string $html ) use ( &$baseline, $settings ): void {
+            $this->finishEarly( $html, $baseline, $settings );
+        } ) ) {
+            return false;
+        }
+        $this->earlyCapture = true;
+        header( 'X-YS-Cache: MISS', true );
         // 共用渲染與預載渲染相同，不帶觸發者的 Referer：WPForms 等外掛會把訪客從哪一頁來（含搜尋字串、訂單網址）印進頁面。
         unset( $_SERVER['HTTP_REFERER'], $_REQUEST['_wp_http_referer'] );
+        // Accept 也與預載相同：依瀏覽器支援的格式改寫圖片網址的外掛（例如 WebP Express）輸出所有瀏覽器都能顯示的原圖。
+        $_SERVER['HTTP_ACCEPT'] = 'text/html,application/xhtml+xml';
         $baseline = $this->htmlResponseHeaders();
-        $complete = true;
-        ob_start( function ( string $html, int $phase ) use ( &$complete, $baseline, $settings ): string {
+        ob_start( function ( string $html, int $phase ) use ( $settings ): string {
             if ( ! ( $phase & PHP_OUTPUT_HANDLER_FINAL ) || ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
-                $complete = false;
                 return $html;
             }
-            $translated = ! $this->rewriteAssetsHere();
-            if ( ! $translated ) {
+            if ( $this->rewriteAssetsHere() ) {
                 // 公開版本補上輪播首張圖的 srcset（再改寫資源網址），當次回應與快取內容一致。
                 $html = YSCacheCarousel::completeHeroSources( $html );
             }
-            $responseHtml = $this->rewriteAssets( $html, $settings['providers'] );
-            $status = http_response_code();
-            $headers = $complete && ! headers_sent() ? $this->earlyHeaders( $baseline, $responseHtml, $settings ) : null;
-            if ( $headers === null || ( $status !== false && $status !== 200 ) || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ||
-                ! $this->earlyHtmlAllowed( $html ) ) {
-                $this->abandonEarly();
-                return $responseHtml;
-            }
-            if ( $translated ) {
-                // TranslatePress 非預設語言：等 trp_translated_html 輸出翻譯後的 HTML 再寫入。
-                $this->pendingEarly = [ 'settings' => $settings, 'baseline' => $baseline ];
-            } else {
-                $this->storeEarly( $settings, $responseHtml, $headers );
-            }
-            return $responseHtml;
+            return $this->rewriteAssets( $html, $settings['providers'] );
         } );
+        return true;
+    }
+
+    /**
+     * 最外層緩衝收到送給訪客的頁面：確認是完整、未個人化的公開回應，才寫入共用儲存區。
+     * $html 是 null 表示不是一次送出的完整頁面（超過可存大小、中途送出或被丟掉）。佈景呼叫 flush() 可能已經先送出標頭：標頭從此
+     * 不會再變，頁面仍完整留在緩衝裡，照常寫入。但途中 wp_die() 的錯誤頁這時改不了狀態碼，所以另外看有沒有呼叫過 wp_die()。
+     */
+    private function finishEarly( ?string $html, array $baseline, array $settings ): void {
+        $headers = $this->htmlResponseHeaders();
+        if ( $html !== null && preg_grep( '~\AContent-Encoding:\s*(?:gzip|deflate)\s*\z~i', $headers ) ) {
+            // 佈景或外掛壓縮了頁面（ob_gzhandler）：存解壓縮的內容，讀取器依訪客的瀏覽器自己壓縮並送出 Vary。
+            $decoded = @zlib_decode( $html, YSCacheEarlyStore::MAX_HTML + 1 );
+            $html = is_string( $decoded ) ? $decoded : null;
+            $uncompressed = static fn ( array $lines ): array => array_values( (array) preg_grep( '~\A(?:Content-Encoding:|Vary:\s*Accept-Encoding\s*\z)~i', $lines, PREG_GREP_INVERT ) );
+            $baseline = $uncompressed( $baseline );
+            $headers = $uncompressed( $headers );
+        }
+        $status = http_response_code();
+        $shared = $html === null ? null : $this->earlyHeaders( $baseline, $headers, $html, $settings );
+        if ( $shared === null || ( $status !== false && $status !== 200 ) || did_filter( 'wp_die_handler' ) > 0 ||
+            ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ! $this->earlyHtmlAllowed( $html ) ) {
+            $this->abandonEarly();
+            return;
+        }
+        $this->storeEarly( $settings, $html, $shared );
     }
 
     /**
@@ -1669,10 +1697,10 @@ final class YSCache {
      * 先快取：回應 cookie 不存入共用副本（觸發渲染的訪客照常收到），其餘標頭必須與開始擷取時相同。
      * 只有代表這次渲染已個人化的 cookie（earlyStateCookies()），或值印在頁面上的 cookie，才讓回應不寫入。
      */
-    private function earlyHeaders( array $baseline, string $html, array $settings ): ?array {
+    private function earlyHeaders( array $baseline, array $headers, string $html, array $settings ): ?array {
         $state = self::earlyStateCookies( $settings, $html );
         $before = YSCacheIntegrations::shareableResponseHeaders( $baseline, $html, $state );
-        $after = YSCacheIntegrations::shareableResponseHeaders( $this->htmlResponseHeaders(), $html, $state );
+        $after = YSCacheIntegrations::shareableResponseHeaders( $headers, $html, $state );
         return $before !== null && $before === $after ? $after : null;
     }
 
@@ -1729,7 +1757,7 @@ final class YSCache {
 
     /** 寫入早期儲存區。$headers 已由 earlyHeaders() 確認與開始擷取時相同。 */
     private function storeEarly( array $settings, string $html, array $headers ): void {
-        if ( headers_sent() || $this->earlyRequest === null || $this->earlySnapshot === null || $this->originCacheControl === null ) {
+        if ( $this->earlyRequest === null || $this->earlySnapshot === null || $this->originCacheControl === null ) {
             return;
         }
         // 只能忽略自己送出的 hold 標頭；外掛另外送出的 private、no-cache 或 no-store 一律不寫入。
@@ -1904,10 +1932,10 @@ final class YSCache {
     }
 
     public function rewriteTranslatedHtml( string $html, $language, $source, $preview ): string {
-        if ( ! $this->frontendTemplate || ! empty( $preview ) ) {
+        if ( ! $this->frontendTemplate || ! empty( $preview ) || ! self::translatesPage() ) {
             return $html;
         }
-        if ( $this->pendingEarly !== null ) {
+        if ( $this->earlyCapture ) {
             $html = YSCacheCarousel::completeHeroSources( $html );
         }
         $html = YSCacheProviders::rewriteHtml( $html, self::settings()['providers'] );
@@ -1918,17 +1946,16 @@ final class YSCache {
             $this->releaseSharedHtml( $html, $this->pendingSharedHtml, true );
             $this->pendingSharedHtml = null;
         }
-        if ( $this->pendingEarly !== null ) {
-            // 寫入翻譯完成的 HTML；標頭與內容檢查都以翻譯後的版本重新確認。
-            $pending = $this->pendingEarly;
-            $this->pendingEarly = null;
-            $headers = headers_sent() ? null : $this->earlyHeaders( $pending['baseline'], $html, $pending['settings'] );
-            if ( $headers !== null && $this->earlyHtmlAllowed( $html ) ) {
-                $this->storeEarly( $pending['settings'], $html, $headers );
-            } else {
-                $this->abandonEarly();
-            }
-        }
         return $html;
+    }
+
+    /**
+     * 這次 trp_translated_html 的內容是不是整頁。TranslatePress 翻譯整頁時，解碼後是 HTML 的文字（程式碼範例、訪客留言裡的網頁原始碼）與
+     * SEO Pack 的 JSON-LD 值會逐一再交給同一個 translate_page()，每一段也套用這個篩選器；訪客收到的頁面是最外層那一次。
+     * 有些片段沒有套用篩選器就返回，不能以次數配對，所以看呼叫堆疊。找不到 translate_page() 時不當成整頁，不交給外層快取。
+     */
+    private static function translatesPage(): bool {
+        $calls = array_count_values( array_column( debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS ), 'function' ) );
+        return ( $calls['translate_page'] ?? 0 ) === 1;
     }
 }

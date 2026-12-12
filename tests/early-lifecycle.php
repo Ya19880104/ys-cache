@@ -283,6 +283,11 @@ namespace {
         }
     }
 
+    /** 測試替身：WooCommerce 清理過的 User-Agent（$GLOBALS['wc_user_agent']，沒有設定時是一般瀏覽器）。 */
+    function wc_get_user_agent(): string {
+        return $GLOBALS['wc_user_agent'] ?? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36';
+    }
+
     function run_hook( string $hook, array $args ): void {
         foreach ( $GLOBALS['hooks'][ $hook ] ?? [] as [ $callback, $accepted ] ) {
             $callback( ...array_slice( $args, 0, $accepted ) );
@@ -386,6 +391,16 @@ namespace {
         $GLOBALS['wc_location_hash'] = 'a1b2c3d4e5f6';
         expect_same( [ false, false ], [ Integrations::queryVariantAllowed( 'v=84de8e2b14bb' ), Integrations::queryVariantAllowed( 'v=84de8e2b14bb', $page ) ],
             'A visitor elsewhere never stores the copy of another location' );
+        // WooCommerce 不替 User-Agent 含 bot、spider、crawl 的請求定位，也不載入 geolocation.js：這種渲染即使雜湊相符也不寫入。
+        $crawlerRenders = [];
+        foreach ( [ 'Mozilla/5.0 (compatible; Googlebot/2.1)', 'Baiduspider/2.0', 'Example Web Crawler', 'BOT' ] as $number => $agent ) {
+            $GLOBALS['wc_user_agent'] = $agent;
+            $GLOBALS['wc_location_hash'] = 'b0b0b0b0b00' . $number;
+            $crawlerRenders[] = Integrations::queryVariantAllowed( 'v=b0b0b0b0b00' . $number );
+            $crawlerRenders[] = Integrations::queryVariantAllowed( 'v=b0b0b0b0b00' . $number, $page );
+        }
+        unset( $GLOBALS['wc_user_agent'] );
+        expect_same( array_fill( 0, 8, false ), $crawlerRenders, 'A crawler render lacks the geolocation script, so it is never stored for visitors' );
         $GLOBALS['did_actions'] = [];
         expect_same( [ false, false ], [ Integrations::queryVariantAllowed( 'v=a1b2c3d4e5f6' ), Integrations::queryVariantAllowed( 'v=a1b2c3d4e5f6', $page ) ],
             'Store no location copy for a request that never reached wp' );
@@ -553,6 +568,52 @@ namespace {
         $GLOBALS['options']['polylang'] = [ 'force_lang' => 0, 'hide_default' => 1 ];
         expect_same( [], Early::config( $settings, true )['fragments_homes'], 'Without a plugin list, Polylang settings that pick the language per visitor turn fragments off' );
         unset( $GLOBALS['options']['polylang'], $GLOBALS['option_cache']['polylang'] );
+        // Weglot：各語言的頁面都向 /?wc-ajax=… 要片段，它依 Referer 的語言翻譯，同一個網址對不同語言的訪客內容不同，不快取。
+        // weglot_version 在啟用時寫入：外掛清單無從判斷時，有它才受限制。
+        $GLOBALS['options']['weglot_version'] = '6.5.1';
+        unset( $GLOBALS['option_cache']['weglot_version'] );
+        foreach ( [ 'weglot listed' => [ [ 'active_plugins' => serialize( [ 'weglot/weglot.php', 'woocommerce/woocommerce.php' ] ) ], [] ],
+            'weglot deactivated' => [ [ 'active_plugins' => serialize( [ 'woocommerce/woocommerce.php' ] ) ], [ '/' ] ],
+            'no plugin list' => [ null, [] ] ] as $label => [ $list, $homes ] ) {
+            if ( $list === null ) {
+                unset( $GLOBALS['alloptions'] );
+            } else {
+                $GLOBALS['alloptions'] = $list;
+            }
+            expect_same( $homes, Early::config( $settings, true )['fragments_homes'], 'Weglot translates fragments by the page that asks for them: ' . $label );
+        }
+        unset( $GLOBALS['options']['weglot_version'], $GLOBALS['option_cache']['weglot_version'] );
+        // 翻譯服務替某個語言抓原文頁時帶的標頭（Linguise、付費版 GTranslate）：網站啟用的語言各存一份，清單只依已存的設定決定。
+        // Linguise 另外依 Referer 的語言翻譯迷你購物車片段，所以片段不快取。
+        foreach ( [
+            'Linguise' => [ 'linguise/linguise.php', 'linguise_options', [ 'default_language' => 'en', 'enabled_languages' => [ 'en', 'fr', 'zh-tw', '../x', 12, [ 'ar' ], 'hmn' ] ],
+                [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => [ 'fr', 'zh-tw', 'hmn' ] ], [] ],
+            'Linguise without languages' => [ 'linguise/linguise.php', 'linguise_options', [ 'default_language' => 'en' ], [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => [] ], [] ],
+            'a deactivated Linguise' => [ 'woocommerce/woocommerce.php', 'linguise_options', [ 'default_language' => 'en', 'enabled_languages' => [ 'fr' ] ], [], [ '/' ] ],
+            'GTranslate with translated directories' => [ 'gtranslate/gtranslate.php', 'GTranslate', [ 'pro_version' => 1, 'enterprise_version' => '', 'default_language' => 'en',
+                'incl_langs' => [ 'en', 'fr', 'ja' ], 'fincl_langs' => [ 'fr', 'zh-CN' ] ], [ 'HTTP_X_GT_LANG' => [ 'fr', 'ja', 'zh-CN' ] ], [ '/' ] ],
+            'GTranslate with translated domains' => [ 'gtranslate/gtranslate.php', 'GTranslate', [ 'pro_version' => '', 'enterprise_version' => 1, 'default_language' => 'ar',
+                'incl_langs' => [ 'ar' ], 'fincl_langs' => [ 'ar', 'en' ] ], [ 'HTTP_X_GT_LANG' => [ 'en' ] ], [ '/' ] ],
+            'a deactivated GTranslate' => [ 'woocommerce/woocommerce.php', 'GTranslate', [ 'pro_version' => 1, 'default_language' => 'en', 'incl_langs' => [ 'fr' ] ], [], [ '/' ] ],
+            // 免費版在瀏覽器裡翻譯，沒有翻譯服務會來抓頁面。
+            'the free GTranslate' => [ 'gtranslate/gtranslate.php', 'GTranslate', [ 'pro_version' => '', 'enterprise_version' => '', 'default_language' => 'en', 'incl_langs' => [ 'fr' ] ], [], [ '/' ] ],
+        ] as $label => [ $plugin, $option, $stored, $languages, $homes ] ) {
+            $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ $plugin, 'woocommerce/woocommerce.php' ] ) ];
+            $GLOBALS['options'][ $option ] = $stored;
+            unset( $GLOBALS['option_cache'][ $option ] );
+            $config = Early::config( $settings, true );
+            expect_same( [ $languages, $homes ], [ $config['translation_headers'], $config['fragments_homes'] ], 'The languages a translation service fetches with ' . $label );
+            if ( $label === 'Linguise' ) {
+                expect_same( true, Early::sync( $settings ), 'Sync the reader on a Linguise site' );
+                $readerArgs = (string) file_get_contents( $dropin );
+                $readerArgs = substr( $readerArgs, (int) strpos( $readerArgs, '$ysRead( ' ) );
+                expect_same( [ true, true, false ], [ str_contains( $readerArgs, "'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => " ), str_contains( $readerArgs, "'zh-tw'" ), str_contains( $readerArgs, '../x' ) ],
+                    'The drop-in passes the languages to the reader' );
+            }
+            unset( $GLOBALS['options'][ $option ], $GLOBALS['option_cache'][ $option ] );
+        }
+        unset( $GLOBALS['alloptions'] );
+        expect_same( [ [], [ '/' ] ], [ Early::config( $settings, true )['translation_headers'], Early::config( $settings, true )['fragments_homes'] ], 'Without a plugin list or their settings nothing changes' );
         expect_same( true, Early::sync( $settings ), 'Sync the reader again without Polylang' );
 
         // 審查修正：/tmp（tmpfs）清空後自動重建儲存區，清除時不再卸下 drop-in。
@@ -1024,6 +1085,26 @@ namespace {
         }
         expect_same( [ 'post' => false, 'english' => false, 'other' => true ], $state, 'Clear the translated address that was computed before the post was hidden' );
         unset( $GLOBALS['posts'], $GLOBALS['trp_hidden'] );
+        // Weglot、ConveyThis 的翻譯頁以它們服務上的 slug 為網址（/fr/article-cache/），換算不出來：隱藏內容時清除整個提前快取。
+        define( 'WEGLOT_VERSION', '6.5.1' );
+        $serviceKeys = [ 'post' => '/hidden-post/', 'translated' => '/fr/article-cache/', 'other' => '/about/' ];
+        $resetRows();
+        $GLOBALS['ys_products'][13] = [ 'slug' => 'ceramic', 'status' => 'publish' ];
+        foreach ( [
+            'a post set to private' => [ 'post_updated', [ 51, new WP_Post( [ 'ID' => 51, 'post_name' => 'hidden-post', 'post_status' => 'private', 'post_password' => '' ] ), $published ] ],
+            'a YS CART product moved to the trash' => [ 'ys_ec_product_deleted', [ 13, 'trash' ] ],
+        ] as $label => [ $hook, $args ] ) {
+            foreach ( $serviceKeys as $route ) {
+                Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm' );
+            }
+            run_hook( $hook, $args );
+            $state = [];
+            foreach ( $serviceKeys as $name => $route ) {
+                $state[ $name ] = Store::read( $directory, $host, $route, 'm' ) !== null;
+            }
+            expect_same( [ 'post' => false, 'translated' => false, 'other' => false ], $state, 'Clear the translated pages at unknown addresses of ' . $label );
+        }
+        $resetRows();
 
         // WP-CLI 等程序的 DOCUMENT_ROOT 是空字串：在儲存根目錄的上層執行時，儲存區仍要可用（否則清除會連 drop-in 一起卸下）。
         $documentRoot = $_SERVER['DOCUMENT_ROOT'];

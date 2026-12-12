@@ -29,6 +29,7 @@ foreach ( [
     }
 }
 
+require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
 require dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
 require dirname( __DIR__ ) . '/src/YSCachePublicForms.php';
 
@@ -125,6 +126,17 @@ foreach ( [
     $GLOBALS['queried_post'] = new WP_Post( $content );
     expect_same( false, YSCacheIntegrations::bypass(), 'Ordinary content ' . $content );
 }
+
+// 翻譯服務替某個語言抓原文頁（Linguise、GTranslate），或請求看得到 Weglot 的未公開語言：WordPress 依標頭改變整頁。只看網址的快取層
+// （WordPress 內的本機快取、CDN、Nginx）不共用；提前快取的讀取器已依標頭分開存放或略過，照常寫入。
+$GLOBALS['queried_post'] = new WP_Post( 'A page with no form.' );
+$shared = static fn (): array => [ YSCacheIntegrations::bypass(), YSCacheIntegrations::bypass( false, false, true ) ];
+foreach ( [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'fr', 'HTTP_X_GT_LANG' => '', 'HTTP_WEGLOT_PRIVATE' => '1' ] as $header => $value ) {
+    $_SERVER[ $header ] = $value;
+    expect_same( [ true, false ], $shared(), 'A render that depends on ' . $header );
+    unset( $_SERVER[ $header ] );
+}
+expect_same( [ false, false ], $shared(), 'An ordinary visitor of the same page' );
 
 foreach ( [
     '<footer><form class="wpforms-validate wpforms-form" /></footer>',

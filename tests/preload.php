@@ -7,6 +7,10 @@ namespace YangSheep\Cache {
         public static function settings( bool $fresh = false ): array {
             return self::$settings;
         }
+
+        public static function geolocationRedirects(): bool {
+            return $GLOBALS['geolocation_redirects'] ?? false;
+        }
     }
 
     final class YSCacheEarly {
@@ -143,19 +147,36 @@ namespace {
             return new class {
                 public function get_url_for_language( string $language, string $url, string $processed ): string {
                     $GLOBALS['trp_calls'] = ( $GLOBALS['trp_calls'] ?? 0 ) + 1;
+                    $home = (string) parse_url( get_option( 'home' ), PHP_URL_PATH ); // WordPress 裝在子目錄時，語言前綴接在它後面。
                     if ( $url === ( $GLOBALS['trp_throw'] ?? null ) ) {
                         throw new \RuntimeException( 'converter failure' );
                     }
+                    // 與 TranslatePress 相同：網址已有語言前綴時先去掉，換回來的是同一頁。
+                    $url = (string) preg_replace( '~\A(https://[^/]+' . $home . ')/(?:zh|en)(?=/)~', '$1', $url );
                     if ( $language === 'en_US' && ! empty( $GLOBALS['trp_other_domain'] ) ) {
                         return (string) preg_replace( '~\Ahttps://[^/]+/~', 'https://en.example.test/', $url );
                     }
                     if ( $language === 'zh_HK' && ! empty( $GLOBALS['trp_default_prefix'] ) ) {
-                        return (string) preg_replace( '~\A(https://[^/]+)/~', '$1/zh/', $url );
+                        return (string) preg_replace( '~\A(https://[^/]+' . $home . ')/~', '$1/zh/', $url );
                     }
-                    return $language === 'en_US' ? (string) preg_replace( '~\A(https://[^/]+)/~', '$1/en/', $url ) : $url;
+                    return $language === 'en_US' ? (string) preg_replace( '~\A(https://[^/]+' . $home . ')/~', '$1/en/', $url ) : $url;
                 }
             };
         }
+    }
+
+    /**
+     * 與 TranslatePress 進階設定「不翻譯某些路徑」的判斷相同：不翻譯的頁面，沒有語言前綴的網址不轉到預設語言的子目錄（回傳 false）。
+     * 只看預設語言，先從網址開頭拿掉 home_url()，再與每條路徑比對；首頁寫成 {{home}}。
+     */
+    function trp_exclude_include_do_not_redirect_on_excluded_pages( $redirect, $language, $url ) {
+        $rule = get_option( 'trp_advanced_settings', [] )['translateable_content'] ?? [];
+        if ( empty( $rule['paths'] ) || $language !== 'zh_HK' ) {
+            return $redirect;
+        }
+        $slug = trim( explode( '?', str_replace( home_url() . '/', '', $url ) )[0], '/' );
+        $listed = in_array( $slug === '' ? '{{home}}' : $slug, array_map( static fn ( string $path ): string => trim( $path, '/' ), explode( "\n", $rule['paths'] ) ), true );
+        return $listed === ( $rule['option'] === 'exclude' ) ? false : $redirect;
     }
 }
 
@@ -164,6 +185,7 @@ namespace {
     use YangSheep\Cache\YSCacheEarly;
     use YangSheep\Cache\YSCacheEarlyRequest as Request;
     use YangSheep\Cache\YSCacheEarlyStore as Store;
+    use YangSheep\Cache\YSCacheIntegrations;
     use YangSheep\Cache\YSCachePreload as Preload;
     use YangSheep\Cache\YSCacheSitemaps;
 
@@ -271,10 +293,18 @@ namespace {
     /**
      * $GLOBALS['home_host'] 模擬多語外掛把 home_url() 換成語言網域的請求（例如 WP-Cron 在語言網域執行）；
      * $GLOBALS['home_scheme'] = 'http' 模擬存成 http:// 的語言網域，或只有 HTTP 的網站位址。
-     * $GLOBALS['home_prefix'] = '/de' 模擬 TranslatePress 在語言前綴的前台請求裡把 home_url() 換成語言首頁（home 選項不變）。
+     * $GLOBALS['home_prefix'] = '/de' 模擬 TranslatePress 在語言前綴的前台請求裡把 home_url() 換成語言首頁（home 選項不變）；
+     * trp_skip_add_language_to_home_url 傳回 true 時它不加。
      */
     function home_url( string $path = '' ): string {
-        return ( $GLOBALS['home_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['home_host'] ?? 'store.example.test' ) . ( $GLOBALS['home_prefix'] ?? '' ) . $path;
+        $skip = null;
+        foreach ( $GLOBALS['hooks'] ?? [] as [ $type, $hook, $callback ] ) {
+            if ( $hook === 'trp_skip_add_language_to_home_url' ) {
+                $skip = $type === 'filter' ? $callback : null;
+            }
+        }
+        $prefix = $skip !== null && $skip( false ) ? '' : ( $GLOBALS['home_prefix'] ?? '' );
+        return ( $GLOBALS['home_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['home_host'] ?? 'store.example.test' ) . $prefix . $path;
     }
 
     function wc_get_page_permalink( string $page ): string {
@@ -285,8 +315,9 @@ namespace {
         return [ 'cart' => 5, 'checkout' => 6, 'myaccount' => 7, 'shop' => $GLOBALS['shop_page'] ?? 9 ][ $page ] ?? -1;
     }
 
+    /** 與 WordPress 相同：完整網址不在 home_url() 底下時認不出來。 */
     function url_to_postid( string $url ): int {
-        return $GLOBALS['url_ids'][ $url ] ?? 0;
+        return str_starts_with( $url, 'https:' ) && ! str_starts_with( $url, home_url( '/' ) ) ? 0 : ( $GLOBALS['url_ids'][ $url ] ?? 0 );
     }
 
     function get_post_status( int $id ): string {
@@ -309,13 +340,21 @@ namespace {
         return $GLOBALS['pll_languages'] ?? [];
     }
 
-    function get_option( string $name, $default = false ) {
-        return [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42',
-            'trp_settings' => [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK' ] + ( $GLOBALS['trp_extra'] ?? [] ) ][ $name ] ?? $default;
+    function pll_home_url( string $language = '' ): string {
+        return $GLOBALS['pll_homes'][ $language ] ?? home_url( '/' );
     }
 
+    /** $GLOBALS['site_options'] 覆寫測試網站的選項。 */
+    function get_option( string $name, $default = false ) {
+        return ( $GLOBALS['site_options'] ?? [] )[ $name ] ?? [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42',
+            'trp_settings' => [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK' ] + ( $GLOBALS['trp_extra'] ?? [] ),
+            'trp_advanced_settings' => $GLOBALS['trp_advanced'] ?? [], 'home' => $GLOBALS['home_option'] ?? 'https://store.example.test' ][ $name ] ?? $default;
+    }
+
+    /** 固定網址由 home_url() 組成：語言前綴的前台請求裡也帶著前綴。 */
     function get_permalink( $post ) {
-        return $GLOBALS['permalinks'][ is_object( $post ) ? $post->ID : (int) $post ] ?? false;
+        $link = $GLOBALS['permalinks'][ is_object( $post ) ? $post->ID : (int) $post ] ?? false;
+        return is_string( $link ) && ( $GLOBALS['home_prefix'] ?? '' ) !== '' ? str_replace( 'https://store.example.test/', home_url( '/' ), $link ) : $link;
     }
 
     function taxonomy_exists( string $taxonomy ): bool {
@@ -373,6 +412,10 @@ namespace {
         ];
         if ( ! Preload::verify( $server, wp_salt( 'auth' ), time() ) ) {
             return [ 'response' => [ 'code' => 403 ] ];
+        }
+        // 整站暫時轉址（$GLOBALS['site_redirects'] 是目標網址）。
+        if ( ( $GLOBALS['site_redirects'] ?? null ) !== null ) {
+            return [ 'response' => [ 'code' => 307 ], 'headers' => [ 'location' => $GLOBALS['site_redirects'] ] ];
         }
         // 回送由網站本身的網域以 HTTPS 處理，寫入端的主機是 storeHost()：存成 http:// 的語言網域觸發的預載也一樣。
         $site = array_replace( YSCacheEarly::config( [] ), [ 'host' => YSCacheEarly::storeHost() ] );
@@ -680,6 +723,34 @@ namespace {
             [ array_slice( $prefixed, 0, 4 ), count( $prefixed ), in_array( '/', $prefixed, true ), in_array( '/shop/', $prefixed, true ) ],
             'Leave out the original address when every published language has its own address' );
         unset( $GLOBALS['trp_default_prefix'] );
+        // 「不翻譯某些路徑」：不翻譯的頁面只有沒有語言前綴的網址能看，各語言的網址（包括預設語言的子目錄）都轉址到它，所以只排入它。
+        // 只翻譯指定的路徑時，有翻譯的頁面也不從這個網址轉到預設語言的子目錄，連同各語言的網址一起排入。
+        $rules = [ 'exclude' => "{{home}}\n/about/\n/store/", 'include' => '/shop/' ];
+        $watched = [ '/', '/zh/', '/en/', '/shop/', '/zh/shop/', '/en/shop/', '/about/', '/zh/about/', '/en/about/',
+            '/store/?product=%e4%b8%8a%e5%b8%9d-2', '/zh/store/?product=%e4%b8%8a%e5%b8%9d-2', '/en/store/?product=%e4%b8%8a%e5%b8%9d-2' ];
+        $listed = static fn (): array => array_values( array_intersect( $GLOBALS['trp_list'] = Preload::paths(), $watched ) );
+        $useRule = static function ( string $mode ) use ( $rules ): void {
+            $GLOBALS['trp_advanced'] = [ 'translateable_content' => [ 'option' => $mode, 'paths' => $rules[ $mode ] ] ];
+        };
+        foreach ( [ [ false, 'exclude', [ '/shop/', '/en/shop/' ] ], [ false, 'include', [ '/shop/', '/en/shop/' ] ],
+            [ true, 'exclude', [ '/zh/shop/', '/en/shop/' ] ], [ true, 'include', [ '/shop/', '/zh/shop/', '/en/shop/' ] ] ] as [ $prefix, $mode, $shop ] ) {
+            $GLOBALS['trp_default_prefix'] = $prefix;
+            $GLOBALS['trp_extra'] = $prefix ? [ 'add-subdirectory-to-default-language' => 'yes', 'url-slugs' => [ 'zh_HK' => 'zh', 'en_US' => 'en' ] ] : [];
+            $useRule( $mode );
+            expect_same( [ '/', ...$shop, '/about/', '/store/?product=%e4%b8%8a%e5%b8%9d-2' ], $listed(),
+                'List the addresses that answer under the path rules of TranslatePress: ' . $mode . ( $prefix ? ', default language in a subdirectory' : '' ) );
+            if ( $mode === 'include' ) {
+                expect_same( count( $sitePaths ) - 1 + count( $shop ), count( $GLOBALS['trp_list'] ), 'List every page that is not translated once' );
+            }
+        }
+        // WordPress 裝在子目錄：規則比對的是網站位址底下的路徑。沒有列在規則裡的頁面照一般規則處理（null）。
+        $GLOBALS['home_option'] = 'https://store.example.test/blog';
+        $GLOBALS['home_prefix'] = '/blog';
+        $useRule( 'exclude' );
+        expect_same( [ '/blog/about/', '/blog/about/', '/blog/store/?product=x', '/blog/', null, null ], array_map( static fn ( string $path ): ?string =>
+            YSCacheIntegrations::plainAddress( 'https://store.example.test' . $path )['path'] ?? null, [ '/blog/about/', '/blog/en/about/', '/blog/zh/store/?product=x', '/blog/zh/', '/blog/shop/', '/blog/en/shop/' ] ),
+            'Compare the path below a site address that has a path of its own' );
+        unset( $GLOBALS['home_option'], $GLOBALS['home_prefix'], $GLOBALS['trp_default_prefix'], $GLOBALS['trp_extra'], $GLOBALS['trp_advanced'] );
         // 轉換器對某個網址出錯時只略過那個網址的翻譯；清單滿了就不再轉換。
         $GLOBALS['trp_throw'] = 'https://store.example.test/shop/';
         $broken = Preload::paths();
@@ -824,6 +895,47 @@ namespace {
             'Leave out draft and password-protected translations' );
         unset( $GLOBALS['post_status'], $GLOBALS['post_password'] );
         unset( $GLOBALS['pll_translations'], $GLOBALS['permalinks'][80], $GLOBALS['permalinks'][90], YSCache::$settings['preload_skip'] );
+        // Polylang 每種語言都有自己的首頁，全部列入。預設語言也帶前綴時 / 只會轉址到語言首頁，不列入。
+        $homes = static fn (): array => array_values( array_filter( Preload::paths(), static fn ( string $path ): bool =>
+            preg_match( '~\\A/(?:(?:zh|en|fr|it|de)/(?:home-[a-z]+/)?)?\\z~', $path ) === 1 ) );
+        $GLOBALS['pll_languages'] = [ 'zh', 'en' ];
+        foreach ( [ 'posts' => 0, 'page' => 10 ] as $show => $front ) {
+            $GLOBALS['site_options'] = [ 'show_on_front' => $show, 'page_on_front' => $front ];
+            foreach ( [ '/' => '/en/', '/zh/' => '/en/home-en/' ] as $default => $other ) {
+                $GLOBALS['pll_homes'] = [ 'zh' => 'https://store.example.test' . $default, 'en' => 'https://store.example.test' . $other ];
+                expect_same( [ $default, $other ], $homes(), 'Preload the front page of every Polylang language: ' . $show . ', ' . $default );
+            }
+        }
+        // 靜態首頁的翻譯還沒發布或有密碼時，那個語言的首頁不能看或不能共用，不列入；完全沒有翻譯的語言，首頁顯示它的文章。
+        // 取消「頁面」時首頁仍照常預載；預載在 /en/ 的前台請求裡執行時（Polylang 把 page_on_front 換成英文首頁），清單也一樣。
+        $GLOBALS['pll_languages'] = [ 'zh', 'en', 'fr', 'it', 'de' ];
+        $GLOBALS['pll_homes'] = array_map( static fn ( string $path ): string => 'https://store.example.test' . $path,
+            [ 'zh' => '/', 'en' => '/en/home-en/', 'fr' => '/fr/', 'it' => '/it/home-it/', 'de' => '/de/' ] );
+        $frontPages = [ 'zh' => 10, 'en' => 100, 'fr' => 101, 'it' => 102 ];
+        $GLOBALS['pll_translations'] = array_fill_keys( $frontPages, $frontPages );
+        foreach ( $frontPages as $slug => $id ) {
+            $GLOBALS['permalinks'][ $id ] = $GLOBALS['pll_homes'][ $slug ];
+        }
+        $GLOBALS['post_status'] = [ 101 => 'draft' ];
+        $GLOBALS['post_password'] = [ 102 => 'secret' ];
+        // 改回「最新文章」後 page_on_front 可能還留著舊頁面（自訂工具不會清掉）：不再看它的翻譯。
+        $GLOBALS['site_options'] = [ 'show_on_front' => 'posts', 'page_on_front' => 10 ];
+        expect_same( [ '/', '/en/home-en/', '/fr/', '/it/home-it/', '/de/' ], $homes(), 'Ignore the former front page when the front page shows the latest posts' );
+        foreach ( [ 10, 100 ] as $front ) {
+            $GLOBALS['site_options'] = [ 'show_on_front' => 'page', 'page_on_front' => $front ];
+            foreach ( [ [], [ 'pages' ] ] as $unchecked ) {
+                YSCache::$settings['preload_skip'] = $unchecked;
+                expect_same( [ '/', '/en/home-en/', '/de/' ], $homes(), 'Preload the published front pages: ' . $front . json_encode( $unchecked ) );
+            }
+            YSCache::$settings['preload_skip'] = [ 'home' ];
+            $GLOBALS['fixture_posts']['page'][] = (object) [ 'ID' => 100 ];
+            expect_same( [], $homes(), 'Leave out the front page of every language when it is unchecked' );
+            array_pop( $GLOBALS['fixture_posts']['page'] );
+        }
+        foreach ( $frontPages as $id ) {
+            unset( $GLOBALS['permalinks'][ $id ] );
+        }
+        unset( $GLOBALS['pll_translations'], $GLOBALS['pll_languages'], $GLOBALS['pll_homes'], $GLOBALS['site_options'], $GLOBALS['post_status'], $GLOBALS['post_password'], YSCache::$settings['preload_skip'] );
         expect_same( [ [ 'home', 'pages' ], [] ], [ Preload::skipped( [ 'preload_skip' => [ 'pages', 'home', 'bad' ] ] ), Preload::skipped( [ 'preload_skip' => 'home' ] ) ],
             'Keep only known groups, in a fixed order' );
         expect_same( [ [ 45, 0.5 ], [ 1, 0.0 ], [ 500, 10.0 ], [ 120, 1.3 ] ], [ Preload::speed( [] ), Preload::speed( [ 'preload_pages' => '0', 'preload_delay' => -1 ] ),
@@ -1145,6 +1257,23 @@ namespace {
         $full = Preload::withFull( $state, [ '/', '/x/', '/cool/', '/y/', '/wp-admin/' ], $now, $epoch );
         expect_same( [ '/x/' => 3, '/' => 4, '/y/' => 4 ], $full['pending'], 'Append unqueued paths outside their cooldown' );
         expect_same( [ false, $now, 5, $epoch ], [ $full['full'], $full['last_full'], $full['total'], $full['epoch'] ], 'Record the full refresh' );
+        // 清除全站後（儲存區換代）冷卻中的路徑也重新檢查，排在最後；每小時補件與讀不到世代時照常冷卻。
+        $cooled = [ 'pending' => [ '/x/' => 3 ], 'notes' => [ '/cool/' => [ 'time' => $now, 'status' => 307, 'location' => 'https://store.example.test/cool/?v=1' ] ] ] + $full;
+        $wanted = [ '/cool/', '/', '/x/', '/y/' ];
+        $recheck = Preload::withFull( $cooled, $wanted, $now, str_repeat( 'b', 32 ) );
+        expect_same( [ [ '/x/' => 3, '/' => 5, '/y/' => 5, '/cool/' => 5 ], [], [] ], [ $recheck['pending'], $recheck['cooldown'], $recheck['notes'] ],
+            'After a site-wide purge, check the cooled-down paths again, last' );
+        expect_same( [ [ '/x/' => 3, '/' => 5, '/y/' => 5 ], [ '/cool/' => $now + 100 ], [ '/cool/' ] ],
+            [ ( $hourly = Preload::withFull( $cooled, $wanted, $now, $epoch ) )['pending'], $hourly['cooldown'], array_keys( $hourly['notes'] ) ], 'The hourly refresh keeps the cooldown' );
+        expect_same( [ '/cool/' => $now + 100 ], Preload::withFull( $cooled, $wanted, $now, '' )['cooldown'], 'An unreadable generation keeps the cooldown' );
+        expect_same( [ '/cool/' => $now + 100 ], Preload::withFull( [ 'epoch' => '' ] + $cooled, $wanted, $now, $epoch )['cooldown'], 'The first full pass is not a purge' );
+        $redirecting = Preload::withFull( $cooled, $wanted, $now, str_repeat( 'b', 32 ), false );
+        expect_same( [ [ '/x/' => 3, '/' => 5, '/y/' => 5 ], [ '/cool/' => $now + 100 ], str_repeat( 'b', 32 ) ], [ $redirecting['pending'], $redirecting['cooldown'], $redirecting['epoch'] ],
+            'A purge keeps the cooldown while WooCommerce still redirects every address' );
+        $many = array_map( static fn ( int $i ): string => '/q' . $i . '/', range( 1, 3999 ) );
+        $packed = Preload::withFull( $cooled, [ '/cool/', ...$many ], $now, str_repeat( 'b', 32 ) );
+        expect_same( [ 4000, false, true ], [ count( $packed['pending'] ), isset( $packed['pending']['/cool/'] ), isset( $packed['cooldown']['/cool/'] ) ],
+            'Cooled-down paths never push the queue over its limit' );
         expect_same( false, Preload::fullDue( $full, $now + 3599, $epoch ), 'Wait an hour between full refreshes' );
         expect_same( true, Preload::fullDue( $full, $now + 3600, $epoch ), 'Refresh every hour' );
         expect_same( true, Preload::fullDue( $full, $now + 10, str_repeat( 'b', 32 ) ), 'Refresh after a site-wide generation change' );
@@ -1398,6 +1527,76 @@ namespace {
         expect_same( 6, count( $GLOBALS['remote'] ), 'Refill everything after a site-wide generation change' );
         expect_same( [ 3, 3 ], [ Preload::status()['coverage']['desktop'], Preload::status()['coverage']['phone'] ], 'Measure the coverage again after the refill' );
         expect_same( true, Preload::status()['coverage']['at'] >= $before, 'Keep the newest coverage measurement' );
+        // 整站暫時轉址時（WooCommerce 的「地理位置（支援頁面快取）」、要求登入的外掛）每一頁都進入冷卻，每小時補件不再請求；
+        // 轉址結束後清除全站，整批預載馬上補回每一頁。
+        $GLOBALS['remote'] = [];
+        $GLOBALS['site_redirects'] = 'https://store.example.test/login/';
+        Store::invalidateAll( $directory );
+        Preload::run();
+        expect_same( [ 6, 3, 0, '' ], [ count( $GLOBALS['remote'] ), Preload::status()['skipped'], Preload::status()['last_rendered'], Preload::status()['last_error'] ],
+            'While the whole site redirects, every page cools down' );
+        $GLOBALS['remote'] = [];
+        Preload::enqueueAll();
+        Preload::persist();
+        Preload::run();
+        expect_same( [ [], 3 ], [ $GLOBALS['remote'], Preload::status()['skipped'] ], 'A refresh without a purge keeps the cooldown' );
+        $GLOBALS['geolocation_redirects'] = true;
+        Store::invalidateAll( $directory );
+        Preload::run();
+        expect_same( [ [], 3 ], [ $GLOBALS['remote'], Preload::status()['skipped'] ], 'While WooCommerce redirects every address, a purge does not request them again' );
+        $GLOBALS['geolocation_redirects'] = false;
+        $GLOBALS['site_redirects'] = null;
+        Store::invalidateAll( $directory );
+        Preload::run();
+        expect_same( [ 6, 0, 6 ], [ count( $GLOBALS['remote'] ), Preload::status()['skipped'], Preload::status()['last_rendered'] ],
+            'Once the redirects end, a site-wide purge preloads every page again' );
+        // ALTERNATE_WP_CRON 讓預載在 /en/ 的前台請求裡執行：TranslatePress 這時替 home_url() 加上語言前綴，WordPress 認不出 sitemap 裡的
+        // 網址是哪一頁。執行期間請它不要加，清單就與 wp-cron.php 裡的相同：購物車頁與取消的預載對象不會混進來。結束後恢復。
+        $fixedPaths = $GLOBALS['filters']['ys_cache_preload_paths'];
+        unset( $GLOBALS['filters']['ys_cache_preload_paths'] );
+        $GLOBALS['trp_enabled'] = true;
+        YSCache::$settings = array_merge( YSCache::$settings, [ 'preload_skip' => [ 'posts' ], 'preload_delay' => 0 ] );
+        $GLOBALS['sitemap_files'] = [
+            'https://store.example.test/robots.txt' => "Sitemap: https://store.example.test/all.xml\n",
+            'https://store.example.test/all.xml' => '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' . implode( '', array_map( static fn ( string $path ): string =>
+                '<url><loc>https://store.example.test' . $path . '</loc></url>', [ '/', '/cart/', '/2026/11/hello/', '/category/news/', '/author/alice/' ] ) ) . '</urlset>',
+        ];
+        $GLOBALS['url_ids'] = [ 'https://store.example.test/cart/' => 5, 'https://store.example.test/2026/11/hello/' => 30 ];
+        $GLOBALS['post_types'] = [ 5 => 'page', 30 => 'post' ];
+        foreach ( [ [ false, '' ], [ true, '' ], [ true, 'exclude' ], [ true, 'include' ] ] as [ $prefix, $mode ] ) {
+            $GLOBALS['trp_default_prefix'] = $prefix;
+            $GLOBALS['trp_extra'] = $prefix ? [ 'add-subdirectory-to-default-language' => 'yes', 'url-slugs' => [ 'zh_HK' => 'zh', 'en_US' => 'en' ] ] : [];
+            $GLOBALS['trp_advanced'] = $mode === '' ? [] : [ 'translateable_content' => [ 'option' => $mode, 'paths' => "/shop/\n/about/" ] ];
+            $requested = [];
+            foreach ( [ '', '/en' ] as $context ) {
+                $GLOBALS['home_prefix'] = $context;
+                $GLOBALS['remote'] = [];
+                YSCacheSitemaps::forget();
+                Store::invalidateAll( $directory );
+                Preload::run();
+                $requested[] = array_values( array_unique( array_map( static fn ( array $request ): string => substr( $request[0], strlen( 'https://store.example.test' ) ), $GLOBALS['remote'] ) ) );
+            }
+            $label = ( $prefix ? 'default language in a subdirectory' : 'default language without a prefix' ) . ( $mode === '' ? '' : ', path rules: ' . $mode );
+            expect_same( $requested[0], $requested[1], 'Preload the same pages when WP-Cron runs in a visit to /en/: ' . $label );
+            expect_same( [ true, [] ], [ preg_grep( '~/author/alice/\\z~', $requested[0] ) !== [], preg_grep( '~/cart/|/2026/11/hello/~', $requested[0] ) ],
+                'Keep private pages and unchecked groups out: ' . $label );
+            expect_same( 'https://store.example.test/en/', home_url( '/' ), 'TranslatePress adds its language again after the run: ' . $label );
+        }
+        // sitemap 列出的是預設語言子目錄的網址（例如作者頁）：不翻譯的頁面也改排入沒有前綴的網址，子目錄的網址只會轉址。
+        $GLOBALS['home_prefix'] = '';
+        $GLOBALS['trp_advanced'] = [ 'translateable_content' => [ 'option' => 'exclude', 'paths' => '/author/alice/' ] ];
+        $GLOBALS['sitemap_files']['https://store.example.test/all.xml'] = '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            . '<url><loc>https://store.example.test/zh/author/alice/</loc></url><url><loc>https://store.example.test/zh/author/bob/</loc></url></urlset>';
+        YSCacheSitemaps::forget();
+        expect_same( [ '/author/alice/', '/zh/author/bob/', '/en/author/bob/' ], array_values( preg_grep( '~/author/~', Preload::paths() ) ), 'List an untranslated page of the sitemap at its plain address' );
+        $GLOBALS['trp_enabled'] = false;
+        $GLOBALS['filters']['ys_cache_preload_paths'] = $fixedPaths;
+        unset( $GLOBALS['home_prefix'], $GLOBALS['trp_default_prefix'], $GLOBALS['trp_extra'], $GLOBALS['trp_advanced'], $GLOBALS['url_ids'], $GLOBALS['post_types'],
+            YSCache::$settings['preload_skip'], YSCache::$settings['preload_delay'] );
+        $GLOBALS['sitemap_files'] = [];
+        YSCacheSitemaps::forget();
+        Store::invalidateAll( $directory );
+        Preload::run();
         // WP-Cron 在語言網域執行（home_url() 是語言網域）：只處理已排入的路徑，整批預載留給網站本身網域的執行。
         $GLOBALS['remote'] = [];
         $GLOBALS['home_host'] = 'de.example.test';
