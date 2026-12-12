@@ -290,7 +290,8 @@ final class YSCache {
     /**
      * 不預載的路徑（「不預載這些頁面」）：每行一條，* 為萬用字元，與排除路徑的寫法相同；沒有開頭斜線時補上，去除重複。
      * 每條規則的轉換（完整網址、錨點、WP Rocket 的 (.*) 與 /?(.*) 寫法、查詢字串、其他正規式語法）見 YSCachePreloadRules，
-     * 從 WP Rocket 匯入時也用同一套。query 是含查詢字串、略過的規則（原文）；syntax 是照存、但比對不到頁面的規則。
+     * 從 WP Rocket 匯入時也用同一套。query 是含查詢字串、略過的規則（原文）；syntax 是比對不到頁面、存檔時列出提醒的規則，
+     * 通常照存，但下一次存檔會被當成 HTML 標籤刪掉的 < 寫法不存，只列在提醒裡。
      *
      * @return array{rules:string[],query:string[],syntax:string[]}
      */

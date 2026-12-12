@@ -284,6 +284,8 @@ namespace {
     $root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ys-cache-lifecycle-test-' . bin2hex( random_bytes( 8 ) );
     define( 'ABSPATH', $root . '/public/' );
     define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
+    // WP-CLI 的 --path 帶 ../ 或 ./ 時，常數照原樣保留這些片段（網頁請求的 ABSPATH 來自 __DIR__，已是實體路徑）。
+    define( 'WPMU_PLUGIN_DIR', ABSPATH . 'wp-content/../wp-content/./mu-plugins' );
     define( 'YS_CACHE_STORAGE_ROOT', $root . '/storage' );
     define( 'YS_CACHE_DIR', dirname( __DIR__ ) . '/' );
     define( 'WP_CACHE', true );
@@ -332,6 +334,9 @@ namespace {
         expect_same( false, str_contains( $code, 'REQUEST_URI' ), 'The drop-in no longer limits early serving to a path list' );
         expect_same( true, str_contains( $code, "'private_session_'" ) && str_contains( $code, "'wordpress_logged_in_'" ) && str_contains( $code, "'woocommerce_items_in_cart'" ), 'The drop-in denies configured, login and cart cookies' );
         expect_same( true, str_contains( $code, "'campaign_ref'" ) && str_contains( $code, "'ExampleBot'" ), 'The drop-in carries extra ignored parameters and excluded agents' );
+        // 主機安全政策檔的路徑寫進 drop-in：上層目錄取實體路徑，WP-CLI 與網頁請求寫出相同的內容，不會輪流改寫 drop-in（每次都清除全站）。
+        expect_same( realpath( WP_CONTENT_DIR ) . '/mu-plugins/cpfence.php', Early::policyFile(), 'Resolve the security policy directory to its physical path' );
+        expect_same( true, str_contains( $code, "'policy_file' => " . var_export( Early::policyFile(), true ) . ',' ), 'The drop-in carries the resolved policy path' );
         // 另外快取的參數與寫入端一律不存的路徑都只依設定決定，drop-in 內容不隨請求改變。
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ 'product', 'ys_ec_cat', 'ys_ec_page', 'color', 'size' ], $queryConfig['cache_query'], 'Cache YS CART parameters and the valid configured names' );
@@ -997,6 +1002,12 @@ namespace {
         expect_same( false, Early::sync( $settings ), 'Leave an independently owned drop-in installed' );
         expect_same( true, Early::remove(), 'Do not remove independently owned drop-ins on disable' );
         expect_same( $thirdParty, file_get_contents( $dropin ), 'Third-party drop-in bytes stay intact' );
+
+        // 設定頁列出的整合模組：免費版 PixelYourSite 只定義 PYS_FREE_VERSION（沒有 PYS_VERSION），與 Pro 版共用 PixelYourSite\PYS()。
+        expect_same( false, in_array( 'PixelYourSite', \YangSheep\Cache\YSCacheIntegrations::activeModules(), true ), 'PixelYourSite is not listed before it loads' );
+        define( 'PYS_FREE_VERSION', '11.4.7' );
+        require __DIR__ . '/fixtures/pixelyoursite.php';
+        expect_same( true, in_array( 'PixelYourSite', \YangSheep\Cache\YSCacheIntegrations::activeModules(), true ), 'List the free PixelYourSite as an active module' );
 
         echo "Early reader attachment lifecycle checks passed.\n";
     } finally {

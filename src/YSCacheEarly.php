@@ -765,9 +765,15 @@ final class YSCacheEarly {
         return max( 0, min( $ttl, $cap ) );
     }
 
-    /** 主機安全政策檔（cPFence）的位置；命中時重播的安全標頭必須來自這份政策。 */
+    /**
+     * 主機安全政策檔（cPFence）的位置；命中時重播的安全標頭必須來自這份政策。路徑寫進 drop-in，所以上層目錄取實體路徑：
+     * WP-CLI 的 --path 經過符號連結、帶 ./ 或 ../，或 Windows 上斜線方向不同時，ABSPATH 與網頁請求的寫法不同，
+     * 不取實體路徑的話 WP-CLI 與網頁請求會輪流改寫 drop-in，每次改寫都清除全站快取。
+     */
     public static function policyFile(): string {
-        return ( defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR . '/mu-plugins' ) . '/cpfence.php';
+        $directory = defined( 'WPMU_PLUGIN_DIR' ) ? WPMU_PLUGIN_DIR : WP_CONTENT_DIR . '/mu-plugins';
+        $parent = realpath( dirname( $directory ) );
+        return ( is_string( $parent ) ? $parent . '/' . basename( $directory ) : $directory ) . '/cpfence.php';
     }
 
     /** 目前安全政策檔的雜湊（沒有政策檔時為空字串）；寫入端記錄在每份項目裡，讀取器據此判斷項目是否仍適用。 */

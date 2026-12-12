@@ -366,7 +366,8 @@ final class YSCacheIntegrations {
 		$modules = self::formPlugins();
 		foreach ( [
 			'WooCommerce' => function_exists( 'WC' ),
-			'PixelYourSite' => defined( 'PYS_VERSION' ) && function_exists( 'PixelYourSite\\PYS' ),
+			// 免費版只定義 PYS_FREE_VERSION，與 Pro 版共用 PixelYourSite\PYS()。
+			'PixelYourSite' => function_exists( 'PixelYourSite\\PYS' ),
 			'YS CART' => defined( 'YS_ECOMMERCE_VERSION' ),
 			'Blocksy' => function_exists( 'get_template' ) && get_template() === 'blocksy',
 			'TranslatePress' => class_exists( '\TRP_Translate_Press' ),

@@ -510,9 +510,10 @@ final class YSCachePreload {
     /**
      * PixelYourSite 沒有同時開啟兩個 Ajax 伺服器事件選項時，會在渲染當下送出伺服器事件；
      * 預載每次渲染都會變成一筆假的瀏覽，所以暫停預載（快取仍由一般訪客的渲染寫入，不受影響）。
+     * 免費版只定義 PYS_FREE_VERSION、不定義 PYS_VERSION，同樣會在渲染時送出事件，所以只看 PixelYourSite\PYS() 是否存在。
      */
     private static function trackingRendersServerEvents(): bool {
-        if ( ! defined( 'PYS_VERSION' ) || ! function_exists( 'PixelYourSite\\PYS' ) ) {
+        if ( ! function_exists( 'PixelYourSite\\PYS' ) ) {
             return false;
         }
         $plugin = \PixelYourSite\PYS();

@@ -459,7 +459,8 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                                 echo esc_html( sprintf( __( 'Preload queue: %s pending. Preload has not run yet.', 'ys-cache' ), $preloadPending ) );
                             }
                         ?></p>
-                        <?php if ( ! empty( $preloadStatus['full'] ) ) : ?>
+                        <?php // PixelYourSite 讓預載暫停時，完整預載的旗標會留著但不會執行，只顯示暫停的說明。 ?>
+                        <?php if ( ! empty( $preloadStatus['full'] ) && ! YangSheep\Cache\Admin\YSCacheAdmin::preloadPaused( $preloadStatus ) ) : ?>
                             <p class="description"><?php esc_html_e( 'A full preload of all public pages starts on the next run.', 'ys-cache' ); ?></p>
                         <?php endif; ?>
                         <?php if ( $preloadError !== '' ) : ?>

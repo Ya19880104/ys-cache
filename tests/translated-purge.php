@@ -419,5 +419,15 @@ namespace {
         '',
     ], $zh, 'Describe the last preload error in Chinese' );
 
+    // PixelYourSite 讓預載暫停時，完整預載的旗標會留著但不會執行：設定頁只顯示暫停的說明，不說「下次執行開始完整預載」。
+    $preloadPaused = [ YangSheep\Cache\Admin\YSCacheAdmin::class, 'preloadPaused' ];
+    expect_same( [ true, false, false, false, false, false, false ], array_map( $preloadPaused, [
+        $paused, $refused, $legacy, [], [ 'last_failure' => 'pixelyoursite' ], [ 'last_failure' => [ 'reason' => 'request' ] ],
+        [ 'last_error' => 'Paused: PixelYourSite sends server events while rendering', 'last_failure' => null ],
+    ] ), 'Only a recorded PixelYourSite pause counts as paused' );
+    expect_same( 1, substr_count( $template, 'if ( ! empty( $preloadStatus[\'full\'] ) && ! YangSheep\Cache\Admin\YSCacheAdmin::preloadPaused( $preloadStatus ) )' ),
+        'Hide the full-preload line while preload is paused' );
+    expect_same( 1, substr_count( $template, "'A full preload of all public pages starts on the next run.'" ), 'The full-preload line is printed in one place' );
+
     echo "Translated purge checks passed.\n";
 }

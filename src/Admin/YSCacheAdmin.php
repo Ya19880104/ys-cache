@@ -103,13 +103,21 @@ final class YSCacheAdmin {
     }
 
     /**
+     * 預載是否因 PixelYourSite 暫停（YSCachePreload::status() 的 last_failure 記下 pixelyoursite）。暫停時預載在完整預載之前就返回，
+     * 「完整預載」的旗標會一直留著，設定頁不顯示「下次執行開始完整預載」，免得與暫停的說明互相矛盾。
+     */
+    public static function preloadPaused( array $status ): bool {
+        return is_array( $status['last_failure'] ?? null ) && ( $status['last_failure']['reason'] ?? '' ) === 'pixelyoursite';
+    }
+
+    /**
      * 設定頁的「上次預載錯誤」：依預載記下的欄位（YSCachePreload::status() 的 last_failure）組出翻譯後的說明，路徑解碼顯示，
      * 裝置與原因都翻譯（原因與冷卻清單相同，見 preloadNote()）；PixelYourSite 讓預載暫停時說明原因。舊版只記下英文說明
      * （last_error），照原樣顯示。沒有錯誤時回傳空字串。
      */
     public static function preloadError( array $status ): string {
         $failure = is_array( $status['last_failure'] ?? null ) ? $status['last_failure'] : [];
-        if ( ( $failure['reason'] ?? '' ) === 'pixelyoursite' ) {
+        if ( self::preloadPaused( $status ) ) {
             return __( 'Preload is paused: PixelYourSite sends server events while rendering, so preloading would record fake visits. Pages are still cached when visitors open them.', 'ys-cache' );
         }
         if ( ( $failure['reason'] ?? '' ) === 'request' && is_string( $failure['path'] ?? null ) ) {

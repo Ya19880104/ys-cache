@@ -153,16 +153,6 @@ namespace {
     }
 }
 
-namespace PixelYourSite {
-    function PYS(): object {
-        return new class {
-            public function getOption( string $key ) {
-                return $GLOBALS['pys_options'][ $key ] ?? null;
-            }
-        };
-    }
-}
-
 namespace {
     use YangSheep\Cache\YSCache;
     use YangSheep\Cache\YSCacheEarly;
@@ -1501,9 +1491,17 @@ namespace {
         expect_same( false, isset( $GLOBALS['scheduled']['ys_cache_preload'] ), 'A disabled preload unschedules itself' );
 
         // PixelYourSite 在渲染時送出伺服器事件（未同時開兩個 Ajax 選項）：暫停預載並說明原因，佇列保留。
+        // 免費版只定義 PYS_FREE_VERSION、沒有 PYS_VERSION，同樣要暫停。在這之前 PixelYourSite\PYS() 不存在（外掛沒有啟用），
+        // 上面的預載照常執行，判斷也不能在函式不存在時呼叫它。
         YSCache::$settings['preload'] = true;
         $GLOBALS['uncacheable'] = [];
-        define( 'PYS_VERSION', '12.6.8' );
+        define( 'PYS_FREE_VERSION', '11.4.7' );
+        $GLOBALS['fixture_pys'] = new class {
+            public function getOption( string $key ) {
+                return $GLOBALS['pys_options'][ $key ] ?? null;
+            }
+        };
+        require __DIR__ . '/fixtures/pixelyoursite.php';
         $GLOBALS['pys_options'] = [ 'server_event_use_ajax' => true, 'server_static_event_use_ajax' => false ];
         Store::invalidatePath( $directory, '/' );
         Preload::enqueuePaths( [ '/' ] );

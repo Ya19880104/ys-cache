@@ -21,10 +21,12 @@ defined( 'ABSPATH' ) || exit;
  *   /shop/(.*) 成為 /shop/* 再加上結尾斜線，和 WP Rocket 一樣不含 /shop/ 本身（YS CACHE 自己的 /path/* 則包括 /path）。網址沒有
  *   結尾斜線時，比對也像 WP Rocket 補上斜線再比一次（YSCachePreload::excluded()），.html 結尾的網址照樣排除。
  * - 其他正規式語法（\ [ ] { } ( ) | ^ $ + < > ?）照存，但只當成文字比對、不會比對到頁面，存檔時列出來提醒（syntax）。
+ *   例外是轉換後 < 不再接空白的規則：下一次存檔會被當成 HTML 標籤刪掉，YSCache::preloadRuleList() 不存，只列在提醒裡。
  */
 final class YSCachePreloadRules {
     /**
-     * 一條規則轉成存下的寫法。種類：rule（照常存下）、syntax（存下並提醒）、query（略過並提醒）、empty（空白或只有錨點）。
+     * 一條規則轉成存下的寫法。種類：rule（照常存下）、syntax（存下並提醒；會被下一次存檔刪掉的 < 寫法只提醒，見上方說明）、
+     * query（略過並提醒）、empty（空白或只有錨點）。
      * 存下的規則每次存檔都會再轉換一次（YSCache::sanitize()），轉換結果再轉換必須不變。一次轉換可能留下下一次才會處理的寫法
      * （((*)) 換成 * 之後剩下 (*)、$ $ 去掉結尾的 $ 後又以 $ 結尾、/?.(.*) 換成 /?* 之後 /? 又接著 *），所以轉換到結果不再
      * 改變為止。
