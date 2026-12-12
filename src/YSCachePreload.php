@@ -508,17 +508,37 @@ final class YSCachePreload {
     }
 
     /**
-     * PixelYourSite 沒有同時開啟兩個 Ajax 伺服器事件選項時，會在渲染當下送出伺服器事件；
-     * 預載每次渲染都會變成一筆假的瀏覽，所以暫停預載（快取仍由一般訪客的渲染寫入，不受影響）。
-     * 免費版只定義 PYS_FREE_VERSION、不定義 PYS_VERSION，同樣會在渲染時送出事件，所以只看 PixelYourSite\PYS() 是否存在。
+     * PixelYourSite 在渲染當下送出伺服器事件時，預載每次渲染都會變成一筆假的瀏覽，所以暫停預載（快取仍由一般訪客的渲染寫入，不受影響）。
+     * 渲染時送出要同時符合兩個條件：兩個 Ajax 伺服器事件選項沒有同時開啟（同時開啟時改由瀏覽器另外送出），而且至少有一個已註冊、
+     * 啟用中的像素開了伺服器 API（例如填了存取權杖的 Meta 轉換 API）。只用瀏覽器端像素的網站不送任何伺服器事件，照常預載。
+     * Pro 版 GA 的伺服器 API（GA4 Measurement Protocol）只送訂單事件（購買、POAS、訂閱），不在渲染時送出，不算在內。
+     * 像素在 init（優先序 9）註冊，WP-Cron 與命令列都在 init 之後執行；前台關閉「啟用所有追蹤」時只註冊 GTM，這裡看到的也一樣。
+     * 免費版只定義 PYS_FREE_VERSION、不定義 PYS_VERSION，與 Pro 版共用 PixelYourSite\PYS()，所以只看這個函式是否存在。
+     * 讀不到像素清單時（沒有 getRegisteredPixels()，或傳回的不是清單）保守暫停。
      */
     private static function trackingRendersServerEvents(): bool {
         if ( ! function_exists( 'PixelYourSite\\PYS' ) ) {
             return false;
         }
         $plugin = \PixelYourSite\PYS();
-        return is_object( $plugin ) && is_callable( [ $plugin, 'getOption' ] )
-            && ( ! $plugin->getOption( 'server_event_use_ajax' ) || ! $plugin->getOption( 'server_static_event_use_ajax' ) );
+        if ( ! is_object( $plugin ) || ! is_callable( [ $plugin, 'getOption' ] )
+            || ( $plugin->getOption( 'server_event_use_ajax' ) && $plugin->getOption( 'server_static_event_use_ajax' ) ) ) {
+            return false;
+        }
+        $pixels = is_callable( [ $plugin, 'getRegisteredPixels' ] ) ? $plugin->getRegisteredPixels() : null;
+        if ( ! is_iterable( $pixels ) ) {
+            return true;
+        }
+        foreach ( $pixels as $slug => $pixel ) {
+            if ( $slug === 'ga' || ! is_object( $pixel ) ) {
+                continue;
+            }
+            if ( ( ! is_callable( [ $pixel, 'enabled' ] ) || $pixel->enabled() )
+                && is_callable( [ $pixel, 'isServerApiEnabled' ] ) && $pixel->isServerApiEnabled() ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

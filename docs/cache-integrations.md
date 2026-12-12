@@ -204,7 +204,7 @@ YS CACHE caches pages with PixelYourSite output like any other page, as WP Rocke
 - The render that fills the cache asks PixelYourSite not to open a PHP session for that one request (the `pys_skip_session` filter). Older versions that do not read the filter, such as 11.2, have the step that opens the session skipped for that request instead. Early hits run no PHP at all, so this matches every cached page view. The cache inside WordPress does the same for every page it can store or serve, also when the HTML goes to a CDN, a server cache or LiteSpeed: a session makes PHP send `no-store`, and no page could be cached. Requests that are never stored keep the session, so PixelYourSite still records the landing page: cart, checkout and account pages, 404 pages, excluded paths, every page when languages are detected from the browser and, with the early cache, the pages of a store whose prices depend on the visitor's location.
 - Visitors who already have `PHPSESSID`, which PixelYourSite sets on a request that is not cached, such as a search or adding to the cart, can fill the cache too, because their render does not open the session either.
 - When PixelYourSite sends its server events through AJAX, its browser script creates new event IDs for every page view. Visitors who receive the same cached HTML still send their own paired browser and server events.
-- When PixelYourSite instead sends server events while WordPress renders a page, the preloader pauses, so it does not record fake visits. Visitor renders still fill the cache.
+- When PixelYourSite instead sends server events while WordPress renders a page (a server API such as the Meta Conversions API is on, and its two AJAX options for server events are not both on), the preloader pauses, so it does not record fake visits. Visitor renders still fill the cache. Sites where no pixel has a server API on, or only Google Analytics' Measurement Protocol, which sends order events only, are preloaded as usual.
 - As a last safeguard, YS CACHE does not store PixelYourSite output that contains a visitor's data, such as a user ID, personal advanced-matching data or a purchase event. Clean guest renders never contain these.
 
 ### Verify the early cache
@@ -457,7 +457,7 @@ YS CACHE 和 WP Rocket 一樣，把含 PixelYourSite 輸出的頁面當成一般
 - 產生快取的那一次渲染，會請 PixelYourSite 不要為這個請求開啟 PHP session（`pys_skip_session` 篩選器）。不讀這個篩選器的舊版（例如 11.2）改為在這次請求略過它開啟 session 的步驟。提前命中完全不執行 PHP，所以這與每一次快取命中的行為相同。WordPress 內的快取對每個能寫入或送出的頁面也這樣做，HTML 交給 CDN、伺服器快取或 LiteSpeed 時也一樣：開了 session，PHP 會送出 `no-store`，任何頁面都快取不了。不會寫入的請求照常開啟 session，PixelYourSite 仍記得到著陸頁：購物車、結帳與帳戶頁、404 頁面、排除路徑、依瀏覽器自動切換語言時的每一頁，以及使用提前快取時，依訪客所在地計價的商店的頁面。
 - 已經帶有 `PHPSESSID` 的訪客（PixelYourSite 在搜尋、加入購物車這類不會快取的請求設定）也能產生快取，因為他們的渲染同樣不會開啟 session。
 - PixelYourSite 以 AJAX 傳送伺服器事件時，它的瀏覽器指令碼每次瀏覽都會產生新的事件 ID；拿到同一份快取 HTML 的訪客，仍會送出各自配對的瀏覽器與伺服器事件。
-- 若 PixelYourSite 設定為在 WordPress 渲染頁面時直接送出伺服器事件，預載會自動暫停，避免記錄假的造訪；一般訪客的渲染仍會寫入快取。
+- 若 PixelYourSite 設定為在 WordPress 渲染頁面時直接送出伺服器事件（開了 Meta 轉換 API 這類伺服器 API，而伺服器事件的兩個 AJAX 選項沒有都開啟），預載會自動暫停，避免記錄假的造訪；一般訪客的渲染仍會寫入快取。沒有任何像素開伺服器 API，或只開了只送訂單事件的 Google Analytics Measurement Protocol 時，照常預載。
 - 最後一道保險：PixelYourSite 輸出含有某位訪客的資料（例如使用者 ID、進階比對個資或購買事件）時不寫入。乾淨的訪客渲染不會出現這些資料。
 
 #### 驗證步驟

@@ -1490,19 +1490,36 @@ namespace {
         Preload::run();
         expect_same( false, isset( $GLOBALS['scheduled']['ys_cache_preload'] ), 'A disabled preload unschedules itself' );
 
-        // PixelYourSite 在渲染時送出伺服器事件（未同時開兩個 Ajax 選項）：暫停預載並說明原因，佇列保留。
+        // PixelYourSite 在渲染時送出伺服器事件（有啟用中的像素開了伺服器 API，且未同時開兩個 Ajax 選項）：暫停預載並說明原因，佇列保留。
         // 免費版只定義 PYS_FREE_VERSION、沒有 PYS_VERSION，同樣要暫停。在這之前 PixelYourSite\PYS() 不存在（外掛沒有啟用），
         // 上面的預載照常執行，判斷也不能在函式不存在時呼叫它。
         YSCache::$settings['preload'] = true;
         $GLOBALS['uncacheable'] = [];
         define( 'PYS_FREE_VERSION', '11.4.7' );
+        $pixel = static fn ( bool $enabled, bool $server ): object => new class( $enabled, $server ) {
+            public function __construct( private bool $on, private bool $server ) {}
+
+            public function enabled(): bool {
+                return $this->on;
+            }
+
+            public function isServerApiEnabled(): bool {
+                return $this->server;
+            }
+        };
         $GLOBALS['fixture_pys'] = new class {
             public function getOption( string $key ) {
                 return $GLOBALS['pys_options'][ $key ] ?? null;
             }
+
+            public function getRegisteredPixels() {
+                return $GLOBALS['pys_pixels'];
+            }
         };
         require __DIR__ . '/fixtures/pixelyoursite.php';
         $GLOBALS['pys_options'] = [ 'server_event_use_ajax' => true, 'server_static_event_use_ajax' => false ];
+        // Pro 版 GA 的伺服器 API 只送訂單事件：排在前面也要略過，繼續看後面開了轉換 API 的 Meta。
+        $GLOBALS['pys_pixels'] = [ 'ga' => $pixel( true, true ), 'facebook' => $pixel( true, true ) ];
         Store::invalidatePath( $directory, '/' );
         Preload::enqueuePaths( [ '/' ] );
         Preload::persist();
@@ -1525,6 +1542,46 @@ namespace {
         expect_same( [ 'https://store.example.test/', 'https://store.example.test/', 'https://store.example.test/product/soap/', 'https://store.example.test/product/soap/' ],
             array_column( $GLOBALS['remote'], 0 ), 'Resume once both Ajax options are on, purged page first' );
         expect_same( [ 0, '', null ], [ Preload::status()['pending'], Preload::status()['last_error'], Preload::status()['last_failure'] ], 'Clear the pause message after a clean run' );
+        // 沒有啟用中的像素開伺服器 API（沒填存取權杖的 Meta、只送訂單事件的 Pro 版 GA、沒有伺服器 API 的 GTM、停用的 TikTok）：
+        // 有 Ajax 選項沒開也不會在渲染時送出伺服器事件，照常預載。
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = false;
+        $GLOBALS['pys_pixels'] = [ 'facebook' => $pixel( true, false ), 'ga' => $pixel( true, true ), 'gtm' => new class {}, 'tiktok' => $pixel( false, true ) ];
+        $GLOBALS['remote'] = [];
+        Store::invalidatePath( $directory, '/' );
+        Preload::enqueuePaths( [ '/' ] );
+        Preload::persist();
+        Preload::run();
+        expect_same( [ [ 'https://store.example.test/', 'https://store.example.test/' ], 0, '', null ],
+            [ array_column( $GLOBALS['remote'], 0 ), Preload::status()['pending'], Preload::status()['last_error'], Preload::status()['last_failure'] ],
+            'Preload while no enabled pixel has a server API' );
+        // 讀不到像素清單時保守暫停：沒有 getRegisteredPixels() 的版本，或傳回的不是清單。
+        $withPixels = $GLOBALS['fixture_pys'];
+        $GLOBALS['fixture_pys'] = new class {
+            public function getOption( string $key ) {
+                return $GLOBALS['pys_options'][ $key ] ?? null;
+            }
+        };
+        $GLOBALS['remote'] = [];
+        Store::invalidatePath( $directory, '/' );
+        Preload::enqueuePaths( [ '/' ] );
+        Preload::persist();
+        Preload::run();
+        expect_same( [ [], 1, [ 'reason' => 'pixelyoursite' ] ], [ $GLOBALS['remote'], Preload::status()['pending'], Preload::status()['last_failure'] ],
+            'Pause when PixelYourSite cannot list its pixels' );
+        $GLOBALS['fixture_pys'] = $withPixels;
+        $GLOBALS['pys_pixels'] = null;
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = true;
+        Preload::run();
+        $GLOBALS['remote'] = [];
+        Store::invalidatePath( $directory, '/' );
+        Preload::enqueuePaths( [ '/' ] );
+        Preload::persist();
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = false;
+        Preload::run();
+        expect_same( [ [], 1, [ 'reason' => 'pixelyoursite' ] ], [ $GLOBALS['remote'], Preload::status()['pending'], Preload::status()['last_failure'] ],
+            'Pause when the pixel list is not a list' );
+        $GLOBALS['pys_options']['server_static_event_use_ajax'] = true;
+        Preload::run();
 
         // 主機安全政策改變後，讀取器拒送舊副本：預載把它們當成過期，依新政策重新產生，而不是等到快過期。
         $GLOBALS['remote'] = [];
