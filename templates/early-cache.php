@@ -88,7 +88,9 @@ return static function ( $config = null ): void {
         header( 'X-Robots-Tag: noindex', true );
         header( 'X-YS-Cache: HIT', true );
         header( 'X-YS-Cache-Engine: early', true );
-        header( 'Content-Length: ' . strlen( $body ), true );
+        if ( ! YSCacheEarlyOutput::compressionLocked() ) {
+            header( 'Content-Length: ' . strlen( $body ), true );
+        }
         echo $body; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
         exit;
     }
@@ -104,7 +106,7 @@ return static function ( $config = null ): void {
     }
     // 交給 WordPress 渲染（未命中、安全政策改變、無法解壓）：這次渲染可能寫入共用快取時，先拿掉追蹤參數，渲染的就是乾淨網址，
     // 寫入共用快取的頁面不會印出這位訪客的追蹤值（命中時本來就不執行 PHP）。瀏覽器網址列仍保留參數，前端追蹤照常讀取。
-    // 拿掉的段落記在 YS_CACHE_STRIPPED_QUERY：WordPress 轉址時補回，寫入前也確認頁面沒有從其他來源印出這些值。
+    // 拿掉的段落記在 YS_CACHE_STRIPPED_QUERY：轉址時補回，寫入前也確認頁面沒有從其他來源印出這些值。
     // 查詢字串的空段落（/foo/?、?&&）一起拿掉，存進去的頁面不會印出這些多餘的符號。
     // 不會寫入的請求（排除路徑、公開表單路徑、帶寫入端不接受的 cookie、另外快取的參數是編碼過的別名寫法）原樣交給 WordPress。
     $handoff = static function ( string $reason ) use ( $quietSession, $remember, $request, $config ): void {
@@ -115,10 +117,13 @@ return static function ( $config = null ): void {
         $remember();
         if ( $stripped !== '' && ! defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
             define( 'YS_CACHE_STRIPPED_QUERY', $stripped );
+            YSCacheEarlyRequest::restoreRedirects( $stripped, (string) $config['host'] );
         }
         header( 'X-YS-Cache-Early: ' . $reason );
         // 比所有外掛更早開啟輸出緩衝：寫入端存下的是其他外掛都處理完、訪客實際收到的頁面。
-        YSCacheEarlyOutput::open();
+        if ( YSCacheEarlyRequest::storablePage( $_SERVER, $config, (string) $request['path'] ) ) {
+            YSCacheEarlyOutput::open();
+        }
     };
     $entry = YSCacheEarlyStore::read( (string) ( $config['directory'] ?? '' ), (string) $config['host'], $request['path'], $request['variant'], (string) ( $request['query'] ?? '' ) );
     if ( $entry === null ) {
@@ -133,14 +138,19 @@ return static function ( $config = null ): void {
         $handoff( 'policy' );
         return;
     }
+    // Polylang 依訪客的偏好決定這一頁的語言，副本是預設語言：偏好其他語言的訪客交給 WordPress，由 Polylang 決定。
+    if ( ! empty( $entry['language'] ) && ! YSCacheEarlyRequest::prefersLanguage( $_SERVER, $_COOKIE, $entry['language'] ) ) {
+        $handoff( 'language' );
+        return;
+    }
 
     $body = $entry['body'];
     $gzip = false;
+    $locked = YSCacheEarlyOutput::compressionLocked();
     if ( $entry['encoding'] === 'gzip' ) {
-        $handlers = function_exists( 'ob_list_handlers' ) ? ob_list_handlers() : [];
-        $gzip = YSCacheEarlyRequest::acceptsGzip( (string) ( $_SERVER['HTTP_ACCEPT_ENCODING'] ?? '' ) )
-            && ! filter_var( ini_get( 'zlib.output_compression' ), FILTER_VALIDATE_BOOLEAN )
-            && ! array_intersect( $handlers, [ 'ob_gzhandler', 'zlib output compression' ] );
+        // 主機讓 PHP 自己壓縮頁面（zlib.output_compression 或 output_handler=ob_gzhandler）時也一樣：底下送出 Content-Length 之後，
+        // PHP 就關掉自己的壓縮，不會重複壓縮。主機鎖住設定而關不掉時，送出沒有壓縮的內容，由 PHP 壓縮。
+        $gzip = ! $locked && YSCacheEarlyRequest::acceptsGzip( (string) ( $_SERVER['HTTP_ACCEPT_ENCODING'] ?? '' ) );
         if ( ! $gzip ) {
             $body = @gzdecode( $body );
             if ( ! is_string( $body ) || $body === '' ) {
@@ -179,7 +189,9 @@ return static function ( $config = null ): void {
     if ( $gzip ) {
         header( 'Content-Encoding: gzip', true );
     }
-    header( 'Content-Length: ' . strlen( $body ), true );
+    if ( ! $locked ) {
+        header( 'Content-Length: ' . strlen( $body ), true );
+    }
     if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'GET' ) {
         echo $body; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped
     }

@@ -413,7 +413,11 @@ namespace {
         if ( ! Preload::verify( $server, wp_salt( 'auth' ), time() ) ) {
             return [ 'response' => [ 'code' => 403 ] ];
         }
-        // 整站暫時轉址（$GLOBALS['site_redirects'] 是目標網址）。
+        // 只有部分網址轉址（$GLOBALS['redirect_paths']）。
+    if ( in_array( (string) parse_url( $url, PHP_URL_PATH ), $GLOBALS['redirect_paths'] ?? [], true ) ) {
+        return [ 'response' => [ 'code' => 301 ], 'headers' => [ 'location' => 'https://store.example.test/elsewhere/' ] ];
+    }
+    // 整站暫時轉址（$GLOBALS['site_redirects'] 是目標網址）。
         if ( ( $GLOBALS['site_redirects'] ?? null ) !== null ) {
             return [ 'response' => [ 'code' => 307 ], 'headers' => [ 'location' => $GLOBALS['site_redirects'] ] ];
         }
@@ -1261,14 +1265,52 @@ namespace {
         $cooled = [ 'pending' => [ '/x/' => 3 ], 'notes' => [ '/cool/' => [ 'time' => $now, 'status' => 307, 'location' => 'https://store.example.test/cool/?v=1' ] ] ] + $full;
         $wanted = [ '/cool/', '/', '/x/', '/y/' ];
         $recheck = Preload::withFull( $cooled, $wanted, $now, str_repeat( 'b', 32 ) );
-        expect_same( [ [ '/x/' => 3, '/' => 5, '/y/' => 5, '/cool/' => 5 ], [], [] ], [ $recheck['pending'], $recheck['cooldown'], $recheck['notes'] ],
-            'After a site-wide purge, check the cooled-down paths again, last' );
+        expect_same( [ '/' => 5, '/x/' => 5, '/y/' => 5, '/cool/' => 5 ], $recheck['pending'], 'After a site-wide purge, start again from the top and check the cooled-down paths last' );
+        expect_same( [ $cooled['cooldown'], $cooled['notes'] ], [ $recheck['cooldown'], $recheck['notes'] ], 'A path waiting for its re-check stays on the skipped list' );
+        // 上一輪還沒查完又清除全站：首頁等正常頁仍然最先，等著重新檢查的路徑仍然最後；每小時補件也一樣。
+        $waiting = [ 'pending' => [ '/cool/' => 5 ] ] + $recheck;
+        expect_same( [ '/' => 6, '/x/' => 6, '/y/' => 6, '/cool/' => 6 ], Preload::withFull( $waiting, $wanted, $now, str_repeat( 'c', 32 ) )['pending'],
+            'Re-checks left over from the previous purge never go before the pages the next purge emptied' );
+        expect_same( [ [ '/' => 6, '/x/' => 6, '/y/' => 6, '/cool/' => 6 ], $cooled['cooldown'] ],
+            [ ( $hourly = Preload::withFull( $waiting, $wanted, $now, str_repeat( 'b', 32 ) ) )['pending'], $hourly['cooldown'] ], 'The hourly refresh also keeps waiting re-checks last' );
+        $stopped = Preload::withFull( $waiting, $wanted, $now, str_repeat( 'c', 32 ), false );
+        expect_same( [ [ '/' => 6, '/x/' => 6, '/y/' => 6 ], $cooled['cooldown'] ], [ $stopped['pending'], $stopped['cooldown'] ],
+            'Once WooCommerce redirects every address, waiting re-checks return to their cooldown' );
+        // 清除全站後每一頁都要重新產生：還沒輪到的正常頁也回到清單的順序；沒有清除時先處理還沒輪到的。
+        $left = [ 'pending' => [ '/y/' => 5, '/gone/' => 5, '/cool/' => 5 ] ] + $recheck;
+        expect_same( [ '/' => 6, '/x/' => 6, '/y/' => 6, '/gone/' => 6, '/cool/' => 6 ], Preload::withFull( $left, $wanted, $now, str_repeat( 'c', 32 ) )['pending'],
+            'After a purge the home page goes before pages the previous pass had not reached' );
+        expect_same( [ '/y/' => 5, '/gone/' => 5, '/' => 6, '/x/' => 6, '/cool/' => 6 ], Preload::withFull( $left, $wanted, $now, str_repeat( 'b', 32 ) )['pending'],
+            'Without a purge, pages the previous pass had not reached go first' );
+        $edited = Preload::withFull( Preload::withQueued( $left, [ '/x/', '/edited/' ], true ), $wanted, $now, str_repeat( 'c', 32 ) );
+        expect_same( [ '/x/', '/edited/', '/', '/y/', '/gone/', '/cool/' ], array_keys( $edited['pending'] ), 'Pages purged on their own since the last full pass stay first' );
+        expect_same( [ '/', '/x/', '/y/', '/edited/', '/gone/', '/cool/' ], array_keys( Preload::withFull( $edited, $wanted, $now, str_repeat( 'd', 32 ) )['pending'] ),
+            'They join the normal order at the next purge' );
+        expect_same( [ 7, 0 ], [ Preload::normalize( [ 'full_seq' => 7 ], $now )['full_seq'], Preload::normalize( [ 'full_seq' => 'x' ], $now )['full_seq'] ], 'Store the order marker' );
+        // 重新檢查有了結果：成功就離開略過清單，仍然失敗就重新冷卻並換成新的原因。
+        $fixed = Preload::withResult( $recheck, '/cool/', 5, [ 1, 1 ], true, false, false, $now + 5 );
+        expect_same( [ false, [], [] ], [ isset( $fixed['pending']['/cool/'] ), $fixed['cooldown'], $fixed['notes'] ], 'A page that works again leaves the skipped list' );
+        $still = Preload::withResult( $recheck, '/cool/', 5, [ 2, 2 ], true, true, false, $now + 5, [ 'status' => 404, 'location' => '' ] );
+        expect_same( [ [ '/cool/' => $now + 5 + 21600 ], [ '/cool/' => [ 'time' => $now + 5, 'status' => 404, 'location' => '' ] ] ], [ $still['cooldown'], $still['notes'] ],
+            'A page that still fails cools down again with the new reason' );
+        $half = Preload::withResult( $recheck, '/cool/', 5, [ 1, 1 ], false, false, true, $now + 5 );
+        expect_same( [ '/', '/x/', '/y/', '/cool/' ], array_keys( Preload::withFull( $half, $wanted, $now + 6, str_repeat( 'c', 32 ) )['pending'] ), 'A re-check that failed once still waits behind the other pages' );
+        // 第一次失敗的正常頁移到其他正常頁後面，仍在重新檢查的路徑前面；重新檢查的路徑輪流，這次沒查到的下次先查。
+        expect_same( [ '/x/', '/y/', '/', '/cool/' ], array_keys( Preload::withResult( $recheck, '/', 5, [ 1, 0 ], false, false, true, $now + 5 )['pending'] ),
+            'A page whose first attempt failed is tried again before the re-checks' );
+        $two = [ 'cooldown' => [ '/cool/' => $now + 100, '/cold/' => $now + 100 ], 'pending' => [ '/cold/' => 5 ] ] + $recheck;
+        expect_same( [ '/', '/x/', '/y/', '/cold/', '/cool/' ], array_keys( Preload::withFull( $two, [ '/cool/', '/cold/', '/', '/x/', '/y/' ], $now, str_repeat( 'c', 32 ) )['pending'] ),
+            'Re-checks that were not reached go before the ones already made' );
+        expect_same( [ '/', '/x/', '/y/', '/cool/' ], array_keys( Preload::withFull( $two, $wanted, $now, str_repeat( 'c', 32 ) )['pending'] ), 'A waiting path that is no longer listed is not checked again' );
+        expect_same( [ '/cold/', '/cool/' ], array_keys( Preload::withResult( [ 'pending' => [ '/cool/' => 5, '/cold/' => 5 ] ] + $two, '/cool/', 5, [ 1, 0 ], false, false, true, $now + 5 )['pending'] ),
+            'A re-check whose first attempt failed is tried again after the other re-checks' );
         expect_same( [ [ '/x/' => 3, '/' => 5, '/y/' => 5 ], [ '/cool/' => $now + 100 ], [ '/cool/' ] ],
             [ ( $hourly = Preload::withFull( $cooled, $wanted, $now, $epoch ) )['pending'], $hourly['cooldown'], array_keys( $hourly['notes'] ) ], 'The hourly refresh keeps the cooldown' );
+        expect_same( [ '/x/' => 3, '/cool/' => 5, '/' => 5, '/y/' => 5 ], Preload::withFull( $cooled, $wanted, $now + 100, $epoch )['pending'], 'Once its cooldown is over, a page is listed at its usual place' );
         expect_same( [ '/cool/' => $now + 100 ], Preload::withFull( $cooled, $wanted, $now, '' )['cooldown'], 'An unreadable generation keeps the cooldown' );
         expect_same( [ '/cool/' => $now + 100 ], Preload::withFull( [ 'epoch' => '' ] + $cooled, $wanted, $now, $epoch )['cooldown'], 'The first full pass is not a purge' );
         $redirecting = Preload::withFull( $cooled, $wanted, $now, str_repeat( 'b', 32 ), false );
-        expect_same( [ [ '/x/' => 3, '/' => 5, '/y/' => 5 ], [ '/cool/' => $now + 100 ], str_repeat( 'b', 32 ) ], [ $redirecting['pending'], $redirecting['cooldown'], $redirecting['epoch'] ],
+        expect_same( [ [ '/' => 5, '/x/' => 5, '/y/' => 5 ], [ '/cool/' => $now + 100 ], str_repeat( 'b', 32 ) ], [ $redirecting['pending'], $redirecting['cooldown'], $redirecting['epoch'] ],
             'A purge keeps the cooldown while WooCommerce still redirects every address' );
         $many = array_map( static fn ( int $i ): string => '/q' . $i . '/', range( 1, 3999 ) );
         $packed = Preload::withFull( $cooled, [ '/cool/', ...$many ], $now, str_repeat( 'b', 32 ) );
@@ -1294,6 +1336,10 @@ namespace {
         expect_same( true, Preload::fullDue( $full, $now + 450, $epoch, 450 ), 'Short lifetimes refresh sooner' );
         $crowded = Preload::withFull( Preload::normalize( [], $now ), array_map( static fn ( int $i ): string => '/q' . $i . '/', range( 1, 4100 ) ), $now, '' );
         expect_same( 4000, count( $crowded['pending'] ), 'Cap the full refresh' );
+        $overfull = [ 'pending' => array_fill_keys( array_map( static fn ( int $i ): string => '/old' . $i . '/', range( 1, 4000 ) ), 1 ), 'epoch' => $epoch ] + $crowded;
+        $overfull = Preload::withFull( $overfull, [ '/', '/new/' ], $now, str_repeat( 'b', 32 ) );
+        expect_same( [ 4000, '/', '/new/', '/old1/' ], [ count( $overfull['pending'] ), ...array_slice( array_keys( $overfull['pending'] ), 0, 3 ) ],
+            'A full queue makes room for the list after a purge' );
 
         // process()：每個路徑處理桌機與手機，跳過新鮮項目，失敗兩次或轉址就放棄並進入冷卻。
         $config = [ 'host' => $host ];
@@ -1550,6 +1596,51 @@ namespace {
         Preload::run();
         expect_same( [ 6, 0, 6 ], [ count( $GLOBALS['remote'] ), Preload::status()['skipped'], Preload::status()['last_rendered'] ],
             'Once the redirects end, a site-wide purge preloads every page again' );
+        // 清單裡有一部分一直轉址，而且還沒重新檢查完又清除全站：每次清除後都先補回首頁等正常頁，覆蓋率在正常頁補完時就更新，
+        // 略過清單保持完整；重新檢查後恢復的頁面也算進覆蓋率。
+        $listedPaths = $GLOBALS['filters']['ys_cache_preload_paths'];
+        $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/r1/', '/r2/', '/r3/', '/about/', '/product/soap/' ];
+        $GLOBALS['redirect_paths'] = [ '/r1/', '/r2/', '/r3/' ];
+        YSCache::$settings = array_merge( YSCache::$settings, [ 'preload_pages' => 4, 'preload_delay' => 0 ] );
+        $requested = static fn (): array => array_values( array_unique( array_map( static fn ( array $call ): string => (string) parse_url( $call[0], PHP_URL_PATH ), $GLOBALS['remote'] ) ) );
+        Store::invalidateAll( $directory );
+        Preload::run();
+        Preload::run();
+        expect_same( [ 0, 3 ], [ Preload::status()['pending'], Preload::status()['skipped'] ], 'The redirecting pages cool down after the first pass' );
+        // 把上次檢查覆蓋率的時間往前挪，之後是不是重新檢查過才看得出來。
+        $backdate = static function ( int $full, int $measured ) use ( $directory ): void {
+            $state = json_decode( (string) file_get_contents( $directory . '/preload.json' ), true );
+            $state['last_full'] = time() - $full;
+            $state['coverage']['at'] = time() - $measured;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        };
+        $coverage = static fn (): array => array_values( array_diff_key( Preload::status()['coverage'], [ 'at' => true ] ) );
+        foreach ( [ 'first' => '/r1/', 'second' => '/r2/' ] as $purge => $checked ) {
+            $GLOBALS['remote'] = [];
+            Store::invalidateAll( $directory );
+            $backdate( 120, 60 );
+            Preload::run();
+            expect_same( [ [ '/', '/about/', '/product/soap/', $checked ], 2, 3 ], [ $requested(), Preload::status()['pending'], Preload::status()['skipped'] ],
+                'After the ' . $purge . ' purge, preload the normal pages first, then the page that has waited longest, and keep the skipped list complete' );
+            expect_same( [ [ 6, 3, 3, 3 ], true ], [ $coverage(), time() - Preload::status()['coverage']['at'] < 30 ], 'Measure the coverage once the normal pages are done (' . $purge . ' purge)' );
+        }
+        $GLOBALS['redirect_paths'] = [];
+        $GLOBALS['remote'] = [];
+        $backdate( 120, 60 );
+        YSCache::$settings['preload_pages'] = 1;
+        Preload::run();
+        expect_same( [ [ '/r3/' ], 1, 2, true ], [ $requested(), Preload::status()['pending'], Preload::status()['skipped'], time() - Preload::status()['coverage']['at'] >= 60 ],
+            'The coverage is not measured again before every re-check is done' );
+        YSCache::$settings['preload_pages'] = 4;
+        Preload::run();
+        expect_same( [ [ '/r3/', '/r1/' ], 0, 1 ], [ $requested(), Preload::status()['pending'], Preload::status()['skipped'] ], 'The re-checks go on where they stopped' );
+        expect_same( [ 6, 5, 5, 1 ], $coverage(), 'Pages that work again count in the coverage' );
+        $GLOBALS['remote'] = [];
+        $backdate( 120, 60 );
+        Preload::run();
+        expect_same( [ [], true ], [ $GLOBALS['remote'], time() - Preload::status()['coverage']['at'] >= 60 ], 'Nothing is measured again without a change' );
+        unset( YSCache::$settings['preload_pages'], YSCache::$settings['preload_delay'], $GLOBALS['redirect_paths'] );
+        $GLOBALS['filters']['ys_cache_preload_paths'] = $listedPaths;
         // ALTERNATE_WP_CRON 讓預載在 /en/ 的前台請求裡執行：TranslatePress 這時替 home_url() 加上語言前綴，WordPress 認不出 sitemap 裡的
         // 網址是哪一頁。執行期間請它不要加，清單就與 wp-cron.php 裡的相同：購物車頁與取消的預載對象不會混進來。結束後恢復。
         $fixedPaths = $GLOBALS['filters']['ys_cache_preload_paths'];

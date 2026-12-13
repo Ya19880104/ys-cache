@@ -32,11 +32,9 @@ final class YSCacheEarly {
     public static function observeChanges(): void {
         foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
             add_action( $hook, static function ( string $option ): void {
-                if ( preg_match( '/^(?:active_plugins$|template$|stylesheet$|home$|siteurl$|blog_public$|'
+                if ( in_array( $option, YSCacheInvalidation::CLOSED_SITE_OPTIONS, true ) || preg_match( '/^(?:active_plugins$|template$|stylesheet$|home$|siteurl$|blog_public$|'
                     . 'pys_(?:core|facebook|ga|google_ads|consent|pbid_secret)$|xoo-el-|cpfence|'
                     . 'woocommerce_(?:coming_soon|store_pages_only|cart_page_id|checkout_page_id|myaccount_page_id|default_customer_address|currency|calc_taxes)$|'
-                    // Elementor 的維護模式（即將推出）：開關或換範本時，訪客看到的每一頁都換了。
-                    . 'elementor_maintenance_mode_(?:mode|template_id)$|'
                     // TranslatePress 的各組設定（附加元件頁開關 Multiple Domains、SEO Pack 等，與 YSCacheInvalidation 的清單相同）：
                     // 關閉自動清除時也要清提前快取，快取頁的 hreflang 與語言切換連結才不會停在舊設定。
                     . 'trp_(?:settings|advanced_settings|language_switcher_settings|add_ons_settings|ald_settings)$|ys_tp_settings$)/i', $option ) ) {
@@ -56,12 +54,12 @@ final class YSCacheEarly {
         // 啟用的外掛清單寫入之後（涵蓋靜默停用）：有外掛被移除才讓下一個請求重新判斷語言建議。逐頁停用外掛的工具不會寫入這個選項。
         add_action( 'update_option_active_plugins', [ self::class, 'activePluginsChanged' ], 10, 2 );
         // 一般內容編輯由 YSCacheInvalidation 依「自動清除」設定處理；隱藏內容（下架、設為私人、改密碼、刪除）不論設定都要清掉，
-        // 讀取器在 WordPress 載入前送出，不會再檢查文章狀態或密碼。
+        // 讀取器在 WordPress 載入前送出，不會再檢查文章狀態或密碼。沒有公開頁面的類型（折價券、表單紀錄）不在此列，見 hasPage()。
         // 各語言網址在狀態改變之前先算好：舊版 SEO Pack 的翻譯網址依文章「目前」的狀態產生，改成草稿、待審或移到回收桶之後，
         // 就只算得出 ?page_id= 或原文路徑，清不到翻譯後的副本。
         add_action( 'pre_post_update', static function ( $id, $data = [] ): void {
             $post = function_exists( 'get_post' ) ? get_post( (int) $id ) : null;
-            if ( $post instanceof \WP_Post && $post->post_status === 'publish' && is_array( $data )
+            if ( self::hasPage( $post ) && $post->post_status === 'publish' && is_array( $data )
                 && ( ( $data['post_status'] ?? 'publish' ) !== 'publish' || (string) ( $data['post_password'] ?? $post->post_password ) !== $post->post_password ) ) {
                 self::$hiding[ (int) $id ] ??= self::translatedTargets( get_permalink( $post ) );
             }
@@ -70,12 +68,12 @@ final class YSCacheEarly {
         // 不是被快取的那一個：在 wp_trash_post（改名之前）先算好。
         add_action( 'wp_trash_post', static function ( $id ): void {
             $post = function_exists( 'get_post' ) ? get_post( (int) $id ) : null;
-            if ( $post instanceof \WP_Post && $post->post_status === 'publish' ) {
+            if ( self::hasPage( $post ) && $post->post_status === 'publish' ) {
                 self::$hiding[ (int) $id ] = self::translatedTargets( get_permalink( $post ) );
             }
         }, 10, 1 );
         add_action( 'post_updated', static function ( $id, $after, $before ): void {
-            if ( $before instanceof \WP_Post && $after instanceof \WP_Post && $before->post_status === 'publish' &&
+            if ( self::hasPage( $before ) && $after instanceof \WP_Post && $before->post_status === 'publish' &&
                 ( $after->post_status !== 'publish' || $after->post_password !== $before->post_password ) ) {
                 self::invalidateTranslatedUrl( get_permalink( $before ), self::$hiding[ (int) $id ] ?? null );
             }
@@ -83,7 +81,7 @@ final class YSCacheEarly {
         }, 10, 3 );
         add_action( 'before_delete_post', static function ( $id, $post = null ): void {
             $post = $post instanceof \WP_Post ? $post : get_post( (int) $id );
-            if ( $post instanceof \WP_Post && $post->post_status === 'publish' ) {
+            if ( self::hasPage( $post ) && $post->post_status === 'publish' ) {
                 self::invalidateTranslatedUrl( get_permalink( $post ) );
             }
         }, 10, 2 );
@@ -114,6 +112,15 @@ final class YSCacheEarly {
         add_action( 'ys_ec_category_deleted', static function ( $id ): void {
             self::invalidateYsCartCategory( (int) $id );
         }, 10, 1 );
+    }
+
+    /**
+     * 有公開頁面顯示這篇文章。折價券、表單紀錄這類沒有公開頁面的類型不會有副本，而它們的固定網址是 /?post_type=…&p=…：
+     * 只看路徑會清掉首頁，在翻譯網址換算不出來的網站（Weglot、ConveyThis）則會清掉整個提前快取。
+     * WooCommerce 的商品變體也不是公開類型，但它的固定網址是父商品的，父商品頁列出它的選項與價格。
+     */
+    private static function hasPage( $post ): bool {
+        return $post instanceof \WP_Post && ( $post->post_type === 'product_variation' || is_post_type_viewable( $post->post_type ) );
     }
 
     /**
@@ -257,12 +264,7 @@ final class YSCacheEarly {
             }
         }
         $config = self::$config ?? ( is_callable( [ YSCache::class, 'settings' ] ) ? self::config( YSCache::settings() ) : [] );
-        $variants = [ 'd', 'm' ];
-        foreach ( (array) ( $config['languages'] ?? [] ) as $code ) {
-            if ( is_string( $code ) && $code !== '' ) {
-                array_push( $variants, 'd-' . strtolower( $code ), 'm-' . strtolower( $code ) );
-            }
-        }
+        $variants = YSCacheEarlyRequest::variants( $config );
         $directory = self::directory();
         // 網站本身網域的副本：語言網域存成 http:// 的請求或 WP-Cron、網站位址是 http 而命令列沒有 HTTPS 時，host() 是空字串。
         $host = self::storeHost();
@@ -303,11 +305,8 @@ final class YSCacheEarly {
 
     /**
      * 清除這個網址與 TranslatePress 各語言的網址（含 SEO Pack 翻譯過的 slug），以及 SEO Pack 翻譯分頁前綴後的分頁群組
-     * （/de/beispiel-seite/seite/2/ 的群組是 /de/beispiel-seite/seite，不在 /de/beispiel-seite 底下）。
-     */
-    /**
-     * 清除網址與它的各語言網址（含翻譯分頁前綴後的分頁）。$known 是狀態改變之前先算好的各語言網址（translatedTargets()），
-     * 與現在算出的一起清除。翻譯頁的網址換算不出來時清除整個提前快取。
+     * （/de/beispiel-seite/seite/2/ 的群組是 /de/beispiel-seite/seite，不在 /de/beispiel-seite 底下）。$known 是狀態改變之前先算好的
+     * 各語言網址（translatedTargets()），與現在算出的一起清除。翻譯頁的網址換算不出來時清除整個提前快取。
      *
      * @param array{urls:string[],paths:string[]}|null $known
      */

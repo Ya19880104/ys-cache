@@ -41,10 +41,11 @@ namespace {
         }
     }
 
-    function home_url(): string { return 'https://store.example.test'; }
-    function wp_get_upload_dir(): array { return [ 'baseurl' => home_url() . '/uploads' ]; }
+    // TranslatePress、Polylang 在翻譯頁的 home_url() 帶語言目錄（carousel_language），上傳資料夾的網址不變。
+    function home_url( string $path = '' ): string { return 'https://store.example.test' . ( $GLOBALS['carousel_language'] ?? '' ) . $path; }
+    function wp_get_upload_dir(): array { return [ 'baseurl' => ( $GLOBALS['carousel_uploads'] ?? 'https://store.example.test' ) . '/uploads' ]; }
     function attachment_url_to_postid( string $url ): int { return $url === wp_get_attachment_url( 1 ) ? 1 : 0; }
-    function wp_get_attachment_url( int $id ): string { return home_url() . '/uploads/2026/11/mobile.jpg'; }
+    function wp_get_attachment_url( int $id ): string { return wp_get_upload_dir()['baseurl'] . '/2026/11/mobile.jpg'; }
     function get_post_status( int $id ): string { return 'publish'; }
     function get_post_field( string $field, int $id ): string { return ''; }
     function wp_get_post_parent_id( int $id ): int { return 0; }
@@ -92,6 +93,16 @@ namespace {
     $hero_srcset = home_url() . '/uploads/2026/11/mobile-800x800.jpg 800w, ' . wp_get_attachment_url( 1 ) . ' 1000w';
     $responsive = YSCacheCarousel::completeHeroSources( $hero );
     expect( str_contains( $responsive, '800x800.jpg 800w' ) && str_contains( $responsive, 'sizes="100vw"' ), 'Use registered variants of the original public media file' );
+    $carousel_language = '/de';
+    expect( YSCacheCarousel::completeHeroSources( $hero ) === $responsive, 'Complete the sources on a page whose language has its own directory' );
+    $carousel_language = '';
+    // 上傳資料夾不在網站自己的來源（另一個主機、連接埠或協定）：不處理。
+    foreach ( [ 'https://media.example.test', 'https://store.example.test:8443', 'http://store.example.test' ] as $carousel_uploads ) {
+        $foreign = str_replace( 'https://store.example.test', $carousel_uploads, $hero );
+        $hero_srcset = wp_get_attachment_url( 1 ) . ' 1000w';
+        expect( YSCacheCarousel::completeHeroSources( $foreign ) === $foreign, 'Leave uploads on another origin alone: ' . $carousel_uploads );
+    }
+    unset( $carousel_uploads );
     $hero_srcset = 'https://elsewhere.example.test/private.jpg 800w';
     expect( YSCacheCarousel::completeHeroSources( $hero ) === $hero, 'Reject filtered candidates from a different origin' );
     expect( YSCacheCarousel::completeHeroSources( $responsive ) === $responsive, 'Preserve a supplied or translated responsive source' );

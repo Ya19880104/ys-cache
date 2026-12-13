@@ -196,19 +196,26 @@ function get_permalink( int|WP_Post $post ): string|false {
     if ( in_array( $post->post_status, [ 'draft', 'pending', 'auto-draft', 'future' ], true ) ) {
         return home_url( '/?p=' . $post->ID );
     }
+    $language = language_prefix( $GLOBALS['pll_posts'][ $post->ID ] ?? '' );
     return match ( $post->post_type ) {
-        'page' => home_url( '/' . $post->post_name . '/' ),
-        'post' => home_url( '/blog/' . $post->post_name . '/' ),
-        'product' => home_url( '/product/' . $post->post_name . '/' ),
-        'novel', 'tome' => home_url( '/' . $post->post_type . 's/' . $post->post_name . '/' ),
+        'page' => home_url( $language . '/' . $post->post_name . '/' ),
+        'post' => home_url( $language . '/blog/' . $post->post_name . '/' ),
+        'product' => home_url( $language . '/product/' . $post->post_name . '/' ),
+        'novel', 'tome' => home_url( $language . '/' . $post->post_type . 's/' . $post->post_name . '/' ),
         default => home_url( '/?p=' . $post->ID ),
     };
+}
+
+/** 網址的語言前綴（Polylang 的測試）：英文是 /en；中文是預設語言，網站設定它也使用前綴時才是 /zh。 */
+function language_prefix( string $language ): string {
+    return [ 'en' => '/en', 'zh' => $GLOBALS['pll_default_prefix'] ?? '' ][ $language ] ?? '';
 }
 
 function get_post_type_archive_link( string $type ): string|false {
     return match ( $type ) {
         'product' => home_url( '/shop/' ),
         'post' => home_url( '/blog/' ),
+        'novel' => $GLOBALS['novel_archive'] ?? false,
         default => false,
     };
 }
@@ -422,8 +429,20 @@ expect_global( 'added_option', 'widget_block', [] );
 expect_global( 'updated_option', 'show_on_front', 'posts', 'page' );
 // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。掛鉤名稱是 trp_update_{類型}_slug，
 // Other Slugs 的類型是 other-slug（分頁前綴、附件與自訂文章類型前綴都屬於它）。
-foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other-slug_slug', 'trp_before_based_slug_save' ] as $slugHook ) {
+foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other-slug_slug' ] as $slugHook ) {
     expect_global( $slugHook, 'de_DE' );
+}
+// 舊版 SEO Pack 的基底 slug（分類法、文章類型）：手動儲存由下面的 AJAX 請求判斷。自動翻譯在翻譯後的標籤與商品分類彙整頁每次渲染都觸發
+// trp_before_based_slug_save，並存下一筆讀取時又被它自己濾掉的資料：網站讀到的翻譯真的改變才清除。
+expect_nothing( 'trp_before_based_slug_save', 'trp_taxonomy_slug_translation', 'taxonomy-slug', [ 'tag' => [] ], [ 'de_DE' => [] ], [] );
+foreach ( [ 'trp_taxonomy_slug_translation', 'trp_post_type_base_slug_translation' ] as $option ) {
+    $baseSlugs = static fn ( string ...$slugs ): array => array_map( static fn ( string $slug ): array => [ 'translationsArray' => [ 'de_DE' => [ 'translated' => $slug, 'status' => 1 ] ] ], $slugs );
+    $GLOBALS['options'][ $option ] = $baseSlugs( tag: 'schlagwort', category: 'kategorie' );
+    expect_nothing( 'update_option_' . $option, $baseSlugs( tag: 'schlagwort', category: 'kategorie' ), $baseSlugs( tag: 'schlagwort', category: 'kategorie', schlagwort: 'schlagwort-2' ), $option );
+    expect_global( 'update_option_' . $option, $baseSlugs( tag: 'schlagwort' ), $GLOBALS['options'][ $option ], $option );
+    expect_global( 'update_option_' . $option, $baseSlugs( tag: 'tags', category: 'kategorie' ), $GLOBALS['options'][ $option ], $option );
+    expect_global( 'add_option_' . $option, $option, $GLOBALS['options'][ $option ] );
+    unset( $GLOBALS['options'][ $option ] );
 }
 // 清空 slug 翻譯時 SEO Pack 刪掉資料後就略過 trp_update_*_slug，刪除鈕也沒有掛鉤：從它的 AJAX 請求判斷，
 // 只在權限與 TranslatePress 自己的 nonce 都通過時清除。
@@ -488,6 +507,8 @@ add_action( 'shutdown', static fn () => fire( 'autoptimize_action_cachepurged' )
 fire( 'shutdown' );
 assert_count( 1, 'Autoptimize deleted the files that cached pages refer to' );
 assert_scoped( [], 'Autoptimize deleted the files that cached pages refer to' );
+// 在 ConveyThis 後台改了翻譯：它以 WP-Cron 發現後通知頁面快取（最多每 5 分鐘一次），翻譯頁要重新產生。
+expect_global( 'conveythis_translations_changed', [ 'domain' => '7', 'languages' => [ 'fr' => '12' ] ] );
 // 刪除圖片時核心以 object_id 0 一次移除所有使用它的精選圖片。
 expect_global( 'deleted_post_meta', [ 81, 82 ], 0, '_thumbnail_id', 20 );
 expect_nothing( 'deleted_post_meta', [ 83 ], 0, '_product_image_gallery', 20 );
@@ -502,6 +523,12 @@ expect_global( 'import_end' );
 // WooCommerce Tax、TaxJar 等自動計稅外掛在顧客的購物車算稅時新增或更新稅率：不清除任何頁面。
 expect_nothing( 'woocommerce_tax_rate_added', 3, [ 'tax_rate' => '5.0000' ] );
 expect_nothing( 'woocommerce_tax_rate_updated', 3, [ 'tax_rate' => '5.0000' ] );
+// WooCommerce 狀態工具「Delete WooCommerce tax rates」直接清空稅率表，不觸發任何稅率掛鉤：後台與 REST API（含 wp wc tool run）各有自己的掛鉤。
+foreach ( [ 'woocommerce_system_status_tool_executed', 'woocommerce_rest_insert_system_status_tool' ] as $hook ) {
+    expect_global( $hook, [ 'id' => 'delete_taxes', 'name' => 'Delete WooCommerce tax rates', 'success' => true, 'message' => '' ] );
+    expect_nothing( $hook, [ 'id' => 'delete_taxes', 'name' => 'Delete WooCommerce tax rates', 'success' => false, 'message' => '' ] );
+    expect_nothing( $hook, [ 'id' => 'clear_transients', 'name' => 'WooCommerce transients', 'success' => true, 'message' => '' ] );
+}
 // 後台的稅率表以 AJAX 儲存（只改郵遞區號或城市時沒有任何掛鉤）：只在權限與 WooCommerce 自己的 nonce（依稅率類別）都通過時清除。
 $taxRequest = static function ( array $post, bool $manager = true ): void {
     request();
@@ -536,8 +563,27 @@ foreach ( [
     'woocommerce_permalinks', 'woocommerce_calc_taxes', 'woocommerce_tax_display_shop', 'woocommerce_hide_out_of_stock_items',
     'woocommerce_price_num_decimals', 'woocommerce_price_decimal_sep', 'woocommerce_price_thousand_sep', 'woocommerce_currency_pos',
     'woocommerce_demo_store', 'woocommerce_currency', 'woocommerce_demo_store_notice', 'woocommerce_prices_include_tax',
+    // 以 REST API 或 WP-CLI 只改一個設定時沒有 woocommerce_settings_saved：計稅依據的地址與價格後綴。
+    'woocommerce_tax_based_on', 'woocommerce_default_country', 'woocommerce_store_postcode', 'woocommerce_store_city',
+    'woocommerce_price_display_suffix',
+    // 商品頁：評價、庫存文字、單位、加入購物車按鈕與預設圖片。
+    'woocommerce_enable_reviews', 'woocommerce_enable_review_rating', 'woocommerce_review_rating_required',
+    'woocommerce_review_rating_verification_label', 'woocommerce_review_rating_verification_required', 'woocommerce_manage_stock',
+    'woocommerce_stock_format', 'woocommerce_notify_low_stock_amount', 'woocommerce_weight_unit', 'woocommerce_dimension_unit',
+    'woocommerce_enable_ajax_add_to_cart', 'woocommerce_cart_redirect_after_add', 'woocommerce_placeholder_image',
+    // 商店與分類列表的欄列數、內容、預設排序與縮圖尺寸。
+    'woocommerce_catalog_columns', 'woocommerce_catalog_rows', 'woocommerce_shop_page_display', 'woocommerce_category_archive_display',
+    'woocommerce_default_catalog_orderby', 'woocommerce_single_image_width', 'woocommerce_thumbnail_image_width',
+    'woocommerce_thumbnail_cropping', 'woocommerce_thumbnail_cropping_custom_width', 'woocommerce_thumbnail_cropping_custom_height',
 ] as $option ) {
     expect_global( 'updated_option', $option, 'old', 'new' );
+}
+// WooCommerce 平常運作時寫入的選項與只影響結帳的設定不清除任何頁面。
+foreach ( [
+    'woocommerce_maybe_regenerate_images_hash', 'woocommerce_queue_flush_rewrite_rules', 'woocommerce_meta_box_errors', 'woocommerce_enable_coupons',
+    'woocommerce_tax_display_cart', 'woocommerce_admin_notices',
+] as $option ) {
+    expect_nothing( 'updated_option', $option, 1, 2 );
 }
 
 // TranslatePress 翻譯時寫入的計數、紀錄與錯誤不清除任何頁面；改變輸出的設定與 YS 外掛設定清除全站。
@@ -552,6 +598,25 @@ foreach ( [
     'ys_trp_settings', 'ys_tp_settings',
 ] as $option ) {
     expect_global( 'updated_option', $option, [], [] );
+}
+
+// Polylang 的設定（網址結構、是否隱藏預設語言、偵測瀏覽器語言、翻譯哪些內容）與字串翻譯（網站標題、小工具與佈景的文字，存在語言的 term meta）
+// 改變每一頁，清除全站。
+expect_global( 'updated_option', 'polylang', [], [] );
+foreach ( [ 'added_term_meta', 'updated_term_meta', 'deleted_term_meta' ] as $hook ) {
+    expect_global( $hook, 3, 9, '_pll_strings_translations' );
+}
+
+// 維護模式、即將推出與全站密碼外掛的開關清除全站；訪客寫入的訂閱名單與通知紀錄不清除任何頁面。
+foreach ( [
+    'elementor_maintenance_mode_mode', 'elementor_maintenance_mode_template_id', 'wpmm_settings', 'seedprod_settings', 'mtnc-options', 'maintenance_options',
+    'ucp_options', 'signals_csmm_options', 'niteoCS_status', 'niteoCS_activation', 'wp_maintenance_active', 'password_protected_status', 'jr_ps_settings',
+    'members_settings',
+] as $option ) {
+    expect_global( 'updated_option', $option, 'old', 'new' );
+}
+foreach ( [ 'niteoCS_subscribers_list', 'ucp_notices', 'elementor_maintenance_mode_exclude_mode' ] as $option ) {
+    expect_nothing( 'updated_option', $option, 1, 2 );
 }
 
 // Woo Discount Rules 後台 AJAX：只有管理商店的使用者以 POST 改變規則時才清除全站。
@@ -602,6 +667,26 @@ expect_scoped( $productUrls, 'updated_post_meta', 1, $productImage->ID, '_wp_att
 expect_scoped( $productUrls, 'updated_post_meta', 1, $product->ID, '_price' );
 expect_scoped( $productUrls, 'updated_post_meta', 1, $variation->ID, '_regular_price' );
 expect_scoped( $productUrls, 'updated_post_meta', 1, $product->ID, '_thumbnail_id' );
+// WooCommerce 第一次儲存缺少這些欄位的商品或變體時補寫空值（例如每個沒有自己圖片的變體第一次因訂單扣庫存時補寫 _thumbnail_id = 0）：
+// 有沒有這一列，頁面都相同，不清除。價格的 0 是免費，照常清除；把圖片拿掉是更新或刪除，也照常清除。
+foreach ( [ [ '_thumbnail_id', 0 ], [ '_thumbnail_id', '0' ], [ '_thumbnail_id', '' ], [ '_product_image_gallery', '' ], [ '_wc_average_rating', '0' ], [ '_wc_average_rating', '0.00' ],
+    [ '_wc_review_count', 0 ], [ '_sale_price', '' ], [ '_wp_attachment_image_alt', '' ], [ '_wp_attachment_metadata', [] ] ] as [ $metaKey, $metaValue ] ) {
+    expect_nothing( 'added_post_meta', 1, $variation->ID, $metaKey, $metaValue );
+    expect_nothing( 'added_post_meta', 1, $product->ID, $metaKey, $metaValue );
+}
+foreach ( [ [ 'added_post_meta', '_thumbnail_id', 21 ], [ 'added_post_meta', '_thumbnail_id', '21' ], [ 'added_post_meta', '_product_image_gallery', '21,22' ], [ 'added_post_meta', '_wc_average_rating', '4.50' ],
+    [ 'added_post_meta', '_price', '0' ], [ 'added_post_meta', '_regular_price', 0 ], [ 'added_post_meta', '_sale_price', '0' ], [ 'updated_post_meta', '_thumbnail_id', 0 ],
+    [ 'updated_post_meta', '_product_image_gallery', '' ], [ 'updated_post_meta', '_sale_price', '' ] ] as [ $metaHook, $metaKey, $metaValue ] ) {
+    expect_scoped( $productUrls, $metaHook, 1, $variation->ID, $metaKey, $metaValue );
+}
+// 空值不清除只限上面這些欄位：站方以篩選器宣告會顯示在頁面上的欄位，有沒有這一列可能就不同。
+foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $metaHook ) {
+    request();
+    $GLOBALS['filter_overrides']['ys_cache_rendered_post_meta'] = static fn ( bool $rendered, string $key ): bool => $rendered || $key === '_hide_badge';
+    fire( $metaHook, 1, $product->ID, '_hide_badge', '' );
+    fire( 'shutdown' );
+    assert_scoped( [ $productUrls ], 'An empty field that the site shows on its pages: ' . $metaHook );
+}
 expect_scoped( $productUrls, 'wp_insert_comment', 4, $GLOBALS['comments'][4] );
 expect_scoped( $pageUrls, 'deleted_post_meta', [ 2 ], $page->ID, '_thumbnail_id' );
 expect_scoped( [ ...$pageUrls, home_url( '/category/2/' ) ], 'added_term_relationship', $page->ID, 2, 'category' );
@@ -1180,5 +1265,162 @@ fire( 'updated_option', 'trp_db_stored_data', [], [ 'count' => 1 ] );
 fire( 'shutdown' );
 assert_count( 0, 'unpublished, administrative, view and cart writes' );
 assert_scoped( [], 'unpublished stock and YS CART inventory-only writes' );
+
+// Polylang：固定網址與分類網址本來就是內容自己語言的，首頁、文章列表頁、商店頁、作者、日期與自訂文章類型的彙整在後台、REST、WP-CLI 與
+// WP-Cron 裡卻都是預設語言的寫法，要另外清除內容所屬語言的那一份。以頁面呈現的彙整清它的翻譯（可以有自己的 slug），不是只換前綴。
+// 同一篇文章的其他語言版本在語言切換與 hreflang 連到它，也一起清除。替身在這裡才宣告，前面的測試等於沒有 Polylang。
+if ( ! function_exists( 'pll_get_post_language' ) ) {
+    function pll_languages_list( array $args = [] ): array {
+        return [ 'zh', 'en' ];
+    }
+
+    function pll_get_post_language( int $id, string $field = 'slug' ) {
+        return $GLOBALS['pll_posts'][ $id ] ?? false;
+    }
+
+    function pll_get_term_language( int $id, string $field = 'slug' ) {
+        return $GLOBALS['pll_terms'][ $id ] ?? false;
+    }
+
+    function pll_get_post_translations( int $id ): array {
+        foreach ( $GLOBALS['pll_groups'] as $group ) {
+            if ( in_array( $id, $group, true ) ) {
+                return $group;
+            }
+        }
+        return isset( $GLOBALS['pll_posts'][ $id ] ) ? [ $GLOBALS['pll_posts'][ $id ] => $id ] : [];
+    }
+
+    /** 沒有翻譯，或頁面本身沒有語言時是 0。 */
+    function pll_get_post( int $id, string $language = '' ): int {
+        return pll_get_post_translations( $id )[ $language ] ?? 0;
+    }
+
+    /** 靜態首頁：英文首頁是 /en/home-en/。 */
+    function pll_home_url( string $language = '' ): string {
+        return home_url( language_prefix( $language ) . ( $language === 'en' ? '/home-en/' : '/' ) );
+    }
+
+    function PLL(): object {
+        if ( ! empty( $GLOBALS['pll_fails'] ) ) {
+            throw new RuntimeException( 'Polylang failure' );
+        }
+        return new class {
+            public object $model;
+            public object $links_model;
+
+            public function __construct() {
+                $this->model = new class {
+                    public function get_language( $slug ) {
+                        if ( $slug === ( $GLOBALS['pll_broken_language'] ?? '' ) ) {
+                            throw new RuntimeException( 'Polylang language failure' );
+                        }
+                        return in_array( $slug, [ 'zh', 'en' ], true ) ? (object) [ 'slug' => $slug ] : false;
+                    }
+                };
+                $this->links_model = new class {
+                    /** 先去掉網址裡的語言前綴，再加上指定語言的。 */
+                    public function switch_language_in_link( $url, object $language ): string {
+                        $GLOBALS['pll_links'][] = $url;
+                        return (string) preg_replace( '~\A(https://[^/]+)(?:/(?:zh|en)(?=/))?~', '$1' . language_prefix( $language->slug ), (string) $url );
+                    }
+                };
+            }
+        };
+    }
+
+    function get_post_status( int $id ): string|false {
+        return isset( $GLOBALS['posts'][ $id ] ) ? $GLOBALS['posts'][ $id ]->post_status : false;
+    }
+}
+require_once dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
+
+$english = new WP_Post( 112, 'post', 'publish', 0, 'news-en', 3, '2026-11-20 08:00:00' );
+$englishProduct = new WP_Post( 121, 'product', 'publish', 0, 'linen-shirt-en' );
+$novel = new WP_Post( 151, 'novel', 'publish', 0, 'story-en' );
+$GLOBALS['posts'] = $fixturePosts + [
+    31 => new WP_Post( 31, 'page', 'publish', 0, 'shop' ),
+    112 => $english, 121 => $englishProduct, 151 => $novel,
+    130 => new WP_Post( 130, 'page', 'publish', 0, 'blog-en' ),
+    131 => new WP_Post( 131, 'page', 'publish', 0, 'shop-en' ),
+];
+$GLOBALS['options'] = [ 'page_for_posts' => 30, 'woocommerce_shop_page_id' => 31 ];
+$GLOBALS['pll_groups'] = [ [ 'zh' => 12, 'en' => 112 ], [ 'zh' => 30, 'en' => 130 ], [ 'zh' => 31, 'en' => 131 ] ];
+$GLOBALS['pll_posts'] = [ 12 => 'zh', 112 => 'en', 30 => 'zh', 130 => 'en', 31 => 'zh', 131 => 'en', 151 => 'en' ];
+$GLOBALS['pll_terms'] = [];
+$GLOBALS['object_terms'] = [ 12 => [ 5, 6 ], 21 => [ 9, 12 ], 121 => [ 9, 12 ] ];
+$siteArchives = urls( '/', '/blog/', '/author/3/', '/2026/', '/2026/11/', '/2026/11/20/' );
+$englishArchives = urls( '/en/home-en/', '/en/blog-en/', '/en/author/3/', '/en/2026/', '/en/2026/11/', '/en/2026/11/20/' );
+expect_scoped( [ ...urls( '/en/blog/news-en/' ), ...$siteArchives, ...$englishArchives, ...urls( '/blog/news/' ) ], 'wp_after_insert_post', $english->ID, $english, true, $english );
+expect_scoped( [ ...$newsUrls, ...urls( '/en/blog/news-en/' ) ], 'wp_after_insert_post', $news->ID, $news, true, $news );
+// 刪除一篇翻譯：其他語言版本的語言切換還連著它。
+expect_scoped( [ ...urls( '/en/blog/news-en/' ), ...$siteArchives, ...$englishArchives, ...urls( '/blog/news/' ) ], 'before_delete_post', $english->ID, $english );
+// 還沒公開的翻譯沒有頁面可清；文章列表頁沒有翻譯時不列入。
+$GLOBALS['posts'][112] = new WP_Post( 112, 'post', 'draft', 0, 'news-en', 3, '2026-11-20 08:00:00' );
+expect_scoped( $newsUrls, 'wp_after_insert_post', $news->ID, $news, true, $news );
+$GLOBALS['posts'][112] = $english;
+$GLOBALS['posts'][130] = new WP_Post( 130, 'page', 'draft', 0, 'blog-en' );
+expect_scoped( [ ...urls( '/en/blog/news-en/' ), ...$siteArchives, ...urls( '/en/home-en/', '/en/author/3/', '/en/2026/', '/en/2026/11/', '/en/2026/11/20/', '/blog/news/' ) ],
+    'wp_after_insert_post', $english->ID, $english, true, $english );
+$GLOBALS['posts'][130] = new WP_Post( 130, 'page', 'publish', 0, 'blog-en' );
+$GLOBALS['pll_groups'][1] = [ 'zh' => 30 ];
+expect_scoped( [ ...urls( '/en/blog/news-en/' ), ...$siteArchives, ...urls( '/en/home-en/', '/en/author/3/', '/en/2026/', '/en/2026/11/', '/en/2026/11/20/', '/blog/news/' ) ],
+    'wp_after_insert_post', $english->ID, $english, true, $english );
+$GLOBALS['pll_groups'][1] = [ 'zh' => 30, 'en' => 130 ];
+// 預設語言也使用前綴：沒有前綴的首頁與彙整只會轉址，帶前綴的才是訪客看到的。
+$GLOBALS['pll_default_prefix'] = '/zh';
+expect_scoped( urls( '/zh/blog/news/', '/', '/blog/', '/zh/blog/', '/author/3/', '/2026/', '/2026/11/', '/2026/11/20/', '/category/5/', '/category/4/', '/post_tag/6/',
+    '/zh/', '/zh/author/3/', '/zh/2026/', '/zh/2026/11/', '/zh/2026/11/20/', '/en/blog/news-en/' ), 'wp_after_insert_post', $news->ID, $news, true, $news );
+unset( $GLOBALS['pll_default_prefix'] );
+// 自訂文章類型的彙整；沒有彙整的類型（網址是 false）不交給 Polylang 換算。
+$GLOBALS['pll_links'] = [];
+expect_scoped( urls( '/en/novels/story-en/', '/', '/en/home-en/' ), 'wp_after_insert_post', $novel->ID, $novel, true, $novel );
+if ( $GLOBALS['pll_links'] !== [] ) {
+    throw new RuntimeException( 'A type without an archive gives Polylang nothing to convert: ' . json_encode( $GLOBALS['pll_links'] ) );
+}
+$GLOBALS['novel_archive'] = home_url( '/novels/' );
+expect_scoped( urls( '/en/novels/story-en/', '/', '/novels/', '/en/home-en/', '/en/novels/' ), 'wp_after_insert_post', $novel->ID, $novel, true, $novel );
+unset( $GLOBALS['novel_archive'] );
+// 沒有勾選翻譯的內容（免費版 Polylang 的 WooCommerce 商品）沒有語言，每種語言的首頁與商店頁都可能列出它。
+expect_scoped( [ ...$productUrls, ...urls( '/en/home-en/', '/en/shop-en/' ) ], 'wp_after_insert_post', $product->ID, $product, true, $product );
+expect_stock_scoped( [ ...$availabilityUrls, ...urls( '/en/home-en/', '/en/shop-en/' ) ], 'woocommerce_product_set_stock_status', $product->ID, 'outofstock', new WC_Product( $product->ID ) );
+expect_stock_scoped( [ $productUrl ], 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
+// 翻譯的商品（Polylang for WooCommerce）：庫存相同，其他語言的商品頁也顯示它；缺貨時另清它的語言的首頁與商店頁。
+$GLOBALS['pll_posts'] += [ 21 => 'zh', 121 => 'en' ];
+$GLOBALS['pll_groups'][] = [ 'zh' => 21, 'en' => 121 ];
+expect_stock_scoped( urls( '/en/product/linen-shirt-en/', '/product/linen-shirt/' ), 'woocommerce_product_set_stock', new WC_Product( $englishProduct->ID ) );
+expect_stock_scoped( urls( '/en/product/linen-shirt-en/', '/product/linen-shirt/', '/', '/shop/', '/product_cat/9/', '/product_cat/11/', '/product_tag/12/', '/en/home-en/', '/en/shop-en/' ),
+    'woocommerce_product_set_stock_status', $englishProduct->ID, 'outofstock', new WC_Product( $englishProduct->ID ) );
+// 分類縮圖：分類所屬語言的首頁與商店頁；沒有語言的分類是每種語言。
+$GLOBALS['pll_terms'] = [ 9 => 'en' ];
+expect_scoped( urls( '/product_cat/9/', '/product_cat/11/', '/', '/shop/', '/en/home-en/', '/en/shop-en/' ), 'updated_term_meta', 3, 9, 'thumbnail_id' );
+$GLOBALS['pll_terms'] = [ 9 => 'zh' ];
+expect_scoped( urls( '/product_cat/9/', '/product_cat/11/', '/', '/shop/' ), 'updated_term_meta', 3, 9, 'thumbnail_id' );
+$GLOBALS['pll_terms'] = [];
+expect_scoped( urls( '/product_cat/9/', '/product_cat/11/', '/', '/shop/', '/en/home-en/', '/en/shop-en/' ), 'updated_term_meta', 3, 9, 'thumbnail_id' );
+// 文章列表頁、商店頁與首頁的翻譯跟它們一樣被那個語言的每一頁連到：改標題、網址或公開狀態時清除全站。
+foreach ( [ 130 => 'blog-en', 131 => 'shop-en' ] as $id => $slug ) {
+    expect_global( 'wp_after_insert_post', $id, new WP_Post( $id, 'page', 'publish', 0, $slug, post_title: 'New title' ), true, $GLOBALS['posts'][ $id ] );
+}
+// Polylang 出錯時照樣清除其他網址。
+$GLOBALS['pll_fails'] = true;
+request();
+fire( 'wp_after_insert_post', $english->ID, $english, true, $english );
+fire( 'shutdown' );
+assert_count( 0, 'a failing Polylang does not purge the site' );
+if ( array_diff( [ ...urls( '/en/blog/news-en/' ), ...$siteArchives ], $GLOBALS['scoped_purges'][0] ?? [] ) !== [] ) {
+    throw new RuntimeException( 'A failing Polylang keeps the other addresses: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
+unset( $GLOBALS['pll_fails'] );
+// 只有一種語言出錯（例如剛刪除）：其他語言照樣清除。商品沒有語言，每種語言都要清。
+$GLOBALS['posts'] += [ 160 => new WP_Post( 160, 'product', 'publish', 0, 'soap' ) ];
+$GLOBALS['pll_broken_language'] = 'zh';
+expect_stock_scoped( urls( '/product/soap/', '/', '/shop/', '/product_cat/9/', '/product_cat/11/', '/product_tag/12/', '/en/home-en/', '/en/shop-en/' ),
+    'woocommerce_product_set_stock_status', 160, 'outofstock', new WC_Product( 160 ) );
+unset( $GLOBALS['pll_broken_language'] );
+// 翻譯不含這篇文章自己；沒有翻譯時是空陣列。
+if ( [ [ 112 ], [ 12 ], [] ] !== array_map( [ YangSheep\Cache\YSCacheIntegrations::class, 'polylangTranslations' ], [ 12, 112, 151 ] ) ) {
+    throw new RuntimeException( 'List the translations of a post without the post itself' );
+}
 
 echo "Content invalidation checks passed.\n";

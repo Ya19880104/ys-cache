@@ -16,7 +16,7 @@ final class YSCacheCarousel {
             return $html;
         }
         $uploads = rtrim( (string) ( wp_get_upload_dir()['baseurl'] ?? '' ), '/' ) . '/';
-        if ( ! str_starts_with( $uploads, rtrim( home_url( '/' ), '/' ) . '/' ) ) {
+        if ( ! self::sameOrigin( $uploads ) ) {
             return $html;
         }
         $remaining = [ 'ysslidepcimg' => true, 'ysslidembimg' => true ];
@@ -243,13 +243,15 @@ REGEX;
 
     private static function asset( string $file ): string {
         $url = plugins_url( $file, YS_CACHE_FILE );
-        $asset = wp_parse_url( $url );
+        return self::sameOrigin( $url ) ? add_query_arg( 'ver', str_ends_with( $file, '.js' ) ? YS_CACHE_VERSION . '.2' : YS_CACHE_VERSION, $url ) : '';
+    }
+
+    /** 網址與網站同一來源（協定、主機、連接埠）。不比對路徑：翻譯頁的 home_url() 帶語言目錄（/de/），上傳資料夾與外掛的網址沒有。 */
+    private static function sameOrigin( string $url ): bool {
+        $target = wp_parse_url( $url );
         $home = wp_parse_url( home_url() );
-        if ( ! isset( $asset['scheme'], $asset['host'], $home['scheme'], $home['host'] ) ||
-            $asset['scheme'] !== $home['scheme'] || strcasecmp( $asset['host'], $home['host'] ) !== 0 ||
-            ( $asset['port'] ?? null ) !== ( $home['port'] ?? null ) ) {
-            return '';
-        }
-        return add_query_arg( 'ver', str_ends_with( $file, '.js' ) ? YS_CACHE_VERSION . '.2' : YS_CACHE_VERSION, $url );
+        return isset( $target['scheme'], $target['host'], $home['scheme'], $home['host'] ) &&
+            $target['scheme'] === $home['scheme'] && strcasecmp( $target['host'], $home['host'] ) === 0 &&
+            ( $target['port'] ?? null ) === ( $home['port'] ?? null );
     }
 }

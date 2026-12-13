@@ -193,8 +193,8 @@ final class YSCachePreload {
 
     /**
      * 佇列概況。pending 為待處理路徑數；full 表示已要求整批預載、下一次執行才展開；
-     * skipped 為冷卻中（轉址、不存在或無法快取）的路徑數，notes 是其中最近的幾筆原因；
-     * coverage 是上次整批預載完成後實際檢查的覆蓋率（pending 為 0 不代表每個網址都已快取）；
+     * skipped 為冷卻中（轉址、不存在或無法快取；清除全站後等著重新檢查的也算）的路徑數，notes 是其中最近的幾筆原因；
+     * coverage 是上次整批預載的正常頁都處理完後實際檢查的覆蓋率（pending 為 0 不代表每個網址都已快取）；
      * query 是整批預載時因為帶查詢字串而略過的本站網址數量與例子；sitemap 是清單滿 2,000 個、sitemap 裡的其他頁面沒有全部排入時，
      * 實際排入（included）與可排入（available）的頁數（sitemapShare()）。last_error 是上次預載錯誤的英文說明，
      * last_failure 是同一個錯誤的欄位（failure()），設定頁以它組出翻譯後的說明（YSCacheAdmin::preloadError()）。
@@ -486,9 +486,11 @@ final class YSCachePreload {
             $exclude = $skipped === [] && $rules === '' ? null : static fn ( string $item ): bool =>
                 ( $rules !== '' && self::excluded( $rules, self::split( $item )[0] ) ) || ( $skipped !== [] && isset( $skipped[ self::itemGroup( $item, $host ) ] ) );
             self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay, null, $exclude );
-            // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。
+            // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。等著重新檢查的路徑（withFull()）不必
+            // 等：一直轉址的網址很多、又常清除全站時，佇列可能永遠清不空。全部查完後，略過的路徑比上次檢查時少（有頁面恢復了）再檢查一次。
             $state = self::readState( $directory );
-            if ( $siteContext && $state['pending'] === [] && $state['last_full'] > 0 && ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] ) {
+            if ( $siteContext && $state['last_full'] > 0 && array_diff_key( $state['pending'], $state['cooldown'] ) === []
+                && ( ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] || ( $state['pending'] === [] && count( $state['cooldown'] ) < $state['coverage']['skipped'] ) ) ) {
                 $coverage = self::coverage( self::paths(), static function ( string $item, string $device ) use ( $directory, $host, $variant, $policy ): bool {
                     [ $path, $query ] = self::split( $item );
                     $key = $variant( $path, $device );
@@ -1547,35 +1549,29 @@ final class YSCachePreload {
     }
 
     /**
-     * 整批預載：把尚未排入、且不在冷卻期的路徑接在佇列後面。上次整批之後清除過全站（儲存區換代）時，冷卻中的路徑也解除冷卻、
-     * 接在最後重新檢查：整站的轉址剛結束（例如 WooCommerce 不再用「地理位置（支援頁面快取）」、停用了要求登入的外掛），或站方修好
-     * 頁面後清除全站，都不必再等 6 小時；仍然轉址或無法快取的頁面也不會擋在其他頁面前面。$recheck 是 false 時（WooCommerce 仍把每個
-     * 網址轉到 ?v=，見 YSCache::geolocationRedirects()）照常冷卻：再請求一次只會得到同一個轉址。
+     * 整批預載：把尚未排入、且不在冷卻期的路徑接在佇列後面。
+     *
+     * 上次整批之後清除過全站（儲存區換代）時，每一頁都要重新產生，所以上次還沒輪到的頁面不再排在前面，照清單的順序從首頁重新開始；
+     * 上次整批之後才單獨排入的（單頁清除）仍然最先。冷卻中的路徑也接在最後重新檢查：整站的轉址剛結束（例如 WooCommerce 不再用
+     * 「地理位置（支援頁面快取）」、停用了要求登入的外掛），或站方修好頁面後清除全站，都不必再等 6 小時。
+     *
+     * 等著重新檢查的路徑留著冷卻紀錄與原因，有了結果才改（withResult()）：設定頁照常列出它們；下次整批時也認得出來，不論有沒有
+     * 清除全站都再排到最後，仍然轉址或無法快取的頁面才不會擋在其他頁面前面。上次沒查到的先查，常清除全站時每一個仍輪得到。
+     * $recheck 是 false 時（WooCommerce 仍把每個網址轉到 ?v=，見 YSCache::geolocationRedirects()）照常冷卻：再請求一次只會得到
+     * 同一個轉址。
      */
     public static function withFull( array $state, array $paths, int $now, string $epoch, bool $recheck = true ): array {
         $seq = ++$state['seq'];
-        $purged = $recheck && $epoch !== '' && $state['epoch'] !== '' && $epoch !== $state['epoch'];
-        $cooled = [];
-        foreach ( $paths as $path ) {
-            if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
-                break;
-            }
-            if ( ! is_string( $path ) || ! self::validPath( $path ) || isset( $state['pending'][ $path ] ) ) {
-                continue;
-            }
-            if ( ( $state['cooldown'][ $path ] ?? 0 ) <= $now ) {
-                $state['pending'][ $path ] = $seq;
-            } elseif ( $purged ) {
-                $cooled[] = $path;
-            }
-        }
-        foreach ( $cooled as $path ) {
-            if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
-                break;
-            }
-            unset( $state['cooldown'][ $path ], $state['notes'][ $path ] );
-            $state['pending'][ $path ] = $seq;
-        }
+        $purged = $epoch !== '' && $state['epoch'] !== '' && $epoch !== $state['epoch'];
+        $listed = array_fill_keys( array_filter( $paths, static fn ( $path ): bool => is_string( $path ) && self::validPath( $path ) ), $seq );
+        $cooled = array_filter( $state['cooldown'], static fn ( int $until ): bool => $until > $now );
+        $left = array_diff_key( $state['pending'], $cooled );
+        $first = $purged ? array_filter( $left, static fn ( int $queued ): bool => $queued > $state['full_seq'] ) : $left;
+        $last = $recheck ? array_intersect_key( $state['pending'], $cooled, $listed ) + ( $purged ? array_intersect_key( $listed, $cooled ) : [] ) : [];
+        // 依序是最先處理的、清單裡不在冷卻期的、上次沒輪到而清單裡已經沒有的、等著重新檢查的；重複的保留前面的位置。
+        $state['pending'] = $first + array_diff_key( $listed, $cooled ) + array_fill_keys( array_keys( $left + $last ), $seq );
+        $state = self::capped( $state );
+        $state['full_seq'] = $seq;
         $state['full'] = false;
         $state['last_full'] = $now;
         $state['total'] = count( $paths );
@@ -1585,7 +1581,8 @@ final class YSCachePreload {
 
     /**
      * 記錄一個路徑的處理結果。路徑在處理期間被重新排入（序號不同）時保留新的排程。
-     * 完成就移出（兩個裝置都失敗時進入冷卻，並記下原因）；有失敗但未完成就移到最後；只是時間用完則留在原位。
+     * 完成就移出（兩個裝置都失敗時進入冷卻，並記下原因；重新檢查後恢復的離開冷卻）；有失敗但未完成就移到最後，但仍在等著重新檢查的
+     * 路徑（withFull()）前面；只是時間用完則留在原位。
      */
     public static function withResult( array $state, string $path, int $seq, array $attempts, bool $finished, bool $gaveUp, bool $failed, int $now, ?array $note = null ): array {
         if ( ( $state['pending'][ $path ] ?? null ) !== $seq ) {
@@ -1593,7 +1590,7 @@ final class YSCachePreload {
         }
         $attempts = [ self::attempts( $attempts[0] ?? 0 ), self::attempts( $attempts[1] ?? 0 ) ];
         if ( $finished ) {
-            unset( $state['pending'][ $path ], $state['attempts'][ $path ], $state['notes'][ $path ] );
+            unset( $state['pending'][ $path ], $state['attempts'][ $path ], $state['cooldown'][ $path ], $state['notes'][ $path ] );
             if ( $gaveUp ) {
                 $state['cooldown'][ $path ] = $now + self::COOLDOWN_SECONDS;
                 if ( $note !== null ) {
@@ -1604,8 +1601,8 @@ final class YSCachePreload {
             return $state;
         }
         if ( $failed ) {
-            unset( $state['pending'][ $path ] );
-            $state['pending'][ $path ] = $seq;
+            $waiting = isset( $state['cooldown'][ $path ] ) ? [] : array_intersect_key( $state['pending'], $state['cooldown'] );
+            $state['pending'] = array_diff_key( $state['pending'], [ $path => true ], $waiting ) + [ $path => $seq ] + $waiting;
         }
         if ( $attempts === [ 0, 0 ] ) {
             unset( $state['attempts'][ $path ] );
@@ -1659,6 +1656,8 @@ final class YSCachePreload {
             'cooldown'      => [],
             'seq'           => self::number( $data['seq'] ?? 0 ),
             'full'          => ( $data['full'] ?? false ) === true,
+            // 上次整批預載的序號：比它新的是之後才單獨排入的（單頁清除）。
+            'full_seq'      => self::number( $data['full_seq'] ?? 0 ),
             'last_full'     => self::number( $data['last_full'] ?? 0 ),
             'last_run'      => self::number( $data['last_run'] ?? 0 ),
             'last_rendered' => self::number( $data['last_rendered'] ?? 0 ),

@@ -148,8 +148,9 @@ final class YSCacheEarlyStore {
      * @param string     $policy    渲染開始時的主機安全政策檔雜湊；讀取時與當下的政策比對，政策改變後舊項目自動失效。
      * @param float|null $startedAt 請求開始時間（REQUEST_TIME_FLOAT）。之後若有清除，WordPress 可能已讀入清除前的設定，不寫入。
      * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組。
+     * @param array      $language  這一頁的語言依訪客的偏好決定時，讀取器送出前要比對的資料（YSCacheIntegrations::languagePreference()）。
      */
-    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '' ): bool {
+    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [] ): bool {
         // 迷你購物車片段（FRAGMENTS_QUERY）是 JSON，其他一律是完整 HTML：兩種內容只能存在各自的鍵底下。
         $fragments = $query === self::FRAGMENTS_QUERY;
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
@@ -169,12 +170,12 @@ final class YSCacheEarlyStore {
         $host = strtolower( $host );
         $key = self::entryKey( $host, $path, $variant, $query );
         $now = time();
-        // 沒有參數的項目不寫 query 欄位，與舊版寫入的項目格式相同。
+        // 沒有參數、語言與訪客無關的項目不寫 query 與 language 欄位，與舊版寫入的項目格式相同。
         $metadata = json_encode( [
             'format' => self::FORMAT,
             'host' => $host,
             'path' => $path,
-        ] + ( $query === '' ? [] : [ 'query' => $query ] ) + [
+        ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) + [
             'variant' => $variant,
             'generation' => $snapshot,
             'created' => $now,
@@ -212,7 +213,7 @@ final class YSCacheEarlyStore {
     /**
      * 讀取可送出的項目。
      *
-     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int}|null
+     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int,policy:string,language:array}|null
      */
     public static function read( string $directory, string $host, string $path, string $variant, string $query = '' ): ?array {
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) || ! self::validCacheQuery( $query ) ) {
@@ -276,7 +277,7 @@ final class YSCacheEarlyStore {
             ! is_array( $data['headers'] ?? null ) || self::safeHeaders( $data['headers'], $query === self::FRAGMENTS_QUERY ) !== $data['headers'] ||
             ! in_array( $data['encoding'] ?? null, [ 'gzip' ], true ) ||
             ! is_string( $data['etag'] ?? null ) || ! preg_match( '~\A[a-f0-9]{32}\z~', $data['etag'] ) ||
-            ! is_string( $data['body_hash'] ?? null ) ||
+            ! is_string( $data['body_hash'] ?? null ) || ! is_array( $data['language'] ?? [] ) ||
             ! is_string( $data['policy'] ?? null ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $data['policy'] ) ) {
             return null;
         }
@@ -292,6 +293,7 @@ final class YSCacheEarlyStore {
             'created' => $data['created'],
             'expires' => $data['expires'],
             'policy' => $data['policy'],
+            'language' => $data['language'] ?? [],
         ];
     }
 

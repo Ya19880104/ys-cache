@@ -10,13 +10,19 @@ final class YSCacheIntegrations {
 	public const YS_CART_PAGES = [ 'cart', 'checkout', 'thankyou', 'dashboard', 'login', 'register', 'order_lookup', 'coupon_center' ];
 	/** urlForLanguage() 轉換期間掛上的篩選器（自己的閉包，移除時不會拿掉 TranslatePress 或其他外掛掛上的同名篩選器）。 */
 	private static ?\Closure $frontEndHomeUrls = null;
+	/** 舊版 SEO Pack 翻譯 slug 的物件（legacySlugHooks()：這次請求 TranslatePress 沒有掛上自己的物件時才建立）。 */
+	private static ?object $legacySlugs = null;
 	/** 這次請求在 wp 階段比對過的 ?v= 值 => 是否就是 WooCommerce 算出的所在地雜湊（geolocationHashAccepted()）。 */
 	private static array $geolocationHashes = [];
+	/** Polylang 依訪客的偏好決定這一頁的語言（languageAsked()、polylangHome()）。 */
+	private static bool $languageAsked = false;
 	/** Meta 進階比對會帶入的個人資料欄位。 */
 	/** 真正的個人資料欄位。external_id 是 PixelYourSite 以 cookie 產生的識別碼，瀏覽器端會換成訪客自己的值，不在此列。 */
 	private const PERSONAL_MATCHING_KEYS = [ 'em', 'ph', 'fn', 'ln', 'ct', 'st', 'zp', 'db', 'ge', 'country' ];
 	private const WC_DYNAMIC_SHORTCODES = [ 'woocommerce_cart', 'woocommerce_checkout', 'woocommerce_my_account', 'woocommerce_order_tracking' ];
 	private const WC_DYNAMIC_BLOCKS = [ 'woocommerce/cart', 'woocommerce/checkout', 'woocommerce/order-confirmation-status' ];
+	/** TRP_Machine_Translator::is_crawler() 的 User-Agent 規則（篩選器 trp_machine_translator_crawlers 的預設值）。 */
+	private const TRP_CRAWLERS = 'rambler|abacho|acoi|accona|aspseek|altavista|estyle|scrubby|lycos|geona|ia_archiver|alexa|sogou|skype|facebook|twitter|pinterest|linkedin|naver|bing|google|yahoo|duckduckgo|yandex|baidu|teoma|xing|java\/1.7.0_45|bot|crawl|slurp|spider|mediapartners|\sask\s|\saol\s';
 	private const FORM_PLUGINS = [
 		'wpforms' => [
 			'version'    => 'WPFORMS_VERSION',
@@ -54,6 +60,8 @@ final class YSCacheIntegrations {
 
 	/**
 	 * TranslatePress 各已發布語言的對應網址，以原網址為鍵；與原網址相同的不列入。TranslatePress 不在時回傳空陣列。
+	 * 「不翻譯某些路徑」之下能在沒有語言前綴的網址看的頁面（plainAddress()），也列入那個網址：「預設語言也使用子目錄」時，前台請求
+	 * （結帳扣庫存、訪客留言）與 WP-CLI 裡的固定網址帶著語言前綴，每種語言換出的也都有前綴，清除會漏掉它。
 	 *
 	 * @return array<string,string[]>
 	 */
@@ -80,6 +88,17 @@ final class YSCacheIntegrations {
 				}
 				if ( is_string( $variant ) && $variant !== '' && $variant !== $url ) {
 					$translated[ $url ][] = $variant;
+				}
+			}
+			try {
+				$path = self::plainAddress( $url )['path'] ?? null;
+			} catch ( \Throwable $failure ) {
+				$path = null;
+			}
+			if ( $path !== null && preg_match( '~\A[a-z][a-z0-9+.-]*://[^/?#]+~i', $url, $site ) === 1 ) {
+				$plain = $site[0] . $path;
+				if ( $plain !== $url && ! in_array( $plain, $translated[ $url ] ?? [], true ) ) {
+					$translated[ $url ][] = $plain;
 				}
 			}
 		}
@@ -141,7 +160,7 @@ final class YSCacheIntegrations {
 	/**
 	 * TranslatePress「預設語言也使用子目錄」（add-subdirectory-to-default-language）時，去掉路徑開頭的預設語言前綴
 	 * （/en/hello-world/ 換成 /hello-world/）；沒有這個設定或沒有前綴時原樣回傳。WP-Cron 裡 TranslatePress 不處理語言前綴，
-	 * url_to_postid() 與分類前綴都要以沒有前綴的路徑判斷。
+	 * url_to_postid() 與分類前綴都要以沒有前綴的路徑判斷。前台請求與 WP-CLI 裡 home_url() 帶著語言前綴，所以用 homePath()。
 	 */
 	public static function withoutDefaultLanguagePrefix( string $path ): string {
 		$settings = function_exists( 'get_option' ) ? (array) get_option( 'trp_settings', [] ) : [];
@@ -150,12 +169,17 @@ final class YSCacheIntegrations {
 		if ( ( $settings['add-subdirectory-to-default-language'] ?? '' ) !== 'yes' || $slug === '' ) {
 			return $path;
 		}
-		$home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+		$home = self::homePath();
 		$prefix = $home . '/' . $slug;
 		if ( strcasecmp( rtrim( $path, '/' ), $prefix ) === 0 ) {
 			return $home . '/';
 		}
 		return stripos( $path, $prefix . '/' ) === 0 ? $home . '/' . substr( $path, strlen( $prefix ) + 1 ) : $path;
+	}
+
+	/** 網站位址（home 選項）的路徑，結尾不帶斜線；網站在網域根目錄時是空字串。TranslatePress 會替 home_url() 加上語言前綴。 */
+	private static function homePath(): string {
+		return rtrim( (string) parse_url( (string) get_option( 'home', '' ), PHP_URL_PATH ), '/' );
 	}
 
 	/**
@@ -175,9 +199,69 @@ final class YSCacheIntegrations {
 		$default = get_option( 'trp_settings', [] )['default-language'] ?? '';
 		$parts = parse_url( self::defaultLanguageUrl( $url ) ?? $url );
 		$path = self::withoutDefaultLanguagePrefix( (string) ( $parts['path'] ?? '/' ) ) . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' );
-		$home = rtrim( (string) parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
-		$translated = $check( true, $default, home_url( substr( $path, strlen( $home ) ) ) ) !== false;
+		$translated = $check( true, $default, home_url( substr( $path, strlen( self::homePath() ) ) ) ) !== false;
 		return ! $translated || ( $rules['option'] ?? '' ) === 'include' ? [ 'path' => $path, 'translated' => $translated ] : null;
+	}
+
+	/**
+	 * Polylang 之下，內容所屬語言的首頁與彙整。文章與分類的固定網址本來就是自己語言的，其他網址在後台、REST、WP-CLI 與 WP-Cron 裡
+	 * 卻是預設語言的寫法（前台請求則是目前的語言），清除時會漏掉內容自己語言的那一份。
+	 * $pages 是以頁面呈現的彙整（文章列表頁、商店頁）：清它的翻譯，翻譯可以有自己的 slug，不能只換語言前綴。$archives 是其他彙整
+	 * （自訂文章類型、作者與日期）：換成那個語言的前綴。沒有語言的內容（沒有勾選翻譯的文章類型或分類，例如免費版 Polylang 的
+	 * WooCommerce 商品）可能出現在每種語言，每種語言都列入。沒有 Polylang 時回傳空陣列；換算出錯時只略過那個語言。
+	 *
+	 * @param string   $kind     'post' 或 'term'。
+	 * @param int[]    $pages
+	 * @param array    $archives 網址；沒有彙整的文章類型可能是 false。
+	 * @return string[]
+	 */
+	public static function polylangUrls( string $kind, int $id, array $pages, array $archives = [] ): array {
+		$owner = $kind === 'term' ? 'pll_get_term_language' : 'pll_get_post_language';
+		if ( ! function_exists( $owner ) || ! function_exists( 'pll_languages_list' ) || ! function_exists( 'PLL' ) ) {
+			return [];
+		}
+		$urls = [];
+		try {
+			$language = $owner( $id );
+			$languages = is_string( $language ) && $language !== '' ? [ $language ] : array_filter( (array) pll_languages_list(), 'is_string' );
+		} catch ( \Throwable $failure ) {
+			return [];
+		}
+		foreach ( $languages as $slug ) {
+			try {
+				$urls[] = pll_home_url( $slug );
+				foreach ( $pages as $page ) {
+					$translation = get_post( (int) pll_get_post( (int) $page, $slug ) );
+					if ( $translation instanceof \WP_Post && $translation->post_status === 'publish' ) {
+						$urls[] = get_permalink( $translation );
+					}
+				}
+				$object = PLL()->model->get_language( $slug );
+				foreach ( is_object( $object ) ? array_filter( $archives, 'is_string' ) : [] as $url ) {
+					$urls[] = PLL()->links_model->switch_language_in_link( $url, $object );
+				}
+			} catch ( \Throwable $failure ) {
+				continue;
+			}
+		}
+		return array_values( array_filter( $urls, 'is_string' ) );
+	}
+
+	/**
+	 * Polylang：這篇文章或頁面其他語言版本的 ID（不限狀態）。沒有 Polylang 時是空陣列。
+	 *
+	 * @return int[]
+	 */
+	public static function polylangTranslations( int $postId ): array {
+		if ( ! function_exists( 'pll_get_post_translations' ) ) {
+			return [];
+		}
+		try {
+			$translations = array_map( 'intval', array_values( (array) pll_get_post_translations( $postId ) ) );
+		} catch ( \Throwable $failure ) {
+			return [];
+		}
+		return array_values( array_filter( $translations, static fn ( int $id ): bool => $id > 0 && $id !== $postId ) );
 	}
 
 	/**
@@ -228,7 +312,8 @@ final class YSCacheIntegrations {
 	 * 另外補上這次請求裡 TranslatePress 沒有掛的篩選器，轉換後只移除自己掛上的：
 	 * - WP-Cron 與命令列：前台的 home_url 篩選器（define_frontend_hooks() 直接返回）。
 	 * - 「只翻譯某些路徑」時，TranslatePress 在沒有列出的路徑上不執行，包括 REST 請求（區塊編輯器儲存）、WP-Cron 與命令列：
-	 *   SEO Pack 換成翻譯後 slug 的篩選器。少了它只換得出原文的 slug，清除時清不到翻譯頁，預載也只排入會轉址的網址。
+	 *   SEO Pack 換成翻譯後 slug 的篩選器（新版與舊版 SEO Pack 的寫法不同）。少了它只換得出原文的 slug，清除時清不到翻譯頁，
+	 *   預載也只排入會轉址的網址。
 	 *
 	 * @return mixed TranslatePress 回傳的網址。
 	 */
@@ -241,6 +326,7 @@ final class YSCacheIntegrations {
 			foreach ( function_exists( 'has_filter' ) ? [
 				[ 'home_url', [ $converter, 'add_language_to_home_url' ], 1, 4 ],
 				[ 'trp_get_url_for_language', [ is_callable( $seoPack ) ? ( $seoPack()->slug_manager ?? null ) : null, 'get_slug_translated_url_for_language' ], 10, 3 ],
+				...self::legacySlugHooks(),
 			] : [] as $hook ) {
 				if ( is_callable( $hook[1] ) && has_filter( $hook[0], $hook[1] ) === false ) {
 					$hooks[] = $hook;
@@ -268,6 +354,37 @@ final class YSCacheIntegrations {
 			}
 		}
 		return $variant;
+	}
+
+	/**
+	 * 舊版 SEO Pack（進階設定 load_legacy_seo_pack）換成翻譯後 slug 的篩選器，優先序與參數數量照它自己的寫法。它沒有提供取得物件的
+	 * 方法：TranslatePress 在這次請求已經掛上時用它掛的物件（才比對得出不必再掛），否則以 TranslatePress 的設定建立一個。
+	 *
+	 * @return array<int,array{0:string,1:array{0:object,1:string},2:int,3:int}>
+	 */
+	private static function legacySlugHooks(): array {
+		global $wp_filter;
+		$class = '\TRP_IN_SP_Slug_Manager';
+		if ( ! class_exists( $class, false ) || ! method_exists( $class, 'translate_slug_for_posts' ) ) {
+			return [];
+		}
+		$slugs = null;
+		foreach ( is_object( $wp_filter['post_link'] ?? null ) ? ( $wp_filter['post_link']->callbacks[99] ?? [] ) : [] as $hook ) {
+			if ( is_array( $hook['function'] ?? null ) && $hook['function'][0] instanceof $class ) {
+				$slugs = $hook['function'][0];
+			}
+		}
+		if ( $slugs === null && self::$legacySlugs === null ) {
+			$settings = \TRP_Translate_Press::get_trp_instance()->get_component( 'settings' );
+			self::$legacySlugs = is_object( $settings ) ? new $class( $settings->get_settings() ) : null;
+		}
+		$slugs ??= self::$legacySlugs;
+		return $slugs === null ? [] : [
+			[ 'post_link', [ $slugs, 'translate_slug_for_posts' ], 99, 3 ],
+			[ 'post_type_link', [ $slugs, 'translate_slug_for_posts' ], 99, 3 ],
+			[ 'get_page_uri', [ $slugs, 'translate_slugs_for_pages' ], 10, 2 ],
+			[ 'trp_get_url_for_language', [ $slugs, 'filter_language_switcher_link' ], 10, 3 ],
+		];
 	}
 
 	/**
@@ -337,9 +454,10 @@ final class YSCacheIntegrations {
 			return true;
 		}
 
-		// 翻譯服務替某個語言抓原文頁，或請求看得到 Weglot 的未公開語言：頁面依這些標頭改變。提前快取的讀取器已依標頭分開存放或略過
-		// （YSCacheEarlyRequest），其他快取層只看網址，不能共用。
-		if ( ! $cacheFirst && array_intersect_key( $_SERVER, array_flip( [ ...YSCacheEarlyRequest::TRANSLATION_HEADERS, 'HTTP_WEGLOT_PRIVATE' ] ) ) ) {
+		// 翻譯服務替某個語言抓原文頁、請求看得到 Weglot 的未公開語言或編輯中的翻譯，或 WordPress 當成 JSON、XML 的請求：外掛依這些標頭
+		// 改變頁面。提前快取的讀取器與寫入端已依標頭分開存放或略過（YSCacheEarlyRequest），其他快取層只看網址，不能共用。
+		if ( ! $cacheFirst && ( YSCacheEarlyRequest::dataRequest( $_SERVER ) ||
+			array_intersect_key( $_SERVER, array_flip( [ ...YSCacheEarlyRequest::TRANSLATION_HEADERS, 'HTTP_WEGLOT_PRIVATE', 'HTTP_WG_EDITOR_SESSION' ] ) ) ) ) {
 			return true;
 		}
 
@@ -621,11 +739,206 @@ final class YSCacheIntegrations {
 		return $fields !== [];
 	}
 
+	/**
+	 * 這次渲染因請求者而異，外掛卻沒有標示這一頁不能快取。存下後每位訪客看到的都是這一頁，所以不共用：
+	 * - 網站還沒開放，這位請求者卻獲准看到一般頁面（admittedRequester()）。
+	 * - 請求者是爬蟲，或來自站方封鎖的 IP，而少了一般訪客看得到的內容：外掛不輸出追蹤程式碼、同意聲明或廣告，不封鎖追蹤腳本，或不翻譯
+	 *   新的文字。已經存好的頁面照常送給爬蟲。
+	 * 能問外掛的都問外掛自己，與它輸出頁面時的判斷相同。
+	 *
+	 * @param string $html 送給訪客的完整頁面。
+	 */
+	public static function requesterSpecific( string $html ): bool {
+		if ( self::admittedRequester() || self::untranslatedForCrawler() || self::trackingSuppressed( $html ) ) {
+			return true;
+		}
+		// iubenda 不替爬蟲封鎖追蹤腳本。
+		if ( class_exists( 'iubendaParser', false ) && function_exists( 'iubenda' ) && ! empty( \iubenda()->options['cs']['parse'] ) &&
+			\iubendaParser::bot_detected() ) {
+			return true;
+		}
+		// Cookie Notice 不對爬蟲顯示同意聲明；新版以 cn_is_bot 篩選器在 WP_CACHE 開啟時照常顯示。
+		$notice = function_exists( 'Cookie_Notice' ) ? \Cookie_Notice() : null;
+		if ( ! empty( $notice->options['general']['bot_detection'] ) && is_object( $notice->bot_detect ?? null ) &&
+			apply_filters( 'cn_is_bot', $notice->bot_detect->is_crawler() ) ) {
+			return true;
+		}
+		// Advanced Ads 可以設定不對爬蟲或某些 IP 顯示廣告（預設都關閉）。
+		$ads = get_option( 'advanced-ads' );
+		if ( ! empty( $ads['block-bots'] ) && ( is_callable( [ '\AdvancedAds\Utilities\Conditional', 'is_ua_bot' ] )
+			? \AdvancedAds\Utilities\Conditional::is_ua_bot()
+			: method_exists( '\Advanced_Ads', 'is_bot' ) && \Advanced_Ads::get_instance()->is_bot() ) ) {
+			return true;
+		}
+		return isset( $ads['hide-for-ip-address']['enabled'] ) && function_exists( 'advads_get_user_ip_address' ) &&
+			in_array( advads_get_user_ip_address(), array_map( 'trim', explode( "\n", (string) ( $ads['hide-for-ip-address']['ips'] ?? '' ) ) ), true );
+	}
+
+	/**
+	 * 維護模式、即將推出或全站密碼開著，這位請求者卻因為 IP 在允許清單上，或是獲准的爬蟲，看到一般頁面：存下就等於對所有人開放網站。
+	 * 這些外掛對所有人開放的網址，以及模式關著時，照常寫入。
+	 */
+	private static function admittedRequester(): bool {
+		$address = (string) ( $_SERVER['REMOTE_ADDR'] ?? '' );
+		// Password Protected：allow_ip_addresses() 傳回 false 表示這個 IP 不用輸入密碼（含站方以篩選器加入的範圍）。
+		$gate = $GLOBALS['Password_Protected'] ?? null;
+		if ( is_callable( [ $gate, 'allow_ip_addresses' ] ) && get_option( 'password_protected_status' ) && ! $gate->allow_ip_addresses( true ) ) {
+			return true;
+		}
+		// LightStart（WP Maintenance Mode）：排除清單同時放網址片段與 IP，# 之後是註解，比對方式與 check_exclude() 相同。
+		$mode    = is_callable( [ '\WP_Maintenance_Mode', 'get_instance' ] ) ? \WP_Maintenance_Mode::get_instance() : null;
+		$general = $mode ? ( (array) $mode->get_plugin_settings() )['general'] ?? [] : [];
+		if ( (int) ( $general['status'] ?? 0 ) === 1 ) {
+			if ( $mode->check_search_bots() ) {
+				return true;
+			}
+			foreach ( (array) ( $general['exclude'] ?? [] ) as $item ) {
+				$item = trim( explode( '#', (string) $item )[0] );
+				if ( $item && str_contains( $address, $item ) ) {
+					return true;
+				}
+			}
+		}
+		// Maintenance（4.30 起）。
+		$options = is_callable( [ '\MTNC', 'getInstance' ] ) ? (array) \MTNC::getInstance()->get_options() : [];
+		if ( (string) ( $options['status'] ?? '' ) === '1' && ( ( (string) ( $options['excludese'] ?? '' ) === '1' && \MTNC::getInstance()->check_referrer() ) ||
+			in_array( $address, array_map( 'trim', explode( "\n", (string) ( $options['ip_whitelist'] ?? '' ) ) ), true ) ) ) {
+			return true;
+		}
+		// Minimal Coming Soon。
+		$options = function_exists( 'csmm_get_options' ) && function_exists( 'csmm_check_referrer' ) ? (array) \csmm_get_options() : [];
+		if ( (string) ( $options['status'] ?? '' ) === '1' && (string) ( $options['exclude_se'] ?? '' ) === '1' && \csmm_check_referrer() ) {
+			return true;
+		}
+		// WP Maintenance。
+		return function_exists( 'wpm_get_ip' ) && get_option( 'wp_maintenance_active' ) && in_array( $address, (array) get_option( 'wp_maintenance_ipaddresses' ), true );
+	}
+
+	/**
+	 * PixelYourSite 沒有輸出追蹤程式碼（頁面上沒有 pysOptions），而且請求者是它判定的爬蟲、快取預載，或站方封鎖的 IP。
+	 * 免費版與 Pro 版共用 PixelYourSite\PYS()。
+	 */
+	private static function trackingSuppressed( string $html ): bool {
+		$plugin = function_exists( 'PixelYourSite\\PYS' ) && stripos( $html, 'pysOptions' ) === false ? \PixelYourSite\PYS() : null;
+		if ( ! is_object( $plugin ) ) {
+			return false;
+		}
+		foreach ( [ 'is_user_agent_bot', 'isCachePreload' ] as $method ) {
+			if ( is_callable( [ $plugin, $method ] ) && $plugin->$method() ) {
+				return true;
+			}
+		}
+		return is_callable( [ $plugin, 'getOption' ] ) && is_callable( [ $plugin, 'get_user_ip' ] ) && $plugin->getOption( 'block_ip_enabled' ) &&
+			in_array( $plugin->get_user_ip(), (array) $plugin->getOption( 'blocked_ips' ), true );
+	}
+
+	/**
+	 * TranslatePress 的自動翻譯在渲染時才翻譯新的文字，而且預設不替爬蟲翻譯（「封鎖爬蟲」）：爬蟲先開到的翻譯頁可能還有原文。
+	 * 規則與 TRP_Machine_Translator::is_crawler() 相同。它的設定精靈只存下 machine-translation，沒有存的 block-crawlers 是預設的 yes。
+	 */
+	private static function untranslatedForCrawler(): bool {
+		global $TRP_LANGUAGE;
+		if ( ! class_exists( '\TRP_Translate_Press' ) ) {
+			return false;
+		}
+		$machine = get_option( 'trp_machine_translation_settings', [] );
+		if ( ! is_array( $machine ) || ( $machine['machine-translation'] ?? '' ) !== 'yes' || ( $machine['block-crawlers'] ?? 'yes' ) !== 'yes' ||
+			$TRP_LANGUAGE === ( get_option( 'trp_settings', [] )['default-language'] ?? '' ) ) {
+			return false;
+		}
+		$crawlers = (string) apply_filters( 'trp_machine_translator_crawlers', self::TRP_CRAWLERS );
+		return $crawlers !== '' && preg_match( '/' . $crawlers . '/i', sanitize_text_field( (string) ( $_SERVER['HTTP_USER_AGENT'] ?? '' ) ) ) === 1;
+	}
+
+	/**
+	 * TranslatePress 在這次渲染自動翻譯了目前網址裡的 slug，之後會把這個網址轉到翻譯後的 slug。$information 與 $translated 是
+	 * trp_translateable_information 的參數：要翻譯的節點，以及以相同的鍵列出的翻譯結果（沒有翻譯到的不在裡面）。
+	 * SEO Pack 的 slug 節點帶 original_slug_name，是否轉址直接問它：有些 slug 存不下來（含 ~ 或 @），每次渲染都會再翻譯一次。
+	 * 進階設定「Load legacy SEO Pack」改載的舊版沒有這個方法可以問，翻譯出文章或分類的 slug 就是已經存下。它的基底 slug 節點
+	 * （tax_base_slug、post_type_base_slug）不算：翻譯後的標籤與商品分類彙整頁每次渲染都有，真的改變時由 YSCacheInvalidation 清除全站。
+	 */
+	public static function addressTranslated( $information, $translated ): bool {
+		foreach ( (array) ( $information['nodes'] ?? [] ) as $key => $node ) {
+			if ( ( ! isset( $node['original_slug_name'] ) && ! in_array( $node['type'] ?? '', [ 'post_slug', 'term_slug' ], true ) ) ||
+				sanitize_title( (string) ( $translated[ $key ] ?? '' ) ) === '' ) {
+				continue;
+			}
+			$seoPack = [ '\TRP_IN_Seo_Pack', 'get_seo_pack_instance' ];
+			$slugs = is_callable( $seoPack ) ? ( $seoPack()->slug_manager ?? null ) : null;
+			return ! is_callable( [ $slugs, 'is_redirect_needed' ] ) ||
+				$slugs->is_redirect_needed( \TRP_Translate_Press::get_trp_instance()->get_component( 'url_converter' )->cur_page_url() );
+		}
+		return false;
+	}
+
 	/** A per-URL shared cache cannot distinguish language detection by browser or IP. */
 	public static function allowsExternalHtml(): bool {
-		return ! class_exists( '\TRP_Translate_Press' ) || (
+		return ! self::$languageAsked && ( ! class_exists( '\TRP_Translate_Press' ) || (
 			! self::usesTranslatePressAutomaticDetection() && ! self::usesYsAutomaticDetection()
-		);
+		) );
+	}
+
+	/**
+	 * pll_preferred_language 篩選器（ys-cache.php 登記）：網址與內容都沒有指明語言（例如沒有勾選翻譯的文章類型），Polylang 問了訪客
+	 * 偏好的語言，這一頁以哪種語言顯示因訪客而不同。Polylang 的預設設定（網址帶語言代碼、隱藏預設語言的代碼）不會問。
+	 */
+	public static function languageAsked( $language ) {
+		self::$languageAsked = true;
+		return $language;
+	}
+
+	/**
+	 * pll_home_requested 動作（ys-cache.php 登記）：以預設語言顯示首頁。開著「偵測瀏覽器語言」時，從外面來、偏好其他語言的訪客會被轉走；
+	 * 從網站裡點過來的訪客 Polylang 不問偏好就顯示預設語言，這份頁面一樣要標記。每個語言各有網域時，網域就決定了語言，不算。
+	 */
+	public static function polylangHome(): void {
+		$options = PLL()->options;
+		if ( ! empty( $options['browser'] ) && (int) $options['force_lang'] !== 3 ) {
+			self::$languageAsked = true;
+		}
+	}
+
+	/**
+	 * Polylang 依訪客的偏好決定這一頁的語言時，提前快取只存預設語言的版本，並記下讀取器判斷所需的資料：只送給 Polylang 也會給預設語言
+	 * 的訪客（YSCacheEarlyRequest::prefersLanguage()），其他訪客照常由 WordPress 產生。
+	 *
+	 * @return array|null 空陣列表示語言與訪客無關。null 表示不能寫入：這次渲染不是預設語言，或另一個外掛也決定偏好的語言（例如依國家），
+	 *                    讀取器比對不出來。其他情況：cookie 是 Polylang 記住語言的 cookie 名稱（停用時是空字串），default 是預設語言，
+	 *                    browser 是網站的語言代碼與 W3C 標籤（依 Polylang 的順序；沒有開「偵測瀏覽器語言」時是空陣列）。
+	 */
+	public static function languagePreference(): ?array {
+		global $wp_filter;
+		if ( ! self::$languageAsked ) {
+			return [];
+		}
+		foreach ( $wp_filter['pll_preferred_language']->callbacks ?? [] as $callbacks ) {
+			foreach ( $callbacks as $callback ) {
+				if ( $callback['function'] !== [ self::class, 'languageAsked' ] ) {
+					return null;
+				}
+			}
+		}
+		$default = pll_default_language();
+		if ( ! is_string( $default ) || pll_current_language() !== $default ) {
+			return null;
+		}
+		return [
+			'cookie'  => defined( 'PLL_COOKIE' ) && is_string( PLL_COOKIE ) ? PLL_COOKIE : '',
+			'default' => $default,
+			'browser' => empty( PLL()->options['browser'] ) ? [] : array_combine( pll_languages_list(), pll_languages_list( [ 'fields' => 'w3c' ] ) ),
+		];
+	}
+
+	/**
+	 * Polylang 替開著語言偵測的首頁定義 DONOTCACHEPAGE（wp 優先序 10），因為一般的快取外掛分不出訪客偏好的語言；首頁的第 2 頁之後不問
+	 * 訪客偏好，它也一併定義。提前快取需要比對語言的副本帶著標記（languagePreference()），由讀取器判斷，不需要它。
+	 * 在 wp 優先序 0 呼叫，而且只有這次渲染會寫入提前快取時才呼叫。
+	 */
+	public static function sharePolylangHome(): void {
+		$compat = is_callable( [ '\PLL_Integrations', 'instance' ] ) ? ( \PLL_Integrations::instance()->cache_compat ?? null ) : null;
+		if ( is_object( $compat ) ) {
+			remove_action( 'wp', [ $compat, 'do_not_cache_site_home' ] );
+		}
 	}
 
 	private static function usesTranslatePressAutomaticDetection(): bool {
@@ -645,7 +958,6 @@ final class YSCacheIntegrations {
 		if ( self::usesTranslatePressAutomaticDetection() ) {
 			return null;
 		}
-
 
 		global $TRP_LANGUAGE;
 		$settings = get_option( 'trp_settings', [] );

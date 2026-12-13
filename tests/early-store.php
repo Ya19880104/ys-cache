@@ -66,6 +66,20 @@ try {
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, $snapshot, $headers, $html, 999999, 'd' ), 'Accept an over-long lifetime' );
     expect_same( true, YSCacheEarlyStore::read( $directory, $host, $path, 'd' )['expires'] - time() <= YSCacheEarlyStore::MAX_TTL, 'Clamp lifetimes to the 12-hour nonce window' );
 
+    // Polylang 依訪客偏好決定語言的頁面：標記隨副本保存。沒有標記的副本（含舊版寫入的）是空陣列，與舊版的格式相同。
+    $preference = [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ];
+    $marked = '/marked-page/';
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, $marked, YSCacheEarlyStore::snapshot( $directory, $marked ), $headers, $html, 600, 'd', '', null, '', $preference ), 'Write a copy for visitors of one language' );
+    expect_same( [ $preference, [] ], [ YSCacheEarlyStore::read( $directory, $host, $marked, 'd' )['language'], YSCacheEarlyStore::read( $directory, $host, $path, 'd' )['language'] ], 'Keep the language mark with the copy' );
+    $markedKey = hash( 'sha256', $host . "\n" . $marked . "\nd" );
+    $markedFile = $directory . '/' . substr( $markedKey, 0, 2 ) . '/' . $markedKey . '.page';
+    $markedRecord = (string) file_get_contents( $markedFile );
+    $plainKey = hash( 'sha256', $host . "\n" . $path . "\nd" );
+    expect_same( [ true, false ], [ str_contains( $markedRecord, '"language":' ), str_contains( (string) file_get_contents( $directory . '/' . substr( $plainKey, 0, 2 ) . '/' . $plainKey . '.page' ), '"language":' ) ],
+        'A copy without a mark keeps the format of earlier versions' );
+    file_put_contents( $markedFile, (string) preg_replace( '~"language":\{.*?\}\}~', '"language":"zh"', $markedRecord, 1 ) );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, $marked, 'd' ), 'Refuse a copy whose language mark is damaged' );
+
     // 標準路徑：百分比編碼的十六進位一律小寫；只差在大小寫的寫法共用同一份，其他字元不變。
     expect_same( '/%e6%89%8b%e5%b7%a5%e7%9a%82/', YSCacheEarlyStore::canonicalPath( '/%E6%89%8B%E5%B7%A5%E7%9A%82/' ), 'Lowercase percent-encoded octets' );
     expect_same( '/a%2db/x%3a/', YSCacheEarlyStore::canonicalPath( '/a%2Db/x%3A/' ), 'Never decode an octet, only lowercase it' );

@@ -32,6 +32,7 @@ foreach ( [
 require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
 require dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
 require dirname( __DIR__ ) . '/src/YSCachePublicForms.php';
+require dirname( __DIR__ ) . '/src/YSCachePreload.php';
 
 function shortcode_exists( string $tag ): bool {
     return in_array( $tag, [ 'wpforms', 'fluentform', 'jet_fb_form' ], true );
@@ -60,8 +61,10 @@ function get_queried_object(): ?WP_Post {
     return $GLOBALS['queried_post'] ?? null;
 }
 
-function get_option( string $option, $default ) {
-    return $option === 'trp_settings' ? [ 'default-language' => 'en_US', 'publish-languages' => [ 'en_US', 'de_DE' ] ] : $default;
+function get_option( string $option, $default = false ) {
+    return [ 'trp_settings' => [ 'default-language' => 'en_US', 'publish-languages' => [ 'en_US', 'de_DE' ] ],
+        'trp_machine_translation_settings' => $GLOBALS['trp_machine'] ?? $default, 'advanced-ads' => $GLOBALS['advanced_ads'] ?? $default ][ $option ]
+        ?? $GLOBALS['closed_site'][ $option ] ?? $default;
 }
 
 function sanitize_text_field( string $text ): string {
@@ -72,7 +75,13 @@ function wp_unslash( string $text ): string {
     return stripslashes( $text );
 }
 
-function apply_filters( string $hook, $value, $context ) {
+function apply_filters( string $hook, $value, $context = null ) {
+    if ( $hook === 'trp_machine_translator_crawlers' && isset( $GLOBALS['trp_crawlers'] ) ) {
+        return $GLOBALS['trp_crawlers'];
+    }
+    if ( $hook === 'cn_is_bot' ) {
+        return $GLOBALS['cn_is_bot'] ?? $value;
+    }
     return $hook === 'nonce_life' ? ( $GLOBALS['nonce_lifetimes'][ $context ] ?? $value ) : $value;
 }
 
@@ -128,13 +137,19 @@ foreach ( [
 }
 
 // 翻譯服務替某個語言抓原文頁（Linguise、GTranslate），或請求看得到 Weglot 的未公開語言：WordPress 依標頭改變整頁。只看網址的快取層
-// （WordPress 內的本機快取、CDN、Nginx）不共用；提前快取的讀取器已依標頭分開存放或略過，照常寫入。
+// （WordPress 內的本機快取、CDN、Nginx）不共用；提前快取的讀取器已依標頭分開存放或略過，照常寫入。WordPress 當成 JSON 或 XML 的請求也一樣。
 $GLOBALS['queried_post'] = new WP_Post( 'A page with no form.' );
 $shared = static fn (): array => [ YSCacheIntegrations::bypass(), YSCacheIntegrations::bypass( false, false, true ) ];
-foreach ( [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'fr', 'HTTP_X_GT_LANG' => '', 'HTTP_WEGLOT_PRIVATE' => '1' ] as $header => $value ) {
+foreach ( [ [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE', 'fr' ], [ 'HTTP_X_GT_LANG', '' ], [ 'HTTP_WEGLOT_PRIVATE', '1' ], [ 'HTTP_WG_EDITOR_SESSION', 'abc' ],
+    [ 'HTTP_ACCEPT', 'text/html, application/json' ], [ 'HTTP_ACCEPT', 'text/html, application/rss+xml' ], [ 'CONTENT_TYPE', 'application/json' ] ] as [ $header, $value ] ) {
     $_SERVER[ $header ] = $value;
-    expect_same( [ true, false ], $shared(), 'A render that depends on ' . $header );
+    expect_same( [ true, false ], $shared(), 'A render that depends on ' . $header . ': ' . $value );
     unset( $_SERVER[ $header ] );
+}
+foreach ( [ 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8', '*/*' ] as $accept ) {
+    $_SERVER['HTTP_ACCEPT'] = $accept;
+    expect_same( [ false, false ], $shared(), 'An ordinary visitor with Accept: ' . $accept );
+    unset( $_SERVER['HTTP_ACCEPT'] );
 }
 expect_same( [ false, false ], $shared(), 'An ordinary visitor of the same page' );
 
@@ -281,6 +296,169 @@ class_alias( TestTranslatePress::class, 'TRP_Translate_Press' );
 class_alias( TestTranslatePressModuleSettings::class, 'YangSheep\TPAddons\Support\YSTPAddonsModules' );
 expect_same( true, YSCacheIntegrations::allowsExternalHtml(), 'Languages selected by URL' );
 expect_same( 'en_US', YSCacheIntegrations::languageVariant(), 'Base language variant' );
+
+// 外掛看出請求者是爬蟲（或站方封鎖的 IP）時少輸出內容，卻不標示這一頁不能快取：輸出時才知道少了什麼，由 requesterSpecific() 以整頁
+// 判斷能不能寫入。bypass() 不看，爬蟲照常拿到已經存好的頁面。
+$googlebot = 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)';
+$chrome = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+$preloads = [ 'a desktop preload' => YangSheep\Cache\YSCachePreload::DESKTOP_AGENT, 'a phone preload' => YangSheep\Cache\YSCachePreload::PHONE_AGENT ];
+$reduced = static function ( string $agent, string $html = '<p>Public page</p>', array $server = [] ): bool {
+    $before = $_SERVER;
+    $_SERVER = array_replace( $_SERVER, [ 'HTTP_USER_AGENT' => $agent ], $server );
+    try {
+        return YSCacheIntegrations::requesterSpecific( $html );
+    } finally {
+        $_SERVER = $before;
+    }
+};
+expect_same( false, $reduced( $googlebot ), 'A crawler render of a site without these plugins' );
+
+// TranslatePress 自動翻譯在渲染時才翻譯新的文字，預設不替爬蟲翻譯：爬蟲觸發的翻譯頁可能還有原文。User-Agent 的規則（含篩選器）與
+// TRP_Machine_Translator::is_crawler() 相同，所以把外掛、網站與預載自己的 User-Agent 都比對一次。
+$GLOBALS['queried_post'] = new WP_Post( 'A page with no form.' );
+$agents = static function ( string $agent, string $language, ?array $machine ) use ( $reduced, $shared ): array {
+    $GLOBALS['TRP_LANGUAGE'] = $language;
+    $GLOBALS['trp_machine'] = $machine;
+    $_SERVER['HTTP_USER_AGENT'] = $agent;
+    $result = [ $reduced( $agent ), $shared() ];
+    unset( $_SERVER['HTTP_USER_AGENT'], $GLOBALS['TRP_LANGUAGE'], $GLOBALS['trp_machine'] );
+    return $result;
+};
+$automatic = [ 'machine-translation' => 'yes', 'block-crawlers' => 'yes' ];
+foreach ( [ $googlebot, 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)', 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 [Pinterest/iOS]',
+    'Baiduspider', 'Mozilla/5.0 (Linux; Android 15) AppleWebKit/537.36 Mobile Safari/537.36 YJApp-ANDROID jp.co.yahoo.android.yjtop/3.200.0' ] as $agent ) {
+    expect_same( [ true, [ false, false ] ], $agents( $agent, 'de_DE', $automatic ), 'A translated page opened first by ' . $agent );
+}
+// 設定精靈只存下 machine-translation。沒有存的設定由 TranslatePress 以預設值補上，不替爬蟲翻譯是預設。
+expect_same( [ true, [ false, false ] ], $agents( $googlebot, 'de_DE', [ 'machine-translation' => 'yes' ] ), 'A translated page opened first by a crawler, with settings saved by the setup wizard' );
+foreach ( [
+    'the default language' => [ $googlebot, 'en_US', $automatic ],
+    'automatic translation turned off' => [ $googlebot, 'de_DE', [ 'machine-translation' => 'no', 'block-crawlers' => 'yes' ] ],
+    'crawlers allowed to trigger translations' => [ $googlebot, 'de_DE', [ 'machine-translation' => 'yes', 'block-crawlers' => 'no' ] ],
+    'no automatic translation settings' => [ $googlebot, 'de_DE', null ],
+    'an ordinary visitor' => [ $chrome, 'de_DE', $automatic ],
+    'a desktop preload' => [ $preloads['a desktop preload'], 'de_DE', $automatic ],
+    'a phone preload' => [ $preloads['a phone preload'], 'de_DE', $automatic ],
+] as $label => $case ) {
+    expect_same( [ false, [ false, false ] ], $agents( ...$case ), 'Share the render with ' . $label );
+}
+$GLOBALS['trp_crawlers'] = 'examplebot';
+expect_same( [ true, false ], [ $agents( 'ExampleBot/1.0', 'de_DE', $automatic )[0], $agents( 'Baiduspider', 'de_DE', $automatic )[0] ], 'Follow the site\'s own list of crawlers' );
+$GLOBALS['trp_crawlers'] = '';
+expect_same( false, $agents( $googlebot, 'de_DE', $automatic )[0], 'An empty list names no crawler' );
+unset( $GLOBALS['trp_crawlers'] );
+
+// iubenda、Cookie Notice 與 Advanced Ads：依各自的設定與名單，只看自己會少輸出內容的請求。
+require __DIR__ . '/fixtures/crawler-plugins.php';
+$only = static function ( string $plugin ): void {
+    iubenda()->options['cs']['parse'] = $plugin === 'iubenda';
+    Cookie_Notice()->options['general']['bot_detection'] = $plugin === 'notice';
+    $GLOBALS['advanced_ads'] = $plugin === 'ads' ? [ 'block-bots' => '1' ] : [ 'block-bots' => '' ];
+};
+foreach ( [ 'iubenda' => 'iubenda leaves tracking scripts unblocked', 'notice' => 'Cookie Notice leaves its banner out', 'ads' => 'Advanced Ads leaves its ads out' ] as $plugin => $label ) {
+    $only( $plugin );
+    expect_same( true, $reduced( $googlebot ), $label . ' for a crawler' );
+    foreach ( [ 'a visitor' => $chrome ] + $preloads as $who => $agent ) {
+        expect_same( false, $reduced( $agent ), $label . ' for crawlers only, not for ' . $who );
+    }
+}
+$only( '' );
+expect_same( false, $reduced( $googlebot ), 'A crawler render with those options turned off' );
+// 新版 Cookie Notice 在 WP_CACHE 開啟時以 cn_is_bot 篩選器一律輸出同意聲明。
+$only( 'notice' );
+$GLOBALS['cn_is_bot'] = false;
+expect_same( false, $reduced( $googlebot ), 'A Cookie Notice that shows its banner to crawlers as well' );
+unset( $GLOBALS['cn_is_bot'] );
+Cookie_Notice()->bot_detect = null;
+expect_same( false, $reduced( $googlebot ), 'A Cookie Notice without crawler detection' );
+// Advanced Ads 2.x 由自己的類別判斷；站方也能對某些 IP 隱藏廣告。
+$only( 'ads' );
+final class FixtureAdsConditional {
+    public static bool $bot = false;
+    public static function is_ua_bot(): bool { return self::$bot; }
+}
+class_alias( FixtureAdsConditional::class, 'AdvancedAds\Utilities\Conditional' );
+expect_same( false, $reduced( $googlebot ), 'Advanced Ads 2 decides by itself who is a crawler' );
+FixtureAdsConditional::$bot = true;
+expect_same( true, $reduced( $chrome ), 'A visitor that Advanced Ads 2 takes for a crawler' );
+$only( '' );
+expect_same( false, $reduced( $chrome ), 'Advanced Ads 2 shows its ads to crawlers by default' );
+$office = [ 'HTTP_CF_CONNECTING_IP' => '203.0.113.20' ];
+foreach ( [ 'hides its ads from this address' => [ true, [ 'enabled' => '1', 'ips' => "203.0.113.20\r\n198.51.100.1" ] ], 'hides its ads from other addresses' => [ false, [ 'enabled' => '1', 'ips' => '198.51.100.1' ] ],
+    'has a list of addresses that is turned off' => [ false, [ 'ips' => '203.0.113.20' ] ], 'has no list of addresses' => [ false, [ 'enabled' => '1' ] ] ] as $label => [ $expected, $list ] ) {
+    $GLOBALS['advanced_ads'] = [ 'hide-for-ip-address' => $list ];
+    expect_same( $expected, $reduced( $chrome, '<p>Public page</p>', $office ), 'Advanced Ads ' . $label );
+}
+unset( $GLOBALS['advanced_ads'] );
+
+// PixelYourSite：判定為爬蟲、快取預載或封鎖的 IP 時可能不輸出追蹤程式碼，免費版（只定義 PYS_FREE_VERSION）與 Pro 版相同。頁面上有
+// pysOptions 就沒有少。
+require __DIR__ . '/fixtures/pixelyoursite.php';
+expect_same( false, $reduced( $googlebot ), 'PixelYourSite without its main object' );
+$pixels = static function ( bool $bot, bool $preload = false, ?array $options = null ): void {
+    $GLOBALS['fixture_pys'] = new class( $bot, $preload, $options ) {
+        public function __construct( private bool $bot, private bool $preload, private ?array $options ) {}
+        public function is_user_agent_bot(): bool { return $this->bot; }
+        public function isCachePreload(): bool { return $this->preload; }
+        public function getOption( string $name ) { return $this->options[ $name ] ?? null; }
+        public function get_user_ip(): string { return '203.0.113.20'; }
+    };
+};
+$tracked = '<script>var pysOptions = {};</script>';
+foreach ( [
+    'a crawler' => [ true, true ], 'a cache preload' => [ true, false, true ],
+    'a blocked address' => [ true, false, false, [ 'block_ip_enabled' => true, 'blocked_ips' => [ '198.51.100.1', '203.0.113.20' ] ] ],
+    'a visitor' => [ false, false ], 'a visitor whose address is not blocked' => [ false, false, false, [ 'block_ip_enabled' => true, 'blocked_ips' => [ '198.51.100.1' ] ] ],
+    'an address on a list that is turned off' => [ false, false, false, [ 'block_ip_enabled' => false, 'blocked_ips' => [ '203.0.113.20' ] ] ],
+    'a list that was never saved' => [ false, false, false, [ 'block_ip_enabled' => true ] ],
+] as $who => $case ) {
+    $pixels( ...array_slice( $case, 1 ) );
+    expect_same( [ $case[0], false ], [ $reduced( $chrome ), $reduced( $chrome, $tracked ) ], 'A page without tracking code, and one with it, for ' . $who );
+}
+$GLOBALS['fixture_pys'] = new PixelYourSite\LegacyPYS();
+expect_same( false, $reduced( $googlebot ), 'A PixelYourSite without crawler detection' );
+unset( $GLOBALS['fixture_pys'] );
+
+// 維護模式、即將推出或全站密碼開著時，只有允許的 IP 或爬蟲看得到一般頁面，外掛也沒有標示這一頁不能快取：存下就等於對所有人開放。模式
+// 關著，或這個網址本來就對所有人開放時照常寫入。
+$office = [ 'REMOTE_ADDR' => '203.0.113.20' ];
+$GLOBALS['closed_site'] = [ 'wp_maintenance_active' => '1', 'wp_maintenance_ipaddresses' => [ '203.0.113.20' ] ];
+expect_same( false, $reduced( $chrome, '<p>Public page</p>', $office ), 'Settings left behind by a maintenance plugin that is not active' );
+require __DIR__ . '/fixtures/closed-site-plugins.php';
+$lightstart = static fn ( array $general ): array => [ 'wpmm_settings' => [ 'general' => $general + [ 'status' => 1, 'bypass_bots' => 0, 'exclude' => '' ] ] ];
+$maintenance = static fn ( array $options ): array => [ 'mtnc-options' => [ 'options' => $options + [ 'status' => '1', 'excludese' => '0', 'ip_whitelist' => '' ] ] ];
+foreach ( [
+    'no closed site' => [ false, [], $googlebot ],
+    'Password Protected, an allowed address' => [ true, [ 'password_protected_status' => '1', 'password_protected_allowed_ip_addresses' => "198.51.100.1\n203.0.113.20" ], $chrome ],
+    'Password Protected, another address' => [ false, [ 'password_protected_status' => '1', 'password_protected_allowed_ip_addresses' => '198.51.100.1' ], $chrome ],
+    'Password Protected turned off' => [ false, [ 'password_protected_status' => '', 'password_protected_allowed_ip_addresses' => '203.0.113.20' ], $chrome ],
+    'LightStart, an allowed address' => [ true, $lightstart( [ 'exclude' => [ '/about', '203.0.113.20 # office' ] ] ), $chrome ],
+    'LightStart, part of an allowed address' => [ true, $lightstart( [ 'exclude' => [ '203.0.113.' ] ] ), $chrome ],
+    'LightStart, another address' => [ false, $lightstart( [ 'exclude' => [ '/about', '198.51.100.1', '# 203.0.113.20', '' ] ] ), $chrome ],
+    'LightStart without a list' => [ false, $lightstart( [] ), $chrome ],
+    'LightStart turned off' => [ false, $lightstart( [ 'status' => 0, 'bypass_bots' => 1, 'exclude' => [ '203.0.113.20' ] ] ), $googlebot ],
+    'LightStart, a search engine that is let in' => [ true, $lightstart( [ 'bypass_bots' => 1 ] ), $googlebot ],
+    'LightStart, a visitor while search engines are let in' => [ false, $lightstart( [ 'bypass_bots' => 1 ] ), $chrome ],
+    'LightStart without settings' => [ false, [ 'wpmm_settings' => '' ], $googlebot ],
+    'Maintenance, an allowed address' => [ true, $maintenance( [ 'ip_whitelist' => "198.51.100.1\r\n203.0.113.20\r\n" ] ), $chrome ],
+    'Maintenance, another address' => [ false, $maintenance( [ 'ip_whitelist' => '198.51.100.1' ] ), $chrome ],
+    'Maintenance, a search engine that is let in' => [ true, $maintenance( [ 'excludese' => '1' ] ), $googlebot ],
+    'Maintenance, a visitor while search engines are let in' => [ false, $maintenance( [ 'excludese' => '1' ] ), $chrome ],
+    'Maintenance, a search engine that is not let in' => [ false, $maintenance( [] ), $googlebot ],
+    'Maintenance turned off' => [ false, $maintenance( [ 'status' => '0', 'excludese' => '1', 'ip_whitelist' => '203.0.113.20' ] ), $googlebot ],
+    'Minimal Coming Soon, a search engine that is let in' => [ true, [ 'signals_csmm_options' => [ 'status' => '1', 'exclude_se' => '1' ] ], $googlebot ],
+    'Minimal Coming Soon, a visitor while search engines are let in' => [ false, [ 'signals_csmm_options' => [ 'status' => '1', 'exclude_se' => '1' ] ], $chrome ],
+    'Minimal Coming Soon, a search engine that is not let in' => [ false, [ 'signals_csmm_options' => [ 'status' => '1', 'exclude_se' => '2' ] ], $googlebot ],
+    'Minimal Coming Soon turned off' => [ false, [ 'signals_csmm_options' => [ 'status' => '2', 'exclude_se' => '1' ] ], $googlebot ],
+    'WP Maintenance, an allowed address' => [ true, [ 'wp_maintenance_active' => '1', 'wp_maintenance_ipaddresses' => [ '198.51.100.1', '203.0.113.20' ] ], $chrome ],
+    'WP Maintenance, another address' => [ false, [ 'wp_maintenance_active' => '1', 'wp_maintenance_ipaddresses' => [ '198.51.100.1', '' ] ], $chrome ],
+    'WP Maintenance turned off' => [ false, [ 'wp_maintenance_active' => '0', 'wp_maintenance_ipaddresses' => [ '203.0.113.20' ] ], $chrome ],
+    'WP Maintenance without a list' => [ false, [ 'wp_maintenance_active' => '1' ], $chrome ],
+] as $label => [ $expected, $options, $agent ] ) {
+    $GLOBALS['closed_site'] = $options;
+    expect_same( $expected, $reduced( $agent, '<p>Public page</p>', $office ), $label );
+}
+unset( $GLOBALS['closed_site'] );
 
 TestTranslatePressModuleSettings::$autoDetect = true;
 $_SERVER['HTTP_ACCEPT_LANGUAGE'] = 'de-DE,en-US;q=0.8';

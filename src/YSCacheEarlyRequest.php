@@ -33,6 +33,14 @@ final class YSCacheEarlyRequest {
      */
     public const YS_CART_QUERY_KEYS = [ 'product', 'ys_ec_cat', 'ys_ec_page' ];
 
+    /**
+     * 不是網頁的常見檔案（文件、圖片、影音、壓縮檔與安裝檔）的網址：寫入端只存 HTML，不預載，也不為它們開啟最外層的輸出緩衝。
+     * WordPress 的 slug 不含「.」；.html 結尾的網頁不在此列。
+     */
+    public const NOT_PAGE = '~\.(?:xml|xsl|kml|kmz|rss|atom|rdf|txt|json|csv|ics|vcf|pdf|rtf|epub|docx?|xlsx?|pptx?|od[tsp]|zip|gz|tgz|tar|bz2|xz|7z|rar'
+        . '|exe|msi|dmg|iso|apk|jpe?g|png|gif|webp|avif|svg|ico|bmp|tiff?|heic|psd|mp[34]|m4[av]|mpe?g|webm|mov|avi|mkv|wmv|flv|ogv|3gp|wav|flac|og[ga]|aac|wma'
+        . '|css|js|woff2?|ttf|otf|eot)\z~i';
+
     /** 一個請求最多拿掉的追蹤參數段落數；超過時不快取這個請求。 */
     public const MAX_STRIPPED = 32;
 
@@ -57,13 +65,19 @@ final class YSCacheEarlyRequest {
 
     /**
      * 寫入端可接受的分析 cookie：只供 JavaScript 或伺服器事件讀取，渲染頁面時不會用到。
+     * TikTok 像素在網站網域設 _ttp、_tt_enable_cookie、ttcsid（與 ttcsid_<像素代碼>）、ttclid；LINE Tag 設 __lt__cid、__lt__sid。
+     * ys_ec_src_attr 是 YS CART 記下的訂單來源：從外站或帶活動參數進站的每位訪客都有，而且在同一次渲染就寫進 $_COOKIE，只在結帳時讀取。
+     * 不列在這裡，從搜尋引擎、廣告或社群進站的訪客就永遠補不上快取。
      * woocommerce_geo_hash 是 WooCommerce「地理位置（支援頁面快取）」的 geolocation.js 記下的所在地雜湊，只有這支腳本讀取
      * （WooCommerce 的 PHP 只在結帳更新時設定它）；頁面依網址的 ?v= 渲染，所以它與 ?v= 相同時照常能寫入（不同時見 evaluate()）。
+     * 最後一列是 Polylang、Linguise、Weglot、GTranslate 與 ConveyThis 記住語言或記住轉址過的 cookie，回訪的訪客都有：後四個外掛只用它決定
+     * 要不要轉到另一個網址，頁面的內容由網址決定；Polylang 用它決定語言的頁面另有標記（prefersLanguage()）。
      */
     public const ANALYTICS_COOKIES = [
-        '_ga', '_gid', '_gat', '_gcl_', '_fbp', '_fbc', '_ttp', '_clck', '_clsk', '_uet', '_pin_', 'sbjs_',
+        '_ga', '_gid', '_gat', '_gcl_', '_fbp', '_fbc', '_ttp', '_tt_enable_cookie', 'ttcsid', 'ttclid', '__lt__', '_clck', '_clsk', '_uet', '_pin_', 'sbjs_',
         'pys_', 'last_pys', 'pysTrafficSource', 'last_pysTrafficSource', 'pbid', 'select_prod_list', 'productlist',
-        'woocommerce_geo_hash',
+        'ys_ec_src_attr', 'woocommerce_geo_hash',
+        'pll_language', 'linguise_lang', 'WG_CHOOSE_ORIGINAL', 'gt_auto_switch', 'conveythis-autoredirected',
     ];
 
     /**
@@ -91,8 +105,8 @@ final class YSCacheEarlyRequest {
         'HTTP_X_WP_LOCALE', 'HTTP_X_WP_LANGUAGE', 'HTTP_X_LANGUAGE', 'HTTP_X_LOCALE', 'HTTP_X_OVERRIDE_LOCALE',
         'HTTP_X_TRP_LANGUAGE', 'HTTP_X_TRANSLATEPRESS_LANGUAGE', 'HTTP_X_WPML_LANGUAGE', 'HTTP_X_FORWARDED_LANGUAGE',
         'HTTP_X_ORIGINAL_URL', 'HTTP_X_ORIGINAL_URI', 'HTTP_X_REWRITE_URL',
-        // 看得到 Weglot 的未公開語言：任何人都能送。
-        'HTTP_WEGLOT_PRIVATE',
+        // 看得到 Weglot 的未公開語言，以及 Weglot 視覺編輯器的工作階段（外掛原樣轉給翻譯服務，頁面是編輯中的翻譯）：任何人都能送。
+        'HTTP_WEGLOT_PRIVATE', 'HTTP_WG_EDITOR_SESSION',
     ];
 
     /**
@@ -124,10 +138,11 @@ final class YSCacheEarlyRequest {
         }
         // WooCommerce「地理位置（支援頁面快取）」：訪客的所在地已記在 woocommerce_geo_hash，網址的 ?v= 卻是別處的（例如別國朋友分享的
         // 連結）。交給 WordPress，由 WooCommerce 轉到訪客自己的所在地；送出副本就不會被修正，因為 geolocation.js 問到的所在地與 cookie
-        // 相同時不轉址。還沒有這個 cookie 的訪客由那支腳本轉址，照常送出。
+        // 相同時不轉址。還沒有這個 cookie 的訪客由那支腳本轉址，照常送出。值以 queryParts() 的同一種寫法比對。
         $location = $cookies['woocommerce_geo_hash'] ?? '';
         $query = '&' . ( $path['query'] ?? '' ) . '&';
-        if ( is_string( $location ) && $location !== '' && str_contains( $query, '&v=' ) && ! str_contains( $query, '&v=' . $location . '&' ) ) {
+        if ( is_string( $location ) && $location !== '' && str_contains( $query, '&v=' )
+            && ! str_contains( $query, '&v=' . YSCacheEarlyStore::canonicalPath( rawurlencode( $location ) ) . '&' ) ) {
             return 'cookie';
         }
         $variant = self::variant( $server, $config );
@@ -249,7 +264,7 @@ final class YSCacheEarlyRequest {
         // 讀取器沒有整理查詢字串（帶追蹤參數或空段落）的請求，WordPress 看到的網址與快取鍵不同，不寫入；
         // 參數名稱或值是編碼過的別名寫法時，WordPress 會把這個寫法印進頁面，也不寫入。
         if ( ! is_array( $request ) || ! empty( $request['strip'] ) || ! empty( $request['tidy'] ) || ! empty( $request['alias'] )
-            || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
+            || self::dataRequest( $server ) || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return null;
         }
         // 工作階段已過期、只剩空購物車標記的訪客和一般訪客相同；帶著工作階段本身仍不寫入。
@@ -263,6 +278,16 @@ final class YSCacheEarlyRequest {
             }
         }
         return $request;
+    }
+
+    /**
+     * WordPress 會當成 JSON 或 XML 的請求（wp_is_json_request()、wp_is_xml_request() 看 Accept 與 Content-Type）。瀏覽器開頁面不會這樣送，
+     * 但 Accept 同時列出 text/html 就能通過讀取器，而且任何人都能送。外掛在載入時就依它決定怎麼處理這一頁（例如 Weglot 不翻譯、也不印
+     * 語言切換），比寫入端把 Accept 換成固定值（YSCache::captureEarly()）更早：渲染結果不寫入，已經存好的頁面照常送出。
+     */
+    public static function dataRequest( array $server ): bool {
+        return preg_match( '~json|text/xml|(?:rss|atom|rdf)\+xml|xml\+oembed~i',
+            (string) ( $server['HTTP_ACCEPT'] ?? '' ) . ' ' . (string) ( $server['CONTENT_TYPE'] ?? '' ) ) === 1;
     }
 
     /**
@@ -480,6 +505,17 @@ final class YSCacheEarlyRequest {
         return ! ( ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' );
     }
 
+    /**
+     * 讀取器把這個請求交給 WordPress 時，要不要開啟最外層的輸出緩衝（YSCacheEarlyOutput）：只有寫入端可能存下的頁面才開。
+     * PHP 一次寫入整個檔案（readfile()）時會先把它全部收進緩衝，大檔案會用完記憶體、訪客收到 0 位元組；HEAD 請求、排除路徑、
+     * 公開表單路徑與檔案的網址不寫入，所以不開，站方也能以「排除」讓 PHP 送出的下載照常運作。cookie 不在這裡判斷：
+     * 寫入端接受的名稱可由 ys_cache_writer_cookie_prefixes 篩選器增加，不在 drop-in 裡。
+     */
+    public static function storablePage( array $server, array $config, string $path ): bool {
+        return ( $server['REQUEST_METHOD'] ?? '' ) === 'GET' && ! preg_match( self::NOT_PAGE, rtrim( $path, '/' ) )
+            && ! self::pathListed( (array) ( $config['never_store_paths'] ?? [] ), $path );
+    }
+
     /** 路徑符合規則清單（與 YSCache 的路徑規則相同：* 為萬用字元，/path/* 也包含 /path 本身，原始與解碼後的路徑都比對，不分大小寫）。 */
     public static function pathListed( array $rules, string $path ): bool {
         $decoded = rawurldecode( $path );
@@ -516,7 +552,7 @@ final class YSCacheEarlyRequest {
 
     /**
      * 讀取器拿掉追蹤參數後 WordPress 轉址（例如補上結尾斜線）：轉到本站的網址補回這些段落，廣告與電子報的歸因不會在轉址時遺失。
-     * 外站網址、非 http(s) 網址與已經帶著這些段落的網址不變；段落接在原本的查詢字串後、#片段之前。
+     * 外站網址與非 http(s) 網址不變；目標網址已經有同名的參數時以它為準。段落接在原本的查詢字串後、#片段之前。
      *
      * @param string $host 網站主機（不含連接埠）；網址沒有主機（相對網址）時視為本站。
      */
@@ -534,13 +570,35 @@ final class YSCacheEarlyRequest {
         $fragment = $hash === false ? '' : substr( $location, $hash );
         $base = $hash === false ? $location : substr( $location, 0, $hash );
         $mark = strpos( $base, '?' );
-        $present = $mark === false ? [] : explode( '&', substr( $base, $mark + 1 ) );
-        $missing = array_values( array_filter( explode( '&', $stripped ), static fn ( string $segment ): bool => $segment !== '' && ! in_array( $segment, $present, true ) ) );
+        $name = static fn ( string $segment ): string => explode( '=', $segment, 2 )[0];
+        $present = $mark === false ? [] : array_map( $name, explode( '&', substr( $base, $mark + 1 ) ) );
+        $missing = array_values( array_filter( explode( '&', $stripped ), static fn ( string $segment ): bool => $segment !== '' && ! in_array( $name( $segment ), $present, true ) ) );
         if ( $missing === [] ) {
             return $location;
         }
         $joiner = $mark === false ? '?' : ( str_ends_with( $base, '?' ) || str_ends_with( $base, '&' ) ? '' : '&' );
         return $base . $joiner . implode( '&', $missing ) . $fragment;
+    }
+
+    /**
+     * PHP 送出標頭之前，替轉到本站的 Location 補回讀取器拿掉的追蹤參數。Weglot、GTranslate、Linguise 與 ConveyThis 依瀏覽器語言轉址時直接
+     * 送出標頭，不經過 wp_redirect 篩選器；Weglot 的 slug 轉址則在 YS CACHE 載入之前。PHP 只保留最後登記的回呼：別的外掛也登記時，
+     * WordPress 的轉址仍由篩選器補回（YSCache::restoreStrippedQuery()）。
+     *
+     * @param string $authority 網站主機，可以帶連接埠。
+     */
+    public static function restoreRedirects( string $stripped, string $authority ): void {
+        if ( ! function_exists( 'header_register_callback' ) ) {
+            return;
+        }
+        $host = (string) parse_url( 'https://' . $authority, PHP_URL_HOST );
+        header_register_callback( static function () use ( $stripped, $host ): void {
+            foreach ( headers_list() as $header ) {
+                if ( stripos( $header, 'Location:' ) === 0 ) {
+                    header( 'Location: ' . self::restoreQuery( trim( substr( $header, 9 ) ), $stripped, $host ), true, (int) http_response_code() );
+                }
+            }
+        } );
     }
 
     /**
@@ -756,6 +814,30 @@ final class YSCacheEarlyRequest {
         return $variant;
     }
 
+    /**
+     * 這個網站可能存下的所有變體，與 variant() 的組法相同：清除前要確認某一頁有沒有副本的程式逐一檢查
+     * （YSCacheEarly::invalidateYsCartUrls()）。variant() 增加新的變體時，這裡要一起增加。
+     *
+     * @return string[]
+     */
+    public static function variants( array $config ): array {
+        $variants = [ 'd', 'm' ];
+        foreach ( (array) ( $config['languages'] ?? [] ) as $code ) {
+            if ( is_string( $code ) && $code !== '' ) {
+                array_push( $variants, 'd-' . strtolower( $code ), 'm-' . strtolower( $code ) );
+            }
+        }
+        foreach ( self::TRANSLATION_HEADERS as $header ) {
+            $plain = $variants;
+            foreach ( (array) ( $config['translation_headers'][ $header ] ?? [] ) as $language ) {
+                foreach ( is_string( $language ) ? $plain : [] as $variant ) {
+                    $variants[] = $variant . '--' . strtolower( $language );
+                }
+            }
+        }
+        return $variants;
+    }
+
     /** 依網址第一段（TranslatePress 語言代碼）判斷頁面語言；沒有前綴時為預設語言。 */
     public static function pageLanguage( string $uri, array $config ): string {
         $slugs = (array) ( $config['language_slugs'] ?? [] );
@@ -816,6 +898,50 @@ final class YSCacheEarlyRequest {
             }
         }
         return '';
+    }
+
+    /**
+     * 語言依訪客的偏好決定的頁面，Polylang 會不會給這位訪客預設語言（副本的語言）。規則與 Polylang 相同：先看記住語言的 cookie；沒有時
+     * 依偏好程度看瀏覽器接受的每個語言，先比對整個標籤，再比對「語言-地區」、地區與語言，第一個符合的網站語言就是答案，都不符合時是
+     * 預設語言。標頭不是常見的寫法時回傳 false：交給 WordPress，由 Polylang 自己判斷。
+     *
+     * @param array $preference YSCacheIntegrations::languagePreference() 的標記。
+     */
+    public static function prefersLanguage( array $server, array $cookies, array $preference ): bool {
+        $remembered = $cookies[ $preference['cookie'] ] ?? null;
+        if ( $remembered !== null ) {
+            return $remembered === $preference['default'];
+        }
+        $languages = $preference['browser'];
+        $accepted = [];
+        foreach ( $languages === [] ? [] : array_filter( array_map( 'trim', explode( ',', (string) ( $server['HTTP_ACCEPT_LANGUAGE'] ?? '' ) ) ) ) as $part ) {
+            if ( ! preg_match( '~\A(?:\*|([a-z]{2,3})(?:-([a-z]{4}))?(?:-([a-z]{2}|[0-9]{3}))?)(?:\s*;\s*q\s*=\s*([01](?:\.[0-9]+)?))?\z~i', $part, $match, PREG_UNMATCHED_AS_NULL ) ) {
+                return false;
+            }
+            $match[4] = (float) ( $match[4] ?? 1 );
+            // * 不指明語言，q=0 表示不接受：Polylang 都不看。
+            if ( $match[1] !== null && $match[4] > 0 ) {
+                $accepted[] = $match;
+            }
+        }
+        usort( $accepted, static fn ( array $a, array $b ): int => $b[4] <=> $a[4] );
+        foreach ( $accepted as [ , $language, $script, $region ] ) {
+            $tag = implode( '-', array_filter( [ $language, $script, $region ] ) );
+            foreach ( $languages as $slug => $locale ) {
+                if ( strcasecmp( $tag, $locale ) === 0 ) {
+                    return $slug === $preference['default'];
+                }
+            }
+            $subsets = $region === null ? [ $language ] : [ $language . '-' . $region, $region, $language ];
+            foreach ( $languages as $slug => $locale ) {
+                foreach ( $subsets as $subset ) {
+                    if ( stripos( $subset, $slug ) === 0 || stripos( $locale, $subset ) === 0 ) {
+                        return $slug === $preference['default'];
+                    }
+                }
+            }
+        }
+        return true;
     }
 
     /** Accept-Encoding 是否接受 gzip（含 x-gzip 與 *，q=0 表示拒絕）。 */

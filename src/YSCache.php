@@ -89,6 +89,8 @@ final class YSCache {
         // 不支援 Speculation Rules 的瀏覽器（例如 Firefox）與 WordPress 6.8 以前：頁尾的小腳本改用 <link rel="prefetch">。
         add_action( 'wp_footer', [ YSCachePrefetch::class, 'printFallback' ], 20, 0 );
         add_filter( 'trp_translated_html', [ $this, 'rewriteTranslatedHtml' ], PHP_INT_MAX, 4 );
+        // TranslatePress SEO Pack 在優先序 10 存下這次渲染自動翻譯的 slug。
+        add_action( 'trp_translateable_information', [ $this, 'slugsTranslated' ], 11, 2 );
         add_filter( 'litespeed_buffer_before', [ $this, 'protectLiteSpeedBody' ], PHP_INT_MAX );
         add_filter( 'litespeed_buffer_finalize', [ $this, 'protectLiteSpeedBody' ], PHP_INT_MAX );
         add_action( 'litespeed_control_finalize', [ $this, 'limitLiteSpeedTtl' ], PHP_INT_MAX, 0 );
@@ -640,6 +642,7 @@ final class YSCache {
      * - 提前快取這時就能確定不寫入的請求（earlyRequestEligible()：購物車、結帳與帳戶頁、404、排除路徑、依訪客所在地計價的
      *   商店等）：仍是候選，寫入與否、回應標頭照舊由 earlyEligible() 與 protectPrivateResponse() 決定。公開表單頁改由
      *   WordPress 內的快取判斷（inlineWriterCandidate()）。
+     * Polylang 在 wp 優先序 10 替首頁關掉快取，也要在它之前處理（sharePolylangHome()）。
      */
     public function reviewSharedRender(): void {
         $this->sharedRenderReviewed = true;
@@ -652,6 +655,9 @@ final class YSCache {
         $early = $this->earlyRequest !== null && $this->earlyRequestEligible( $settings );
         if ( $this->earlyRequest !== null && ! $early ) {
             remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+        }
+        if ( $early ) {
+            YSCacheIntegrations::sharePolylangHome();
         }
         // WordPress 內的快取（提前快取沒有作用：關閉、純 http 的請求、多站台、CDN 或伺服器快取 HTML；以及公開表單頁）寫入的渲染
         // 一樣給所有訪客共用。PixelYourSite 在 wp 優先序 10 呼叫 session_start()，PHP 隨之送出 no-store 與 Pragma: no-cache，
@@ -747,35 +753,52 @@ final class YSCache {
         }
         $settings = self::settings();
         ob_start( function ( string $json, int $phase ) use ( $settings ): string {
-            if ( ! ( $phase & PHP_OUTPUT_HANDLER_FINAL ) || ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
-                return $json;
-            }
-            $html = self::fragmentsHtml( $json );
-            // 原始 JSON 與解碼後的 HTML 一起比對：值可能以任一種寫法出現。
-            $content = $json . "\n" . $html;
-            $ttl = YSCacheEarly::ttl( $settings, (string) $this->fragmentsRequest['path'] );
-            $status = http_response_code();
-            // 外掛在 parse_request 之後才讓未登入訪客各有自己的 nonce（例如在 wp 或片段回呼裡登記 nonce_user_logged_out）：輸出時再確認一次。
-            if ( $html === null || $ttl <= 0 || headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() ||
-                YSCacheIntegrations::nonceVariant() === null ||
-                ! self::fragmentsVaryAllowed( headers_list() ) || self::fragmentsStateCookie( $settings, $content ) ||
-                YSCacheIntegrations::printsRequestIdentity( $content, $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
-                ! YSCacheIntegrations::shareableHtml( $html ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
-                return $json;
-            }
-            // 共用副本只存內容類型（WooCommerce 送出 nosniff 時一併保留）；其他標頭由讀取器自己加上。
-            $headers = [ 'Content-Type: application/json; charset=UTF-8' ];
-            foreach ( headers_list() as $header ) {
-                if ( preg_match( '~\AX-Content-Type-Options\s*:\s*nosniff\s*\z~i', $header ) === 1 ) {
-                    $headers[] = 'X-Content-Type-Options: nosniff';
-                    break;
+            if ( ( $phase & PHP_OUTPUT_HANDLER_FINAL ) && ! ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {
+                try {
+                    $this->storeFragments( $json, $settings );
+                } catch ( \Throwable $failure ) {
+                    self::logFailure( $failure );
                 }
             }
-            YSCacheEarlyStore::write( YSCacheEarly::directory(), YSCacheEarly::host(), (string) $this->fragmentsRequest['path'], (array) $this->fragmentsSnapshot,
-                $headers, $json, $ttl, (string) $this->fragmentsRequest['variant'],
-                $this->earlyPolicy, isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, YSCacheEarlyStore::FRAGMENTS_QUERY );
             return $json;
         } );
+    }
+
+    /** WooCommerce 送出的片段 JSON 可以共用時寫入儲存區（規則見 captureFragments()）。 */
+    private function storeFragments( string $json, array $settings ): void {
+        $html = self::fragmentsHtml( $json );
+        // 原始 JSON 與解碼後的 HTML 一起比對：值可能以任一種寫法出現。
+        $content = $json . "\n" . $html;
+        $ttl = YSCacheEarly::ttl( $settings, (string) $this->fragmentsRequest['path'] );
+        $status = http_response_code();
+        // 外掛在 parse_request 之後才讓未登入訪客各有自己的 nonce（例如在 wp 或片段回呼裡登記 nonce_user_logged_out）：輸出時再確認一次。
+        if ( $html === null || $ttl <= 0 || headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() ||
+            YSCacheIntegrations::nonceVariant() === null ||
+            ! self::fragmentsVaryAllowed( headers_list() ) || self::fragmentsStateCookie( $settings, $content ) ||
+            YSCacheIntegrations::printsRequestIdentity( $content, $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
+            ! YSCacheIntegrations::shareableHtml( $html ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
+            return;
+        }
+        // 共用副本只存內容類型（WooCommerce 送出 nosniff 時一併保留）；其他標頭由讀取器自己加上。
+        $headers = [ 'Content-Type: application/json; charset=UTF-8' ];
+        foreach ( headers_list() as $header ) {
+            if ( preg_match( '~\AX-Content-Type-Options\s*:\s*nosniff\s*\z~i', $header ) === 1 ) {
+                $headers[] = 'X-Content-Type-Options: nosniff';
+                break;
+            }
+        }
+        YSCacheEarlyStore::write( YSCacheEarly::directory(), YSCacheEarly::host(), (string) $this->fragmentsRequest['path'], (array) $this->fragmentsSnapshot,
+            $headers, $json, $ttl, (string) $this->fragmentsRequest['variant'],
+            $this->earlyPolicy, isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, YSCacheEarlyStore::FRAGMENTS_QUERY );
+    }
+
+    /**
+     * 寫入端的檢查在輸出緩衝的回呼裡執行，會呼叫站方的篩選器（ys_cache_allow_html 等）與其他外掛的函式。它們丟出的例外若離開回呼，
+     * 訪客會收到空白或不完整的頁面，之後的 shutdown 工作（例如 WooCommerce 儲存工作階段）也不執行：所以只記到 PHP 錯誤紀錄，
+     * 回應照常送出、這次不寫入。
+     */
+    private static function logFailure( \Throwable $failure ): void {
+        error_log( sprintf( 'YS CACHE: this response was not cached because a check failed: %s: %s in %s:%d', get_class( $failure ), $failure->getMessage(), $failure->getFile(), $failure->getLine() ) );
     }
 
     /**
@@ -1166,12 +1189,18 @@ final class YSCache {
         }
         $status = http_response_code();
         $headers = headers_list();
-        if ( ! $this->liteSpeedCandidate || headers_sent() || ( $status !== false && $status !== 200 ) ||
-            ! self::isCompleteHtml( $html ) || ! YSCacheIntegrations::cacheableHtml( $html ) ||
-            preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) || ! self::headersAllowCache( $headers ) ||
-            self::headersProhibitSharedCache( $headers ) || ! $this->requestGenerationUnchanged() ||
-            $this->liteSpeedExpiry <= time() || $this->liteSpeedNonce !== YSCacheIntegrations::nonceVariant() ||
-            ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
+        try {
+            $refused = ! $this->liteSpeedCandidate || headers_sent() || ( $status !== false && $status !== 200 ) ||
+                ! self::isCompleteHtml( $html ) || ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
+                preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) || ! self::headersAllowCache( $headers ) ||
+                self::headersProhibitSharedCache( $headers ) || ! $this->requestGenerationUnchanged() ||
+                $this->liteSpeedExpiry <= time() || $this->liteSpeedNonce !== YSCacheIntegrations::nonceVariant() ||
+                ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ! apply_filters( 'ys_cache_allow_html', true, $html );
+        } catch ( \Throwable $failure ) {
+            self::logFailure( $failure );
+            $refused = true;
+        }
+        if ( $refused ) {
             $this->excludeLiteSpeedResponse();
         }
         return $html;
@@ -1333,6 +1362,19 @@ final class YSCache {
             }
         }
         return false;
+    }
+
+    /**
+     * 渲染期間送出的標頭仍允許共用：快取控制標頭與開始擷取（$baseline）時相同，最後的清單也沒有不能共用的標頭。其他標頭
+     * （效能外掛的 Server-Timing、Link 預先載入提示、自訂的 X-*）與頁面能不能共用無關。
+     */
+    private static function lateHeadersAllowCache( array $baseline, array $headers ): bool {
+        return self::cacheControls( $baseline ) === self::cacheControls( $headers ) && self::headersAllowCache( $headers );
+    }
+
+    /** 宣告這次回應怎麼快取的標頭（給瀏覽器、CDN 與伺服器快取）：渲染期間變了，表示有外掛另外決定這次回應能不能共用。 */
+    private static function cacheControls( array $headers ): array {
+        return array_values( (array) preg_grep( '~\A(?:Cache-Control|Pragma|Expires|X-Accel-Expires|X-LiteSpeed-Cache-Control|Surrogate-Control|(?:Cloudflare-)?CDN-Cache-Control)\s*:~i', $headers ) );
     }
 
     private static function isCompleteHtml( string $html ): bool {
@@ -1537,7 +1579,7 @@ final class YSCache {
             return false;
         }
         return YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::languageVariant() !== null &&
-            self::blockingCache( $settings ) === '';
+            YSCacheIntegrations::languagePreference() !== null && self::blockingCache( $settings ) === '';
     }
 
     /** 這次請求的路徑是否列在「公開表單路徑」（不含查詢字串，原始與解碼後都比對）。 */
@@ -1594,14 +1636,20 @@ final class YSCache {
     private function captureEarly( array $settings ): bool {
         $baseline = [];
         if ( ! YSCacheEarlyOutput::capture( function ( ?string $html ) use ( &$baseline, $settings ): void {
-            $this->finishEarly( $html, $baseline, $settings );
+            try {
+                $this->finishEarly( $html, $baseline, $settings );
+            } catch ( \Throwable $failure ) {
+                self::logFailure( $failure );
+                $this->abandonEarly();
+            }
         } ) ) {
             return false;
         }
         $this->earlyCapture = true;
         header( 'X-YS-Cache: MISS', true );
         // 共用渲染與預載渲染相同，不帶觸發者的 Referer：WPForms 等外掛會把訪客從哪一頁來（含搜尋字串、訂單網址）印進頁面。
-        unset( $_SERVER['HTTP_REFERER'], $_REQUEST['_wp_http_referer'] );
+        // 也不帶 X-Requested-With：LINE、Facebook 在 Android 的內建瀏覽器以它帶上 App 的套件名稱，iubenda 看到這個標頭就不封鎖追蹤腳本。
+        unset( $_SERVER['HTTP_REFERER'], $_REQUEST['_wp_http_referer'], $_SERVER['HTTP_X_REQUESTED_WITH'] );
         // Accept 也與預載相同：依瀏覽器支援的格式改寫圖片網址的外掛（例如 WebP Express）輸出所有瀏覽器都能顯示的原圖。
         $_SERVER['HTTP_ACCEPT'] = 'text/html,application/xhtml+xml';
         $baseline = $this->htmlResponseHeaders();
@@ -1656,7 +1704,7 @@ final class YSCache {
             YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ), $html ) &&
             // 讀取器拿掉的追蹤參數仍出現在頁面上（例如 wp-config.php 先存下了原始網址）：這是這位訪客的值，不寫入。
             ! YSCacheIntegrations::printsStrippedQuery( $html, defined( 'YS_CACHE_STRIPPED_QUERY' ) ? (string) YS_CACHE_STRIPPED_QUERY : '' ) &&
-            ! self::trackingSuppressed( $html ) && apply_filters( 'ys_cache_allow_html', true, $html );
+            ! YSCacheIntegrations::requesterSpecific( $html ) && apply_filters( 'ys_cache_allow_html', true, $html );
     }
 
     /**
@@ -1677,31 +1725,19 @@ final class YSCache {
     }
 
     /**
-     * PixelYourSite 判定為機器人或快取預載的請求可能不輸出追蹤程式碼；
-     * 這樣的渲染（沒有 pysOptions）不能給一般訪客共用。
-     */
-    private static function trackingSuppressed( string $html ): bool {
-        if ( ! defined( 'PYS_VERSION' ) || ! function_exists( 'PixelYourSite\\PYS' ) || stripos( $html, 'pysOptions' ) !== false ) {
-            return false;
-        }
-        $plugin = \PixelYourSite\PYS();
-        foreach ( [ 'is_user_agent_bot', 'isCachePreload' ] as $method ) {
-            if ( is_object( $plugin ) && is_callable( [ $plugin, $method ] ) && $plugin->$method() ) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
-     * 先快取：回應 cookie 不存入共用副本（觸發渲染的訪客照常收到），其餘標頭必須與開始擷取時相同。
-     * 只有代表這次渲染已個人化的 cookie（earlyStateCookies()），或值印在頁面上的 cookie，才讓回應不寫入。
+     * 先快取：回應 cookie 不存入共用副本（觸發渲染的訪客照常收到）。只有代表這次渲染已個人化的 cookie（earlyStateCookies()；
+     * 開始擷取時送出、之後又拿掉的也算），或值印在頁面上的 cookie，以及渲染期間改變的快取控制標頭，才讓回應不寫入。
+     * 渲染期間才送出的其他標頭照常：能不能共用由 storeEarly() 以最後的清單判斷，副本只留讀取器會重播的公開標頭。
+     * 頁面的長度與外掛自己的驗證標頭（ETag、Last-Modified）不進副本：讀取器命中時送出自己的。
      */
     private function earlyHeaders( array $baseline, array $headers, string $html, array $settings ): ?array {
         $state = self::earlyStateCookies( $settings, $html );
         $before = YSCacheIntegrations::shareableResponseHeaders( $baseline, $html, $state );
         $after = YSCacheIntegrations::shareableResponseHeaders( $headers, $html, $state );
-        return $before !== null && $before === $after ? $after : null;
+        if ( $before === null || $after === null || self::cacheControls( $before ) !== self::cacheControls( $after ) ) {
+            return null;
+        }
+        return array_values( (array) preg_grep( '~\A(?:Content-Length|ETag|Last-Modified)\s*:~i', $after, PREG_GREP_INVERT ) );
     }
 
     /**
@@ -1755,7 +1791,7 @@ final class YSCache {
         }
     }
 
-    /** 寫入早期儲存區。$headers 已由 earlyHeaders() 確認與開始擷取時相同。 */
+    /** 寫入早期儲存區。$headers 是 earlyHeaders() 整理過的最後清單。 */
     private function storeEarly( array $settings, string $html, array $headers ): void {
         if ( $this->earlyRequest === null || $this->earlySnapshot === null || $this->originCacheControl === null ) {
             return;
@@ -1769,8 +1805,9 @@ final class YSCache {
         }
         $path = $this->earlyRequest['path'];
         $ttl = YSCacheEarly::ttl( $settings, $path );
+        $language = YSCacheIntegrations::languagePreference();
         if ( $hold === false || $headers === null || ! self::headersAllowCache( $headers ) || self::headersProhibitSharedCache( $headers ) ||
-            $ttl <= 0 || is_user_logged_in() ) {
+            $ttl <= 0 || $language === null || is_user_logged_in() ) {
             $this->abandonEarly();
             return;
         }
@@ -1778,7 +1815,7 @@ final class YSCache {
         if ( $this->requestGenerationUnchanged() ) {
             YSCacheEarlyStore::write( YSCacheEarly::directory(), YSCacheEarly::host(), $path, $this->earlySnapshot, $headers,
                 $html, $ttl, $this->earlyRequest['variant'], $this->earlyPolicy,
-                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, (string) ( $this->earlyRequest['query'] ?? '' ) );
+                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, (string) ( $this->earlyRequest['query'] ?? '' ), $language );
         }
     }
 
@@ -1810,12 +1847,19 @@ final class YSCache {
             $status = http_response_code();
             // 外掛在樣板輸出期間才登記訪客各自的 nonce 身分（nonce_user_logged_out）或改了 nonce 有效期時，頁面裡是這位訪客自己的
             // nonce：與提前快取、LiteSpeed、共用 HTML 的寫入端相同，輸出時再查一次，不寫入。
-            if ( ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) || YSCacheIntegrations::nonceVariant() !== $nonce ||
-                $this->htmlResponseHeaders() !== $baseline || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ||
-                ! self::isCompleteHtml( $html ) ||
-                preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) ||
-                $record === null || ( ! $fragments && ! YSCacheIntegrations::cacheableHtml( $html, $localContactForm ) ) ||
-                ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
+            try {
+                $refused = ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) || YSCacheIntegrations::nonceVariant() !== $nonce ||
+                    ! self::lateHeadersAllowCache( $baseline, $this->htmlResponseHeaders() ) || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ||
+                    ! self::isCompleteHtml( $html ) ||
+                    preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) ||
+                    $record === null || ( ! $fragments && ! YSCacheIntegrations::cacheableHtml( $html, $localContactForm ) ) ||
+                    YSCacheIntegrations::requesterSpecific( $html ) ||
+                    ! apply_filters( 'ys_cache_allow_html', true, $html );
+            } catch ( \Throwable $failure ) {
+                self::logFailure( $failure );
+                $refused = true;
+            }
+            if ( $refused ) {
                 if ( $directory !== null && ! headers_sent() ) {
                     header( 'X-YS-Cache: BYPASS', true );
                 }
@@ -1854,12 +1898,13 @@ final class YSCache {
             return;
         }
         $remaining = $state['expiry'] - time();
-        if ( $remaining <= 0 || headers_sent() || $this->htmlResponseHeaders() !== $state['headers'] ||
-            ! YSCacheIntegrations::cacheableHtml( $html ) || preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) ||
+        if ( $remaining <= 0 || headers_sent() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders() ) ||
+            ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
+            preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) ||
             ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || $state['nonce'] !== YSCacheIntegrations::nonceVariant() ) {
             return;
         }
-        if ( ! $this->requestGenerationUnchanged() || $this->htmlResponseHeaders() !== $state['headers'] ) {
+        if ( ! $this->requestGenerationUnchanged() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders() ) ) {
             return;
         }
         header( $state['fastcgi'] ? 'X-Accel-Expires: @' . $state['expiry'] : 'X-Accel-Expires: 0', true );
@@ -1947,6 +1992,18 @@ final class YSCache {
             $this->pendingSharedHtml = null;
         }
         return $html;
+    }
+
+    /**
+     * 自動翻譯 slug：第一次以原文 slug 開啟翻譯頁（/de/hello-world/）時，TranslatePress 在這次渲染裡翻譯並存下 slug，之後把這個網址
+     * 轉到 /de/hallo-welt/，內容變更時也只清得到新網址。這份頁面若寫入，原文 slug 的網址會一直送出舊內容直到過期，文章下架後也看得到。
+     * 清除這個網址：渲染期間清除過的頁面不會寫入，也不會交給外層快取（requestGenerationUnchanged()），先前寫入的副本（翻譯服務故障時、
+     * 另一種裝置）一起清掉。與內容變更無關，不受「自動清除」設定影響，也不通知預載：這個網址之後只會轉址。
+     */
+    public function slugsTranslated( $information, $translated ): void {
+        if ( YSCacheIntegrations::addressTranslated( $information, $translated ) ) {
+            YSCacheSettingsRepo::invalidatePage( self::requestPath(), false );
+        }
     }
 
     /**

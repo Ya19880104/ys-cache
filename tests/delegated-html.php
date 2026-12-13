@@ -26,7 +26,11 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         if ( $args[0] === 'wp' && is_array( $args[1] ) && $args[1][1] === 'protectCartHeaders' ) {
             $GLOBALS['fixture_cart_header_hook'] = $args[1];
         }
+        if ( $args[0] === 'trp_translateable_information' ) {
+            $GLOBALS['fixture_slug_hooks'][] = $args[1];
+        }
     }
+    function sanitize_title( $title ) { return trim( (string) preg_replace( '~[^a-z0-9]+~', '-', strtolower( $title ) ), '-' ); }
     function add_filter( ...$args ) {
         // 記下 WordPress 內的快取請 PixelYourSite 不開 session 的篩選器（YSCache::skipPixelSession）。
         if ( $args[0] === 'pys_skip_session' ) {
@@ -43,12 +47,19 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         if ( $name === 'nonce_life' ) {
             return 2 * ( time() + ( $_SERVER['REQUEST_URI'] === '/nonce-expiring/' ? 2 : 3600 ) );
         }
+        // 站方的 ys_cache_allow_html 回呼出錯。
+        if ( $name === 'ys_cache_allow_html' && str_ends_with( (string) $_SERVER['REQUEST_URI'], 'throwing/' ) ) {
+            throw new TypeError( 'fixture: the ys_cache_allow_html callback failed' );
+        }
         return $value;
     }
     function get_option( $name, $default = false ) {
         // 路徑以 -blocked/ 結尾：另一個頁面快取（WP Rocket）在運作。
         if ( $name === 'active_plugins' && str_ends_with( (string) parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH ), '-blocked/' ) ) {
             return [ 'wp-rocket/wp-rocket.php' ];
+        }
+        if ( $name === 'trp_machine_translation_settings' && $_SERVER['REQUEST_URI'] === '/edge-translated/' ) {
+            return [ 'machine-translation' => 'yes', 'block-crawlers' => 'yes' ];
         }
         return $name === 'trp_settings' && $_SERVER['REQUEST_URI'] === '/stock-test-purge/'
             ? [ 'publish-languages' => [ 'en_US', 'zh_TW' ] ] : $default;
@@ -68,6 +79,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     function wp_json_encode( $value ) { return json_encode( $value ); }
     function wp_check_invalid_utf8( $value ) { return $value; }
     function wp_strip_all_tags( $value ) { return strip_tags( $value ); }
+    function sanitize_text_field( $value ) { return trim( strip_tags( $value ) ); }
     function __( $message, $domain = '' ) { return $message; }
 
     $path = parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
@@ -189,6 +201,15 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         echo json_encode( $results );
         return;
     }
+    // 以 asked/ 結尾：Polylang 依訪客的偏好決定這一頁的語言。
+    if ( str_ends_with( $path, 'asked/' ) ) {
+        require __DIR__ . '/fixtures/polylang.php';
+    }
+    // 以 crawled/ 結尾：Cookie Notice 不對爬蟲顯示同意聲明。
+    $noticed = str_ends_with( $path, 'crawled/' );
+    if ( $noticed ) {
+        require __DIR__ . '/fixtures/crawler-plugins.php';
+    }
     // PixelYourSite 的主物件：old-pys 是不讀 pys_skip_session 的舊版，new-pys 是讀得到篩選器的版本。
     if ( str_contains( $path, 'old-pys' ) || str_contains( $path, 'new-pys' ) ) {
         require __DIR__ . '/fixtures/pixelyoursite.php';
@@ -214,10 +235,11 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         function is_cart() { return true; }
         function is_checkout() { return false; }
     }
-    if ( str_starts_with( $path, '/translated-' ) ) {
+    if ( str_starts_with( $path, '/translated-' ) || $path === '/edge-translated/' || str_ends_with( $path, '-translated-slug/' ) ) {
         // TranslatePress 的非預設語言：translate_page() 是 init 開始的輸出緩衝，翻譯整頁時先以同一個方法翻譯頁面裡的 HTML 片段，
         // 每一次都以 trp_translated_html 結束。/translated-token/ 的訪客權杖只出現在翻譯後的整頁。/translated-snippet/ 的篩選器不是從
-        // translate_page() 套用的，不能確定拿到的是整頁。
+        // translate_page() 套用的，不能確定拿到的是整頁。/edge-translated/ 開了自動翻譯，不替爬蟲翻譯。以 -translated-slug/ 結尾：
+        // SEO Pack 在這次渲染裡翻譯並存下了這一頁的 slug，之後這個網址會轉址。
         class TRP_Translate_Press {}
         $TRP_LANGUAGE = 'de_DE';
         ob_start( [ new class( $cache ) {
@@ -226,9 +248,13 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
                 return $this->cache->rewriteTranslatedHtml( str_replace( '<p>fixture</p>', '<p>Vorlage</p>', $output ), 'de_DE', 'en_US', false );
             }
             public function translate_page( string $output ): string {
-                if ( str_contains( $output, '<p>fixture</p>' ) ) {
+                $crawler = $GLOBALS['path'] === '/edge-translated/' && str_contains( (string) ( $_SERVER['HTTP_USER_AGENT'] ?? '' ), 'Googlebot' );
+                if ( ! $crawler && str_contains( $output, '<p>fixture</p>' ) ) {
                     $output = str_replace( '<p>fixture</p>', $this->translate_page( '<p>Vorlage</p>' )
                         . ( $GLOBALS['path'] === '/translated-token/' ? '<script>example = {"guestToken":"fixture"};</script>' : '' ), $output );
+                }
+                foreach ( str_ends_with( $GLOBALS['path'], '-translated-slug/' ) ? $GLOBALS['fixture_slug_hooks'] ?? [] : [] as $callback ) {
+                    $callback( [ 'nodes' => [ [ 'type' => 'post_slug', 'post_id' => 7 ] ] ], [ 'Neuer Slug' ] );
                 }
                 return $this->cache->rewriteTranslatedHtml( $output, 'de_DE', 'en_US', false );
             }
@@ -295,8 +321,20 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         $cache->renderCachedPage();
         return;
     }
-    if ( $path === '/late-cookie/' ) {
+    if ( in_array( $path, [ '/late-cookie/', '/local-late-cookie/' ], true ) ) {
         header( 'Set-Cookie: fixture=private; HttpOnly' );
+    }
+    if ( str_ends_with( $path, 'late-timing/' ) ) {
+        // 渲染開始後才送出、與頁面內容無關的標頭。
+        header( 'Server-Timing: wp-before-template;dur=53.2' );
+        header( 'Link: </hero.webp>; rel=preload; as=image', false );
+        header( 'X-Fixture-Late: 1' );
+    }
+    $lateHeader = [ '/local-late-private/' => 'Cache-Control: private', '/local-late-vary/' => 'Vary: Cookie', '/local-late-pragma/' => 'Pragma: no-cache', '/local-late-type/' => 'Content-Type: application/xhtml+xml',
+        '/local-late-policy/' => "Content-Security-Policy: script-src 'nonce-5f4dcc3b5aa765d6'", '/local-late-validator/' => 'ETag: "plugin"', '/local-late-accel/' => 'X-Accel-Expires: off', '/local-late-expires/' => 'Expires: 0',
+        '/edge-late-vary/' => 'Vary: Cookie', '/late-private/' => 'Cache-Control: private' ][ $path ] ?? null;
+    if ( $lateHeader !== null ) {
+        header( $lateHeader );
     }
     if ( $path === '/local-late-guest-nonce/' ) {
         // 外掛在樣板輸出期間才讓每位訪客有自己的 nonce 身分：頁面裡是這位訪客的 nonce，本機寫入端在輸出時再查一次。
@@ -314,6 +352,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     }
     if ( in_array( $path, [ '/guest-token/', '/native-guest-token/', '/nginx-guest-token/' ], true ) ) {
         echo '<!doctype html><html><script>example = {"guestToken":"fixture"};</script></html>';
+    } elseif ( $noticed && ! Cookie_Notice()->bot_detect->is_crawler() ) {
+        echo '<!doctype html><html><p>fixture</p><div id="cookie-notice">Cookies</div></html>';
     } else {
         echo '<!doctype html><html><p>fixture</p></html>';
     }
@@ -483,6 +523,30 @@ try {
         check( $headers['x-ys-cache'] ?? '', 'BYPASS', 'A page whose guest nonce identity appeared during rendering is not stored, request ' . $attempt );
     }
     check( count( glob( $root . '/ys-cache-*/*/*.html' ) ), $stored, 'Store nothing for a late guest nonce identity' );
+    // 渲染開始後才送出的標頭：只有影響能否共用的才讓這次不寫入。
+    foreach ( [ 'private', 'vary', 'pragma', 'type', 'policy', 'validator', 'accel', 'expires', 'cookie' ] as $late ) {
+        [ , $headers ] = request( $address, '/local-late-' . $late . '/' );
+        check( $headers['x-ys-cache'] ?? '', 'BYPASS', 'A late header that matters for sharing blocks the write: ' . $late );
+    }
+    foreach ( [ '/edge-late-vary/', '/late-private/' ] as $path ) {
+        [ , $headers ] = request( $address, $path );
+        check( preg_match( '~s-maxage=|public~', $headers['cache-control'] ?? '' ), 0, 'A late header that matters for sharing keeps the page private: ' . $path );
+    }
+    check( count( glob( $root . '/ys-cache-*/*/*.html' ) ), $stored, 'Store nothing after a late header that matters for sharing' );
+    foreach ( [ 'MISS', 'HIT' ] as $expected ) {
+        [ , $headers ] = request( $address, '/local-late-timing/' );
+        check( $headers['x-ys-cache'] ?? '', $expected, 'Harmless late headers do not matter to the local cache: ' . $expected );
+        [ , $headers ] = request( $address, '/edge-late-timing/' );
+        check( [ $headers['x-ys-cache'] ?? '', str_contains( $headers['cache-control'] ?? '', 's-maxage=' ) ], [ $expected, true ], 'Harmless late headers do not keep a page from the CDN: ' . $expected );
+    }
+    [ , $headers ] = request( $address, '/late-timing/' );
+    check( [ $headers['x-ys-cache'] ?? '', $headers['server-timing'] ?? '' ], [ 'DELEGATED', 'wp-before-template;dur=53.2' ], 'Harmless late headers do not keep a page from the server cache' );
+    // ys_cache_allow_html 的回呼丟出例外：頁面完整送出，任何一層都不存。
+    foreach ( [ '/local-throwing/' => [ 'x-ys-cache', 'BYPASS' ], '/throwing/' => [ 'x-ys-cache', 'BYPASS' ], '/native-throwing/' => [ 'x-litespeed-cache-control', 'no-cache,esi=on' ] ] as $path => [ $name, $expected ] ) {
+        [ $body, $headers ] = request( $address, $path );
+        check( [ $body, $headers[ $name ] ?? '' ], [ '<!doctype html><html><p>fixture</p></html>', $expected ], 'A failing ys_cache_allow_html callback only keeps the page out of the cache: ' . $path );
+    }
+    check( preg_match_all( '~YS CACHE: .+ TypeError: fixture: the ys_cache_allow_html callback failed~', (string) file_get_contents( $log ) ), 3, 'Each failure is logged once' );
     [ , $headers ] = request( $address, '/edge-blocked/' );
     check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'Keep HTML private for the CDN while another page cache runs' );
     [ , $headers ] = request( $address, '/edge-short/' );
@@ -512,6 +576,47 @@ try {
     [ $results, $sameSite, $pageMoved ] = json_decode( $nginxReceipt, true );
     check( array_column( $results, 'status' ), [ 'skipped', 'ok' ], 'A single-page purge can reach standard Nginx without local files' );
     check( $sameSite && $pageMoved, true, 'Nginx invalidates only the selected page generation before purging' );
+    // 外掛替爬蟲少輸出內容的頁面：WordPress 內的快取、Enhance、獨立 Nginx、CDN 與 LiteSpeed 都不共用。一般訪客的頁面照常共用，
+    // 存在本機的也照常送給爬蟲。
+    $crawler = [ 'User-Agent: Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' ];
+    foreach ( [ '/local-crawled/' => [ 'BYPASS', 'MISS' ], '/crawled/' => [ 'BYPASS', 'DELEGATED' ], '/nginx-crawled/' => [ 'BYPASS', 'DELEGATED' ] ] as $path => $expected ) {
+        [ $body, $headers ] = request( $address, $path, $crawler );
+        check( [ $headers['x-ys-cache'] ?? '', str_contains( (string) $body, 'cookie-notice' ) ], [ $expected[0], false ], 'A page without its cookie notice is not shared: ' . $path );
+        check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'No outer cache may store a page without its cookie notice: ' . $path );
+        [ $body, $headers ] = request( $address, $path );
+        check( [ $headers['x-ys-cache'] ?? '', str_contains( (string) $body, 'cookie-notice' ) ], [ $expected[1], true ], 'The next visitor shares the page with its cookie notice: ' . $path );
+    }
+    [ $body, $headers ] = request( $address, '/local-crawled/', $crawler );
+    check( [ $headers['x-ys-cache'] ?? '', str_contains( (string) $body, 'cookie-notice' ) ], [ 'HIT', true ], 'A crawler receives the stored page' );
+    foreach ( [ '/edge-crawled/' => [ 'cache-control', '~no-store~', '~s-maxage=~' ], '/native-crawled/' => [ 'x-litespeed-cache-control', '~\Ano-cache~', '~\Apublic~' ] ] as $path => [ $name, $private, $public ] ) {
+        check( preg_match( $private, request( $address, $path, $crawler )[1][ $name ] ?? '' ), 1, 'A page without its cookie notice stays private: ' . $path );
+        check( preg_match( $public, request( $address, $path )[1][ $name ] ?? '' ), 1, 'The page with its cookie notice may be shared: ' . $path );
+    }
+    // Polylang 依訪客偏好決定語言的頁面：Enhance、獨立 Nginx、LiteSpeed 與 CDN 只看網址，不交給它們。WordPress 內的快取以語言區分，照常。
+    foreach ( [ 'Accept-Language: zh-TW', 'Accept-Language: en' ] as $sent ) {
+        foreach ( [ '/asked/', '/nginx-asked/' ] as $path ) {
+            [ , $headers ] = request( $address, $path, [ $sent ] );
+            check( [ $headers['x-ys-cache'] ?? '', $headers['x-accel-expires'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], [ 'BYPASS', '0', true ],
+                'The server cache does not store the language of one visitor: ' . $path . ' ' . $sent );
+        }
+        check( preg_match( '~\Ano-cache~', request( $address, '/native-asked/', [ $sent ] )[1]['x-litespeed-cache-control'] ?? '' ), 1, 'LiteSpeed does not store the language of one visitor: ' . $sent );
+        check( str_contains( request( $address, '/edge-asked/', [ $sent ] )[1]['cache-control'] ?? '', 'no-store' ), true, 'The CDN does not store the language of one visitor: ' . $sent );
+    }
+    foreach ( [ 'MISS', 'HIT' ] as $expected ) {
+        check( request( $address, '/local-asked/' )[1]['x-ys-cache'] ?? '', $expected, 'The cache inside WordPress keeps one copy per language: ' . $expected );
+    }
+    // WordPress 內的快取存的是翻譯前的頁面，TranslatePress 每次送出時才翻譯：爬蟲命中它時新的文字還是原文，這份翻譯頁不交給 CDN。
+    foreach ( [ 'MISS' => [], 'HIT' => [], 'HIT ' => $crawler, ' HIT' => [] ] as $expected => $sent ) {
+        [ $body, $headers ] = request( $address, '/edge-translated/', $sent );
+        check( [ $headers['x-ys-cache'] ?? '', str_contains( (string) $body, '<p>Vorlage</p>' ), str_contains( $headers['cache-control'] ?? '', 's-maxage=' ), str_contains( $headers['cache-control'] ?? '', 'no-store' ) ],
+            [ trim( $expected ), $sent === [], $sent === [], $sent !== [] ], 'Only a translated page reaches the CDN: ' . $expected . ( $sent === [] ? ' for a visitor' : ' for a crawler' ) );
+    }
+    // TranslatePress 在這次渲染翻譯了這一頁的 slug：這個網址之後會轉址，內容變更時也不會清除它，不交給只看網址的外層快取。
+    foreach ( [ '/nginx-translated-slug/' => 'x-accel-expires', '/edge-translated-slug/' => 'cache-control', '/native-translated-slug/' => 'x-litespeed-cache-control' ] as $path => $name ) {
+        [ $body, $headers ] = request( $address, $path );
+        check( [ str_contains( (string) $body, '<p>Vorlage</p>' ), preg_match( '~\A(?:0\z|no-cache|.*no-store)~', $headers[ $name ] ?? '' ) ], [ true, 1 ],
+            'An address that TranslatePress just translated is not handed to an outer cache: ' . $path );
+    }
     // PixelYourSite 的 session 讓 PHP 送出 no-store：WordPress 內的快取（本機、交給伺服器快取、LiteSpeed）在 wp 階段請它不要開，
     // 頁面照常寫入與命中。帶著狀態 cookie 的訪客不會拿到共用頁面，session 照常開。
     foreach ( [ 'MISS', 'HIT' ] as $expected ) {

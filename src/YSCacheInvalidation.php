@@ -9,6 +9,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * - 文章、商品、圖片、變體、價格與縮圖 meta、留言、分類關係：只清受影響的網址（本身與變更前網址、首頁、
  *   彙整與商店頁、所屬公開分類與上層、文章的作者與日期彙整）。圖片另清把它當成精選圖片、商品相簿或分類縮圖的頁面。
+ *   Polylang 之下，首頁與彙整另清內容所屬語言的那一份，以及同一篇文章的其他語言版本。
  * - 選單、小工具、佈景、範本、外觀選項、分類 term 本身、折扣規則、WooCommerce 設定與商品排序等版面共用內容：清除全站。
  * - 被選單、商店頁、首頁、文章頁或子頁面引用的文章，標題、網址或公開狀態改變時也清除全站；只改內容仍只清相關網址。
  * - 請求期間只收集，shutdown 時一次送出；同時有全站清除時以全站為準，網址超過 300 個也改為全站清除。
@@ -37,11 +38,33 @@ final class YSCacheInvalidation {
         'show_on_front', 'sidebars_widgets', 'site_icon', 'siteurl', 'sticky_posts', 'tag_base',
         'time_format', 'timezone_string', 'gmt_offset', 'WPLANG', 'wpcf7',
     ];
-    /** WooCommerce 影響所有商店頁面的設定：網址結構、稅金與價格顯示、缺貨隱藏、商店公告。 */
+    /**
+     * 維護模式、即將推出與全站密碼外掛的設定：Elementor、LightStart、SeedProd、Maintenance（4.30 起與更早的版本）、Under Construction、
+     * Minimal Coming Soon、CMP、WP Maintenance、Password Protected、My Private Site、Members。開關改變時，訪客看到的每一頁都換了。
+     * 提前快取在 WordPress 載入前送出，不清除就會繼續把一般頁面送給訪客，所以關閉自動清除時也清（YSCacheEarly::observeChanges()）。
+     */
+    public const CLOSED_SITE_OPTIONS = [
+        'elementor_maintenance_mode_mode', 'elementor_maintenance_mode_template_id', 'wpmm_settings', 'seedprod_settings', 'mtnc-options',
+        'maintenance_options', 'ucp_options', 'signals_csmm_options', 'niteoCS_status', 'niteoCS_activation', 'wp_maintenance_active',
+        'password_protected_status', 'jr_ps_settings', 'members_settings',
+    ];
+    /**
+     * WooCommerce 影響商店頁面的設定：網址結構、稅金（含計稅依據的地址）與價格顯示、缺貨隱藏、商店公告；商品頁的評價、庫存文字、單位、
+     * 加入購物車按鈕與預設圖片；商店與分類列表的欄列數、內容、預設排序與縮圖尺寸。從設定頁儲存時有 woocommerce_settings_saved，
+     * 以 REST API 或 WP-CLI 只改一個設定時只有這份清單。
+     */
     private const WOO_OPTIONS = [
         'woocommerce_permalinks', 'woocommerce_calc_taxes', 'woocommerce_prices_include_tax', 'woocommerce_tax_display_shop',
+        'woocommerce_tax_based_on', 'woocommerce_default_country', 'woocommerce_store_postcode', 'woocommerce_store_city', 'woocommerce_price_display_suffix',
         'woocommerce_hide_out_of_stock_items', 'woocommerce_currency', 'woocommerce_currency_pos', 'woocommerce_price_num_decimals',
         'woocommerce_price_decimal_sep', 'woocommerce_price_thousand_sep', 'woocommerce_demo_store', 'woocommerce_demo_store_notice',
+        'woocommerce_enable_reviews', 'woocommerce_enable_review_rating', 'woocommerce_review_rating_required',
+        'woocommerce_review_rating_verification_label', 'woocommerce_review_rating_verification_required', 'woocommerce_manage_stock',
+        'woocommerce_stock_format', 'woocommerce_notify_low_stock_amount', 'woocommerce_weight_unit', 'woocommerce_dimension_unit',
+        'woocommerce_enable_ajax_add_to_cart', 'woocommerce_cart_redirect_after_add', 'woocommerce_placeholder_image',
+        'woocommerce_catalog_columns', 'woocommerce_catalog_rows', 'woocommerce_shop_page_display', 'woocommerce_category_archive_display',
+        'woocommerce_default_catalog_orderby', 'woocommerce_single_image_width', 'woocommerce_thumbnail_image_width', 'woocommerce_thumbnail_cropping',
+        'woocommerce_thumbnail_cropping_custom_width', 'woocommerce_thumbnail_cropping_custom_height',
     ];
     /**
      * TranslatePress 會改變輸出的設定。翻譯過程中寫入的計數、紀錄與錯誤選項（trp_machine_translated_characters、
@@ -50,6 +73,12 @@ final class YSCacheInvalidation {
     private const TRANSLATEPRESS_OPTIONS = [
         'trp_settings', 'trp_advanced_settings', 'trp_language_switcher_settings', 'trp_add_ons_settings', 'trp_ald_settings',
     ];
+    /** TranslatePress 進階設定「Load legacy SEO Pack」改載的舊版把分類法與文章類型的基底 slug 翻譯存在這裡（baseSlugsSaved()）。 */
+    private const TRANSLATEPRESS_BASE_SLUGS = [ 'trp_taxonomy_slug_translation', 'trp_post_type_base_slug_translation' ];
+    /** Polylang 的設定：網址的寫法、預設語言、偵測瀏覽器語言、翻譯哪些內容。新增、編輯或刪除語言是分類變更（termChanged()）。 */
+    private const POLYLANG_OPTION = 'polylang';
+    /** Polylang 的字串翻譯（網站標題、小工具、佈景的文字）：存在每個語言的 term meta。 */
+    private const POLYLANG_STRINGS = '_pll_strings_translations';
     /** 庫存與銷量欄位：Woo CRUD 儲存只改這些欄位時（結帳扣庫存、庫存同步）交給庫存 hook，不當成內容變更。 */
     private const WOO_STOCK_PROPS = [ 'stock_quantity', 'stock_status', 'low_stock_amount', 'total_sales' ];
     /** 會改變引用頁面輸出的圖片 meta（檔案、尺寸、替代文字）：引用這張圖片的頁面都要清除。 */
@@ -118,7 +147,8 @@ final class YSCacheInvalidation {
         add_action( 'delete_attachment', [ $this, 'attachmentDeleting' ], 10, 2 );
         add_action( 'deleted_post', [ $this, 'postDeleting' ], 10, 2 );
 
-        foreach ( [ 'added_post_meta', 'updated_post_meta', 'deleted_post_meta' ] as $hook ) {
+        add_action( 'added_post_meta', [ $this, 'postMetaAdded' ], 10, 4 );
+        foreach ( [ 'updated_post_meta', 'deleted_post_meta' ] as $hook ) {
             add_action( $hook, [ $this, 'postMetaChanged' ], 10, 4 );
         }
         foreach ( [ 'created_term', 'edited_term', 'delete_term' ] as $hook ) {
@@ -145,6 +175,10 @@ final class YSCacheInvalidation {
         foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
             add_action( $hook, [ $this, 'optionChanged' ] );
         }
+        foreach ( self::TRANSLATEPRESS_BASE_SLUGS as $option ) {
+            add_action( 'add_option_' . $option, [ $this, 'mark' ], 10, 0 );
+            add_action( 'update_option_' . $option, [ $this, 'baseSlugsSaved' ], 10, 3 );
+        }
         foreach ( [ 'woocommerce_product_set_stock', 'woocommerce_variation_set_stock', 'woocommerce_updated_product_stock' ] as $hook ) {
             add_action( $hook, [ $this, 'wooQuantityChanged' ] );
         }
@@ -165,13 +199,15 @@ final class YSCacheInvalidation {
             'trp_save_editor_translations_gettext_strings', 'ys_cache_content_changed', 'wpcf7_after_save',
             // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉（Other Slugs 的類型名稱是 other-slug）。
             'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug',
-            'trp_update_other-slug_slug', 'trp_before_based_slug_save',
+            'trp_update_other-slug_slug',
             'ys_ec_product_deleted', 'ys_ec_product_auto_published',
             'ys_ec_product_auto_unpublished', 'ys_ec_category_saved', 'ys_ec_category_deleted',
             'advanced_woo_discount_rules_after_save_rule', 'advanced_woo_discount_rules_after_delete_rule',
             'advanced_woo_discount_rules_after_delete_rules', 'elementor/core/files/clear_cache',
             // Autoptimize 清掉自己合併出來的 CSS 與 JS（儲存設定、工具列、WP-CLI、更新）：存下的頁面引用的正是那些檔案。
             'autoptimize_action_cachepurged',
+            // ConveyThis 後台改了翻譯：它以 WP-Cron 檢查（最多每 5 分鐘通知一次，有人接這個動作才檢查），翻譯頁要重新產生。
+            'conveythis_translations_changed',
             // WooCommerce 設定頁儲存、商品拖曳排序（直接改 menu_order，不經文章 hook）。
             'woocommerce_settings_saved', 'woocommerce_after_product_ordering', 'woocommerce_after_single_product_ordering',
             // 稅率存在自己的資料表：REST API（含 wp wc tax）的變更，以及匯入完成（稅率 CSV、WordPress 匯入工具）。後台的稅率表見
@@ -183,6 +219,10 @@ final class YSCacheInvalidation {
         }
         // 在 WooCommerce 的處理器之前執行（處理器最後會 wp_die()，shutdown 的清除照常送出）。
         add_action( 'wp_ajax_woocommerce_tax_rates_save_changes', [ $this, 'taxRatesRequest' ], 1, 0 );
+        // 狀態工具：後台是前者，REST API 與 WP-CLI（wp wc tool run）是後者。
+        foreach ( [ 'woocommerce_system_status_tool_executed', 'woocommerce_rest_insert_system_status_tool' ] as $hook ) {
+            add_action( $hook, [ $this, 'statusToolExecuted' ] );
+        }
         // Woo Discount Rules 可以只切換規則狀態而不觸發儲存 hook，從後台 AJAX 請求判斷。
         add_action( 'admin_init', [ $this, 'discountRulesRequest' ], 10, 0 );
         // SEO Pack 清空 slug 翻譯時刪掉資料後就略過 trp_update_*_slug，String Translation 的刪除鈕也沒有任何掛鉤：
@@ -291,27 +331,31 @@ final class YSCacheInvalidation {
 
     /**
      * 一篇公開文章會影響的網址：本身、首頁、彙整（商品另含商店頁）、所屬公開分類與上層；
-     * 一般文章另含文章頁、作者與年月日彙整。
+     * 一般文章另含文章頁、作者與年月日彙整。Polylang 另含文章所屬語言的首頁與彙整，以及其他語言版本（語言切換與 hreflang 連到這篇）。
      */
     private static function postUrls( \WP_Post $post ): array {
         $type = $post->post_type;
-        $urls = [ get_permalink( $post ), home_url( '/' ), get_post_type_archive_link( $type ) ];
+        $archive = get_post_type_archive_link( $type );
+        $urls = [ get_permalink( $post ), home_url( '/' ), $archive ];
+        // 以頁面呈現的彙整（文章列表頁、商店頁）與其他彙整，Polylang 換成各語言的方法不同（YSCacheIntegrations::polylangUrls()）。
+        $page = self::archivePageId( $type );
+        $archives = $page > 0 || $type === 'post' ? [] : [ $archive ];
         if ( $type === 'product' && function_exists( 'wc_get_page_permalink' ) ) {
             $urls[] = wc_get_page_permalink( 'shop' );
         }
         if ( $type === 'post' ) {
-            $postsPage = (int) get_option( 'page_for_posts' );
-            if ( $postsPage > 0 ) {
-                $urls[] = get_permalink( $postsPage );
+            if ( $page > 0 ) {
+                $urls[] = get_permalink( $page );
             }
             if ( (int) $post->post_author > 0 ) {
-                $urls[] = get_author_posts_url( (int) $post->post_author );
+                $archives[] = get_author_posts_url( (int) $post->post_author );
             }
             if ( preg_match( '~\A([0-9]{4})-([0-9]{2})-([0-9]{2})~', (string) $post->post_date, $date ) && (int) $date[1] >= 1970 ) {
-                $urls[] = get_year_link( (int) $date[1] );
-                $urls[] = get_month_link( (int) $date[1], (int) $date[2] );
-                $urls[] = get_day_link( (int) $date[1], (int) $date[2], (int) $date[3] );
+                $archives[] = get_year_link( (int) $date[1] );
+                $archives[] = get_month_link( (int) $date[1], (int) $date[2] );
+                $archives[] = get_day_link( (int) $date[1], (int) $date[2], (int) $date[3] );
             }
+            array_push( $urls, ...$archives );
         }
         return array_merge( $urls, self::withPost( $post, static function () use ( $post, $type ): array {
             $urls = [];
@@ -327,7 +371,32 @@ final class YSCacheInvalidation {
                 }
             }
             return $urls;
-        } ) );
+        } ), self::languageUrls( 'post', (int) $post->ID, [ $page ], $archives ), self::translationUrls( (int) $post->ID ) );
+    }
+
+    /** 以頁面呈現這個文章類型的彙整的頁面 ID：文章列表頁或 WooCommerce 商店頁；沒有時是 0。 */
+    private static function archivePageId( string $type ): int {
+        if ( $type === 'product' ) {
+            return function_exists( 'wc_get_page_id' ) ? max( 0, (int) wc_get_page_id( 'shop' ) ) : 0;
+        }
+        return $type === 'post' ? max( 0, (int) get_option( 'page_for_posts' ) ) : 0;
+    }
+
+    /** Polylang：內容所屬語言的首頁與彙整（YSCacheIntegrations::polylangUrls()）。 */
+    private static function languageUrls( string $kind, int $id, array $pages, array $archives = [] ): array {
+        return class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::polylangUrls( $kind, $id, $pages, $archives ) : [];
+    }
+
+    /** Polylang：同一篇文章其他語言版本的網址（只列已發佈的）。 */
+    private static function translationUrls( int $postId ): array {
+        $urls = [];
+        foreach ( class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::polylangTranslations( $postId ) : [] as $id ) {
+            $translation = get_post( $id );
+            if ( $translation instanceof \WP_Post && $translation->post_status === 'publish' ) {
+                $urls[] = get_permalink( $translation );
+            }
+        }
+        return $urls;
     }
 
     /**
@@ -364,14 +433,14 @@ final class YSCacheInvalidation {
         return $urls;
     }
 
-    /** 分類縮圖會出現在該分類（含上層）、首頁與商店頁。 */
+    /** 分類縮圖會出現在該分類（含上層）、首頁與商店頁（Polylang 另含分類所屬語言的首頁與商店頁）。 */
     private static function termThumbnailUrls( \WP_Term $term ): array {
         $urls = self::termUrls( $term );
         $urls[] = home_url( '/' );
         if ( function_exists( 'wc_get_page_permalink' ) ) {
             $urls[] = wc_get_page_permalink( 'shop' );
         }
-        return $urls;
+        return array_merge( $urls, self::languageUrls( 'term', (int) $term->term_id, [ self::archivePageId( 'product' ) ] ) );
     }
 
     private function isGlobalType( string $type ): bool {
@@ -438,13 +507,14 @@ final class YSCacheInvalidation {
         return (bool) apply_filters( 'ys_cache_post_is_global', $this->siteWide[ $id ], $post );
     }
 
-    /** 首頁、文章頁與 WooCommerce 商店頁的 ID。 */
+    /** 首頁、文章頁與 WooCommerce 商店頁的 ID，加上它們在 Polylang 的翻譯（那個語言的每一頁都連到它）。 */
     private static function sitePageIds(): array {
-        $ids = [ (int) get_option( 'page_on_front' ), (int) get_option( 'page_for_posts' ) ];
-        if ( function_exists( 'wc_get_page_id' ) ) {
-            $ids[] = (int) wc_get_page_id( 'shop' );
+        $ids = [ (int) get_option( 'page_on_front' ), self::archivePageId( 'post' ), self::archivePageId( 'product' ) ];
+        $ids = array_values( array_filter( $ids, static fn ( int $id ): bool => $id > 0 ) );
+        foreach ( class_exists( YSCacheIntegrations::class ) ? $ids : [] as $id ) {
+            array_push( $ids, ...YSCacheIntegrations::polylangTranslations( $id ) );
         }
-        return array_values( array_filter( $ids, static fn ( int $id ): bool => $id > 0 ) );
+        return $ids;
     }
 
     /** 是否有已發佈的選單項目（_menu_item_type 為 post_type）連到這篇文章。 */
@@ -595,6 +665,17 @@ final class YSCacheInvalidation {
         }
     }
 
+    /**
+     * 新增的 meta。WooCommerce 第一次儲存缺少某些欄位的商品或變體時會補寫空值（例如 11.3 以前，每個沒有自己圖片的變體第一次因訂單
+     * 扣庫存時補寫 _thumbnail_id = 0）：有沒有這一列，頁面都相同，不清除。價格的 0 是免費，不算空值。把圖片拿掉是更新或刪除。
+     */
+    public function postMetaAdded( $metaId, $postId, $key, $value = null ): void {
+        $empty = $value === '' || $value === [] || ( is_numeric( $value ) && (float) $value === 0.0 && ! in_array( $key, self::PRODUCT_PRICES, true ) );
+        if ( ! $empty || ! in_array( $key, self::RENDERED_POST_META, true ) ) {
+            $this->postMetaChanged( $metaId, $postId, $key, $value );
+        }
+    }
+
     public function postMetaChanged( $metaId, $postId, $key, $value = null ): void {
         $postId = (int) $postId;
         $key = (string) $key;
@@ -682,6 +763,10 @@ final class YSCacheInvalidation {
 
     private function wooStockUrls(): array {
         $urls = array_map( 'get_permalink', array_keys( $this->stockProducts ) );
+        // Polylang for WooCommerce：翻譯的商品共用庫存，其他語言的商品頁顯示的也是它。
+        foreach ( array_keys( $this->stockProducts ) as $productId ) {
+            array_push( $urls, ...self::translationUrls( $productId ) );
+        }
         $catalogProducts = array_keys( array_filter( $this->stockProducts ) );
         if ( $catalogProducts ) {
             $urls[] = home_url( '/' );
@@ -699,6 +784,9 @@ final class YSCacheInvalidation {
                         $urls[] = get_term_link( (int) $ancestor, $term->taxonomy );
                     }
                 }
+            }
+            foreach ( $catalogProducts as $productId ) {
+                array_push( $urls, ...self::languageUrls( 'post', $productId, [ self::archivePageId( 'product' ) ] ) );
             }
         }
         return self::unique( $urls );
@@ -785,8 +873,12 @@ final class YSCacheInvalidation {
         }
     }
 
-    /** 分類縮圖等會顯示的 term meta：清除該分類（含上層）、首頁與商店頁。 */
+    /** 分類縮圖等會顯示的 term meta：清除該分類（含上層）、首頁與商店頁。Polylang 的字串翻譯出現在每一頁：清除全站。 */
     public function termMetaChanged( $metaId, $termId, $key ): void {
+        if ( $key === self::POLYLANG_STRINGS ) {
+            $this->mark();
+            return;
+        }
         $term = get_term( (int) $termId );
         if ( $term instanceof \WP_Term && is_taxonomy_viewable( $term->taxonomy ) &&
             apply_filters( 'ys_cache_rendered_term_meta', $key === 'thumbnail_id', $key, $term ) ) {
@@ -821,10 +913,20 @@ final class YSCacheInvalidation {
     }
 
     public function optionChanged( $option ): void {
-        // Elementor 的維護模式（即將推出）開關或換範本時，訪客看到的每一頁都換了（伺服器與 CDN 的副本也要清）。
-        if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$|elementor_maintenance_mode_(?:mode|template_id)$)/', $option ) ||
+        if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$)/', $option ) ||
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
-            || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) ) ) {
+            || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true ) ) ) {
+            $this->mark();
+        }
+    }
+
+    /**
+     * 舊版 SEO Pack 存下基底 slug 的翻譯（/de/product-category/ → /de/produkt-kategorie/），自動翻譯也會：網址換了，清除全站。
+     * 自動翻譯在翻譯後的標籤與商品分類彙整頁每次渲染都再存一次，多存一筆以翻譯後的 slug 為原文的資料，讀取時又被它自己的篩選器濾掉：
+     * 網站讀到的值（$old 也是這樣讀到的）沒有變就不清除，否則每次有人開這些頁面都會清掉全站。
+     */
+    public function baseSlugsSaved( $old, $new, $option ): void {
+        if ( get_option( $option ) !== $old ) {
             $this->mark();
         }
     }
@@ -851,6 +953,13 @@ final class YSCacheInvalidation {
         $class = isset( $_POST['current_class'] ) && is_string( $_POST['current_class'] ) ? wp_unslash( $_POST['current_class'] ) : '';
         // phpcs:enable
         if ( $nonce !== '' && wp_verify_nonce( $nonce, 'wc_tax_nonce-class:' . $class ) && current_user_can( 'manage_woocommerce' ) ) {
+            $this->mark();
+        }
+    }
+
+    /** WooCommerce 的狀態工具「Delete WooCommerce tax rates」直接清空稅率表，不觸發任何稅率掛鉤。其他工具不影響頁面內容。 */
+    public function statusToolExecuted( $tool ): void {
+        if ( is_array( $tool ) && ( $tool['id'] ?? '' ) === 'delete_taxes' && ! empty( $tool['success'] ) ) {
             $this->mark();
         }
     }

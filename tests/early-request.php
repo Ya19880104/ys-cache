@@ -154,6 +154,11 @@ expect_same( true, Request::strippable( $tracked, [ '_ga' => 'GA1.1.1.1', '_fbp'
 // PHP session cookie 的訪客也可能寫入（寫入端在輸出時確認渲染沒有開啟這個 session）。
 expect_same( true, Request::strippable( $tracked, [ (string) ini_get( 'session.name' ) => 'abc', '_ga' => 'GA1.1.1.1' ], $stripConfig, '/sale/' ), 'Strip for a PHP session visitor' );
 expect_same( true, Request::strippable( $tracked, [ 'woocommerce_geo_hash' => '84de8e2b14bb' ], $stripConfig, '/sale/' ), 'Strip for a visitor with the WooCommerce geolocation cookie' );
+// 來源歸因與廣告標籤自己設的 cookie：YS CART 的 ys_ec_src_attr（從外站或帶活動參數進站的每位訪客都有，只在結帳時讀取）、TikTok 像素、LINE Tag。
+$attribution = [ 'ys_ec_src_attr', '_ttp', '_tt_enable_cookie', 'ttcsid', 'ttcsid_C4ABCDEFGH', 'ttclid', '__lt__cid', '__lt__sid.0a1b2c' ];
+foreach ( $attribution as $name ) {
+    expect_same( true, Request::strippable( $tracked, [ $name => 'x' ], $stripConfig, '/sale/' ), 'Strip for a visitor with the attribution cookie ' . $name );
+}
 foreach ( [
     'a consent cookie' => [ [ 'cookielawinfo-checkbox-analytics' => 'yes' ], '/sale/' ],
     'a PHP session cookie with another name' => [ [ 'MYSESSID' => 'abc' ], '/sale/' ],
@@ -169,6 +174,14 @@ expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/landing-pa
 expect_same( false, Request::strippable( $tracked, [], $config, '/sale/' ), 'An older drop-in without never-store paths leaves the query alone' );
 expect_same( false, Request::strippable( array_replace( $tracked, [ 'HTTP_X_FORWARDED_HOST' => 'evil.example' ] ), [], $stripConfig, '/sale/' ), 'Leave the query alone when proxy headers disagree' );
 expect_same( true, Request::pathListed( [ '/活動/' ], '/%e6%b4%bb%e5%8b%95/' ), 'Match decoded paths like the writer' );
+// 最外層的輸出緩衝只替寫入端可能存下的頁面開啟（讀取器實際開啟與否在 early-reader-http.php）。升級途中的舊版 drop-in 沒有排除清單：照常開啟。
+$page = [ 'REQUEST_METHOD' => 'GET' ];
+foreach ( [ '/sale/' => true, '/sale.html' => true, '/v2.0/' => true, '/landing/' => false, '/landing/a/' => false, '/%e6%b4%bb%e5%8b%95/' => false,
+    '/files/demo.zip' => false, '/files/demo.zip/' => false, '/intro.mp4' => false ] as $path => $opens ) {
+    expect_same( $opens, Request::storablePage( $page, $stripConfig, $path ), 'Buffer the output of ' . $path );
+}
+expect_same( true, Request::storablePage( $page, $config, '/landing/' ), 'An older drop-in without never-store paths opens the buffer' );
+expect_same( false, Request::storablePage( [ 'REQUEST_METHOD' => 'HEAD' ], $stripConfig, '/sale/' ), 'A HEAD request is never stored' );
 expect_same( false, Request::pathListed( [ '', '  ' ], '/sale/' ), 'Blank rules match nothing' );
 
 // 寫入端：PHP 實際給的參數必須與快取鍵相同。
@@ -215,10 +228,13 @@ foreach ( [
     [ '//elsewhere.example/', '//elsewhere.example/' ],
     [ 'javascript:alert(1)', 'javascript:alert(1)' ],
     [ '/shop/?fbclid=x&utm_source=fb', '/shop/?fbclid=x&utm_source=fb' ],
+    // 目標網址自己帶著同名的參數（站方設定的轉址，或 wp_sanitize_redirect() 拿掉了值裡的字元）：以它為準，不重複加上。
+    [ '/shop/?utm_source=promo', '/shop/?utm_source=promo&fbclid=x' ],
 ] as [ $location, $expected ] ) {
     expect_same( $expected, Request::restoreQuery( $location, 'utm_source=fb&fbclid=x', 'store.example.test' ), 'Restore tracking on redirects: ' . $location );
 }
 expect_same( '/shop/', Request::restoreQuery( '/shop/', '', 'store.example.test' ), 'Nothing to restore without stripped segments' );
+expect_same( '/shop/?utm_term=a&utm_term=b', Request::restoreQuery( '/shop/', 'utm_term=a&utm_term=b', 'store.example.test' ), 'Restore a parameter that the visitor sent twice' );
 
 // cookie 採排除清單：分析、session 與瀏覽紀錄 cookie 不影響送出。
 $analytics = [ '_ga' => 'GA1.1.1.1', '_ga_ABC' => 'x', '_fbp' => 'fb.1', '_fbc' => 'fb.1.x', 'PHPSESSID' => 'abc', 'pbid' => 'x', 'pys_first_visit' => '1',
@@ -251,6 +267,12 @@ foreach ( [ 'v=84de8e2b14bb', 'color=red&v=84de8e2b14bb', 'v=84de8e2b14bb&view=g
 expect_same( [ 'd', 'd', 'd', 'd' ], [ $geo( 'color=red', [ 'woocommerce_geo_hash' => '0b3b97fa6688' ] )['variant'] ?? null, $geo( 'rev=2', [ 'woocommerce_geo_hash' => '0b3b97fa6688' ] )['variant'] ?? null,
     $geo( 'v=84de8e2b14bb', [ 'woocommerce_geo_hash' => '' ] )['variant'] ?? null, $geo( 'v=84de8e2b14bb', [ 'woocommerce_geo_hash' => [ 'x' ] ] )['variant'] ?? null ],
     'Compare only a remembered location with an address that names one' );
+// 商店可以用 woocommerce_geolocation_ajax_get_location_hash 篩選器改成看得懂的值（例如「國家:州」）：查詢字串已正規化成 %3a，
+// cookie 是解碼後的原值，比對時用同一種寫法。
+foreach ( [ 'v=DE:', 'v=DE%3A', 'v=DE%3a' ] as $query ) {
+    expect_same( [ 'd', 'cookie' ], [ $geo( $query, [ 'woocommerce_geo_hash' => 'DE:' ] )['variant'] ?? null, $geo( $query, [ 'woocommerce_geo_hash' => 'US:CA' ] ) ],
+        'Compare a readable location value in the same notation: ' . $query );
+}
 expect_same( [ 'cookie', 'cookie' ], [ $geo( 'rev=0b3b97fa6688&v=84de8e2b14bb', [ 'woocommerce_geo_hash' => '0b3b97fa6688' ] ), $geo( 'v=84de8e2b14bb', [ 'woocommerce_geo_hash' => '84de8e2b' ] ) ],
     'Compare the whole value of v' );
 // WooCommerce 迷你購物車片段（cart-fragments.js 在每個分頁的第一頁 POST 到首頁的 ?wc-ajax=get_refreshed_fragments）：
@@ -341,6 +363,7 @@ foreach ( [
     'header       ' => [ 'HTTP_X_ORIGINAL_URL' => '/other/' ],
     'header        ' => [ 'HTTP_ORIGIN' => 'https://evil.example' ],
     'header         ' => [ 'HTTP_WEGLOT_PRIVATE' => '1' ],
+    'header          ' => [ 'HTTP_WG_EDITOR_SESSION' => 'abc' ],
 ] as $reason => $override ) {
     expect_same( trim( $reason ), $hit( array_replace( $request, $override ) ), 'Bypass with reason ' . trim( $reason ) . ': ' . json_encode( $override ) );
 }
@@ -456,12 +479,110 @@ foreach ( [ [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'de' ], [ 'HTTP_LINGUISE_ORIG
 }
 expect_same( 'd-zh_tw--fr', Request::variant( [ 'HTTP_USER_AGENT' => $desktop, 'HTTP_ACCEPT_LANGUAGE' => 'zh-TW', 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'fr' ], $languages + $proxyConfig ),
     'The proxy language comes after the language suggestion' );
+// 清除前要確認某一頁有沒有副本的程式（YSCacheEarly::invalidateYsCartUrls()）逐一檢查這個網站可能存下的變體：variant() 算得出的都要列到。
+expect_same( [ 'd', 'm' ], Request::variants( $config ), 'Desktop and phone copies on a plain site' );
+expect_same( [ 'd', 'm', 'd-en_us', 'm-en_us', 'd-zh_tw', 'm-zh_tw' ], Request::variants( $languages ), 'A copy for each language suggestion' );
+expect_same( [ 'd', 'm', 'd--fr', 'm--fr', 'd--ar', 'm--ar' ], Request::variants( [ 'translation_headers' => [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => [ 'fr', 'ar' ] ] ] ),
+    'A copy for each language a translation service fetches' );
+$listed = Request::variants( $languages + $proxyConfig );
+foreach ( [ $desktop, $iphone ] as $agent ) {
+    foreach ( [ '', 'zh-TW', 'en-US', 'ja-JP' ] as $accepted ) {
+        foreach ( [ [], [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'ar' ], [ 'HTTP_X_GT_LANG' => 'zh-CN' ], [ 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'fr', 'HTTP_X_GT_LANG' => 'zh-CN' ] ] as $proxy ) {
+            $stored = Request::variant( [ 'HTTP_USER_AGENT' => $agent, 'HTTP_ACCEPT_LANGUAGE' => $accepted ] + $proxy, $languages + $proxyConfig );
+            expect_same( true, in_array( $stored, $listed, true ), 'List every variant a visitor can get: ' . $stored );
+        }
+    }
+}
+expect_same( $listed, array_values( array_unique( $listed ) ), 'List each variant once' );
 expect_same( [ 'd--zh-cn', 'header' ], [ Request::fragmentsRequest( $fragmentsServer + [ 'HTTP_X_GT_LANG' => 'zh-CN' ], [], $fragmentsConfig + $proxyConfig )['variant'] ?? null,
     Request::fragmentsRequest( $fragmentsServer + [ 'HTTP_X_GT_LANG' => 'fr' ], [], $fragmentsConfig + $proxyConfig ) ], 'The mini-cart fragments follow the same rule' );
+
+// WordPress 當成 JSON 或 XML 的請求（wp_is_json_request()、wp_is_xml_request() 看 Accept 與 Content-Type）：瀏覽器開頁面不會這樣送，但 Accept
+// 同時列出 text/html 就能通過讀取器。外掛在載入時就依它決定怎麼處理這一頁（例如 Weglot 不翻譯、不印語言切換），渲染結果不能給其他訪客；
+// 已經存好的頁面照常送出。
+foreach ( [
+    [ 'HTTP_ACCEPT' => 'text/html, application/json' ],
+    [ 'HTTP_ACCEPT' => 'application/json, text/plain, */*' ],
+    [ 'HTTP_ACCEPT' => 'text/html,application/LD+JSON;q=0.9' ],
+    [ 'HTTP_ACCEPT' => 'application/activity+json, */*' ],
+    [ 'HTTP_ACCEPT' => 'text/html, text/xml' ],
+    [ 'HTTP_ACCEPT' => 'application/rss+xml, text/html;q=0.7, */*' ],
+    [ 'HTTP_ACCEPT' => 'text/html, application/atom+xml' ],
+    [ 'HTTP_ACCEPT' => 'text/html, application/rdf+xml' ],
+    [ 'HTTP_ACCEPT' => 'text/html, application/xml+oembed' ],
+    [ 'CONTENT_TYPE' => 'application/json' ],
+    [ 'CONTENT_TYPE' => 'application/JSON; charset=UTF-8' ],
+    [ 'CONTENT_TYPE' => 'text/xml' ],
+] as $override ) {
+    expect_same( 'd', $hit( array_replace( $request, $override ) )['variant'] ?? null, 'Serve the stored page to a JSON or XML request that accepts HTML: ' . json_encode( $override ) );
+    expect_same( null, Request::writerPath( array_replace( $request, $override ), [], $config ), 'Never store what WordPress renders for a JSON or XML request: ' . json_encode( $override ) );
+}
+foreach ( [
+    'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
+    'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'text/vnd.turbo-stream.html, text/html, application/xhtml+xml',
+    'text/markdown, text/html, */*',
+    'image/avif,image/webp,image/svg+xml,*/*;q=0.8',
+    '*/*',
+    '',
+] as $accept ) {
+    expect_same( 'd', Request::writerPath( array_replace( $request, [ 'HTTP_ACCEPT' => $accept, 'CONTENT_TYPE' => '' ] ), [], $config )['variant'] ?? null, 'Store the page for browsers, crawlers and page-loading scripts: ' . $accept );
+}
+// 迷你購物車片段本來就是 JSON：佈景主題自己的腳本（jQuery 的 dataType: 'json'）也會在 Accept 列出 JSON，照常寫入。
+foreach ( [ '*/*', 'application/json, text/javascript, */*; q=0.01' ] as $accept ) {
+    expect_same( $fragmentsKey, Request::fragmentsWriterPath( array_replace( $fragmentsServer, [ 'HTTP_ACCEPT' => $accept ] ) + [ 'CONTENT_TYPE' => 'application/x-www-form-urlencoded; charset=UTF-8' ], [], $fragmentsConfig ),
+        'Store the fragments for the script of WooCommerce and of themes: ' . $accept );
+}
+
+// Polylang 依訪客的偏好決定語言的頁面（網址與內容都沒有語言）：副本只有預設語言，讀取器只送給 Polylang 也會給預設語言的訪客。規則與
+// Polylang 相同：先看語言 cookie，再依序比對瀏覽器的每個語言；比對不出來或寫法不尋常時交給 WordPress，由 Polylang 自己決定。
+$preference = [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US', 'de' => 'de-DE' ] ];
+$prefers = static fn ( ?string $accept, array $cookies = [], array $changes = [] ): bool =>
+    Request::prefersLanguage( $accept === null ? [] : [ 'HTTP_ACCEPT_LANGUAGE' => $accept ], $cookies, $changes + $preference );
+foreach ( [ null, '', 'zh-TW', 'zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7', 'ZH-tw', 'zh', 'zh-HK,en;q=0.5', 'zh-Hant-TW,en;q=0.5', 'zh-TW,en-US', 'zh-TW ; q=1.0 , en ; q=0.5',
+    // 網站沒有的語言不算：接著看下一個，都沒有就是預設語言。
+    'ja', 'ja,ko;q=0.8', 'ja,zh;q=0.9,en;q=0.8', 'es-419,es;q=0.9', '*', 'zh;q=0.8,*;q=0.1', 'en;q=0', 'zh,en;q=0.0',
+    // 先依偏好程度排序；程度相同時依標頭裡的順序。
+    'en;q=0.5,zh;q=0.9', 'en;q=0,zh;q=0.9', 'zh;q=0.9,en;q=0.9' ] as $accept ) {
+    expect_same( true, $prefers( $accept ), 'Serve the default language for Accept-Language: ' . var_export( $accept, true ) );
+}
+foreach ( [ 'en', 'en-US,en;q=0.9', 'EN-gb,zh;q=0.9', 'ja,en-US;q=0.9,zh;q=0.8', 'de-AT,zh;q=0.9', 'en-US,zh-TW',
+    'zh;q=0.5,en;q=0.9', 'en;q=0.9,zh;q=0.9',
+    // 不是常見的寫法。
+    'zh_TW', 'zh-TW;level=1', 'zh-min-nan', 'x-klingon', 'zh-TW;q=0.9;q=0.1', 'zh-TW en', '*-TW' ] as $accept ) {
+    expect_same( false, $prefers( $accept ), 'Leave the language to WordPress for Accept-Language: ' . $accept );
+}
+// 同一個瀏覽器語言可能符合網站的好幾個語言：完全相同的優先，再依 Polylang 的語言順序。
+$regions = static fn ( string $accept, string $default, array $languages ): bool => $prefers( $accept, [], [ 'default' => $default, 'browser' => $languages ] );
+expect_same( [ false, false, true, false ], [ $regions( 'zh-TW', 'cn', [ 'cn' => 'zh-CN', 'tw' => 'zh-TW' ] ), $regions( 'zh', 'cn', [ 'tw' => 'zh-TW', 'cn' => 'zh-CN' ] ),
+    $regions( 'zh', 'cn', [ 'cn' => 'zh-CN', 'tw' => 'zh-TW' ] ), $regions( 'zh-Hant-TW', 'cn', [ 'tw' => 'zh-TW', 'cn' => 'zh-CN' ] ) ], 'Choose between regions like Polylang' );
+// 標籤裡的文字（Hant）也要相同才算整個相符；* 不指明語言，不會變成清單裡的第一個。
+expect_same( [ true, true ], [ $regions( 'zh-Hant-TW', 'cn', [ 'cn' => 'zh-CN', 'tw' => 'zh-TW' ] ), $regions( '*', 'cn', [ 'tw' => 'zh-TW', 'cn' => 'zh-CN' ] ) ],
+    'A script is part of the tag, and * names no language' );
+expect_same( [ true, false ], [ $regions( 'de-IT', 'de', [ 'de' => 'de-DE', 'it' => 'it-IT' ] ), $regions( 'de-IT', 'de', [ 'it' => 'it-IT', 'de' => 'de-DE' ] ) ],
+    'The region alone matches a language too, in the order of the site languages' );
+// 語言 cookie（Polylang 在每一頁以 JavaScript 記下目前的語言）先於瀏覽器；名稱由網站設定，PLL_COOKIE 是 false 時沒有 cookie。
+expect_same( [ true, false, false, false ], [ $prefers( 'en', [ 'pll_language' => 'zh' ] ), $prefers( 'zh-TW', [ 'pll_language' => 'en' ] ), $prefers( 'zh-TW', [ 'pll_language' => '' ] ),
+    $prefers( 'zh-TW', [ 'pll_language' => [ 'zh' ] ] ) ], 'The language cookie comes before the browser' );
+expect_same( [ false, true, true ], [ $prefers( 'zh', [ 'site_language' => 'en' ], [ 'cookie' => 'site_language' ] ), $prefers( 'zh', [ 'pll_language' => 'en' ], [ 'cookie' => 'site_language' ] ),
+    $prefers( 'zh', [ 'pll_language' => 'en' ], [ 'cookie' => '' ] ) ], 'Only the cookie of the site counts' );
+// 沒有開「偵測瀏覽器語言」時只看 cookie。
+expect_same( [ true, true, false ], [ $prefers( 'en', [], [ 'browser' => [] ] ), $prefers( 'zh_TW', [], [ 'browser' => [] ] ), $prefers( 'zh', [ 'pll_language' => 'en' ], [ 'browser' => [] ] ) ],
+    'The browser does not matter while detection is off' );
 
 // 寫入端只接受乾淨請求。
 expect_same( [ 'path' => '/product-category/soap/', 'variant' => 'd' ], Request::writerPath( $request, [], $config ), 'Write from a cookieless request' );
 expect_same( 'm', Request::writerPath( array_replace( $request, [ 'HTTP_USER_AGENT' => $iphone ] ), [ '_ga' => '1', '_fbp' => '1', 'pys_landing_page' => 'x' ], $config )['variant'] ?? null, 'Write with analytics cookies only' );
+// 從搜尋引擎、廣告或社群進站的訪客也補上快取：YS CART 在同一次渲染就把 ys_ec_src_attr 寫進 $_COOKIE，所以第一頁也算。
+foreach ( $attribution as $name ) {
+    expect_same( 'd', Request::writerPath( $request, [ $name => 'x', '_ga' => '1' ], $config )['variant'] ?? null, 'Write for a visitor with the attribution cookie ' . $name );
+    expect_same( $fragmentsKey, Request::fragmentsWriterPath( $fragmentsServer, [ $name => 'x' ], $fragmentsConfig ), 'Write the fragments for a visitor with the attribution cookie ' . $name );
+}
+// 翻譯外掛記下訪客語言的 cookie：回訪的訪客都有。PHP 只用它決定要不要轉址；Polylang 用它決定語言的頁面另外標記（prefersLanguage()）。
+foreach ( [ 'pll_language', 'linguise_lang', 'WG_CHOOSE_ORIGINAL', 'gt_auto_switch', 'conveythis-autoredirected' ] as $name ) {
+    expect_same( [ true, 'd', $fragmentsKey ], [ Request::strippable( $tracked, [ $name => 'zh' ], $stripConfig, '/sale/' ), Request::writerPath( $request, [ $name => 'zh' ], $config )['variant'] ?? null,
+        Request::fragmentsWriterPath( $fragmentsServer, [ $name => 'zh' ], $fragmentsConfig ) ], 'Write for a returning visitor with the language cookie ' . $name );
+}
 // PHP session cookie 是寫入候選（與 WP Rocket 相同）；渲染時有程式開啟這個 session 時，寫入端在輸出時放棄。
 expect_same( 'd', Request::writerPath( $request, [ 'PHPSESSID' => 'abc', '_ga' => '1' ], $config )['variant'] ?? null, 'A PHP session cookie is a writer candidate' );
 // WooCommerce「地理位置（支援頁面快取）」：所在地雜湊 cookie 只給 geolocation.js 讀，帶著它的訪客照常寫入 ?v= 的副本。

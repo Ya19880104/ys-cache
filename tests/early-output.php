@@ -10,21 +10,31 @@ if ( PHP_SAPI !== 'cli' ) {
 }
 
 define( 'ABSPATH', __DIR__ . '/' );
+require __DIR__ . '/fixtures/output-layers.php';
 require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
 require dirname( __DIR__ ) . '/src/YSCacheEarlyOutput.php';
 
+/** 最底下那一層：收下送給訪客的內容。名稱與其他緩衝都不同，測試裡的外掛不會關掉它。 */
+function fixture_sent( string $html ): string {
+    return $html;
+}
+
 /**
- * 在只有一層底層緩衝的環境裡執行一次請求，回傳寫入端能不能接手、送給訪客的內容、寫入端收到的內容（每次呼叫一項）。
- * $before 在寫入端接手之前執行（外掛載入與 init），$page 是接手之後的頁面。
+ * 在讀取器之前已經開著一層緩衝的環境裡執行一次請求：$first 是 php.ini 的 output_buffering（預設 4096；0 是 On），或 wp-config.php 開啟的
+ * 緩衝的回呼。回傳寫入端能不能接手、送給訪客的內容、寫入端收到的內容（每次呼叫一項）。$before 在寫入端接手之前執行（外掛載入與
+ * init），參數是那一層的層數；$page 是接手之後的頁面。$printed 是讀取器之前就輸出的內容（例如 wp-config.php 開頭的空白）。
  */
-function fixture_request( ?callable $before, callable $page, bool $open = true ): array {
+function fixture_request( ?callable $before, callable $page, bool $open = true, int|callable $first = 4096, string $printed = '' ): array {
     // 每個情境從乾淨的狀態開始（正式環境每個請求只用一次）。
-    foreach ( [ 'open' => false, 'level' => null, 'writer' => null ] as $name => $value ) {
-        ( new ReflectionProperty( YSCacheEarlyOutput::class, $name ) )->setValue( null, $value );
+    foreach ( ( new ReflectionClass( YSCacheEarlyOutput::class ) )->getProperties() as $property ) {
+        $property->setValue( null, $property->getDefaultValue() );
     }
     $received = [];
-    ob_start();
+    ob_start( 'fixture_sent' );
+    $sent = ob_get_level();
+    is_int( $first ) ? ob_start( null, $first ) : ob_start( $first );
     $base = ob_get_level();
+    echo $printed;
     if ( $open ) {
         YSCacheEarlyOutput::open();
     }
@@ -35,10 +45,35 @@ function fixture_request( ?callable $before, callable $page, bool $open = true )
         $received[] = $html;
     } );
     $page();
-    while ( ob_get_level() > $base ) {
+    while ( ob_get_level() > $sent ) {
         ob_end_flush();
     }
     return [ $captured, (string) ob_get_clean(), $received ];
+}
+
+/** wp-config.php 開啟的緩衝。 */
+function fixture_wpconfig( string $html ): string {
+    return strrev( $html );
+}
+
+/** 外掛自己的改寫。 */
+function fixture_upper( string $html ): string {
+    return strtoupper( $html );
+}
+
+/** 以 PHP 8.4 以前的方式替匿名函式的緩衝命名，執行一個情境。 */
+function fixture_before_php85( callable $scenario ): array {
+    $GLOBALS['fixture_old_layer_names'] = true;
+    $result = $scenario();
+    unset( $GLOBALS['fixture_old_layer_names'] );
+    return $result;
+}
+
+/** 外掛以迴圈關掉輸出緩衝，直到剩下 $level 層。 */
+function fixture_close( int $level ): void {
+    while ( ob_get_level() > $level ) {
+        ob_end_clean();
+    }
 }
 
 $checks = [
@@ -129,6 +164,127 @@ $checks = [
             echo 'page';
         } ),
         [ false, 'PAGE', [] ],
+    ],
+    // php.ini 開著 output_buffering 時，外掛的迴圈通常連那一層也關掉。
+    'A plugin that closes every buffer, the one of php.ini included, and opens none: the buffer is opened again' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+        }, static function (): void {
+            echo 'page';
+        } ),
+        [ true, 'page', [ 'page' ] ],
+    ],
+    'A plugin that replaces the buffer of php.ini with its own: the writer is not asked' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+            ob_start( static fn ( string $html ): string => strtoupper( $html ) );
+        }, static function (): void {
+            echo 'page';
+        } ),
+        [ false, 'PAGE', [] ],
+    ],
+    'A plugin that replaces the buffer of php.ini with a plain one: the writer is not asked' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+            ob_start();
+        }, static function (): void {
+            echo 'page';
+            echo strtoupper( (string) ob_get_clean() );
+        } ),
+        [ false, 'PAGE', [] ],
+    ],
+    // output_buffering=On 與外掛自己的 ob_start() 看起來一模一樣：分不出是哪一個就不接手。
+    'A plugin that replaces an unlimited buffer of php.ini with a plain one: the writer is not asked' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+            ob_start();
+        }, static function (): void {
+            echo 'page';
+            echo strtoupper( (string) ob_get_clean() );
+        }, true, 0 ),
+        [ false, 'PAGE', [] ],
+    ],
+    'A plugin that closes every buffer, an unlimited one of php.ini included, and opens none: the buffer is opened again' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+        }, static function (): void {
+            echo 'page';
+        }, true, 0 ),
+        [ true, 'page', [ 'page' ] ],
+    ],
+    // 外掛只關掉我們這一層（例如清掉開頭的空白）：底下還是 php.ini 的那一層，照常寫入，否則這種主機上的每一頁都不會快取。
+    'A plugin that closes only our buffer while an unlimited one of php.ini stays open: the buffer is opened again' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base );
+        }, static function (): void {
+            echo 'page';
+        }, true, 0 ),
+        [ true, 'page', [ 'page' ] ],
+    ],
+    'What an unlimited buffer of php.ini already holds is still sent' => [
+        fixture_request( null, static function (): void {
+            echo 'page';
+        }, true, 0, "\n" ),
+        [ true, "\npage", [ 'page' ] ],
+    ],
+    'An unlimited buffer of php.ini does not matter while ours is still open' => [
+        fixture_request( null, static function (): void {
+            echo 'page';
+        }, true, 0 ),
+        [ true, 'page', [ 'page' ] ],
+    ],
+    // wp-config.php 先開了自己的緩衝：外掛只關掉上面的就重新開啟；外掛連它也關掉、換成自己的就不接手。
+    'A plugin that closes only our buffer while a named one of wp-config.php stays open: the buffer is opened again' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base );
+        }, static function (): void {
+            echo 'page';
+        }, true, 'fixture_wpconfig' ),
+        [ true, 'egap', [ 'page' ] ],
+    ],
+    'A plugin that replaces a named buffer of wp-config.php with its own: the writer is not asked' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+            ob_start( 'fixture_upper' );
+        }, static function (): void {
+            echo 'page';
+        }, true, 'fixture_wpconfig' ),
+        [ false, 'PAGE', [] ],
+    ],
+    'A plugin that closes only our buffer while a closure of wp-config.php stays open: the buffer is opened again' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base );
+        }, static function (): void {
+            echo 'page';
+        }, true, static fn ( string $html ): string => strrev( $html ) ),
+        [ true, 'egap', [ 'page' ] ],
+    ],
+    'A plugin that replaces a closure of wp-config.php with its own closure: the writer is not asked' => [
+        fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+            ob_start( static fn ( string $html ): string => strtoupper( $html ) );
+        }, static function (): void {
+            echo 'page';
+        }, true, static fn ( string $html ): string => strrev( $html ) ),
+        [ false, 'PAGE', [] ],
+    ],
+    // PHP 8.4 以前每個匿名函式的緩衝都叫 Closure::__invoke，分不出是誰開的：有這種緩衝開著就不接手。
+    'Before PHP 8.5, a plugin that replaces a closure of wp-config.php with its own closure: the writer is not asked' => [
+        fixture_before_php85( static fn (): array => fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+            ob_start( static fn ( string $html ): string => strtoupper( $html ) );
+        }, static function (): void {
+            echo 'page';
+        }, true, static fn ( string $html ): string => strrev( $html ) ) ),
+        [ false, 'PAGE', [] ],
+    ],
+    'Before PHP 8.5, closures that were all closed do not matter: the buffer is opened again' => [
+        fixture_before_php85( static fn (): array => fixture_request( static function ( int $base ): void {
+            fixture_close( $base - 1 );
+        }, static function (): void {
+            echo 'page';
+        }, true, static fn ( string $html ): string => strrev( $html ) ) ),
+        [ true, 'page', [ 'page' ] ],
     ],
     'Without the reader there is no buffer to write from' => [
         fixture_request( null, static function (): void {

@@ -32,7 +32,7 @@ namespace {
         }
 
         public function get_component( $name ) {
-            return $name === 'url_converter' ? new TestConverter() : null;
+            return [ 'url_converter' => $GLOBALS['converter'] ?? new TestConverter(), 'settings' => $GLOBALS['trp_settings_component'] ?? null ][ $name ] ?? null;
         }
     }
 
@@ -43,7 +43,7 @@ namespace {
         if ( $name === 'trp_advanced_settings' ) {
             return $GLOBALS['trp_advanced'] ?? $default;
         }
-        return $name === 'trp_settings' ? [ 'publish-languages' => [ 'zh_TW', 'de_DE', 'fr_FR' ], 'trp-multiple-domains' => $GLOBALS['language_domains'] ?? [] ] : $default;
+        return $name === 'trp_settings' ? ( $GLOBALS['trp_extra'] ?? [] ) + [ 'publish-languages' => [ 'zh_TW', 'de_DE', 'fr_FR' ], 'trp-multiple-domains' => $GLOBALS['language_domains'] ?? [] ] : $default;
     }
 
     function wp_parse_url( $url, $component = -1 ) {
@@ -506,6 +506,139 @@ namespace {
     add_filter( 'home_url', [ $running, 'add_language_to_home_url' ], 1, 4 );
     $slugs->calls = 0;
     expect_same( [ [ 'https://store.example.test/de/hallo-welt/', [ 1, 1, 1 ], [ 1, 0, 1 ] ], 1 ], [ $convert(), $slugs->calls ], 'Leave the filters TranslatePress hooked itself alone' );
+
+    // 舊版 SEO Pack（進階設定 load_legacy_seo_pack）：slug 翻譯掛在固定網址的篩選器上，TranslatePress 不執行的請求裡同樣沒有掛。
+    // 轉換期間暫時掛上，優先序與參數數量照它自己的寫法；TranslatePress 已經掛上時不重複掛，也不另外建立物件。
+    if ( ! class_exists( 'TRP_IN_SP_Slug_Manager' ) ) {
+        final class TRP_IN_SP_Slug_Manager {
+            public static array $built = [];
+            public function __construct( public $settings ) {
+                self::$built[] = $settings;
+            }
+            public function translate_slug_for_posts( $permalink, $post, $leavename = null ) {
+                return str_replace( '/legacy-post/', '/alter-beitrag/', $permalink );
+            }
+            public function translate_slugs_for_pages( $uri, $page ) {
+                return $uri === 'legacy-page' ? 'alte-seite' : $uri;
+            }
+            public function filter_language_switcher_link( $new, $url, $language ) {
+                return str_replace( '/old-term/', '/alter-begriff/', $new );
+            }
+        }
+    }
+    $GLOBALS['filters'] = [];
+    $GLOBALS['trp_settings_component'] = new class {
+        public function get_settings(): array {
+            return [ 'default-language' => 'zh_TW' ];
+        }
+    };
+    /** 與 TranslatePress 相同：網址對應到文章時以該語言的固定網址代替，否則只換語言前綴，最後套用 trp_get_url_for_language。 */
+    $legacy = new class {
+        public array $during = [];
+        public function get_url_for_language( $language, $url, $tag ) {
+            $apply = static function ( string $hook, ...$args ) {
+                $callbacks = $GLOBALS['filters'][ $hook ] ?? [];
+                ksort( $callbacks );
+                foreach ( $callbacks as $priority => $group ) {
+                    foreach ( $group as $callback ) {
+                        $args[0] = $callback( ...$args );
+                    }
+                }
+                return $args[0];
+            };
+            $this->during = array_map( static fn ( string $hook ): array => array_map( 'count', array_filter( $GLOBALS['filters'][ $hook ] ?? [] ) ),
+                [ 'post_link' => 'post_link', 'post_type_link' => 'post_type_link', 'get_page_uri' => 'get_page_uri', 'trp_get_url_for_language' => 'trp_get_url_for_language' ] );
+            $path = (string) parse_url( $url, PHP_URL_PATH );
+            $post = (object) [ 'post_parent' => 0 ];
+            $new = match ( $path ) {
+                '/legacy-post/' => $apply( 'post_link', 'https://store.example.test/de/legacy-post/', $post, false ),
+                '/legacy-work/' => $apply( 'post_type_link', 'https://store.example.test/de/legacy-post/', $post, false ),
+                '/legacy-page/' => 'https://store.example.test/de/' . $apply( 'get_page_uri', 'legacy-page', $post ) . '/',
+                default => 'https://store.example.test/de' . $path,
+            };
+            return $apply( 'trp_get_url_for_language', $new, $url, $language );
+        }
+    };
+    $TRP_pack = TRP_IN_Seo_Pack::get_seo_pack_instance()->slug_manager;
+    TRP_IN_Seo_Pack::get_seo_pack_instance()->slug_manager = null; // 兩種 SEO Pack 不會同時載入。
+    $legacyUrls = static fn (): array => array_map( static fn ( string $path ): string => (string) parse_url( (string) YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $legacy, 'de_DE',
+        'https://store.example.test' . $path ), PHP_URL_PATH ), [ '/legacy-post/', '/legacy-work/', '/legacy-page/', '/category/old-term/' ] );
+    $left = static fn (): int => array_sum( array_map( static fn ( array $priorities ): int => array_sum( array_map( 'count', $priorities ) ), $GLOBALS['filters'] ) );
+    $translatedSlugs = [ '/de/alter-beitrag/', '/de/alter-beitrag/', '/de/alte-seite/', '/de/category/alter-begriff/' ];
+    expect_same( [ $translatedSlugs, 0, [ 'post_link' => [ 99 => 1 ], 'post_type_link' => [ 99 => 1 ], 'get_page_uri' => [ 10 => 1 ], 'trp_get_url_for_language' => [ 10 => 1 ] ] ],
+        [ $legacyUrls(), $left(), $legacy->during ], 'Translate the slugs of the legacy SEO Pack where TranslatePress does not run, and leave no filter behind' );
+    expect_same( [ [ 'default-language' => 'zh_TW' ] ], TRP_IN_SP_Slug_Manager::$built, 'Build one slug manager of the legacy SEO Pack with the settings of TranslatePress' );
+    // TranslatePress 照常執行：它掛上的是自己的物件，照舊只套用一次。
+    $own = new TRP_IN_SP_Slug_Manager( 'own' );
+    add_filter( 'post_link', [ $own, 'translate_slug_for_posts' ], 99, 3 );
+    add_filter( 'post_type_link', [ $own, 'translate_slug_for_posts' ], 99, 3 );
+    add_filter( 'get_page_uri', [ $own, 'translate_slugs_for_pages' ], 10, 2 );
+    add_filter( 'trp_get_url_for_language', [ $own, 'filter_language_switcher_link' ], 10, 3 );
+    $GLOBALS['wp_filter'] = [ 'post_link' => (object) [ 'callbacks' => [ 99 => [ 'x' => [ 'function' => [ $own, 'translate_slug_for_posts' ], 'accepted_args' => 3 ] ] ] ] ];
+    expect_same( [ $translatedSlugs, 4, [ 'post_link' => [ 99 => 1 ], 'post_type_link' => [ 99 => 1 ], 'get_page_uri' => [ 10 => 1 ], 'trp_get_url_for_language' => [ 10 => 1 ] ], 2 ],
+        [ $legacyUrls(), $left(), $legacy->during, count( TRP_IN_SP_Slug_Manager::$built ) ], 'Leave the slug filters the legacy SEO Pack hooked itself alone' );
+    unset( $GLOBALS['trp_settings_component'], $GLOBALS['wp_filter'] );
+    $GLOBALS['filters'] = [];
+    TRP_IN_Seo_Pack::get_seo_pack_instance()->slug_manager = $TRP_pack;
+
+    // 「不翻譯某些路徑」加上「預設語言也使用子目錄」：不翻譯的頁面只有沒有語言前綴的網址能看，各語言的網址都轉址到它。前台請求（結帳扣
+    // 庫存、訪客留言）與 WP-CLI 裡 home_url() 與固定網址帶著語言前綴，要另外換出沒有前綴的網址，否則清不到這個頁面。「只翻譯某些路徑」
+    // 時有翻譯的頁面也能在這個網址看。照一般規則翻譯的頁面不列入：沒有前綴的網址只會轉址。
+    if ( ! function_exists( 'trp_exclude_include_do_not_redirect_on_excluded_pages' ) ) {
+        /** 與 TranslatePress 相同：只看預設語言，先從網址開頭拿掉 home_url()，再與每條路徑比對；首頁寫成 {{home}}。 */
+        function trp_exclude_include_do_not_redirect_on_excluded_pages( $redirect, $language, $url ) {
+            $rule = get_option( 'trp_advanced_settings', [] )['translateable_content'] ?? [];
+            if ( ! empty( $GLOBALS['trp_rule_fails'] ) ) {
+                throw new RuntimeException( 'path rule failure' );
+            }
+            if ( empty( $rule['paths'] ) || $language !== 'zh_TW' ) {
+                return $redirect;
+            }
+            $slug = explode( '?', trim( str_replace( trailingslashit( home_url() ), '', trailingslashit( $url ) ), '/' ) )[0];
+            $listed = in_array( trim( $slug, '/' ) ?: '{{home}}', array_map( static fn ( string $path ): string => trim( $path, '/' ), explode( "\n", $rule['paths'] ) ), true );
+            return $listed === ( $rule['option'] === 'exclude' ) ? false : $redirect;
+        }
+    }
+    $GLOBALS['converter'] = new class {
+        /** 網址已有語言前綴時先去掉，再加上該語言的前綴；WordPress 裝在子目錄時，前綴接在子目錄後面。 */
+        public function get_url_for_language( $language, $url, $tag ) {
+            $site = preg_quote( $GLOBALS['home_option'], '~' );
+            return (string) preg_replace( '~^(' . $site . ')(?:/(?:zh|de))?(?=/)~', '$1/' . [ 'zh_TW' => 'zh', 'de_DE' => 'de' ][ $language ], $url );
+        }
+    };
+    $GLOBALS['trp_extra'] = [ 'publish-languages' => [ 'zh_TW', 'de_DE' ], 'default-language' => 'zh_TW', 'add-subdirectory-to-default-language' => 'yes',
+        'url-slugs' => [ 'zh_TW' => 'zh', 'de_DE' => 'de' ] ];
+    foreach ( [ 'https://store.example.test', 'https://store.example.test:8443', 'https://store.example.test/blog' ] as $site ) {
+        $GLOBALS['home_option'] = $site;
+        foreach ( [
+            // 後台：固定網址沒有前綴，原網址本身就是它。
+            [ '', 'exclude', "/about/\n{{home}}", [ '/about/' => [ '/zh/about/', '/de/about/' ], '/' => [ '/zh/', '/de/' ], '/shop/' => [ '/zh/shop/', '/de/shop/' ] ] ],
+            // 前台請求與 WP-CLI。
+            [ '/zh', 'exclude', "/about/\n{{home}}", [ '/zh/about/' => [ '/de/about/', '/about/' ], '/zh/' => [ '/de/', '/' ], '/zh/shop/' => [ '/de/shop/' ],
+                '/zh/about/?product=x' => [ '/de/about/?product=x', '/about/?product=x' ] ] ],
+            // 其他語言的前台請求（德文頁面的結帳）。
+            [ '/de', 'exclude', "/about/\n{{home}}", [ '/de/about/' => [ '/zh/about/', '/about/' ], '/de/' => [ '/zh/', '/' ], '/de/shop/' => [ '/zh/shop/' ] ] ],
+            [ '/zh', 'include', '/shop/', [ '/zh/about/' => [ '/de/about/', '/about/' ], '/zh/shop/' => [ '/de/shop/', '/shop/' ] ] ],
+        ] as [ $prefix, $mode, $paths, $expected ] ) {
+            $GLOBALS['home_url'] = $site . $prefix;
+            $GLOBALS['trp_advanced'] = [ 'translateable_content' => [ 'option' => $mode, 'paths' => $paths ] ];
+            $full = [];
+            foreach ( $expected as $url => $variants ) {
+                $full[ $site . $url ] = array_map( static fn ( string $path ): string => $site . $path, $variants );
+            }
+            expect_same( $full, YangSheep\Cache\YSCacheIntegrations::translatedUrls( array_keys( $full ) ),
+                'Purge the address without a language prefix under the path rules of TranslatePress: ' . $site . $prefix . ', ' . $mode );
+        }
+    }
+    // 判斷規則的函式出錯時照樣清除各語言的網址；沒有路徑規則時不多列網址。
+    $GLOBALS['home_option'] = 'https://store.example.test';
+    $GLOBALS['home_url'] = 'https://store.example.test/zh';
+    $GLOBALS['trp_rule_fails'] = true;
+    $german = [ 'https://store.example.test/zh/about/' => [ 'https://store.example.test/de/about/' ] ];
+    expect_same( $german, YangSheep\Cache\YSCacheIntegrations::translatedUrls( array_keys( $german ) ), 'A failing path rule keeps the language addresses' );
+    unset( $GLOBALS['trp_rule_fails'], $GLOBALS['trp_advanced'] );
+    expect_same( $german, YangSheep\Cache\YSCacheIntegrations::translatedUrls( array_keys( $german ) ), 'Without path rules only the language addresses are purged' );
+    unset( $GLOBALS['converter'], $GLOBALS['trp_extra'], $GLOBALS['home_option'], $GLOBALS['home_url'] );
 
     echo "Translated purge checks passed.\n";
 }

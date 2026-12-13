@@ -15,13 +15,26 @@ defined( 'ABSPATH' ) || exit;
  */
 final class YSCacheEarlyOutput {
     private static bool $open = false;
-    /** 最外層緩衝底下的緩衝層數（php.ini 的 output_buffering、zlib.output_compression）；null 表示沒有開啟過，或前段已經送出。 */
-    private static ?int $level = null;
+    /**
+     * 開啟最外層緩衝時就在底下的緩衝，由外而內（php.ini 的 output_buffering、output_handler、zlib.output_compression，或 wp-config.php
+     * 先開的）；null 表示沒有開啟過，或前段已經送出。
+     */
+    private static ?array $below = null;
     private static ?\Closure $writer = null;
 
-    /** 頁面超過可存大小時不再累積、直接往外送：外掛以 PHP 逐段送出的大檔案不會整個留在記憶體裡。 */
+    /**
+     * 頁面超過可存大小時不再累積、直接往外送：外掛以 PHP 逐段送出的大檔案不會整個留在記憶體裡。一次寫入的內容（readfile() 整個檔案）
+     * 仍會先完整收進緩衝，所以讀取器只為可能寫入的頁面開啟（YSCacheEarlyRequest::storablePage()）。
+     */
     public static function open(): void {
-        self::$level = ob_get_level();
+        $layers = self::layers();
+        if ( end( $layers ) === [ 'default output handler', 0 ] && ob_get_length() === 0 ) {
+            // php.ini 的 output_buffering=On 與外掛自己的 ob_start() 看起來一模一樣。還沒有內容時換成一樣不限大小、但有名字的一層：
+            // 外掛只關掉我們這一層時，認得出底下的還在（nothingElseOpen()），否則這種主機上的每一頁都不會快取。
+            ob_end_clean();
+            ob_start( [ self::class, 'pass' ] );
+        }
+        self::$below = self::layers();
         self::$open = ob_start( [ self::class, 'finish' ], YSCacheEarlyStore::MAX_HTML + 1 );
     }
 
@@ -32,11 +45,40 @@ final class YSCacheEarlyOutput {
      * @return bool false 表示看不到最後的版本（別的外掛關掉最外層的緩衝後又開了自己的、前段已經送出，或讀取器沒有執行）：不會呼叫 $writer。
      */
     public static function capture( \Closure $writer ): bool {
-        if ( ! self::$open && self::$level !== null && ob_get_level() <= self::$level ) {
+        if ( ! self::$open && self::nothingElseOpen() ) {
             self::open();
         }
         self::$writer = self::$open ? $writer : null;
         return self::$open;
+    }
+
+    /**
+     * 現在開著的緩衝都是當初就在底下的那幾層（別的外掛可能連它們也關掉了）。看起來與外掛自己開的沒有分別的緩衝不算：沒有回呼也沒有大小
+     * （output_buffering=On 就是這樣），或 PHP 8.4 以前的匿名函式（每個都叫 Closure::__invoke）。它可能是外掛關掉底下的緩衝後開的，
+     * 最後的版本只有它看得到。
+     */
+    private static function nothingElseOpen(): bool {
+        $layers = self::layers();
+        return self::$below !== null && $layers === array_slice( self::$below, 0, count( $layers ) )
+            && ! in_array( [ 'default output handler', 0 ], $layers, true ) && ! in_array( 'Closure::__invoke', array_column( $layers, 0 ), true );
+    }
+
+    /** 取代 output_buffering=On 那一層的緩衝的回呼（open()）：內容原樣通過。 */
+    public static function pass( string $html ): string {
+        return $html;
+    }
+
+    /**
+     * PHP 正在壓縮這次的回應（zlib.output_compression 或 ob_gzhandler），而且關不掉：主機以 php_admin_value 鎖住了設定。平常送出
+     * Content-Length 時 PHP 會自己關掉壓縮；鎖住時照樣壓縮，讀取器不能送出已經壓縮好的內容，也不能宣告長度。
+     */
+    public static function compressionLocked(): bool {
+        return array_intersect( [ 'zlib output compression', 'ob_gzhandler' ], ob_list_handlers() ) !== [] && @ini_set( 'zlib.output_compression', '0' ) === false;
+    }
+
+    /** 開著的輸出緩衝，由外而內：每一層的回呼名稱與大小。 */
+    private static function layers(): array {
+        return array_map( static fn ( array $layer ): array => [ $layer['name'], $layer['chunk_size'] ], ob_get_status( true ) );
     }
 
     /** ob_start() 的回呼，內容一律原樣送出。 */
@@ -49,7 +91,7 @@ final class YSCacheEarlyOutput {
         }
         self::$open = false;
         if ( ! $final ) {
-            self::$level = null;
+            self::$below = null;
         }
         $writer = self::$writer;
         self::$writer = null;

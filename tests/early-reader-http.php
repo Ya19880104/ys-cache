@@ -34,12 +34,19 @@ file_put_contents( $policy, "<?php // security policy fixture\n" );
 $html = '<!doctype html><html><head><title>t</title></head><body>' . str_repeat( '<p>Cached product list</p>', 200 ) . '</body></html>';
 $headers = [ 'Content-Type: text/html; charset=UTF-8', 'Strict-Transport-Security: max-age=63072000', 'X-Frame-Options: SAMEORIGIN' ];
 
-$server = null;
+$servers = [];
 try {
     expect_same( true, YSCacheEarlyStore::initialize( $directory ), 'Initialize the store' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/hello/', YSCacheEarlyStore::snapshot( $directory, '/hello/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ) ), 'Seed the desktop entry under the current security policy' );
     $productHtml = str_replace( 'Cached product list', 'Cached product detail', $html );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/shop/', YSCacheEarlyStore::snapshot( $directory, '/shop/' ), $headers, $productHtml, 600, 'd', hash_file( 'sha256', $policy ), null, 'product=abc-soap' ), 'Seed a YS CART product variant' );
+
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/offer/', YSCacheEarlyStore::snapshot( $directory, '/offer/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '',
+        [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ] ), 'Seed a copy for visitors who prefer the default language' );
+
+    $fragments = (string) json_encode( [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content">' . str_repeat( 'No products in the cart. ', 40 ) . '</div>' ], 'cart_hash' => '' ] );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/', YSCacheEarlyStore::snapshot( $directory, '/' ), [ 'Content-Type: application/json; charset=UTF-8' ], $fragments, 600, 'd', hash_file( 'sha256', $policy ), null,
+        YSCacheEarlyStore::FRAGMENTS_QUERY ), 'Seed the mini-cart fragments of an empty cart' );
 
     $env = array_merge( getenv(), [
         'YS_TEST_ABSPATH' => ABSPATH, 'YS_TEST_DIRECTORY' => $directory, 'YS_TEST_HOST' => $host,
@@ -47,26 +54,34 @@ try {
         'YS_TEST_CACHE_QUERY' => 'product,ys_ec_cat,ys_ec_page',
         'YS_TEST_NEVER_STORE' => '/members/*,/contact/',
     ] );
-    $command = [ PHP_BINARY, '-S', $host, __DIR__ . '/fixtures/early-router.php' ];
-    $server = proc_open( $command, [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $root . '/server.log', 'a' ], 2 => [ 'file', $root . '/server.log', 'a' ] ], $pipes, __DIR__, $env );
-    $ready = false;
-    for ( $i = 0; $i < 50 && ! $ready; $i++ ) {
-        usleep( 100000 );
-        $socket = @fsockopen( '127.0.0.1', $port, $errno, $error, 0.2 );
-        if ( $socket ) {
-            fclose( $socket );
-            $ready = true;
+    // 各種 php.ini 設定各開一個伺服器；請求的 Host 一律是設定的主機。
+    $serve = static function ( string $address, array $ini = [] ) use ( &$servers, $root, $env ): void {
+        $options = [];
+        foreach ( $ini as $setting ) {
+            array_push( $options, '-d', $setting );
         }
-    }
-    expect_same( true, $ready, 'Start the PHP built-in server' );
+        $servers[] = proc_open( [ PHP_BINARY, ...$options, '-S', $address, __DIR__ . '/fixtures/early-router.php' ],
+            [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $root . '/server.log', 'a' ], 2 => [ 'file', $root . '/server.log', 'a' ] ], $pipes, __DIR__, $env );
+        $ready = false;
+        for ( $i = 0; $i < 50 && ! $ready; $i++ ) {
+            usleep( 100000 );
+            $socket = @stream_socket_client( 'tcp://' . $address, $errno, $error, 0.2 );
+            if ( $socket ) {
+                fclose( $socket );
+                $ready = true;
+            }
+        }
+        expect_same( true, $ready, 'Start the PHP built-in server ' . implode( ' ', $ini ) );
+    };
+    $serve( $host );
 
-    $fetch = static function ( string $path, array $extra = [], bool $head = false ) use ( $host ): array {
-        $curl = curl_init( 'http://' . $host . $path );
+    $fetch = static function ( string $path, array $extra = [], bool $head = false, ?string $address = null ) use ( $host ): array {
+        $curl = curl_init( 'http://' . ( $address ?? $host ) . $path );
         curl_setopt_array( $curl, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HEADER => true,
             CURLOPT_NOBODY => $head,
-            CURLOPT_HTTPHEADER => array_merge( [ 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/148.0', 'Accept: text/html' ], $extra ),
+            CURLOPT_HTTPHEADER => array_merge( [ 'Host: ' . $host, 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/148.0', 'Accept: text/html' ], $extra ),
             CURLOPT_ENCODING => null,
         ] );
         $response = (string) curl_exec( $curl );
@@ -112,6 +127,16 @@ try {
     $tracked = $fetch( '/hello/?utm_source=fb&fbclid=abc', [ 'Cookie: _ga=GA1.1.1.1; PHPSESSID=abc; pys_first_visit=1' ] );
     expect_same( 'HIT', $header( $tracked, 'x-ys-cache' ), 'Serve ad landings with analytics cookies' );
 
+    // Polylang 依訪客偏好決定語言的頁面：副本是預設語言，偏好其他語言的訪客交給 WordPress。那次渲染也可能寫入，照樣整理網址、開啟緩衝。
+    foreach ( [ [], [ 'Accept-Language: zh-TW,zh;q=0.9,en;q=0.8' ], [ 'Accept-Language: en', 'Cookie: pll_language=zh' ] ] as $sent ) {
+        expect_same( 'HIT', $header( $fetch( '/offer/?utm_source=fb', $sent ), 'x-ys-cache' ), 'Serve the default language: ' . implode( '; ', $sent ) );
+    }
+    foreach ( [ [ 'Accept-Language: en-US,en;q=0.9' ], [ 'Accept-Language: zh-TW', 'Cookie: pll_language=en' ] ] as $sent ) {
+        $foreign = $fetch( '/offer/?utm_source=fb', $sent );
+        expect_same( [ 'WORDPRESS', 'language', '1', '%2Foffer%2F' ], [ $foreign['body'], $header( $foreign, 'x-ys-cache-early' ), $header( $foreign, 'x-test-buffers' ), $header( $foreign, 'x-test-uri' ) ],
+            'Leave another language to WordPress: ' . implode( '; ', $sent ) );
+    }
+
     // 未命中的廣告著陸頁：讀取器拿掉追蹤參數再交給 WordPress，WordPress 看到的是乾淨網址，渲染後存成乾淨網址的副本。
     $seen = static fn ( array $response, string $name ): ?string => isset( $response['headers'][ $name ][0] ) ? rawurldecode( $response['headers'][ $name ][0] ) : null;
     $landing = $fetch( '/landing/?utm_source=fb&utm_campaign=spring+sale&fbclid=IwAR0abc' );
@@ -123,6 +148,22 @@ try {
     // 交給 WordPress 的訪客網址（拿掉追蹤參數之後）：外掛之後改寫 REQUEST_URI 時，寫入端仍以它為鍵。
     expect_same( '/landing/', $seen( $landing, 'x-test-visitor-uri' ), 'Remember the visitor address handed to WordPress' );
     expect_same( '/Ad-Landing/?utm_source=fb', $seen( $fetch( '/Ad-Landing/?utm_source=fb' ), 'x-test-visitor-uri' ), 'Remember the address of a request the reader leaves alone' );
+
+    // 直接送出的 Location（不經過 wp_redirect 篩選器）：轉到本站時同樣補回拿掉的追蹤參數，狀態碼不變；外站網址不變。
+    foreach ( [
+        '/moved/'        => [ 302, 'https://' . $host . '/fr/', 'https://' . $host . '/fr/?gclid=Cj0abc&utm_source=google' ],
+        '/moved-slug/'   => [ 301, '/fr/page/?lang=fr', '/fr/page/?lang=fr&gclid=Cj0abc&utm_source=google' ],
+        '/moved-abroad/' => [ 302, 'https://elsewhere.example/fr/', 'https://elsewhere.example/fr/' ],
+        // 外掛自己決定的狀態碼，PHP 不會改成 302。
+        '/moved-shown/'  => [ 200, '/fr/', '/fr/?gclid=Cj0abc&utm_source=google' ],
+    ] as $path => [ $status, $plainTarget, $trackedTarget ] ) {
+        foreach ( [ 'GET' => false, 'HEAD' => true ] as $method => $onlyHead ) {
+            $direct = $fetch( $path, [], $onlyHead );
+            $ad = $fetch( $path . '?gclid=Cj0abc&utm_source=google', [], $onlyHead );
+            expect_same( [ $status, $plainTarget, $status, $trackedTarget ], [ $direct['status'], $header( $direct, 'location' ), $ad['status'], $header( $ad, 'location' ) ],
+                'Keep tracking parameters on a redirect that a plugin sends itself: ' . $method . ' ' . $path );
+        }
+    }
 
     // YS CART 的商品網址依參數值各存一份；追蹤參數照樣不影響命中，其他值各自未命中。
     $product = $fetch( '/shop/?product=abc-soap' );
@@ -195,6 +236,21 @@ try {
     $functional = $fetch( '/landing/?add-to-cart=12&utm_source=fb' );
     expect_same( [ 'query', '/landing/?add-to-cart=12&utm_source=fb' ], [ $header( $functional, 'x-ys-cache-early' ), $seen( $functional, 'x-test-uri' ) ], 'Leave functional queries untouched' );
 
+    // 只有可能寫入的頁面才開最外層的輸出緩衝。PHP 一次寫入整個檔案（readfile()）時會先把它全部收進緩衝，大檔案會用完記憶體：
+    // 排除路徑、公開表單路徑、檔案的網址與 HEAD 請求（寫入端只存 GET）都不開，站方能以「排除」讓 PHP 送出的下載照常運作。
+    foreach ( [
+        '/landing/' => [ '1', 'a page' ], '/landing/hello-world.html' => [ '1', 'a page whose address ends in .html' ], '/v2.0/' => [ '1', 'a page with a dot in its address' ],
+        '/members/vip/' => [ '0', 'an excluded path' ], '/contact/' => [ '0', 'a public form path' ],
+        '/files/demo.zip' => [ '0', 'a download' ], '/files/demo.mp4/' => [ '0', 'a download with a trailing slash' ],
+    ] as $uri => [ $levels, $label ] ) {
+        $miss = $fetch( $uri );
+        expect_same( [ 'miss', $levels ], [ $header( $miss, 'x-ys-cache-early' ), $header( $miss, 'x-test-buffers' ) ], 'Output buffers opened for ' . $label );
+    }
+    expect_same( '0', $header( $fetch( '/landing/', [], true ), 'x-test-buffers' ), 'A HEAD request is never stored and gets no buffer' );
+    // 帶同意聲明 cookie 的訪客：寫入端接受哪些 cookie 由篩選器決定，讀取器不知道，照常開啟。
+    expect_same( '1', $header( $fetch( '/landing/', [ 'Cookie: cookieyes-consent=consent:yes' ] ), 'x-test-buffers' ), 'The writer decides about consent cookies, so the buffer is open' );
+    expect_same( '1', $header( $fetch( '/landing/', [ 'X-YS-Cache-Preload: fixture' ] ), 'x-test-buffers' ), 'A preload request gets the buffer' );
+
     $loggedIn = $fetch( '/hello/', [ 'Cookie: wordpress_logged_in_abc=1' ] );
     expect_same( 'WORDPRESS', $loggedIn['body'], 'Logged-in users go to WordPress' );
     expect_same( 'cookie', $header( $loggedIn, 'x-ys-cache-early' ), 'Explain the bypass' );
@@ -202,15 +258,50 @@ try {
     expect_same( 'miss', $header( $fetch( '/hello/', [ 'User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) Mobile/15E148' ] ), 'x-ys-cache-early' ), 'Phones need their own entry' );
     expect_same( 'query', $header( $fetch( '/hello/?add-to-cart=12' ), 'x-ys-cache-early' ), 'Functional queries go to WordPress' );
 
+    // 主機讓 PHP 自己壓縮頁面時，命中一樣送出存好的 gzip 內容：讀取器送出 Content-Length 之後，PHP 不會再壓縮一次。
+    foreach ( [ [ 'zlib.output_compression=On' ], [ 'output_handler=ob_gzhandler' ], [ 'output_buffering=4096' ] ] as $ini ) {
+        $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+        $address = stream_socket_get_name( $probe, false );
+        fclose( $probe );
+        $serve( $address, $ini );
+        $label = ' with ' . implode( ' ', $ini );
+        $native = $fetch( '/hello/', [ 'Accept-Encoding: gzip, deflate, br' ], false, $address );
+        expect_same( [ [ 'HIT' ], [ 'gzip' ], [ (string) strlen( $native['body'] ) ], [ 'Accept-Encoding' ] ],
+            [ $native['headers']['x-ys-cache'] ?? null, $native['headers']['content-encoding'] ?? null, $native['headers']['content-length'] ?? null, $native['headers']['vary'] ?? null ],
+            'Send the stored gzip once' . $label );
+        expect_same( $html, gzdecode( $native['body'] ), 'The gzip body decodes to the exact HTML' . $label );
+        $plain = $fetch( '/hello/', [], false, $address );
+        expect_same( [ null, $html ], [ $header( $plain, 'content-encoding' ), $plain['body'] ], 'Clients without gzip get plain HTML' . $label );
+        expect_same( 304, $fetch( '/hello/', [ 'Accept-Encoding: gzip', 'If-None-Match: ' . $etag ], false, $address )['status'], 'Answer a reload with 304' . $label );
+        $cart = $fetch( '/?wc-ajax=get_refreshed_fragments', [ 'Accept-Encoding: gzip, deflate, br' ], false, $address );
+        expect_same( [ 'HIT', null, (string) strlen( $fragments ), $fragments ], [ $header( $cart, 'x-ys-cache' ), $header( $cart, 'content-encoding' ), $header( $cart, 'content-length' ), $cart['body'] ], 'Mini-cart fragments' . $label );
+    }
+    // 主機以 php_admin_value 鎖住 zlib.output_compression：PHP 一定會壓縮，所以送出沒有壓縮的內容、不宣告長度（否則瀏覽器收到壓縮兩次的
+    // 內容，或長度與實際不符的回應）。以 output_handler 壓縮的主機也一樣：PHP 用同一個設定關掉它。
+    foreach ( [ 'output_handler=ob_gzhandler', 'zlib.output_compression=On' ] as $ini ) {
+        $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+        $address = stream_socket_get_name( $probe, false );
+        fclose( $probe );
+        $serve( $address, [ $ini, 'auto_prepend_file=' . __DIR__ . '/fixtures/locked-compression.php' ] );
+        foreach ( [ 'page' => [ '/hello/', $html ], 'fragments' => [ '/?wc-ajax=get_refreshed_fragments', $fragments ] ] as $label => [ $uri, $content ] ) {
+            $locked = $fetch( $uri, [ 'Accept-Encoding: gzip, deflate, br' ], false, $address );
+            expect_same( [ [ 'HIT' ], [ 'gzip' ], null, $content ],
+                [ $locked['headers']['x-ys-cache'] ?? null, $locked['headers']['content-encoding'] ?? null, $header( $locked, 'content-length' ), gzdecode( $locked['body'] ) ],
+                'A host that does not let the script turn off PHP compression compresses it once: ' . $label . ' with ' . $ini );
+        }
+    }
+    $plain = $fetch( '/hello/', [], false, $address );
+    expect_same( [ null, (string) strlen( $html ), $html ], [ $header( $plain, 'content-encoding' ), $header( $plain, 'content-length' ), $plain['body'] ], 'Without gzip there is nothing to turn off' );
+
     file_put_contents( $policy, "<?php // changed security policy\n" );
     $changed = $fetch( '/hello/?utm_medium=cpc' );
-    expect_same( 'policy', $header( $changed, 'x-ys-cache-early' ), 'Stop replaying headers after the security policy changes' );
+    expect_same( [ 'policy', '1' ], [ $header( $changed, 'x-ys-cache-early' ), $header( $changed, 'x-test-buffers' ) ], 'Stop replaying headers after the security policy changes' );
     expect_same( 'WORDPRESS', $changed['body'], 'Fall back to WordPress on policy change' );
     expect_same( [ '/hello/', 'utm_medium=cpc' ], [ rawurldecode( (string) $header( $changed, 'x-test-uri' ) ), rawurldecode( (string) $header( $changed, 'x-test-stripped' ) ) ], 'Strip tracking before re-rendering under the new policy' );
 
     echo "Early reader HTTP checks passed.\n";
 } finally {
-    if ( is_resource( $server ) ) {
+    foreach ( array_filter( $servers, 'is_resource' ) as $server ) {
         $status = proc_get_status( $server );
         if ( ! empty( $status['pid'] ) ) {
             DIRECTORY_SEPARATOR === '\\' ? exec( 'taskkill /F /T /PID ' . (int) $status['pid'] . ' 2>NUL' ) : posix_kill( (int) $status['pid'], 15 );

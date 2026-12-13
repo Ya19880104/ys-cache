@@ -29,15 +29,6 @@ final class YSCacheSitemaps {
     private const MAX_ERROR_LENGTH = 300;
     /** 沒有其他線索時試探的位置（Yoast、Rank Math；AIOSEO、The SEO Framework、Jetpack；SEOPress；WordPress 內建）。 */
     private const PROBES = [ 'sitemap_index.xml', 'sitemap.xml', 'sitemaps.xml', 'wp-sitemap.xml' ];
-    /**
-     * sitemap 列出、但不是網頁的常見檔案（例如 Local SEO 外掛的 /locations.kml、文件、圖片、影音、壓縮檔與安裝檔）：寫入端只存
-     * HTML，預載它們一定失敗，大檔案還白白下載。WP Rocket 預載同樣拒絕 php、xml、xsl、kml。WordPress 的 slug 不含「.」；.html
-     * 結尾的網頁不在此列。這裡沒列到的大檔案由預載請求的回應大小上限保護（YSCachePreload::requestArgs()）。
-     */
-    private const NOT_PAGE = '~\.(?:xml|xsl|kml|kmz|rss|atom|rdf|txt|json|csv|ics|vcf|pdf|rtf|epub|docx?|xlsx?|pptx?|od[tsp]|zip|gz|tgz|tar|bz2|xz|7z|rar'
-        . '|exe|msi|dmg|iso|apk|jpe?g|png|gif|webp|avif|svg|ico|bmp|tiff?|heic|psd|mp[34]|m4[av]|mpe?g|webm|mov|avi|mkv|wmv|flv|ogv|3gp|wav|flac|og[ga]|aac|wma'
-        . '|css|js|woff2?|ttf|otf|eot)\z~i';
-
     /** 這次請求已讀到的結果：整批預載一次執行會計算好幾次清單，只讀一次。 */
     private static ?array $memo = null;
 
@@ -76,10 +67,14 @@ final class YSCacheSitemaps {
         return count( array_filter( $pages, static fn ( $page ): bool => is_string( $page ) && self::kept( $page, $exclude ) ) );
     }
 
-    /** 存下的頁面是否仍會預載：不符合 $exclude 規則（YSCachePreload::excluded() 的寫法），也不是非網頁的檔案。 */
+    /**
+     * 存下的頁面是否仍會預載：不符合 $exclude 規則（YSCachePreload::excluded() 的寫法），也不是非網頁的檔案（YSCacheEarlyRequest::NOT_PAGE，
+     * 例如 Local SEO 外掛的 /locations.kml）：預載它們一定失敗，大檔案還白白下載。WP Rocket 預載同樣拒絕 php、xml、xsl、kml。
+     * 清單沒列到的大檔案由預載請求的回應大小上限保護（YSCachePreload::requestArgs()）。
+     */
     private static function kept( string $page, string $exclude ): bool {
         $path = YSCachePreload::split( $page )[0];
-        return ! preg_match( self::NOT_PAGE, $path ) && ( $exclude === '' || ! YSCachePreload::excluded( $exclude, $path ) );
+        return ! preg_match( YSCacheEarlyRequest::NOT_PAGE, $path ) && ( $exclude === '' || ! YSCachePreload::excluded( $exclude, $path ) );
     }
 
     /**
@@ -310,7 +305,7 @@ final class YSCacheSitemaps {
             foreach ( YSCachePreload::sitePaths( $secure, $host, '', PHP_INT_MAX, $config ) as $item ) {
                 // 非網頁的檔案（.kml、.pdf 等）不占名額；排除規則在使用時才套用（pages()、listedCount()）。
                 if ( isset( $examined[ $item ] ) || isset( $known[ $item ] ) || ! ( str_starts_with( $item, $home ) || $item === rtrim( $home, '/' ) )
-                    || preg_match( self::NOT_PAGE, YSCachePreload::split( $item )[0] ) ) {
+                    || preg_match( YSCacheEarlyRequest::NOT_PAGE, YSCachePreload::split( $item )[0] ) ) {
                     continue;
                 }
                 $examined[ $item ] = true;

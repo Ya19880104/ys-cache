@@ -84,7 +84,10 @@ namespace {
         }
         function is_admin() { return false; }
         function is_multisite() { return false; }
-        function add_action( ...$args ) { return true; }
+        function add_action( string $hook, $callback, int $priority = 10, int $accepted = 1 ) {
+            $GLOBALS['fixture_actions'][ $hook ][] = [ $callback, $priority, $accepted ];
+            return true;
+        }
         // 寫入端用自己的回呼（YSCache::skipPixelSession）；預載與其他外掛加上的 __return_true 不能被它撤掉。
         function remove_filter( string $hook, $callback, ...$args ) {
             if ( $hook === 'pys_skip_session' ) {
@@ -105,6 +108,7 @@ namespace {
         function did_filter( string $hook ): int { return $GLOBALS['fixture_did_filter'][ $hook ] ?? 0; }
         // 舊版 PixelYourSite（X-Fixture-Legacy-Pys）：寫入端拿掉它在 wp 優先序 10 開 session 的動作。
         function remove_action( string $hook, $callback, $priority = 10 ) {
+            $GLOBALS['fixture_removed_actions'][] = [ $hook, $callback, $priority ];
             if ( $hook === 'wp' && $priority === 10 && is_array( $callback ) && $callback === [ $GLOBALS['fixture_pys'] ?? null, 'controllSessionStart' ] ) {
                 header( 'X-Fixture-Pys-Action-Removed: yes' );
             }
@@ -120,6 +124,10 @@ namespace {
             // 站方宣告依訪客所在地計價（ys_cache_varies_by_location）。
             if ( $hook === 'ys_cache_varies_by_location' && isset( $_SERVER['HTTP_X_FIXTURE_VARIES_BY_LOCATION'] ) ) {
                 return true;
+            }
+            // 站方的 ys_cache_allow_html 回呼出錯（例如參數型別不符的 TypeError）。
+            if ( $hook === 'ys_cache_allow_html' && isset( $_SERVER['HTTP_X_FIXTURE_THROW_HTML'] ) ) {
+                throw new TypeError( 'fixture: the ys_cache_allow_html callback failed' );
             }
             // 站方的篩選器：X-Fixture-Deny-Html 否決這次回應，X-Fixture-Deny-Marker 否決帶有會員標記的 HTML，
             // X-Fixture-Personal-Cookie 登記會員外掛自己的 cookie 名稱。
@@ -174,6 +182,7 @@ namespace {
         function wp_json_encode( $value ) { return json_encode( $value ); }
         function wp_unslash( $value ) { return is_array( $value ) ? array_map( 'wp_unslash', $value ) : ( is_string( $value ) ? stripslashes( $value ) : $value ); }
         function wp_check_invalid_utf8( $value ) { return $value; }
+        function sanitize_text_field( string $text ): string { return trim( $text ); }
         function wp_strip_all_tags( $value ) { return strip_tags( $value ); }
         function sanitize_email( $value ) { return $value; }
         function wp_get_upload_dir() { return [ 'baseurl' => home_url( '/wp-content/uploads' ) ]; }
@@ -287,7 +296,7 @@ namespace {
             $entry = YangSheep\Cache\YSCacheEarlyStore::read( YangSheep\Cache\YSCacheEarly::directory(), YangSheep\Cache\YSCacheEarly::host(),
                 (string) $_GET['path'], (string) ( $_GET['variant'] ?? 'd' ), (string) ( $_GET['query'] ?? '' ) );
             header( 'Content-Type: application/json' );
-            echo json_encode( $entry === null ? null : [ 'headers' => $entry['headers'], 'html' => gzdecode( $entry['body'] ),
+            echo json_encode( $entry === null ? null : [ 'headers' => $entry['headers'], 'html' => gzdecode( $entry['body'] ), 'language' => $entry['language'] ?? null,
                 'ttl' => $entry['expires'] - $entry['created'] ] );
             return;
         }
@@ -462,6 +471,10 @@ namespace {
             for ( $levels = ob_get_level(); $levels > 0; $levels-- ) {
                 ob_end_flush();
             }
+            // 清空緩衝之後的 shutdown 工作，例如 WooCommerce 在優先序 20 儲存工作階段。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_THROW_HTML'] ) ) {
+                file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/shutdown.log', "done\n", FILE_APPEND );
+            }
         } );
         if ( str_starts_with( $path, '/woo-' ) || str_starts_with( $path, '/coming-soon' ) ) {
             final class FixtureWooCart {
@@ -527,11 +540,15 @@ namespace {
             }
         }
         if ( str_starts_with( $path, '/pixel-' ) ) {
-            define( 'PYS_VERSION', '12.6.8' );
-            $GLOBALS['fixture_pys'] = new class( str_starts_with( $path, '/pixel-bot' ) ) {
+            // 免費版只定義 PYS_FREE_VERSION。
+            define( str_starts_with( $path, '/pixel-free-' ) ? 'PYS_FREE_VERSION' : 'PYS_VERSION', '12.6.8' );
+            $GLOBALS['fixture_pys'] = new class( str_starts_with( $path, '/pixel-bot' ) || $path === '/pixel-free-bot/' ) {
                 public function __construct( private bool $bot ) {}
                 public function is_user_agent_bot(): bool { return $this->bot; }
                 public function isCachePreload(): bool { return false; }
+                // 站方不追蹤自己的 IP。
+                public function getOption( string $name ) { return [ 'block_ip_enabled' => true, 'blocked_ips' => [ '198.51.100.77' ] ][ $name ] ?? null; }
+                public function get_user_ip(): string { return trim( explode( ',', (string) ( $_SERVER['HTTP_X_FORWARDED_FOR'] ?? $_SERVER['REMOTE_ADDR'] ?? '' ) )[0] ); }
                 public function controllSessionStart(): void {}
                 // 12.6.8 讀 pys_skip_session，寫入端不拿掉它開 session 的動作。
                 private function shouldSkipSession(): bool { return false; }
@@ -557,10 +574,32 @@ namespace {
                 public function get_updated_html(): string { return $this->html; }
             }
         }
+        if ( in_array( $path, [ '/consent-banner/', '/outer-consent/' ], true ) ) {
+            require __DIR__ . '/fixtures/crawler-plugins.php';
+            // 一頁只開一個外掛，另一個外掛的規則才不會代為擋下。
+            Cookie_Notice()->options['general']['bot_detection'] = $path === '/consent-banner/';
+            iubenda()->options['cs']['parse'] = $path === '/outer-consent/';
+        }
+        if ( str_starts_with( $path, '/pll-' ) ) {
+            require __DIR__ . '/fixtures/polylang.php';
+        }
+        if ( $path === '/crawled/' ) {
+            // TranslatePress 已停用，設定還留在資料庫。
+            $GLOBALS['fixture_options']['trp_settings'] = [ 'default-language' => 'zh_TW', 'publish-languages' => [ 'zh_TW', 'en_US' ] ];
+            $GLOBALS['fixture_options']['trp_machine_translation_settings'] = [ 'machine-translation' => 'yes', 'block-crawlers' => 'yes' ];
+        }
         if ( str_starts_with( $path, '/en/' ) ) {
-            final class TRP_Translate_Press {}
+            if ( str_starts_with( $path, '/en/slug-' ) ) {
+                require __DIR__ . '/fixtures/translatepress-slugs.php';
+            } else {
+                final class TRP_Translate_Press {}
+            }
             $GLOBALS['fixture_options']['trp_settings'] = [ 'default-language' => 'zh_TW', 'publish-languages' => [ 'zh_TW', 'en_US' ] ];
             $TRP_LANGUAGE = 'en_US';
+            // 自動翻譯：新的文字在渲染時才翻譯，預設不替爬蟲翻譯（TRP_Machine_Translator::is_crawler()）。
+            if ( str_starts_with( $path, '/en/auto-' ) ) {
+                $GLOBALS['fixture_options']['trp_machine_translation_settings'] = [ 'machine-translation' => 'yes', 'block-crawlers' => $path === '/en/auto-any/' ? 'no' : 'yes' ];
+            }
             // 與 TRP_Translation_Render::translate_page() 相同：TranslatePress 在 init 以它開始輸出緩衝。翻譯整頁時，解碼後是 HTML 的文字與
             // SEO Pack 的 JSON-LD 值再逐一交給同一個方法翻譯，每一次都以 trp_translated_html 結束。
             final class FixtureTranslationRender {
@@ -568,7 +607,22 @@ namespace {
                     $output = (string) preg_replace_callback( '~(?<=<code>)&lt;[^<]*~', fn ( array $text ): string =>
                         htmlspecialchars( $this->translate_page( htmlspecialchars_decode( $text[0] ) ) ), $output );
                     $output = (string) preg_replace_callback( '~(?<="name":")[^"]+~', fn ( array $value ): string => $this->translate_page( $value[0] ), $output );
-                    return YangSheep\Cache\YSCache::instance()->rewriteTranslatedHtml( str_replace( '原始內容', 'Translated content', $output ), 'en_US', 'zh_TW', false );
+                    $blocked = ( $GLOBALS['fixture_options']['trp_machine_translation_settings']['block-crawlers'] ?? '' ) === 'yes' && stripos( (string) ( $_SERVER['HTTP_USER_AGENT'] ?? '' ), 'bot' ) !== false;
+                    // do_action( 'trp_translateable_information', … )：SEO Pack 在優先序 10 存下翻譯後的 slug。
+                    [ $information, $translated ] = class_exists( 'FixtureSlugs', false ) ? FixtureSlugs::translate() : [ [ 'nodes' => [ [ 'type' => 'text' ] ] ], [ 'Translated content' ] ];
+                    $fire = static function ( bool $saved ) use ( $information, $translated ): void {
+                        foreach ( $GLOBALS['fixture_actions']['trp_translateable_information'] ?? [] as [ $callback, $priority, $accepted ] ) {
+                            if ( ( $priority > 10 ) === $saved ) {
+                                $callback( ...array_slice( [ $information, $translated, 'en_US' ], 0, $accepted ) );
+                            }
+                        }
+                    };
+                    $fire( false );
+                    if ( class_exists( 'FixtureSlugs', false ) ) {
+                        FixtureSlugs::save( $information, $translated );
+                    }
+                    $fire( true );
+                    return YangSheep\Cache\YSCache::instance()->rewriteTranslatedHtml( $blocked ? $output : str_replace( '原始內容', 'Translated content', $output ), 'en_US', 'zh_TW', false );
                 }
             }
             ob_start( [ new FixtureTranslationRender(), 'translate_page' ] );
@@ -587,7 +641,7 @@ namespace {
                     ob_end_clean();
                 }
             }
-            if ( str_starts_with( $path, '/outer-gzip' ) ) {
+            if ( str_starts_with( $path, '/outer-gzip' ) && $path !== '/outer-gzip-length/' ) {
                 // 佈景或外掛自己壓縮頁面：以 ob_gzhandler，或在 init 就自己送出標頭。
                 if ( $path === '/outer-gzip/' ) {
                     ob_start( 'ob_gzhandler' );
@@ -597,8 +651,26 @@ namespace {
                     ob_start( static fn ( string $html ): string => (string) gzencode( $html ) );
                 }
             }
-            if ( $path !== '/outer-closed/' ) {
+            // Weglot：WordPress 當成 JSON 的請求（wp_is_json_request()）在外掛載入時就決定不翻譯這一頁。
+            $untouched = in_array( $path, [ '/outer-closed/', '/outer-closed-ini/' ], true ) || ( $path === '/outer-negotiated/' && str_contains( (string) ( $_SERVER['HTTP_ACCEPT'] ?? '' ), 'application/json' ) );
+            if ( ! $untouched ) {
                 ob_start( static function ( string $html ) use ( $path ): string {
+                    if ( $path === '/outer-consent/' && ( isset( $_SERVER['HTTP_X_REQUESTED_WITH'] ) || iubendaParser::bot_detected() ) ) {
+                        // iubenda 不替這種請求封鎖追蹤腳本。
+                        return $html;
+                    }
+                    if ( $path === '/outer-gzip-length/' ) {
+                        // 外掛在自己的緩衝裡壓縮頁面，連同內容長度一起送出。
+                        $html = (string) gzencode( str_replace( '<p>原始內容', '<p>其他外掛最後才改寫：原始內容', $html ) );
+                        header( 'Content-Encoding: gzip' );
+                        header( 'Vary: Accept-Encoding' );
+                        header( 'Content-Length: ' . strlen( $html ) );
+                        return $html;
+                    }
+                    if ( $path === '/outer-timing/' ) {
+                        // 效能外掛最後才知道渲染時間。
+                        header( 'Server-Timing: wp-total;dur=123.4' );
+                    }
                     if ( $path === '/outer-gzip-cookie/' ) {
                         // 內容依 cookie 而不同。
                         header( 'Vary: Cookie', false );
@@ -718,6 +790,9 @@ namespace {
         $cache->captureGeneration();
         // do_action( 'wp' )：查詢物件已知、PixelYourSite 開 session 之前。
         $cache->reviewSharedRender();
+        if ( str_starts_with( $path, '/pll-' ) ) {
+            PLL()->wp();
+        }
         if ( ( $_GET['wc-ajax'] ?? '' ) === 'get_refreshed_fragments' ) {
             // WooCommerce 在 template_redirect 處理 wc-ajax：送出不快取的標頭，處理函式之前是寫入端（wc_ajax_get_refreshed_fragments 優先序 0）。
             // WC_AJAX::wc_ajax_headers()：send_nosniff_header()、wc_nocache_headers()，wp_send_json() 再換成 JSON。
@@ -779,6 +854,11 @@ namespace {
                 echo "<br />\n<b>Warning</b>:  Undefined array key \"fixture\" in <b>/fixture.php</b> on line <b>12</b><br />\n";
             }
             echo json_encode( $fragmentsReply );
+            // 外掛丟掉緩衝裡的回應，改送自己的。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_DISCARDED'] ) ) {
+                ob_end_clean();
+                echo json_encode( [ 'fragments' => [ 'div.fixture-own' => '<div class="fixture-own">Hello Alice</div>' ], 'cart_hash' => '' ] );
+            }
             return;
         }
         if ( $path === '/redirect-canonical/' ) {
@@ -839,12 +919,26 @@ namespace {
         if ( $path === '/vary-cookie/' ) {
             header( 'Vary: Accept-Encoding, Cookie' );
         }
+        if ( $path === '/validators/' ) {
+            // SEO 外掛在 send_headers 替頁面送出自己的驗證標頭。
+            header( 'ETag: "plugin-0a1b2c"' );
+            header( 'Last-Modified: Wed, 02 Dec 2026 08:00:00 GMT' );
+        }
+        if ( $path === '/removed-cookie/' ) {
+            // 購物車有商品，外掛之後又拿掉所有 cookie 標頭。
+            header( 'Set-Cookie: woocommerce_items_in_cart=1; path=/', false );
+        }
         if ( $path === '/redirect-header/' ) {
             header( 'Location: https://' . FIXTURE_HOST . '/clean/' );
             http_response_code( 200 );
         }
         $GLOBALS['fixture_allow_request'] = $path === '/allow-request-false/' ? false : null;
         $GLOBALS['fixture_nonce_life'] = $path === '/nonce-expiring/' ? 600 : null;
+        if ( class_exists( 'FixtureSlugs', false ) && FixtureSlugs::redirect( home_url( $path ) ) !== '' ) {
+            // TranslatePress 在 template_redirect 優先序 1 把原文 slug 的網址轉到翻譯後的 slug。
+            header( 'Location: ' . FixtureSlugs::redirect( home_url( $path ) ), true, 301 );
+            return;
+        }
         $cache->protectPrivateResponse();
         $cache->serveOrCapture( 'fixture-template.php' );
 
@@ -874,6 +968,21 @@ namespace {
         if ( $path === '/late-private/' ) {
             header( 'Cache-Control: private, no-store', true );
         }
+        if ( $path === '/removed-cookie/' ) {
+            header_remove( 'Set-Cookie' );
+        }
+        if ( $path === '/late-harmless/' ) {
+            // 渲染開始後才送出、與頁面內容無關的標頭：效能外掛的 Server-Timing、預先載入提示、自訂標頭、頁面長度。
+            header( 'Server-Timing: wp-before-template;dur=53.2' );
+            header( 'Link: <https://' . FIXTURE_HOST . '/hero.webp>; rel=preload; as=image', false );
+            header( 'X-Fixture-Late: 1' );
+        }
+        $lateHeader = [ '/late-vary/' => 'Vary: Cookie', '/late-type/' => 'Content-Type: application/xhtml+xml', '/late-download/' => 'Content-Disposition: attachment; filename="page.html"',
+            '/late-nonce-policy/' => "Content-Security-Policy: script-src 'nonce-5f4dcc3b5aa765d6'", '/late-policy/' => "Content-Security-Policy: frame-ancestors 'self'",
+            '/late-nocache/' => 'Pragma: no-cache', '/late-edge-control/' => 'CDN-Cache-Control: no-store' ][ $path ] ?? null;
+        if ( $lateHeader !== null ) {
+            header( $lateHeader );
+        }
         if ( $path === '/late-guest-nonce/' ) {
             // 外掛在樣板輸出期間才讓每位未登入訪客有自己的 nonce 身分（template_include 時還沒登記）。
             $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
@@ -885,13 +994,20 @@ namespace {
             echo fixture_page( '<p>原始內容</p>' . pixel_markup( pixel_options() ) );
         } elseif ( $path === '/pixel-server/' ) {
             echo fixture_page( '<p>原始內容</p>' . pixel_markup( pixel_options( [ 'ajaxForServerEvent' => '0' ] ) ) );
-        } elseif ( $path === '/pixel-bot/' ) {
+        } elseif ( in_array( $path, [ '/pixel-bot/', '/pixel-free-bot/' ], true ) ) {
             echo fixture_page( '<p>PixelYourSite skipped its tracking code for this crawler.</p>' );
+        } elseif ( $path === '/pixel-blocked/' ) {
+            echo fixture_page( '<p>原始內容</p>' . ( $GLOBALS['fixture_pys']->get_user_ip() === '198.51.100.77' ? '' : pixel_markup( pixel_options() ) ) );
+        } elseif ( $path === '/consent-banner/' ) {
+            // Cookie Notice 不對爬蟲顯示同意聲明。
+            echo fixture_page( '<p>原始內容</p>' . ( Cookie_Notice()->bot_detect->is_crawler() ? '' : '<div id="cookie-notice">Cookies</div>' ) );
         } elseif ( str_starts_with( strtolower( $path ), '/ad-landing' ) || $path === '/private-page/' ) {
             // WordPress 看到的網址與參數（讀取器拿掉追蹤參數之後）。
             echo fixture_page( '<p>原始內容 ' . htmlspecialchars( (string) $_SERVER['REQUEST_URI'] . ' ' . json_encode( $_GET ) ) . '</p>' );
         } elseif ( str_starts_with( $path, '/linguise-' ) ) {
             echo fixture_page( '<p lang="' . $GLOBALS['fixture_language'] . '">原始內容</p>' );
+        } elseif ( str_starts_with( $path, '/pll-' ) ) {
+            echo fixture_page( '<p lang="' . pll_current_language() . '">原始內容</p>' );
         } elseif ( $path === '/raw-uri/' ) {
             echo fixture_page( '<link rel="alternate" href="https://' . FIXTURE_HOST . htmlspecialchars( $GLOBALS['fixture_raw_uri'] ) . '">' );
         } elseif ( str_starts_with( $path, '/shop/' ) || $path === '/landing-grid/' ) {
@@ -1155,11 +1271,26 @@ namespace {
     fclose( $probe );
     $log = $root . '/server.log';
     // 與正式站相同，PHP 警告（例如超過 max_input_vars）寫進記錄、不印進回應。
-    $server = proc_open( [ PHP_BINARY, '-d', 'display_errors=stderr', '-d', 'display_startup_errors=0', '-S', $address, __FILE__ ], [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $log, 'a' ], 2 => [ 'file', $log, 'a' ] ],
-        $pipes, $root . '/public', array_merge( getenv(), [ 'YS_EARLY_WRITER_ROOT' => $root ] ) );
+    // 先等前面的伺服器接受連線才開始測；另一個 php.ini 設定的伺服器共用同一個儲存區。
+    $start = static function ( string $address, array $options = [] ) use ( $root, $log ) {
+        $server = proc_open( [ PHP_BINARY, '-d', 'display_errors=stderr', '-d', 'display_startup_errors=0', ...$options, '-S', $address, __FILE__ ], [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $log, 'a' ], 2 => [ 'file', $log, 'a' ] ],
+            $pipes, $root . '/public', array_merge( getenv(), [ 'YS_EARLY_WRITER_ROOT' => $root ] ) );
+        $ready = false;
+        for ( $i = 0; $i < 50 && ! $ready; $i++ ) {
+            usleep( 100000 );
+            $socket = @stream_socket_client( 'tcp://' . $address, $errno, $error, 0.2 );
+            if ( $socket ) {
+                fclose( $socket );
+                $ready = true;
+            }
+        }
+        expect_same( true, $ready, 'Start the PHP built-in server' );
+        return $server;
+    };
+    $servers = [];
 
-    $fetch = static function ( string $path, array $extra = [], bool $head = false ) use ( $address ): array {
-        $curl = curl_init( 'http://' . $address . $path );
+    $fetch = static function ( string $path, array $extra = [], bool $head = false, ?string $server = null ) use ( $address ): array {
+        $curl = curl_init( 'http://' . ( $server ?? $address ) . $path );
         curl_setopt_array( $curl, [
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_HEADER => true,
@@ -1191,16 +1322,7 @@ namespace {
     };
 
     try {
-        $ready = false;
-        for ( $i = 0; $i < 50 && ! $ready; $i++ ) {
-            usleep( 100000 );
-            $socket = @stream_socket_client( 'tcp://' . $address, $errno, $error, 0.2 );
-            if ( $socket ) {
-                fclose( $socket );
-                $ready = true;
-            }
-        }
-        expect_same( true, $ready, 'Start the PHP built-in server' );
+        $servers[] = $start( $address );
         expect_same( [ 'synced' => true ], json_decode( $fetch( '/__setup/' )['body'], true ), 'Attach the early reader' );
         // 清除（含接上讀取器時的新世代）之後，同一秒內開始的請求可能讀到清除前的設定，寫入端會拒絕；等到下一秒再測寫入。
         $nextSecond = static function (): void {
@@ -1326,7 +1448,8 @@ namespace {
         // 提前快取在 wp 階段就能確定不寫入的請求（404、排除路徑、購物車頁、依訪客所在地計價的商店）：撤掉 pys_skip_session，
         // 舊版 PixelYourSite 開 session 的動作也不拿掉，它照常記得訪客的著陸頁與來源。回應照樣是 BYPASS、no-store，也不寫入。
         foreach ( [ [ '/missing/', [], 'A 404 page' ], [ '/private-page/', [], 'An excluded path' ], [ '/woo-cart-page/', [], 'A WooCommerce cart page' ],
-            [ '/location-priced/', [ 'X-Fixture-Varies-By-Location: 1' ], 'A store that prices by the visitor\'s location' ] ] as [ $path, $extra, $label ] ) {
+            [ '/location-priced/', [ 'X-Fixture-Varies-By-Location: 1' ], 'A store that prices by the visitor\'s location' ],
+            [ '/pll-pixel/', [ 'Accept-Language: en' ], 'A page that Polylang shows in the language of this visitor' ] ] as [ $path, $extra, $label ] ) {
             $never = $fetch( $path, [ 'X-Fixture-Legacy-Pys: 1', ...$extra ] );
             $bypassed( $never, $label );
             expect_same( [ 'yes', 'yes', '' ], [ $header( $never, 'x-fixture-pys-skip-session' ), $header( $never, 'x-fixture-pys-skip-session-removed' ),
@@ -1482,10 +1605,16 @@ namespace {
             'X-Fixture-Guest-Token: 1' => 'A reply whose fragment carries a guest token',
             'X-Fixture-Vary: Accept-Language' => 'A reply that varies by the browser language',
             'X-Fixture-Late-Guest-Nonce: 1' => 'A reply rendered after a plugin gave each guest their own nonce',
-            'X-Fixture-Notice: 1' => 'A reply with a PHP warning printed before the JSON' ] as $flag => $label ) {
-            expect_same( 'fragments', $header( $post( $fragmentsUrl, [ $flag ] ), 'x-fixture-rendered' ), $label . ' reaches WooCommerce' );
+            'X-Fixture-Notice: 1' => 'A reply with a PHP warning printed before the JSON',
+            'X-Fixture-Discarded: 1' => 'A reply that a plugin discards and replaces with its own',
+            'X-Fixture-Throw-Html: 1' => 'A reply whose ys_cache_allow_html callback throws' ] as $flag => $label ) {
+            $refused = $post( $fragmentsUrl, [ $flag ] );
+            expect_same( [ 'fragments', true ], [ $header( $refused, 'x-fixture-rendered' ), str_contains( $refused['body'], 'cart_hash' ) ], $label . ' reaches WooCommerce and the visitor' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ' is not stored' );
         }
+        $logged = static fn (): int => (int) preg_match_all( '~YS CACHE: .+ TypeError: fixture: the ys_cache_allow_html callback failed~', (string) file_get_contents( $log ) );
+        expect_same( [ "done\n", 1 ], [ (string) @file_get_contents( $root . '/shutdown.log' ), $logged() ], 'Later shutdown work runs after a failing callback in a fragments request, and the error is logged' );
+        @unlink( $root . '/shutdown.log' );
         // 與頁面相同的請求層排除：這些請求不當成共用渲染（PixelYourSite 照常開 session），回應也不寫入。
         foreach ( [ 'X-Fixture-Geolocation: 1' => 'A store that taxes by the visitor\'s location', 'X-Fixture-Coming-Soon: 1' => 'A store in coming-soon mode',
             'X-Fixture-Deny-Request: 1' => 'A request refused by ys_cache_allow_request',
@@ -1506,6 +1635,11 @@ namespace {
                 str_contains( $odd['body'], $printed ) ], 'A fragments request with the body ' . $body . ' gets its own live fragments' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), 'A fragments request with the body ' . $body . ' is not stored' );
         }
+        // 片段本來就是 JSON：佈景主題自己的腳本（jQuery 的 dataType: 'json'）在 Accept 列出 JSON，照常寫入。
+        $post( $fragmentsUrl, [ 'Accept: application/json, text/javascript, */*; q=0.01' ] );
+        expect_same( true, is_array( $stored( '/', 'd', $fragmentsQuery ) ), 'The fragments are stored for a theme script that asks for JSON' );
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the home page after the JSON check' );
+        $nextSecond();
         // Vary 只有 accept-encoding 或 origin 時照常寫入（讀取器只送給同網站或不帶 Origin 的請求）。
         $post( $fragmentsUrl, [ 'X-Fixture-Vary: Accept-Encoding, Origin' ] );
         expect_same( true, is_array( $stored( '/', 'd', $fragmentsQuery ) ), 'A reply that varies only by encoding and origin is stored' );
@@ -1631,6 +1765,36 @@ namespace {
         expect_same( 'BYPASS', $header( $latePrivate, 'x-ys-cache' ), 'A late private header blocks the write' );
         expect_same( 'private, no-store', $header( $latePrivate, 'cache-control' ), 'The plugin header is preserved' );
         expect_same( null, $stored( '/late-private/' ), 'Late private pages are not stored' );
+        // 渲染開始後才送出的標頭以最後的清單判斷：與能否共用無關的照常寫入，副本只留讀取器會重播的公開標頭。
+        $lateMiss = $fetch( '/late-harmless/' );
+        $lateHit = $fetch( '/late-harmless/' );
+        expect_same( [ 'MISS', 'wp-before-template;dur=53.2', 'HIT', $lateMiss['body'] ],
+            [ $header( $lateMiss, 'x-ys-cache' ), $header( $lateMiss, 'server-timing' ), $header( $lateHit, 'x-ys-cache' ), $lateHit['body'] ], 'A page that sends harmless headers while it renders is cached' );
+        expect_same( [ 'Content-Type: text/html; charset=UTF-8', 'Strict-Transport-Security: max-age=63072000', 'X-Frame-Options: SAMEORIGIN' ], $stored( '/late-harmless/' )['headers'] ?? null,
+            'The copy does not repeat the headers of that render' );
+        $fetch( '/late-policy/' );
+        expect_same( [ 'HIT', "frame-ancestors 'self'" ], [ $header( $latePolicy = $fetch( '/late-policy/' ), 'x-ys-cache' ), $header( $latePolicy, 'content-security-policy' ) ],
+            'A security header sent while the page renders is replayed' );
+        foreach ( [ '/late-vary/' => 'A late Vary: Cookie', '/late-type/' => 'A late content type other than HTML', '/late-download/' => 'A late download header',
+            '/late-nonce-policy/' => 'A late policy with a nonce', '/late-nocache/' => 'A late Pragma: no-cache',
+            '/late-edge-control/' => 'A late header that keeps the page out of a CDN', '/removed-cookie/' => 'A cart cookie that was removed again' ] as $path => $label ) {
+            $bypassed( $fetch( $path ), $label );
+            expect_same( null, $stored( $path ), $label . ' is not stored' );
+        }
+        // 外掛自己的 ETag、Last-Modified 不進副本，讀取器命中時送出自己的。
+        $validatorsMiss = $fetch( '/validators/' );
+        $validatorsHit = $fetch( '/validators/' );
+        expect_same( [ 'MISS', '"plugin-0a1b2c"', 'HIT', $validatorsMiss['body'] ],
+            [ $header( $validatorsMiss, 'x-ys-cache' ), $header( $validatorsMiss, 'etag' ), $header( $validatorsHit, 'x-ys-cache' ), $validatorsHit['body'] ], 'A page with a plugin\'s own validators is cached' );
+        expect_same( [ 1, 1, false, false ], [ count( $validatorsHit['headers']['etag'] ?? [] ), count( $validatorsHit['headers']['last-modified'] ?? [] ),
+            str_contains( $header( $validatorsHit, 'etag' ), 'plugin' ), $header( $validatorsHit, 'last-modified' ) === 'Wed, 02 Dec 2026 08:00:00 GMT' ], 'Hits carry only the validators of the copy' );
+        // ys_cache_allow_html 的回呼丟出例外：這次不寫入，頁面完整送出，之後的 shutdown 工作照常執行。
+        $thrown = $fetch( '/throwing-filter/', [ 'X-Fixture-Throw-Html: 1' ] );
+        $bypassed( $thrown, 'A page whose ys_cache_allow_html callback throws' );
+        expect_same( [ 200, true, null, "done\n", 2 ], [ $thrown['status'], str_ends_with( rtrim( $thrown['body'] ), '</html>' ), $stored( '/throwing-filter/' ), (string) @file_get_contents( $root . '/shutdown.log' ),
+            $logged() ], 'The page is delivered whole, later shutdown work runs and the error is logged' );
+        @unlink( $root . '/shutdown.log' );
+        expect_same( 'MISS', $header( $fetch( '/throwing-filter/' ), 'x-ys-cache' ), 'The next request without the failure is stored' );
         $fetch( '/late-guest-nonce/' );
         expect_same( null, $stored( '/late-guest-nonce/' ), 'A page rendered after a plugin gave each guest their own nonce is not stored' );
         foreach ( [
@@ -1643,6 +1807,7 @@ namespace {
             '/coming-soon/' => 'A site in coming-soon mode',
             '/coming-soon-store/' => 'A store page in store-only coming-soon mode',
             '/pixel-bot/' => 'A crawler render without tracking code',
+            '/pixel-free-bot/' => 'A crawler render without tracking code from the free PixelYourSite',
         ] as $path => $label ) {
             $response = $fetch( $path );
             $bypassed( $response, $label );
@@ -1686,6 +1851,15 @@ namespace {
         expect_same( true, str_contains( $pixelHit['body'], '&eid=123456789012345' ), 'The shared copy keeps the PixelYourSite output unchanged' );
         expect_same( true, str_contains( $pixelHit['body'], 'var pysOptions' ), 'The shared copy keeps the browser event configuration' );
 
+        // 站方在 PixelYourSite 封鎖自己的 IP（不追蹤自己）：自己開的頁面沒有追蹤程式碼，不能給其他訪客。
+        $office = [ 'X-Forwarded-For: 198.51.100.77' ];
+        $untracked = $fetch( '/pixel-blocked/', $office );
+        $bypassed( $untracked, 'A page without tracking code for an address the store blocked in PixelYourSite' );
+        expect_same( [ false, null ], [ str_contains( $untracked['body'], 'pysOptions' ), $stored( '/pixel-blocked/' ) ], 'A page without tracking code for a blocked address is not stored' );
+        $trackedMiss = $fetch( '/pixel-blocked/' );
+        expect_same( [ 'MISS', true, 'HIT' ], [ $header( $trackedMiss, 'x-ys-cache' ), str_contains( $trackedMiss['body'], 'pysOptions' ), $header( $fetch( '/pixel-blocked/', $office ), 'x-ys-cache' ) ],
+            'The next visitor stores the page with its tracking code' );
+
         // PixelYourSite 不論設定都照常快取；公開表單頁不進早期快取，交給 WordPress 內的本機快取。
         expect_same( 'MISS', $header( $fetch( '/pixel-server/' ), 'x-ys-cache' ), 'Render-time server-event pages are candidates' );
         expect_same( true, is_array( $stored( '/pixel-server/' ) ), 'PixelYourSite settings do not block caching' );
@@ -1710,6 +1884,107 @@ namespace {
             expect_same( [ 'HIT', $translated['body'] ], [ $header( $translatedHit, 'x-ys-cache' ), $translatedHit['body'] ], 'Store the whole translated page with ' . $label );
         }
 
+        // SEO Pack 的自動翻譯 slug：第一次以原文 slug 開啟翻譯頁時，在這次渲染裡翻譯並存下 slug，之後 TranslatePress 把這個網址轉到
+        // 翻譯後的 slug，內容變更時也只清翻譯後的網址。這次渲染寫入的話，原文 slug 的網址會一直送出這份舊頁面，文章下架後也看得到。
+        file_put_contents( $root . '/events.log', '' );
+        foreach ( [ '/en/slug-new/' => [ 'a slug', '/en/fresh-slug/' ], '/en/slug-legacy/' => [ 'a slug with the legacy SEO Pack', '/en/old-pack-slug/' ],
+            '/en/slug-legacy-term/' => [ 'the slug of a category with the legacy SEO Pack', '/en/old-pack-term/' ] ] as $path => [ $label, $target ] ) {
+            $first = $fetch( $path );
+            expect_same( [ 200, true, null ], [ $first['status'], str_contains( $first['body'], 'Translated content' ), $stored( $path ) ], 'The render that translates ' . $label . ' is not stored' );
+            $next = $fetch( $path );
+            expect_same( [ 301, 'https://' . FIXTURE_HOST . $target ], [ $next['status'], $header( $next, 'location' ) ], 'TranslatePress redirects the original address once it translated ' . $label );
+        }
+        expect_same( '', (string) file_get_contents( $root . '/events.log' ), 'An address that only redirects from now on is not preloaded' );
+        // 翻譯服務故障時，頁面以原文 slug 寫入。之後手機的渲染翻譯了 slug：桌機那一份也清除，不會留在已經轉址的網址上。
+        $fetch( '/en/slug-late/', [ 'X-Fixture-No-Engine: 1' ] );
+        expect_same( 'HIT', $header( $fetch( '/en/slug-late/' ), 'x-ys-cache' ), 'A page is stored at its original slug while the translation service is down' );
+        expect_same( 200, $fetch( '/en/slug-late/', [ 'User-Agent: ' . FIXTURE_PHONE ] )['status'], 'A phone opens the page after the translation service is back' );
+        expect_same( [ null, null, 301 ], [ $stored( '/en/slug-late/' ), $stored( '/en/slug-late/', 'm' ), $fetch( '/en/slug-late/' )['status'] ],
+            'Translating the slug also clears the copy for the other device type' );
+        // 不會轉址的照常寫入：翻譯後與原文相同，或 SEO Pack 存不下來（每次渲染都重新翻譯，不能因此永遠不快取）。
+        foreach ( [ '/en/slug-kept/' => 'a translated slug that equals the original', '/en/slug-unsaved/' => 'a slug that TranslatePress cannot save',
+            '/en/slug-legacy-empty/' => 'a slug whose translation is empty in the legacy SEO Pack',
+            '/en/slug-legacy-archive/' => 'a tag archive whose base slug the legacy SEO Pack translates again on every render' ] as $path => $label ) {
+            expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( $path ), 'x-ys-cache' ), $header( $fetch( $path ), 'x-ys-cache' ) ], 'Store a page with ' . $label );
+        }
+
+        // 自動翻譯預設不替爬蟲翻譯：爬蟲先開到有新文字的頁面時，那些文字仍是原文，不給其他訪客。一般訪客的渲染寫入後，爬蟲照常拿到它。
+        $crawler = [ 'User-Agent: Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)' ];
+        $untranslated = $fetch( '/en/auto-new/', $crawler );
+        $bypassed( $untranslated, 'A translated page that a crawler opens first while TranslatePress translates automatically' );
+        expect_same( [ true, null ], [ str_contains( $untranslated['body'], '原始內容' ), $stored( '/en/auto-new/' ) ], 'Text that TranslatePress left untranslated for a crawler is not stored' );
+        $autoMiss = $fetch( '/en/auto-new/' );
+        $autoHit = $fetch( '/en/auto-new/', $crawler );
+        expect_same( [ 'MISS', 'HIT', true ], [ $header( $autoMiss, 'x-ys-cache' ), $header( $autoHit, 'x-ys-cache' ), str_contains( $autoHit['body'], 'Translated content' ) ],
+            'The next visitor stores the translated page, which crawlers receive as well' );
+        foreach ( [ '/en/auto-any/' => 'when crawlers may trigger translations', '/en/crawled/' => 'without automatic translation', '/crawled/' => 'after TranslatePress was deactivated' ] as $path => $label ) {
+            expect_same( 'MISS', $header( $fetch( $path, $crawler ), 'x-ys-cache' ), 'A crawler render is a candidate ' . $label );
+            expect_same( true, is_array( $stored( $path ) ), 'A crawler render is stored ' . $label );
+        }
+
+        // 同意聲明外掛不對爬蟲顯示聲明（Cookie Notice），或不替爬蟲封鎖追蹤腳本（iubenda）：爬蟲的頁面不寫入。一般訪客的頁面寫入後，
+        // 爬蟲照常拿到它。
+        $noBanner = $fetch( '/consent-banner/', $crawler );
+        $bypassed( $noBanner, 'A page whose cookie notice was left out for a crawler' );
+        expect_same( [ false, null ], [ str_contains( $noBanner['body'], 'cookie-notice' ), $stored( '/consent-banner/' ) ], 'A page without its cookie notice is not stored' );
+        $bannerMiss = $fetch( '/consent-banner/' );
+        $bannerHit = $fetch( '/consent-banner/', $crawler );
+        expect_same( [ 'MISS', 'HIT', true, $bannerMiss['body'] ], [ $header( $bannerMiss, 'x-ys-cache' ), $header( $bannerHit, 'x-ys-cache' ), str_contains( $bannerHit['body'], 'cookie-notice' ), $bannerHit['body'] ],
+            'The next visitor stores the page with its cookie notice, which crawlers receive as well' );
+
+        // Polylang：網址與內容都沒有語言的頁面，依訪客的 cookie 或瀏覽器語言決定語言。副本只存預設語言，而且只送給也會看到預設語言的訪客；
+        // 偏好其他語言的訪客每次都由 Polylang 決定，他們的頁面不寫入。
+        $chinese = [ 'Accept-Language: zh-TW,zh;q=0.9,en;q=0.8' ];
+        $english = [ 'Accept-Language: en-US,en;q=0.9' ];
+        $language = static fn ( array $response ): string => preg_match( '~<p lang="(\w*)">~', $response['body'], $match ) ? $match[1] : '';
+        $mark = [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ];
+        foreach ( [ '/pll-product/' => 'an address without a language', '/pll-content/' => 'content without a language' ] as $path => $label ) {
+            $first = $fetch( $path, $english );
+            $bypassed( $first, 'The language of the first visitor for ' . $label );
+            expect_same( [ 'en', null ], [ $language( $first ), $stored( $path ) ], 'That visitor receives the page in English and it is not stored for ' . $label );
+            $defaultMiss = $fetch( $path, $chinese );
+            $defaultHit = $fetch( $path );
+            expect_same( [ 'MISS', 'HIT', 'zh', $mark ], [ $header( $defaultMiss, 'x-ys-cache' ), $header( $defaultHit, 'x-ys-cache' ), $language( $defaultHit ), $stored( $path )['language'] ?? null ],
+                'The default language is stored with its mark for ' . $label );
+            $other = $fetch( $path, $english );
+            expect_same( [ 'language', 'BYPASS', 'en' ], [ $header( $other, 'x-ys-cache-early' ), $header( $other, 'x-ys-cache' ), $language( $other ) ], 'A visitor with another language still receives it for ' . $label );
+            expect_same( [ 'HIT', 'zh' ], [ $header( $fetch( $path, $chinese ), 'x-ys-cache' ), $language( $fetch( $path, $chinese ) ) ], 'The stored copy stays in the default language for ' . $label );
+        }
+        // Polylang 在每一頁記下語言 cookie：回訪的訪客照樣補上快取，cookie 先於瀏覽器語言。
+        expect_same( [ 'MISS', 'HIT', 'language' ], [ $header( $fetch( '/pll-returning/', [ 'Cookie: pll_language=zh', ...$english ] ), 'x-ys-cache' ), $header( $fetch( '/pll-returning/', [ 'Cookie: pll_language=zh', ...$english ] ), 'x-ys-cache' ),
+            $header( $fetch( '/pll-returning/', [ 'Cookie: pll_language=en', ...$chinese ] ), 'x-ys-cache-early' ) ], 'A returning visitor fills the cache, and the language cookie comes before the browser' );
+        // 網址寫著語言的頁面與訪客的偏好無關：照常共用一份。
+        expect_same( [ 'MISS', 'HIT', [] ], [ $header( $fetch( '/pll-english/', [ 'Cookie: pll_language=en' ] ), 'x-ys-cache' ), $header( $fetch( '/pll-english/', $chinese ), 'x-ys-cache' ), $stored( '/pll-english/' )['language'] ?? null ],
+            'A page with the language in its address is shared with everyone' );
+        // 沒有開「偵測瀏覽器語言」：瀏覽器語言不影響，記得其他語言的訪客仍看到那個語言。
+        expect_same( [ 'MISS', 'HIT', 'language' ], [ $header( $fetch( '/pll-undetected/', $english ), 'x-ys-cache' ), $header( $fetch( '/pll-undetected/', $english ), 'x-ys-cache' ),
+            $header( $fetch( '/pll-undetected/', [ 'Cookie: pll_language=en' ] ), 'x-ys-cache-early' ) ], 'Only the language cookie matters while detection is off' );
+        // 每種語言各有網域：網域就決定了語言，首頁也給同一個網域的每一位訪客共用。
+        expect_same( [ 'MISS', 'HIT', [] ], [ $header( $fetch( '/pll-domains/', $english ), 'x-ys-cache' ), $header( $fetch( '/pll-domains/', $chinese ), 'x-ys-cache' ), $stored( '/pll-domains/' )['language'] ?? null ],
+            'With one domain per language the home page is shared with everyone' );
+        // 網站自己命名的語言 cookie。
+        expect_same( [ 'MISS', [ 'cookie' => 'site_language' ] + $mark, 'language' ], [ $header( $fetch( '/pll-renamed/', $chinese ), 'x-ys-cache' ), $stored( '/pll-renamed/' )['language'] ?? null,
+            $header( $fetch( '/pll-renamed/', [ 'Cookie: site_language=en', ...$chinese ] ), 'x-ys-cache-early' ) ], 'The mark carries the name of the language cookie' );
+        // 另一個外掛也決定偏好的語言（例如依國家）：讀取器比對不出來，不寫入。
+        $located = $fetch( '/pll-located/', $chinese );
+        $bypassed( $located, 'A page whose language another plugin chooses' );
+        expect_same( null, $stored( '/pll-located/' ), 'A page whose language another plugin chooses is not stored' );
+        // 開著語言偵測的首頁：偏好其他語言的訪客由 Polylang 轉走，其他人看到預設語言。從網站裡點到首頁時 Polylang 不問偏好，副本一樣要標記。
+        // Polylang 為了別的快取外掛替這一頁定義 DONOTCACHEPAGE：讀取器自己判斷語言，不需要它。
+        $home = [ ...$chinese, 'Referer: https://' . FIXTURE_HOST . '/clean/' ];
+        expect_same( [ 302, 'MISS', 'HIT', $mark ], [ $fetch( '/pll-home/', $english )['status'], $header( $fetch( '/pll-home/', $home ), 'x-ys-cache' ), $header( $fetch( '/pll-home/', $chinese ), 'x-ys-cache' ), $stored( '/pll-home/' )['language'] ?? null ],
+            'The home page is cached for visitors who prefer the default language' );
+        // 首頁的第 2 頁（/page/2/）不問訪客偏好，對每個人都是預設語言；Polylang 照樣替它定義 DONOTCACHEPAGE。
+        expect_same( [ 'MISS', 'HIT', [] ], [ $header( $fetch( '/pll-home/page/2/', $english ), 'x-ys-cache' ), $header( $fetch( '/pll-home/page/2/', $chinese ), 'x-ys-cache' ), $stored( '/pll-home/page/2/' )['language'] ?? null ],
+            'Further pages of the home page are the same for everyone' );
+        // 提前快取不寫入的渲染（依訪客所在地計價）：照 Polylang 的意思不讓別的快取外掛存下首頁。
+        expect_same( [ 'yes', 'BYPASS', '' ], [ $header( $denied = $fetch( '/pll-denied-home/', [ 'X-Fixture-Varies-By-Location: 1', ...$home ] ), 'x-fixture-home-not-cached' ), $header( $denied, 'x-ys-cache' ),
+            $header( $fetch( '/pll-denied-home/', $home ), 'x-fixture-home-not-cached' ) ], 'Polylang keeps the home page out of other caches when this render is not stored' );
+        $redirected = $fetch( '/pll-home/', $english );
+        expect_same( [ 302, 'language' ], [ $redirected['status'], $header( $redirected, 'x-ys-cache-early' ) ], 'Other visitors are still redirected from the home page' );
+        expect_same( [ 'MISS', 'HIT', [] ], [ $header( $fetch( '/pll-undetected-home/' ), 'x-ys-cache' ), $header( $fetch( '/pll-undetected-home/', [ 'Cookie: pll_language=en' ] ), 'x-ys-cache' ), $stored( '/pll-undetected-home/' )['language'] ?? null ],
+            'Without detection the home page is the same for everyone' );
+
         // 公開版本補上輪播首張圖的 srcset：網站原文由樣板的緩衝處理，翻譯頁在翻譯完成後處理，訪客與快取拿到的相同。
         foreach ( [ '/hero/', '/en/hero/' ] as $path ) {
             $heroMiss = $fetch( $path );
@@ -1721,7 +1996,8 @@ namespace {
         // 其他外掛在更外層的輸出緩衝最後才改寫頁面：存下的是訪客收到的版本，不是改寫之前的版本。
         $rewritten = '<p>其他外掛最後才改寫：原始內容';
         foreach ( [ '/outer-rewrite/' => 'that another plugin rewrites at the end', '/outer-cleaned/' => 'on a site where a plugin discards stray output',
-            '/outer-gzip/' => 'that another plugin compresses', '/outer-gzip-early/' => 'that another plugin marks as compressed before the template' ] as $path => $label ) {
+            '/outer-gzip/' => 'that another plugin compresses', '/outer-gzip-early/' => 'that another plugin marks as compressed before the template',
+            '/outer-gzip-length/' => 'that another plugin compresses and sends with its length', '/outer-timing/' => 'to which another plugin adds a Server-Timing header at the end' ] as $path => $label ) {
             $outerMiss = $fetch( $path );
             expect_same( [ 'MISS', true ], [ $header( $outerMiss, 'x-ys-cache' ), str_contains( $outerMiss['body'], $rewritten ) ], 'The visitor receives a page ' . $label );
             $outerHit = $fetch( $path );
@@ -1746,6 +2022,20 @@ namespace {
         $reopened = $fetch( '/outer-closed-reopened/' );
         $bypassed( $reopened, 'A page that a plugin rewrites in a buffer we cannot see' );
         expect_same( [ true, null ], [ str_contains( $reopened['body'], $rewritten ), $stored( '/outer-closed-reopened/' ) ], 'That page is delivered as usual and not stored' );
+        // php.ini 開著 output_buffering（預設 4096）時，外掛的迴圈連那一層也關掉，再開自己的：一樣看不到最後的版本，不寫入。沒有再開的照常寫入。
+        $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+        $buffered = stream_socket_get_name( $probe, false );
+        fclose( $probe );
+        $servers[] = $start( $buffered, [ '-d', 'output_buffering=4096' ] );
+        $iniReopened = $fetch( '/outer-closed-reopened-ini/', [], false, $buffered );
+        $bypassed( $iniReopened, 'A page that a plugin rewrites in a buffer that replaced the one of php.ini' );
+        expect_same( [ true, null ], [ str_contains( $iniReopened['body'], $rewritten ), $stored( '/outer-closed-reopened-ini/' ) ], 'That page is delivered as usual and not stored either' );
+        foreach ( [ '/outer-closed-ini/' => false, '/outer-rewrite-ini/' => true ] as $path => $changed ) {
+            $iniMiss = $fetch( $path, [], false, $buffered );
+            $iniHit = $fetch( $path, [], false, $buffered );
+            expect_same( [ 'MISS', 'HIT', $changed, $iniMiss['body'] ], [ $header( $iniMiss, 'x-ys-cache' ), $header( $iniHit, 'x-ys-cache' ), str_contains( $iniHit['body'], $rewritten ), $iniHit['body'] ],
+                'Pages are cached as delivered while php.ini buffers the output: ' . $path );
+        }
         // 標頭與內容都以最後的版本判斷。
         foreach ( [ '/outer-nocache/' => 'A page that another plugin marks as uncacheable at the end', '/outer-donotcache/' => 'A page for which another plugin defines DONOTCACHEPAGE at the end',
             '/outer-visitor/' => 'A page to which another plugin adds the visitor\'s address', '/outer-gzip-cookie/' => 'A compressed page that varies by cookie' ] as $path => $label ) {
@@ -1757,6 +2047,24 @@ namespace {
         $fetch( '/outer-webp/', [ 'Accept: text/html,image/avif,image/webp,*/*;q=0.8' ] );
         $webpHit = $fetch( '/outer-webp/' );
         expect_same( [ 'HIT', true ], [ $header( $webpHit, 'x-ys-cache' ), str_contains( $webpHit['body'], '/photo.jpg' ) ], 'A page rendered for a WebP browser is shared with the original images' );
+        // iubenda 不替爬蟲與帶著 X-Requested-With 的請求封鎖追蹤腳本。爬蟲的頁面不寫入；LINE、Facebook 在 Android 的內建瀏覽器以這個標頭
+        // 帶上 App 的套件名稱，渲染時拿掉它，這位訪客與之後的訪客拿到的頁面相同。
+        $unblocked = $fetch( '/outer-consent/', $crawler );
+        $bypassed( $unblocked, 'A page whose scripts a consent plugin left alone for a crawler' );
+        expect_same( [ false, null ], [ str_contains( $unblocked['body'], $rewritten ), $stored( '/outer-consent/' ) ], 'A page whose scripts were not blocked is not stored' );
+        $blockedMiss = $fetch( '/outer-consent/', [ 'X-Requested-With: jp.naver.line.android' ] );
+        $blockedHit = $fetch( '/outer-consent/', $crawler );
+        expect_same( [ 'MISS', true, 'HIT', $blockedMiss['body'] ], [ $header( $blockedMiss, 'x-ys-cache' ), str_contains( $blockedMiss['body'], $rewritten ), $header( $blockedHit, 'x-ys-cache' ), $blockedHit['body'] ],
+            'An in-app browser stores the page that every other visitor receives, with its scripts blocked' );
+        // 任何人都能送出 WordPress 當成 JSON 的請求：外掛因此沒有處理的頁面不能給其他訪客；存好的頁面照常送給這種請求。
+        $json = [ 'Accept: text/html, application/json' ];
+        $negotiated = $fetch( '/outer-negotiated/', $json );
+        $bypassed( $negotiated, 'A page rendered for a JSON request' );
+        expect_same( [ false, null ], [ str_contains( $negotiated['body'], $rewritten ), $stored( '/outer-negotiated/' ) ], 'The page that another plugin left alone for a JSON request is not stored' );
+        $negotiatedMiss = $fetch( '/outer-negotiated/' );
+        $negotiatedHit = $fetch( '/outer-negotiated/', $json );
+        expect_same( [ 'MISS', 'HIT', true, $negotiatedMiss['body'] ], [ $header( $negotiatedMiss, 'x-ys-cache' ), $header( $negotiatedHit, 'x-ys-cache' ), str_contains( $negotiatedHit['body'], $rewritten ), $negotiatedHit['body'] ],
+            'The next visitor receives and stores the whole page, which is served to JSON requests as well' );
         // 超過可存大小的頁面照常完整送出，不寫入。
         $large = $fetch( '/outer-large/' );
         $bypassed( $large, 'A page over the size limit' );
@@ -1946,8 +2254,7 @@ namespace {
         fwrite( STDERR, $error->getMessage() . "\n" . (string) @file_get_contents( $log ) );
         $failure = true;
     } finally {
-        if ( is_resource( $server ) ) {
-            fclose( $pipes[0] );
+        foreach ( array_filter( $servers, 'is_resource' ) as $server ) {
             proc_terminate( $server );
             proc_close( $server );
         }

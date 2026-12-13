@@ -82,4 +82,8 @@ add_action( 'plugins_loaded', static function (): void {
     }
 }, 5 );
 
+// 語言在網址時，Polylang 在 plugins_loaded 優先序 1 就決定這次請求的語言，比 YSCache::instance() 早：它問了訪客的偏好就記下來。
+add_filter( 'pll_preferred_language', [ \YangSheep\Cache\YSCacheIntegrations::class, 'languageAsked' ], PHP_INT_MAX );
+add_action( 'pll_home_requested', [ \YangSheep\Cache\YSCacheIntegrations::class, 'polylangHome' ], 10, 0 );
+
 add_action( 'plugins_loaded', [ \YangSheep\Cache\YSCache::class, 'instance' ], 11 );

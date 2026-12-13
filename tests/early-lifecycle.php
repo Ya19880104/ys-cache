@@ -104,6 +104,7 @@ namespace {
     /** 測試替身：文章物件（只帶這些測試用到的欄位）與它的固定網址。 */
     final class WP_Post {
         public int $ID = 0;
+        public string $post_type = 'post';
         public string $post_name = '';
         public string $post_status = 'publish';
         public string $post_password = '';
@@ -115,8 +116,19 @@ namespace {
         }
     }
 
+    /**
+     * 與 WordPress 相同：沒有註冊固定網址的類型（折價券、表單紀錄）得到 /?post_type=…&p=…，路徑是首頁的。
+     * WooCommerce 的商品變體同樣沒有公開頁面，但 WC_Post_Data::variation_post_link() 把它的網址換成父商品的，帶著變體的屬性。
+     */
     function get_permalink( $post ): string {
-        return home_url( '/' . $post->post_name . '/' );
+        if ( $post->post_type === 'product_variation' ) {
+            return home_url( '/shirt/?attribute_size=' . $post->post_name );
+        }
+        return home_url( $post->post_type === 'post' ? '/' . $post->post_name . '/' : '/?post_type=' . $post->post_type . '&p=' . $post->ID );
+    }
+
+    function is_post_type_viewable( $type ): bool {
+        return $type === 'post';
     }
 
     function get_post( int $id ) {
@@ -318,6 +330,7 @@ namespace {
         require YS_CACHE_DIR . 'src/YSCacheEarlyStore.php';
         require YS_CACHE_DIR . 'src/YSCacheEarlyRequest.php';
         require YS_CACHE_DIR . 'src/YSCacheEarly.php';
+    require YS_CACHE_DIR . 'src/YSCacheInvalidation.php';
         require YS_CACHE_DIR . 'src/YSCacheEmptyCart.php';
         require YS_CACHE_DIR . 'src/YSCacheIntegrations.php';
         require YS_CACHE_DIR . 'src/YSCacheAliases.php';
@@ -871,9 +884,12 @@ namespace {
         // YS CART 的商品與分類下架、刪除或停用時，不論「自動清除」設定都清掉它們自己的網址（讀取器在 WordPress 檢查狀態前送出）。
         $GLOBALS['hooks'] = [];
         Early::observeChanges();
-        // Elementor 的維護模式（即將推出）開關或換範本時，訪客看到的每一頁都換了：清除全站。其他 Elementor 選項不清。
+        // 維護模式、即將推出與全站密碼外掛的開關：訪客看到的每一頁都換了，清除全站。這些外掛的其他選項不清（CMP 的訂閱名單由訪客寫入）。
         foreach ( [ 'elementor_maintenance_mode_mode' => true, 'elementor_maintenance_mode_template_id' => true, 'elementor_maintenance_mode_exclude_mode' => false,
-            'elementor_safe_mode' => false ] as $option => $purges ) {
+            'elementor_safe_mode' => false, 'wpmm_settings' => true, 'seedprod_settings' => true, 'mtnc-options' => true, 'maintenance_options' => true,
+            'ucp_options' => true, 'signals_csmm_options' => true, 'niteoCS_status' => true, 'niteoCS_activation' => true, 'wp_maintenance_active' => true,
+            'password_protected_status' => true, 'jr_ps_settings' => true, 'members_settings' => true, 'niteoCS_subscribers_list' => false,
+            'ucp_notices' => false, 'wpmm_settings_redirect' => false ] as $option => $purges ) {
             $beforeOption = Store::snapshot( $directory, $path );
             run_hook( 'updated_option', [ $option ] );
             expect_same( $purges, $beforeOption !== Store::snapshot( $directory, $path ), 'Saving ' . $option );
@@ -968,6 +984,19 @@ namespace {
             unset( $GLOBALS['options']['home'], $GLOBALS['home_url_host'], $GLOBALS['home_url_scheme'] );
             expect_same( [ [ '', 'store.example.test' ], $shopCleared ], [ $hosts, $copies() ], 'Clear the store copies of a scheduled unpublish during ' . $label );
         }
+        // 商品頁的副本只有翻譯服務抓過的那一份（GTranslate 付費版的 X-GT-Lang）：下架時照樣清除，翻譯服務才不會繼續收到它。
+        $GLOBALS['alloptions'] = [ 'active_plugins' => serialize( [ 'gtranslate/gtranslate.php', 'ys-cart/ys-cart.php' ] ) ] + ( $GLOBALS['alloptions'] ?? [] );
+        $GLOBALS['options']['GTranslate'] = [ 'pro_version' => 1, 'default_language' => 'zh-TW', 'incl_langs' => [ 'zh-TW', 'fr' ], 'fincl_langs' => [ 'zh-CN' ] ];
+        Early::config( $settings, true );
+        foreach ( [ 'd--fr', 'm--zh-cn' ] as $proxied ) {
+            $resetRows();
+            Store::write( $directory, $host, '/shop/', Store::snapshot( $directory, '/shop/' ), $headers, $current, 300, $proxied, '', null, 'product=soap' );
+            expect_same( true, Store::read( $directory, $host, '/shop/', $proxied, 'product=soap' ) !== null, 'Fixture: the translation service fetched the product page: ' . $proxied );
+            run_hook( 'ys_ec_product_auto_unpublished', [ 7 ] );
+            expect_same( null, Store::read( $directory, $host, '/shop/', $proxied, 'product=soap' ), 'Clear the copy of an unpublished product that only a translation service fetched: ' . $proxied );
+        }
+        unset( $GLOBALS['alloptions']['active_plugins'], $GLOBALS['options']['GTranslate'], $GLOBALS['option_cache']['GTranslate'] );
+        Early::config( $settings, true );
         foreach ( [
             'a new draft' => [ 'ys_ec_product_saved', [ 12, [ 'status' => 'draft' ], false ], [] ],
             'a duplicated product' => [ 'ys_ec_product_saved', [ 7, [ 'status' => 'draft', 'title' => 'Copy' ], false ], [] ],
@@ -1085,8 +1114,56 @@ namespace {
         }
         expect_same( [ 'post' => false, 'english' => false, 'other' => true ], $state, 'Clear the translated address that was computed before the post was hidden' );
         unset( $GLOBALS['posts'], $GLOBALS['trp_hidden'] );
+        // 沒有公開頁面的內容（折價券、表單紀錄）刪除、移到回收桶或改成草稿：沒有任何一頁顯示它，什麼都不清。它們的固定網址是
+        // /?post_type=…&p=…，只看路徑會清掉首頁；在 Weglot、ConveyThis 的網站則會清掉整個提前快取。
+        $coupon = new WP_Post( [ 'ID' => 61, 'post_type' => 'shop_coupon', 'post_name' => 'welcome10', 'post_status' => 'publish' ] );
+        $hideCoupon = static function ( string $label ) use ( $coupon, $directory, $host, $headers, $current ): void {
+            foreach ( [
+                'deleted' => [ [ 'before_delete_post', [ 61, $coupon ] ] ],
+                'moved to the trash' => [ [ 'wp_trash_post', [ 61 ] ], [ 'pre_post_update', [ 61, [ 'post_status' => 'trash' ] ] ],
+                    [ 'post_updated', [ 61, new WP_Post( [ 'ID' => 61, 'post_type' => 'shop_coupon', 'post_status' => 'trash' ] ), $coupon ] ] ],
+            ] as $change => $events ) {
+                foreach ( [ '/', '/hidden-post/', '/fr/article-cache/' ] as $route ) {
+                    Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm' );
+                }
+                $GLOBALS['posts'] = [ 61 => $coupon ];
+                foreach ( $events as [ $hook, $args ] ) {
+                    run_hook( $hook, $args );
+                }
+                unset( $GLOBALS['posts'] );
+                $state = [];
+                foreach ( [ '/', '/hidden-post/', '/fr/article-cache/' ] as $route ) {
+                    $state[ $route ] = Store::read( $directory, $host, $route, 'm' ) !== null;
+                }
+                expect_same( [ '/' => true, '/hidden-post/' => true, '/fr/article-cache/' => true ], $state, 'Keep every page when a coupon is ' . $change . ' ' . $label );
+            }
+        };
+        $hideCoupon( 'on a site without a translation service' );
+        // 商品變體也沒有自己的頁面，但父商品頁顯示它：刪除、停用或移到回收桶時清除父商品頁，其他頁面不受影響。
+        $variation = new WP_Post( [ 'ID' => 62, 'post_type' => 'product_variation', 'post_name' => 'small', 'post_status' => 'publish' ] );
+        $hidden = static fn ( string $status ): WP_Post => new WP_Post( [ 'ID' => 62, 'post_type' => 'product_variation', 'post_name' => 'small', 'post_status' => $status ] );
+        foreach ( [
+            'deleted' => [ [ 'before_delete_post', [ 62, $variation ] ] ],
+            'disabled' => [ [ 'pre_post_update', [ 62, [ 'post_status' => 'private' ] ] ], [ 'post_updated', [ 62, $hidden( 'private' ), $variation ] ] ],
+            'moved to the trash' => [ [ 'wp_trash_post', [ 62 ] ], [ 'pre_post_update', [ 62, [ 'post_status' => 'trash' ] ] ], [ 'post_updated', [ 62, $hidden( 'trash' ), $variation ] ] ],
+        ] as $change => $events ) {
+            foreach ( [ '/', '/shirt/', '/hidden-post/' ] as $route ) {
+                Store::write( $directory, $host, $route, Store::snapshot( $directory, $route ), $headers, $current, 300, 'm' );
+            }
+            $GLOBALS['posts'] = [ 62 => $variation ];
+            foreach ( $events as [ $hook, $args ] ) {
+                run_hook( $hook, $args );
+            }
+            unset( $GLOBALS['posts'] );
+            $state = [];
+            foreach ( [ '/', '/shirt/', '/hidden-post/' ] as $route ) {
+                $state[ $route ] = Store::read( $directory, $host, $route, 'm' ) !== null;
+            }
+            expect_same( [ '/' => true, '/shirt/' => false, '/hidden-post/' => true ], $state, 'Clear only the product page when one of its variations is ' . $change );
+        }
         // Weglot、ConveyThis 的翻譯頁以它們服務上的 slug 為網址（/fr/article-cache/），換算不出來：隱藏內容時清除整個提前快取。
         define( 'WEGLOT_VERSION', '6.5.1' );
+        $hideCoupon( 'on a Weglot site' );
         $serviceKeys = [ 'post' => '/hidden-post/', 'translated' => '/fr/article-cache/', 'other' => '/about/' ];
         $resetRows();
         $GLOBALS['ys_products'][13] = [ 'slug' => 'ceramic', 'status' => 'publish' ];
