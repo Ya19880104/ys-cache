@@ -36,11 +36,20 @@ final class YSCacheEarly {
                     . 'pys_(?:core|facebook|ga|google_ads|consent|pbid_secret)$|xoo-el-|cpfence|'
                     . 'woocommerce_(?:coming_soon|store_pages_only|cart_page_id|checkout_page_id|myaccount_page_id|default_customer_address|currency|calc_taxes)$|'
                     // TranslatePress 的各組設定（附加元件頁開關 Multiple Domains、SEO Pack 等，與 YSCacheInvalidation 的清單相同）：
-                    // 關閉自動清除時也要清提前快取，快取頁的 hreflang 與語言切換連結才不會停在舊設定。
-                    . 'trp_(?:settings|advanced_settings|language_switcher_settings|add_ons_settings|ald_settings)$|ys_tp_settings$)/i', $option ) ) {
+                    // 關閉自動清除時也要清提前快取，快取頁的 hreflang 與語言切換連結才不會停在舊設定。Polylang 的設定也一樣，
+                    // 讀取器還依副本裡記下的預設語言與「偵測瀏覽器語言」決定要不要送出首頁。
+                    . 'trp_(?:settings|advanced_settings|language_switcher_settings|add_ons_settings|ald_settings)$|ys_tp_settings$|polylang$)/i', $option ) ) {
                     self::invalidateSite();
                 }
             } );
+        }
+        // Polylang 的語言（language 分類）新增、修改或刪除時 polylang 選項不一定改變：副本裡記下的語言清單同樣過時，一樣清除。
+        foreach ( [ 'created_term', 'edited_term', 'delete_term' ] as $hook ) {
+            add_action( $hook, static function ( $term, $termTaxonomy, $taxonomy ): void {
+                if ( $taxonomy === 'language' ) {
+                    self::invalidateSite();
+                }
+            }, 10, 3 );
         }
         add_action( 'admin_init', static function (): void {
             // PixelYourSite 12 的設定寫在自己的資料表，從管理請求判斷。

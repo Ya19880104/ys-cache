@@ -97,21 +97,79 @@ try {
         'Set-Cookie: synthetic-session=1',
         'Pragma: no-cache',
         'Vary: Cookie',
+        'Vary: Accept, Cookie',
+        'Vary: accept, content-type, user-agent',
+        'Vary: Accept-Language',
+        'Vary: *',
+        'X-Frame-Options: DENY',
         "Content-Security-Policy-Report-Only: script-src 'nonce-synthetic'",
         'Location: /elsewhere/',
         "X-Frame-Options: SAMEORIGIN\r\nSet-Cookie: synthetic=1",
     ] as $header ) {
         expect_same( false, YSCacheEarlyStore::write( $directory, $host, $path, $snapshot, [ ...$headers, $header ], $html, 60, 'd' ), 'Reject unsafe response headers: ' . $header );
     }
+    // 已連線的 Jetpack 在每個前台頁面送出 Vary: accept, content-type（Request::is_frontend()，已有的 Vary 併在後面）。寫入端只存一般瀏覽器
+    // 請求的 HTML（JSON、XML 請求不寫入），所以同一份副本不會因這兩個請求標頭而不同。副本不存這個 Vary，讀取器命中時送出自己的。
+    foreach ( [ [ 'Vary: accept, content-type' ], [ 'Vary: Content-Type,Accept' ], [ 'Vary: Accept-Encoding', 'Vary: accept, content-type, accept-encoding' ] ] as $vary ) {
+        $label = implode( ' | ', $vary );
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/jetpack/', YSCacheEarlyStore::snapshot( $directory, '/jetpack/' ), [ ...$headers, ...$vary ], $html, 60, 'd' ),
+            'Store a page that varies only by the type a request accepts: ' . $label );
+        expect_same( [ ...$headers, ...( $vary[0] === 'Vary: Accept-Encoding' ? [ 'Vary: Accept-Encoding' ] : [] ) ], YSCacheEarlyStore::read( $directory, $host, '/jetpack/', 'd' )['headers'] ?? null,
+            'The copy does not keep that Vary: ' . $label );
+    }
+    // 外掛以 header( …, false ) 再送一次同一行標頭：副本只存一行。同一個標頭有兩個不同的值時不知道瀏覽器用哪一個（上面的 X-Frame-Options: DENY），不寫入。
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/repeated/', YSCacheEarlyStore::snapshot( $directory, '/repeated/' ),
+        [ ...$headers, 'X-Frame-Options: SAMEORIGIN', 'Strict-Transport-Security: max-age=63072000' ], $html, 60, 'd' ), 'Store a page whose security headers repeat' );
+    expect_same( $headers, YSCacheEarlyStore::read( $directory, $host, '/repeated/', 'd' )['headers'] ?? null, 'Keep one line of a repeated header' );
+    // Facebook 粉絲專頁的嵌入碼這類外部腳本帶著固定的 nonce 屬性，網站沒有用 nonce 型 CSP：這個屬性沒有作用，照常寫入。
+    $facebook = '<script async defer crossorigin="anonymous" src="https://connect.facebook.net/zh_TW/sdk.js#xfbml=1&version=v18.0" nonce="AbCdEf12"></script>';
+    foreach ( [
+        'an external script' => '<!doctype html><html><body><div id="fb-root"></div>' . $facebook . '</body></html>',
+        'a preloaded file' => '<!doctype html><html><head><link rel="preload" as="script" href="/app.js" nonce="x"></head><body></body></html>',
+        'an external module next to inline code' => '<!doctype html><html><body><script>var a = "<b>";</script><script type="module" src="/app.js" nonce="x"></script></body></html>',
+        'a policy without nonces' => '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests"></head><body>' . $facebook . '</body></html>',
+        'a nonce only mentioned in an attribute value' => '<!doctype html><html><body><script data-help="send the nonce=value pair">run()</script></body></html>',
+    ] as $label => $page ) {
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/fixed-nonce/', YSCacheEarlyStore::snapshot( $directory, '/fixed-nonce/' ), $headers, $page, 60, 'd' ), 'Store a fixed nonce on ' . $label );
+    }
+    // 內嵌的 <script>、<style> 帶 nonce，或頁面以 <meta> 宣告帶 nonce 的 CSP：nonce 屬於這一次回應（網頁伺服器送出的 CSP 標頭 WordPress 看不到）。
     foreach ( [
         '<html><script nonce="synthetic"></script></html>',
         '<!doctype html><html><body><style nonce="x"></style></body></html>',
-        '<!doctype html><html><body><link rel="preload" nonce="x"></body></html>',
+        '<!doctype html><html><body><script type="module" nonce="x">import "/app.js";</script></body></html>',
+        '<!doctype html><html><body><SCRIPT NONCE=x>run()</SCRIPT></body></html>',
+        '<!doctype html><html><body><script data-note="a>b" nonce="x">run()</script></body></html>',
+        '<!doctype html><html><body><script data-src="/app.js" nonce="x">run()</script></body></html>',
+        '<!doctype html><html><body><script data-note="x src=y" nonce="x">run()</script></body></html>',
+        '<!doctype html><html><body><script data-note=it\'s nonce="x">run()</script></body></html>',
+        '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src \'nonce-AbCdEf12\'"></head><body>' . $facebook . '</body></html>',
+        '<!doctype html><html><head><meta content="script-src \'nonce-x\'" http-equiv=content-security-policy></head><body></body></html>',
         '<!doctype html><html><body><div data-ys-ec-partition-key="abc"></div></body></html>',
         '<!doctype html><html><body>truncated',
     ] as $unsafe ) {
-        expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/unsafe/', YSCacheEarlyStore::snapshot( $directory, '/unsafe/' ), $headers, $unsafe, 60, 'd' ), 'Reject response-specific or incomplete HTML' );
+        expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/unsafe/', YSCacheEarlyStore::snapshot( $directory, '/unsafe/' ), $headers, $unsafe, 60, 'd' ), 'Reject response-specific or incomplete HTML: ' . $unsafe );
     }
+    // storable()：寫入失敗時分辨原因。內容、標頭或大小讓這份回應永遠不能存時是 false（寫入端標成 BYPASS）；渲染期間被清除、鎖被占住是暫時的，
+    // 仍是 true（維持 MISS，下一次請求再寫入）。
+    expect_same( true, YSCacheEarlyStore::storable( $host, $path, $snapshot, $headers, $html, 60, 'd' ), 'A page that can be stored' );
+    $noise = '<!doctype html><html><body><p>' . base64_encode( random_bytes( 1200000 ) ) . '</p></body></html>';
+    foreach ( [
+        'an inline nonce' => [ $headers, str_replace( '</body>', '<script nonce="x">run()</script></body>', $html ) ],
+        'two different values of one header' => [ [ ...$headers, 'X-Frame-Options: DENY' ], $html ],
+        'a request to clear site data' => [ [ ...$headers, 'Clear-Site-Data: "cache"' ], $html ],
+        'a page that does not shrink under the stored limit' => [ $headers, $noise ],
+        'an incomplete page' => [ $headers, '<!doctype html><html><body>truncated' ],
+    ] as $label => [ $refusedHeaders, $refusedHtml ] ) {
+        expect_same( false, YSCacheEarlyStore::storable( $host, $path, $snapshot, $refusedHeaders, $refusedHtml, 60, 'd' ), 'Never storable: ' . $label );
+        expect_same( false, YSCacheEarlyStore::write( $directory, $host, $path, YSCacheEarlyStore::snapshot( $directory, $path ), $refusedHeaders, $refusedHtml, 60, 'd' ), 'Never written: ' . $label );
+    }
+    $lock = fopen( $directory . '/.lock', 'r+b' );
+    expect_same( true, flock( $lock, LOCK_EX ), 'Hold the store lock as another request would' );
+    expect_same( [ false, true ], [ YSCacheEarlyStore::write( $directory, $host, '/busy/', YSCacheEarlyStore::snapshot( $directory, '/busy/' ), $headers, $html, 60, 'd' ),
+        YSCacheEarlyStore::storable( $host, '/busy/', YSCacheEarlyStore::snapshot( $directory, '/busy/' ), $headers, $html, 60, 'd' ) ], 'A busy lock is only a passing refusal' );
+    flock( $lock, LOCK_UN );
+    fclose( $lock );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/busy/', YSCacheEarlyStore::snapshot( $directory, '/busy/' ), $headers, $html, 60, 'd' ), 'The next request writes once the lock is free' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, $path, $snapshot, [ 'Content-Type: application/json' ], $html, 60, 'd' ), 'Reject non-HTML response' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, $path, $snapshot, $headers, $html, 60, 'D/../x' ), 'Reject malformed variants' );
 
@@ -137,6 +195,8 @@ try {
     ] as $label => [ $fragmentHeaders, $fragmentBody ] ) {
         expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $fragmentHeaders, $fragmentBody, 600, 'm', '', null, $fq ), 'Reject fragments with ' . $label );
     }
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $jsonHeaders, str_replace( '<p>', '<script src=\"\/cart.js\" nonce=\"abc\"><\/script><p>', $json ), 600, 'm', '', null, $fq ),
+        'Write fragments with a fixed nonce on an external script' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $jsonHeaders, $json, 600, 'd' ), 'Never store JSON under the page key' );
     expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/' ) && YSCacheEarlyStore::read( $directory, $host, '/', 'd', $fq ) === null, 'Purging the home page clears the fragments too' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/wp-admin/', YSCacheEarlyStore::snapshot( $directory, '/wp-admin/' ) ?? [], $headers, $html, 60, 'd' ), 'Reject private paths' );

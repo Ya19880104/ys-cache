@@ -344,6 +344,11 @@ namespace {
         return $GLOBALS['pll_homes'][ $language ] ?? home_url( '/' );
     }
 
+    /** $GLOBALS['pll_default_locale'] 是 Polylang 預設語言的語系；沒有設定時與 Polylang 一樣回傳 false（還沒有語言）。 */
+    function pll_default_language( string $field = 'slug' ) {
+        return $field === 'locale' ? ( $GLOBALS['pll_default_locale'] ?? false ) : false;
+    }
+
     /** $GLOBALS['site_options'] 覆寫測試網站的選項。 */
     function get_option( string $name, $default = false ) {
         return ( $GLOBALS['site_options'] ?? [] )[ $name ] ?? [ 'page_for_posts' => 8, 'show_on_front' => 'page', 'ys_ec_page_shop_id' => '13', 'ys_ec_page_cart_id' => '41', 'ys_ec_page_checkout_id' => '42',
@@ -1287,6 +1292,10 @@ namespace {
         expect_same( [ '/', '/x/', '/y/', '/edited/', '/gone/', '/cool/' ], array_keys( Preload::withFull( $edited, $wanted, $now, str_repeat( 'd', 32 ) )['pending'] ),
             'They join the normal order at the next purge' );
         expect_same( [ 7, 0 ], [ Preload::normalize( [ 'full_seq' => 7 ], $now )['full_seq'], Preload::normalize( [ 'full_seq' => 'x' ], $now )['full_seq'] ], 'Store the order marker' );
+        // 0.2.0-beta.5 的佇列檔沒有 full_seq：升級時清除全站那一次，上一版還沒輪到的頁面同樣回到清單的順序，從首頁開始。
+        $legacy = Preload::normalize( [ 'pending' => [ '/y/' => 5, '/gone/' => 5 ], 'seq' => 5, 'epoch' => str_repeat( 'b', 32 ), 'version' => '0.2.0-beta.5' ], $now, '0.2.0-beta.6' );
+        expect_same( [ '/', '/x/', '/y/', '/gone/' ], array_keys( Preload::withFull( $legacy, [ '/', '/x/', '/y/' ], $now, str_repeat( 'c', 32 ) )['pending'] ),
+            'After the update purge, pages left in an older queue file do not go before the home page' );
         // 重新檢查有了結果：成功就離開略過清單，仍然失敗就重新冷卻並換成新的原因。
         $fixed = Preload::withResult( $recheck, '/cool/', 5, [ 1, 1 ], true, false, false, $now + 5 );
         expect_same( [ false, [], [] ], [ isset( $fixed['pending']['/cool/'] ), $fixed['cooldown'], $fixed['notes'] ], 'A page that works again leaves the skipped list' );
@@ -1566,6 +1575,26 @@ namespace {
         Preload::persist();
         Preload::run();
         expect_same( [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], array_column( $GLOBALS['remote'], 0 ), 'Re-render only the purged page' );
+        // Polylang 開啟「偵測瀏覽器語言」時，首頁的語言依 Accept-Language 決定：預載以 Polylang 的預設語言送出。WP-Cron 裡的 get_locale()
+        // 是網站語言（WPLANG），可能是另一種語言，Polylang 會把首頁轉走，預載就永遠補不上。
+        $acceptLanguages = static fn (): array => array_map( static fn ( array $sent ): string => $sent[1]['headers']['Accept-Language'], $GLOBALS['remote'] );
+        expect_same( [ 'zh-TW,zh;q=0.9', 'zh-TW,zh;q=0.9' ], $acceptLanguages(), 'Preload in the site language without Polylang' );
+        $GLOBALS['pll_default_locale'] = 'en_US';
+        Store::invalidatePath( $directory, '/about/' );
+        Preload::purgedPage( '/about/' );
+        Preload::persist();
+        $GLOBALS['remote'] = [];
+        Preload::run();
+        expect_same( [ 'en-US,en;q=0.9', 'en-US,en;q=0.9' ], $acceptLanguages(), 'Preload in the Polylang default language' );
+        // 預設語言的語系是空的（語言資料不完整）時，沿用網站語言，不送出空的 Accept-Language。
+        $GLOBALS['pll_default_locale'] = '';
+        Store::invalidatePath( $directory, '/about/' );
+        Preload::purgedPage( '/about/' );
+        Preload::persist();
+        $GLOBALS['remote'] = [];
+        Preload::run();
+        expect_same( [ 'zh-TW,zh;q=0.9', 'zh-TW,zh;q=0.9' ], $acceptLanguages(), 'Preload in the site language when the Polylang default has no locale' );
+        unset( $GLOBALS['pll_default_locale'] );
         $GLOBALS['remote'] = [];
         Store::invalidateAll( $directory );
         $before = Preload::status()['coverage']['at'];

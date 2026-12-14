@@ -2,6 +2,12 @@
 // 供 tests/early-reader-http.php 使用：以 PHP 內建伺服器模擬 advanced-cache.php 呼叫早期讀取器。
 define( 'ABSPATH', (string) getenv( 'YS_TEST_ABSPATH' ) );
 $_SERVER['HTTPS'] = 'on';
+// wp-config.php 或 auto_prepend_file 的防火牆在 drop-in 之前以 header_register_callback() 加上標頭（例如安全標頭）。
+if ( isset( $_SERVER['HTTP_X_TEST_HEADER_CALLBACK'] ) ) {
+    header_register_callback( static function (): void {
+        header( 'X-Test-Firewall: kept' );
+    } );
+}
 $levels = ob_get_level();
 $read = require dirname( __DIR__, 2 ) . '/templates/early-cache.php';
 $read( [
@@ -23,6 +29,12 @@ if ( $moved !== null ) {
     header( 'Location: ' . $moved[0], true, $moved[1] );
     exit;
 }
+// 送出 Location 之後又輸出超過最外層緩衝大小的內容：標頭在中途送出。
+if ( explode( '?', (string) ( $_SERVER['REQUEST_URI'] ?? '' ) )[0] === '/moved-big/' ) {
+    header( 'Location: /fr/', true, 302 );
+    echo str_repeat( "<p>0123456789abcdef</p>\n", 120000 );
+    exit;
+}
 // 讀取器交回 WordPress 時，WordPress 會看到的請求。
 header( 'X-Test-Uri: ' . rawurlencode( (string) ( $_SERVER['REQUEST_URI'] ?? '' ) ) );
 header( 'X-Test-Query: ' . rawurlencode( (string) ( $_SERVER['QUERY_STRING'] ?? '' ) ) );
@@ -30,7 +42,8 @@ header( 'X-Test-Get: ' . rawurlencode( (string) json_encode( $_GET ) ) );
 header( 'X-Test-Request: ' . rawurlencode( (string) json_encode( $_REQUEST ) ) );
 header( 'X-Test-Stripped: ' . rawurlencode( defined( 'YS_CACHE_STRIPPED_QUERY' ) ? YS_CACHE_STRIPPED_QUERY : '-' ) );
 header( 'X-Test-Visitor-Uri: ' . rawurlencode( defined( 'YS_CACHE_REQUEST_URI' ) ? YS_CACHE_REQUEST_URI : '-' ) );
-// 讀取器替 WordPress 開啟的輸出緩衝層數。
+// 讀取器替 WordPress 開啟的輸出緩衝層數，以及每一層的回呼與往外送的大小（由外而內）。
 header( 'X-Test-Buffers: ' . ( ob_get_level() - $levels ) );
+header( 'X-Test-Handlers: ' . implode( ',', array_map( static fn ( array $layer ): string => $layer['name'] . ':' . $layer['chunk_size'], array_slice( ob_get_status( true ), $levels ) ) ) );
 header( 'Content-Type: text/plain' );
 echo 'WORDPRESS';

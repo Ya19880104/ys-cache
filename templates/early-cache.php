@@ -115,14 +115,18 @@ return static function ( $config = null ): void {
             && YSCacheEarlyRequest::strippable( $_SERVER, $_COOKIE, $config, (string) $request['path'] )
             ? YSCacheEarlyRequest::stripQuery( $_SERVER, $_GET, $_REQUEST, (array) ( $request['strip'] ?? [] ) ) : '';
         $remember();
-        if ( $stripped !== '' && ! defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
+        $restore = $stripped !== '' && ! defined( 'YS_CACHE_STRIPPED_QUERY' );
+        if ( $restore ) {
             define( 'YS_CACHE_STRIPPED_QUERY', $stripped );
-            YSCacheEarlyRequest::restoreRedirects( $stripped, (string) $config['host'] );
         }
         header( 'X-YS-Cache-Early: ' . $reason );
         // 比所有外掛更早開啟輸出緩衝：寫入端存下的是其他外掛都處理完、訪客實際收到的頁面。
         if ( YSCacheEarlyRequest::storablePage( $_SERVER, $config, (string) $request['path'] ) ) {
             YSCacheEarlyOutput::open();
+        }
+        // 補回轉址追蹤參數的那一層開在它裡面：YSCacheEarlyOutput::open() 要看得到 php.ini 的 output_buffering 開的那一層。
+        if ( $restore ) {
+            YSCacheEarlyRequest::restoreRedirects( $stripped, (string) $config['host'] );
         }
     };
     $entry = YSCacheEarlyStore::read( (string) ( $config['directory'] ?? '' ), (string) $config['host'], $request['path'], $request['variant'], (string) ( $request['query'] ?? '' ) );

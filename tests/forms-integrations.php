@@ -384,10 +384,22 @@ expect_same( true, $reduced( $chrome ), 'A visitor that Advanced Ads 2 takes for
 $only( '' );
 expect_same( false, $reduced( $chrome ), 'Advanced Ads 2 shows its ads to crawlers by default' );
 $office = [ 'HTTP_CF_CONNECTING_IP' => '203.0.113.20' ];
-foreach ( [ 'hides its ads from this address' => [ true, [ 'enabled' => '1', 'ips' => "203.0.113.20\r\n198.51.100.1" ] ], 'hides its ads from other addresses' => [ false, [ 'enabled' => '1', 'ips' => '198.51.100.1' ] ],
-    'has a list of addresses that is turned off' => [ false, [ 'ips' => '203.0.113.20' ] ], 'has no list of addresses' => [ false, [ 'enabled' => '1' ] ] ] as $label => [ $expected, $list ] ) {
-    $GLOBALS['advanced_ads'] = [ 'hide-for-ip-address' => $list ];
-    expect_same( $expected, $reduced( $chrome, '<p>Public page</p>', $office ), 'Advanced Ads ' . $label );
+$GLOBALS['advanced_ads'] = [ 'hide-for-ip-address' => [ 'enabled' => '1', 'ips' => '203.0.113.20' ] ];
+expect_same( false, $reduced( $chrome, '<p>Public page</p>', $office ), 'An address list left behind by a deactivated Advanced Ads' );
+define( 'ADVADS_VERSION', '2.0.5' );
+foreach ( [ 'Advanced Ads 2.0.5', 'A newer Advanced Ads' ] as $version ) {
+    if ( $version !== 'Advanced Ads 2.0.5' ) {
+        // 另一個外掛可能也有沒有前綴的同名函式，新版只看自己的。
+        function advads_get_user_ip_address() {
+            return $_SERVER['HTTP_X_REAL_IP'] ?? '';
+        }
+        $office = [ 'HTTP_X_REAL_IP' => '203.0.113.20', 'HTTP_CF_CONNECTING_IP' => '192.0.2.9' ];
+    }
+    foreach ( [ 'hides its ads from this address' => [ true, [ 'enabled' => '1', 'ips' => "203.0.113.20\r\n198.51.100.1" ] ], 'hides its ads from other addresses' => [ false, [ 'enabled' => '1', 'ips' => '198.51.100.1' ] ],
+        'has a list of addresses that is turned off' => [ false, [ 'ips' => '203.0.113.20' ] ], 'has no list of addresses' => [ false, [ 'enabled' => '1' ] ] ] as $label => [ $expected, $list ] ) {
+        $GLOBALS['advanced_ads'] = [ 'hide-for-ip-address' => $list ];
+        expect_same( $expected, $reduced( $chrome, '<p>Public page</p>', $office ), $version . ' ' . $label );
+    }
 }
 unset( $GLOBALS['advanced_ads'] );
 

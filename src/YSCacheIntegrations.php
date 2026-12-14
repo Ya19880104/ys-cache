@@ -770,8 +770,10 @@ final class YSCacheIntegrations {
 			: method_exists( '\Advanced_Ads', 'is_bot' ) && \Advanced_Ads::get_instance()->is_bot() ) ) {
 			return true;
 		}
-		return isset( $ads['hide-for-ip-address']['enabled'] ) && function_exists( 'advads_get_user_ip_address' ) &&
-			in_array( advads_get_user_ip_address(), array_map( 'trim', explode( "\n", (string) ( $ads['hide-for-ip-address']['ips'] ?? '' ) ) ), true );
+		// 2.0 剛推出這個設定的版本以沒有前綴的函式取得 IP。
+		$address = function_exists( 'advads_get_user_ip_address' ) ? 'advads_get_user_ip_address' : 'get_user_ip_address';
+		return isset( $ads['hide-for-ip-address']['enabled'] ) && defined( 'ADVADS_VERSION' ) && function_exists( $address ) &&
+			in_array( $address(), array_map( 'trim', explode( "\n", (string) ( $ads['hide-for-ip-address']['ips'] ?? '' ) ) ), true );
 	}
 
 	/**

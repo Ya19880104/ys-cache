@@ -151,44 +151,11 @@ final class YSCacheEarlyStore {
      * @param array      $language  這一頁的語言依訪客的偏好決定時，讀取器送出前要比對的資料（YSCacheIntegrations::languagePreference()）。
      */
     public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [] ): bool {
-        // 迷你購物車片段（FRAGMENTS_QUERY）是 JSON，其他一律是完整 HTML：兩種內容只能存在各自的鍵底下。
-        $fragments = $query === self::FRAGMENTS_QUERY;
-        if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
-            ! self::validCacheQuery( $query ) ||
-            $ttl < 1 || ! ( $fragments ? self::validFragments( $html ) : self::validHtml( $html ) ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $policy ) ) {
+        $record = self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language );
+        if ( $record === null ) {
             return false;
         }
-        $headers = self::safeHeaders( $headers, $fragments );
-        if ( $headers === null ) {
-            return false;
-        }
-        $path = self::canonicalPath( $path );
-        $body = gzencode( $html, 6 );
-        if ( ! is_string( $body ) || strlen( $body ) > self::MAX_STORED ) {
-            return false;
-        }
-        $host = strtolower( $host );
-        $key = self::entryKey( $host, $path, $variant, $query );
-        $now = time();
-        // 沒有參數、語言與訪客無關的項目不寫 query 與 language 欄位，與舊版寫入的項目格式相同。
-        $metadata = json_encode( [
-            'format' => self::FORMAT,
-            'host' => $host,
-            'path' => $path,
-        ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) + [
-            'variant' => $variant,
-            'generation' => $snapshot,
-            'created' => $now,
-            'expires' => $now + min( $ttl, self::MAX_TTL ),
-            'headers' => $headers,
-            'encoding' => 'gzip',
-            'etag' => substr( hash( 'sha256', $html ), 0, 32 ),
-            'body_hash' => hash( 'sha256', $body ),
-            'policy' => $policy,
-        ], JSON_UNESCAPED_SLASHES );
-        if ( ! is_string( $metadata ) || strlen( $metadata ) > self::MAX_METADATA ) {
-            return false;
-        }
+        [ $path, $key, $metadata, $body ] = $record;
         return self::locked( $directory, LOCK_EX | LOCK_NB, static function ( string $directory ) use ( $path, $snapshot, $key, $metadata, $body, $startedAt ): bool {
             if ( self::generations( $directory, $path ) !== $snapshot ||
                 ( $startedAt !== null && self::changedSince( $directory, $path, $startedAt ) ) ) {
@@ -208,6 +175,60 @@ final class YSCacheEarlyStore {
             }
             return self::replace( $target, $metadata . "\n" . $body );
         } ) === true;
+    }
+
+    /**
+     * write() 會不會因為回應本身（內容、標頭、大小或鍵的格式）拒絕：false 表示這份回應永遠不會寫入，寫入端標成 BYPASS。
+     * 不看儲存區，所以渲染期間被清除、鎖被占住這種下一次請求就會成功的拒絕仍是 true（維持 MISS）。參數與 write() 相同。
+     */
+    public static function storable( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', string $query = '', array $language = [] ): bool {
+        return self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language ) !== null;
+    }
+
+    /**
+     * 要寫入的項目：標準路徑、鍵、第一行的中繼資料與 gzip 壓縮的內容。回應本身不能存時回傳 null。
+     *
+     * @return array{0:string,1:string,2:string,3:string}|null
+     */
+    private static function record( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy, string $query, array $language ): ?array {
+        // 迷你購物車片段（FRAGMENTS_QUERY）是 JSON，其他一律是完整 HTML：兩種內容只能存在各自的鍵底下。
+        $fragments = $query === self::FRAGMENTS_QUERY;
+        if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
+            ! self::validCacheQuery( $query ) ||
+            $ttl < 1 || ! ( $fragments ? self::validFragments( $html ) : self::validHtml( $html ) ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $policy ) ) {
+            return null;
+        }
+        $headers = self::safeHeaders( $headers, $fragments );
+        if ( $headers === null ) {
+            return null;
+        }
+        $path = self::canonicalPath( $path );
+        $body = gzencode( $html, 6 );
+        if ( ! is_string( $body ) || strlen( $body ) > self::MAX_STORED ) {
+            return null;
+        }
+        $host = strtolower( $host );
+        $now = time();
+        // 沒有參數、語言與訪客無關的項目不寫 query 與 language 欄位，與舊版寫入的項目格式相同。
+        $metadata = json_encode( [
+            'format' => self::FORMAT,
+            'host' => $host,
+            'path' => $path,
+        ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) + [
+            'variant' => $variant,
+            'generation' => $snapshot,
+            'created' => $now,
+            'expires' => $now + min( $ttl, self::MAX_TTL ),
+            'headers' => $headers,
+            'encoding' => 'gzip',
+            'etag' => substr( hash( 'sha256', $html ), 0, 32 ),
+            'body_hash' => hash( 'sha256', $body ),
+            'policy' => $policy,
+        ], JSON_UNESCAPED_SLASHES );
+        if ( ! is_string( $metadata ) || strlen( $metadata ) > self::MAX_METADATA ) {
+            return null;
+        }
+        return [ $path, self::entryKey( $host, $path, $variant, $query ), $metadata, $body ];
     }
 
     /**
@@ -505,15 +526,57 @@ final class YSCacheEarlyStore {
     }
 
     /**
-     * 只存完整 HTML 文件。CSP nonce 屬於單次回應，不能共用；YS CART 分區屬性屬於單一訪客。
+     * 只存完整 HTML 文件。CSP nonce 屬於單次回應，不能共用（responseNonce()）；YS CART 分區屬性屬於單一訪客。
      * data-*nonce 屬性允許共用：寫入端只接受無 session 請求，這些都是所有訪客相同的 uid 0 nonce，壽命也低於 12 小時。
      */
     private static function validHtml( string $html ): bool {
         return strlen( $html ) <= self::MAX_HTML &&
             preg_match( '~<!doctype\s+html|<html(?:\s|>)~i', substr( $html, 0, 4096 ) ) === 1 &&
             preg_match( '~</html\s*>~i', substr( $html, -8192 ) ) === 1 &&
-            preg_match( '~<(?:script|style|link)\b[^>]*\snonce\s*=~i', $html ) === 0 &&
+            ! self::responseNonce( $html ) &&
             preg_match( '~\sdata-ys-ec-partition-(?:key|generation)\s*=~i', $html ) === 0;
+    }
+
+    /**
+     * 頁面帶著只屬於這一次回應的 CSP nonce：內嵌的 <script>、<style> 帶 nonce 屬性，或以 <meta> 宣告帶 nonce 的 CSP。
+     * 用 nonce 型 CSP 的網站每頁都有內嵌的程式碼與樣式（WordPress 自己就會印出），所以網頁伺服器送出、WordPress 看不到的 CSP 標頭也擋得下。
+     * 外部腳本或樣式表上的固定 nonce（例如 Facebook 粉絲專頁的嵌入碼）在沒有 nonce 型 CSP 的網站沒有作用，不算。
+     * 回應標頭裡帶 nonce- 的 CSP 由標頭的檢查處理（safeHeaders()、YSCache::headersAllowCache()）。
+     */
+    public static function responseNonce( string $html ): bool {
+        if ( stripos( $html, 'nonce' ) === false ) {
+            return false;
+        }
+        // 屬性值可能含有「>」，也可能少了引號：以引號分段與只看到第一個「>」兩種方式各找一次，任一種看到就算。
+        foreach ( [ '~<(script|style|meta)(?=[\s/>])((?:[^>"\']++|"[^"]*+"|\'[^\']*+\')*+)>~i', '~<(script|style|meta)(?=[\s/>])([^>]*+)>~i' ] as $pattern ) {
+            preg_match_all( $pattern, $html, $tags, PREG_SET_ORDER );
+            foreach ( $tags as $tag ) {
+                if ( self::nonceTag( strtolower( $tag[1] ), $tag[2] ) ) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static function nonceTag( string $tag, string $attributes ): bool {
+        if ( $tag === 'meta' ) {
+            return preg_match( '~http-equiv\s*=\s*["\']?\s*content-security-policy~i', $attributes ) === 1 && stripos( $attributes, 'nonce-' ) !== false;
+        }
+        // 只看屬性名稱：引號裡的值（例如 data-note="src=…"）不算。
+        $names = (string) preg_replace( '~"[^"]*+"|\'[^\']*+\'~', '""', $attributes );
+        return preg_match( '~(?:\A|[\s/])nonce\s*=~i', $names ) === 1 && ( $tag === 'style' || preg_match( '~(?:\A|[\s/])src\s*=~i', $names ) !== 1 );
+    }
+
+    /**
+     * Vary 只列出 Accept-Encoding、Accept 與 Content-Type：已連線的 Jetpack 在每個前台頁面送出 Vary: accept, content-type
+     * （Request::is_frontend()，JSON、XML 請求另有回應）。寫入端只存一般瀏覽器請求的 HTML（YSCacheEarlyRequest::dataRequest() 的請求
+     * 不寫入，擷取時 Accept 固定為 HTML），所以同一份副本不會因這些請求標頭而不同。其他值（Cookie、User-Agent、Accept-Language、
+     * Origin、*）表示回應依訪客而變，不寫入。
+     */
+    public static function shareableVary( string $value ): bool {
+        $tokens = array_filter( (array) preg_split( '~\s*,\s*~', strtolower( trim( $value ) ) ), static fn ( $token ): bool => $token !== '' );
+        return array_diff( $tokens, [ 'accept-encoding', 'accept', 'content-type' ] ) === [];
     }
 
     /**
@@ -522,7 +585,7 @@ final class YSCacheEarlyStore {
      */
     private static function validFragments( string $json ): bool {
         // TranslatePress 的翻譯標記（#!trpst#…#!trpen#）只在它自己的輸出緩衝裡拿掉：帶著標記的內容是處理前的回應，不能送給訪客。
-        if ( $json === '' || strlen( $json ) > self::MAX_HTML || preg_match( '~<(?:script|style|link)\b[^>]*\snonce\s*=~i', $json ) === 1 ||
+        if ( $json === '' || strlen( $json ) > self::MAX_HTML || self::responseNonce( $json ) ||
             preg_match( '~\sdata-ys-ec-partition-(?:key|generation)\s*=~i', $json ) === 1 || str_contains( $json, '#!trpst#' ) || str_contains( $json, '#!trpen#' ) ) {
             return false;
         }
@@ -545,19 +608,27 @@ final class YSCacheEarlyStore {
                 'www-authenticate', 'proxy-authenticate', 'authentication-info', 'proxy-authentication-info',
                 'x-accel-redirect', 'x-sendfile', 'content-encoding', 'content-length', 'content-range',
             ], true ) || ( $name === 'pragma' && stripos( $value, 'no-cache' ) !== false ) ||
-                ( $name === 'vary' && strcasecmp( $value, 'Accept-Encoding' ) !== 0 ) ||
+                ( $name === 'vary' && ! self::shareableVary( $value ) ) ||
                 ( $name === 'content-type' && ! preg_match( '~\A' . ( $json ? 'application/json' : 'text/html' ) . '(?:\s*;\s*charset\s*=\s*(?:"[a-z0-9._-]+"|[a-z0-9._-]+))?\z~i', $value ) ) ||
                 ( str_starts_with( $name, 'content-security-policy' ) && stripos( $value, 'nonce-' ) !== false ) ) {
                 return null;
             }
-            if ( ! isset( self::PUBLIC_HEADERS[ $name ] ) ) {
+            // 只因 Accept、Content-Type 而變的 Vary（shareableVary()）不存：讀取器命中時送出自己的 Vary: Accept-Encoding。
+            if ( ! isset( self::PUBLIC_HEADERS[ $name ] ) || ( $name === 'vary' && strcasecmp( $value, 'Accept-Encoding' ) !== 0 ) ) {
                 continue;
             }
-            if ( $value === '' || strlen( $value ) > 8192 ||
-                ( isset( $seen[ $name ] ) && ! in_array( $name, [ 'content-security-policy', 'content-security-policy-report-only', 'permissions-policy' ], true ) ) ) {
+            $line = self::PUBLIC_HEADERS[ $name ] . ': ' . $value;
+            if ( $value === '' || strlen( $value ) > 8192 ) {
                 return null;
             }
-            $safe[] = self::PUBLIC_HEADERS[ $name ] . ': ' . $value;
+            if ( isset( $seen[ $name ] ) && ! in_array( $name, [ 'content-security-policy', 'content-security-policy-report-only', 'permissions-policy' ], true ) ) {
+                // 外掛以 header( …, false ) 再送一次同一行：只存一行。同一個標頭有兩個不同的值時不知道瀏覽器用哪一個，不寫入。
+                if ( in_array( $line, $safe, true ) ) {
+                    continue;
+                }
+                return null;
+            }
+            $safe[] = $line;
             $seen[ $name ] = true;
         }
         return isset( $seen['content-type'] ) ? $safe : null;

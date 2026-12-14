@@ -32,11 +32,28 @@ final class YSCacheInvalidation {
         '_wp_attachment_metadata', ...self::PRODUCT_PRICES,
         '_product_image_gallery', '_wc_average_rating', '_wc_review_count',
     ];
+    /**
+     * SEO 外掛印在頁首的欄位（文章與分類的 meta）：Rank Math 與 Yoast 的標題、描述、robots、canonical，加上 SEO_META_PREFIXES 的社群預覽。
+     * 批次編輯與區塊編輯器的側欄只寫 meta，不經過文章儲存。外掛自己在 WP-Cron、前台渲染或分析時寫入的欄位（內部連結紀錄、自動抓的
+     * OG 圖片、分數、焦點關鍵字）不列入，否則一般瀏覽也會清除。Yoast 的分類欄位存在選項裡，由分類編輯（edited_term）清除。
+     */
+    private const SEO_META = [
+        'rank_math_title', 'rank_math_description', 'rank_math_robots', 'rank_math_advanced_robots', 'rank_math_canonical_url',
+        '_yoast_wpseo_title', '_yoast_wpseo_metadesc', '_yoast_wpseo_canonical',
+    ];
+    private const SEO_META_PREFIXES = '/^(?:rank_math_(?:facebook|twitter)_|_yoast_wpseo_(?:meta-robots-|opengraph-|twitter-))/';
     private const APPEARANCE_OPTIONS = [
         'blogdescription', 'blogname', 'category_base', 'date_format', 'home',
         'page_for_posts', 'page_on_front', 'permalink_structure', 'posts_per_page',
         'show_on_front', 'sidebars_widgets', 'site_icon', 'siteurl', 'sticky_posts', 'tag_base',
         'time_format', 'timezone_string', 'gmt_offset', 'WPLANG', 'wpcf7',
+        // 區塊佈景主題的網站標誌（網站編輯器只存這個選項）。
+        'site_logo',
+        // 「設定 › 討論」裡改變已發佈頁面留言區的設定：頭像、誰可以留言、巢狀與分頁、排序、Cookie 勾選框、自動關閉舊文章的留言。
+        // 只影響審核、通知與新文章預設值的設定不列入。
+        'show_avatars', 'avatar_default', 'avatar_rating', 'comment_registration', 'require_name_email', 'thread_comments',
+        'thread_comments_depth', 'page_comments', 'comments_per_page', 'default_comments_page', 'comment_order',
+        'show_comments_cookies_opt_in', 'close_comments_for_old_posts', 'close_comments_days_old',
     ];
     /**
      * 維護模式、即將推出與全站密碼外掛的設定：Elementor、LightStart、SeedProd、Maintenance（4.30 起與更早的版本）、Under Construction、
@@ -110,6 +127,8 @@ final class YSCacheInvalidation {
      */
     private array $termPosts = [];
     private array $stockProducts = [];
+    /** 商品 ID => 包含它的公開組合商品 ID（資料庫查詢結果，同一次請求只查一次）。 */
+    private array $groupedParents = [];
     private array $deferredPriceWrites = [];
     /** 文章 ID => 是否被全站引用（資料庫查詢結果，同一次請求只查一次）。 */
     private array $siteWide = [];
@@ -126,6 +145,8 @@ final class YSCacheInvalidation {
      * 同時記下的各語言網址（TranslatePress）：舊版 SEO Pack 依文章「目前」的分類產生翻譯網址，換分類之後就算不出舊的翻譯網址。
      */
     private array $termTranslations = [];
+    /** 這次請求已算過舊語言那一側的文章 ID（languageChanging()）。 */
+    private array $languageMoves = [];
     private bool $dirty = false;
     private bool $flushed = false;
 
@@ -145,6 +166,7 @@ final class YSCacheInvalidation {
         add_action( 'transition_post_status', [ $this, 'postStatusChanged' ], 10, 3 );
         add_action( 'before_delete_post', [ $this, 'postDeleting' ], 10, 2 );
         add_action( 'delete_attachment', [ $this, 'attachmentDeleting' ], 10, 2 );
+        add_action( 'attachment_updated', [ $this, 'attachmentUpdated' ], 10, 3 );
         add_action( 'deleted_post', [ $this, 'postDeleting' ], 10, 2 );
 
         add_action( 'added_post_meta', [ $this, 'postMetaAdded' ], 10, 4 );
@@ -172,9 +194,10 @@ final class YSCacheInvalidation {
         add_action( 'transition_comment_status', [ $this, 'commentStatusChanged' ], 10, 3 );
         add_action( 'deleted_comment', [ $this, 'commentSaved' ], 10, 2 );
 
-        foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
+        foreach ( [ 'added_option', 'deleted_option' ] as $hook ) {
             add_action( $hook, [ $this, 'optionChanged' ] );
         }
+        add_action( 'updated_option', [ $this, 'optionUpdated' ], 10, 3 );
         foreach ( self::TRANSLATEPRESS_BASE_SLUGS as $option ) {
             add_action( 'add_option_' . $option, [ $this, 'mark' ], 10, 0 );
             add_action( 'update_option_' . $option, [ $this, 'baseSlugsSaved' ], 10, 3 );
@@ -210,6 +233,9 @@ final class YSCacheInvalidation {
             'conveythis_translations_changed',
             // WooCommerce 設定頁儲存、商品拖曳排序（直接改 menu_order，不經文章 hook）。
             'woocommerce_settings_saved', 'woocommerce_after_product_ordering', 'woocommerce_after_single_product_ordering',
+            // 商品屬性改名稱、slug 或彙整設定與刪除（直接改 WooCommerce 的資料表與 term_taxonomy）；後台拖曳排序商品分類。新增的屬性
+            // 還沒有值與商品，之後指派時由分類關係清除。
+            'woocommerce_attribute_updated', 'woocommerce_attribute_deleted', 'woocommerce_after_set_term_order',
             // 稅率存在自己的資料表：REST API（含 wp wc tax）的變更，以及匯入完成（稅率 CSV、WordPress 匯入工具）。後台的稅率表見
             // taxRatesRequest()。不用 woocommerce_tax_rate_added／updated：WooCommerce Tax、TaxJar 等自動計稅外掛在顧客的購物車算稅時
             // 就會新增或更新稅率，每個新地址都會清除全站。
@@ -487,6 +513,17 @@ final class YSCacheInvalidation {
             return;
         }
         $this->posts[ (int) $post->ID ] = true;
+        $this->groupedChanged( $post );
+    }
+
+    /** 包含這個商品的組合商品：商品頁與列表上的價格區間都由子商品算出（變體改價時也是，經由上層商品）。 */
+    private function groupedChanged( \WP_Post $post ): void {
+        if ( $post->post_type !== 'product' || $this->globalPending() ) {
+            return;
+        }
+        foreach ( $this->groupedParents( (int) $post->ID ) as $parentId ) {
+            $this->posts[ $parentId ] = true;
+        }
     }
 
     /** 標題、網址或公開狀態改變：文章被全站引用時改為清除全站。 */
@@ -605,6 +642,7 @@ final class YSCacheInvalidation {
         }
         if ( $this->ownAddress( $post ) ) {
             $this->addUrls( self::postUrls( $post ) );
+            $this->groupedChanged( $post );
             return;
         }
         $this->postChanged( $post );
@@ -617,6 +655,23 @@ final class YSCacheInvalidation {
             $this->attachmentReferencesChanged( $post );
         }
         $this->postDeleting( $id, $post );
+    }
+
+    /**
+     * 編輯圖片的標題、說明或描述（核心更新附件時只觸發 attachment_updated，不經 wp_after_insert_post）：WooCommerce 商品相簿把標題與
+     * 說明輸出在圖片屬性裡（燈箱顯示說明），頁面產生器的燈箱也會顯示描述。清除上層文章與引用它的頁面；只改上層文章（附加）時不清除。
+     */
+    public function attachmentUpdated( $id, $after = null, $before = null ): void {
+        if ( ! $after instanceof \WP_Post || ! $before instanceof \WP_Post || $after->post_type !== 'attachment' ) {
+            return;
+        }
+        foreach ( [ 'post_title', 'post_excerpt', 'post_content' ] as $field ) {
+            if ( (string) $after->$field !== (string) $before->$field ) {
+                $this->postChanged( $after );
+                $this->attachmentReferencesChanged( $after );
+                return;
+            }
+        }
     }
 
     /**
@@ -671,9 +726,14 @@ final class YSCacheInvalidation {
      */
     public function postMetaAdded( $metaId, $postId, $key, $value = null ): void {
         $empty = $value === '' || $value === [] || ( is_numeric( $value ) && (float) $value === 0.0 && ! in_array( $key, self::PRODUCT_PRICES, true ) );
-        if ( ! $empty || ! in_array( $key, self::RENDERED_POST_META, true ) ) {
+        if ( ! $empty || ! ( in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( (string) $key ) ) ) {
             $this->postMetaChanged( $metaId, $postId, $key, $value );
         }
+    }
+
+    /** SEO 外掛印在頁首的欄位（SEO_META）。 */
+    private static function seoMeta( string $key ): bool {
+        return in_array( $key, self::SEO_META, true ) || preg_match( self::SEO_META_PREFIXES, $key ) === 1;
     }
 
     public function postMetaChanged( $metaId, $postId, $key, $value = null ): void {
@@ -700,7 +760,7 @@ final class YSCacheInvalidation {
             $this->deferredPriceWrites[ $postId ] = true;
             return;
         }
-        if ( apply_filters( 'ys_cache_rendered_post_meta', in_array( $key, self::RENDERED_POST_META, true ), $key, $post ) ) {
+        if ( apply_filters( 'ys_cache_rendered_post_meta', in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ), $key, $post ) ) {
             $this->postChanged( $post );
             if ( $post->post_type === 'attachment' && in_array( $key, self::ATTACHMENT_FILE_META, true ) ) {
                 $this->attachmentReferencesChanged( $post );
@@ -758,7 +818,50 @@ final class YSCacheInvalidation {
         }
         if ( $post && $post->post_type === 'product' && $this->publicPost( $post ) ) {
             $this->stockProducts[ $post->ID ] = $availability || ( $this->stockProducts[ $post->ID ] ?? false );
+            // 組合商品頁列出子商品的庫存與購買欄位；有貨狀態改變時也清組合商品出現的列表（設定「隱藏缺貨商品」時，列表上的價格區間
+            // 只算有貨的子商品）。
+            foreach ( $this->globalPending() ? [] : $this->groupedParents( (int) $post->ID ) as $parentId ) {
+                $this->stockProducts[ $parentId ] = $availability || ( $this->stockProducts[ $parentId ] ?? false );
+            }
         }
+    }
+
+    /**
+     * 包含這個商品的公開組合商品（grouped）。子商品沒有指向組合商品的欄位，從組合商品的 _children（序列化的子商品 ID）反查：
+     * LIKE 也會比對到陣列索引，解開後確認是子商品。超過 100 個時改為清除全站。
+     */
+    private function groupedParents( int $productId ): array {
+        global $wpdb;
+        if ( isset( $this->groupedParents[ $productId ] ) ) {
+            return $this->groupedParents[ $productId ];
+        }
+        $this->groupedParents[ $productId ] = [];
+        if ( ! isset( $wpdb ) || ! is_object( $wpdb ) ) {
+            return [];
+        }
+        $rows = $wpdb->get_results( $wpdb->prepare(
+            "SELECT post_id, meta_value FROM {$wpdb->postmeta} WHERE meta_key = '_children' AND meta_value LIKE %s LIMIT %d",
+            '%' . $wpdb->esc_like( 'i:' . $productId . ';' ) . '%',
+            self::MAX_REFERENCES + 1
+        ) );
+        $rows = is_array( $rows ) ? $rows : [];
+        if ( count( $rows ) > self::MAX_REFERENCES ) {
+            $this->mark();
+            return [];
+        }
+        $parents = [];
+        foreach ( $rows as $row ) {
+            $parentId = (int) ( $row->post_id ?? 0 );
+            $children = maybe_unserialize( $row->meta_value ?? '' );
+            if ( ! is_array( $children ) || ! in_array( $productId, $children, true ) ) {
+                continue;
+            }
+            $parent = get_post( $parentId );
+            if ( $parent instanceof \WP_Post && $parent->post_type === 'product' && $this->publicPost( $parent ) ) {
+                $parents[] = $parentId;
+            }
+        }
+        return $this->groupedParents[ $productId ] = $parents;
     }
 
     private function wooStockUrls(): array {
@@ -773,16 +876,14 @@ final class YSCacheInvalidation {
             if ( function_exists( 'wc_get_page_permalink' ) ) {
                 $urls[] = wc_get_page_permalink( 'shop' );
             }
-            $terms = wp_get_object_terms( $catalogProducts, [ 'product_cat', 'product_tag' ] );
+            // 跟內容變更一樣清所有可公開瀏覽的商品分類法：分類、標籤、品牌（WooCommerce 9.6 起內建）與公開的商品屬性彙整都會列出
+            // 這個商品或依有貨狀態篩掉它（含上層項目）。
+            $taxonomies = array_values( array_filter( get_object_taxonomies( 'product' ),
+                static fn ( $taxonomy ): bool => is_string( $taxonomy ) && is_taxonomy_viewable( $taxonomy ) ) );
+            $terms = wp_get_object_terms( $catalogProducts, $taxonomies );
             foreach ( is_array( $terms ) ? $terms : [] as $term ) {
-                if ( ! ( $term instanceof \WP_Term ) ) {
-                    continue;
-                }
-                $urls[] = get_term_link( $term );
-                if ( $term->taxonomy === 'product_cat' ) {
-                    foreach ( get_ancestors( $term->term_id, $term->taxonomy, 'taxonomy' ) as $ancestor ) {
-                        $urls[] = get_term_link( (int) $ancestor, $term->taxonomy );
-                    }
+                if ( $term instanceof \WP_Term ) {
+                    array_push( $urls, ...self::termUrls( $term ) );
                 }
             }
             foreach ( $catalogProducts as $productId ) {
@@ -818,6 +919,9 @@ final class YSCacheInvalidation {
      */
     public function termRelationshipChanging( $postId, $taxonomyIds, $taxonomy ): void {
         $id = (int) $postId;
+        if ( $taxonomy === 'language' ) {
+            $this->languageChanging( $id );
+        }
         if ( $id <= 0 || array_key_exists( $id, $this->termPermalinks ) || ! is_string( $taxonomy ) || $this->globalPending() ) {
             return;
         }
@@ -837,6 +941,32 @@ final class YSCacheInvalidation {
         $this->termPermalinks[ $id ] = is_string( $link ) && $link !== '' ? $link : null;
         if ( $this->termPermalinks[ $id ] !== null && class_exists( YSCacheIntegrations::class ) ) {
             $this->termTranslations[ $id ] = YSCacheIntegrations::translatedUrls( [ $link ] )[ $link ] ?? [];
+        }
+    }
+
+    /**
+     * Polylang 改變文章的語言（language 分類）：wp_set_object_terms() 先加入新語言、再移除舊語言，所以第一次 add_term_relationship 時
+     * 資料庫還是舊語言，shutdown 時算出的卻全是新語言的網址。這時先算出舊語言那一側：舊的固定網址、舊語言的首頁、文章列表頁或商店頁、
+     * 作者與日期彙整、分類與翻譯。原本沒有語言的內容不算（polylangUrls() 會改成清每種語言）。每篇文章每次請求只算一次；
+     * 文章被全站引用（首頁、文章列表頁、選單）時與換網址相同，清除全站。
+     */
+    private function languageChanging( int $id ): void {
+        if ( isset( $this->languageMoves[ $id ] ) || $this->globalPending() || ! function_exists( 'pll_get_post_language' ) ) {
+            return;
+        }
+        $post = get_post( $id );
+        if ( ! $post instanceof \WP_Post || ! $this->publicPost( $post ) || ! $this->ownAddress( $post ) ) {
+            return;
+        }
+        $this->languageMoves[ $id ] = true;
+        try {
+            $language = pll_get_post_language( $id );
+        } catch ( \Throwable $failure ) {
+            return;
+        }
+        if ( is_string( $language ) && $language !== '' ) {
+            $this->addUrls( self::postUrls( $post ) );
+            $this->markIfReferenced( $post );
         }
     }
 
@@ -873,16 +1003,24 @@ final class YSCacheInvalidation {
         }
     }
 
-    /** 分類縮圖等會顯示的 term meta：清除該分類（含上層）、首頁與商店頁。Polylang 的字串翻譯出現在每一頁：清除全站。 */
+    /**
+     * 分類縮圖等會顯示的 term meta：清除該分類（含上層）、首頁與商店頁。SEO 外掛的分類欄位只出現在分類頁自己的頁首：只清該分類
+     * （含上層）。Polylang 的字串翻譯出現在每一頁：清除全站。
+     */
     public function termMetaChanged( $metaId, $termId, $key ): void {
         if ( $key === self::POLYLANG_STRINGS ) {
             $this->mark();
             return;
         }
         $term = get_term( (int) $termId );
-        if ( $term instanceof \WP_Term && is_taxonomy_viewable( $term->taxonomy ) &&
-            apply_filters( 'ys_cache_rendered_term_meta', $key === 'thumbnail_id', $key, $term ) ) {
-            $this->addUrls( self::termThumbnailUrls( $term ) );
+        if ( ! $term instanceof \WP_Term || ! is_taxonomy_viewable( $term->taxonomy ) ) {
+            return;
+        }
+        $seo = self::seoMeta( (string) $key );
+        // display_type：WooCommerce 商品分類頁列出商品或子分類（只用 REST 或 WP-CLI 改時只寫 term meta）。order 由拖曳排序的
+        // woocommerce_after_set_term_order 處理；product_count_* 是訂單與庫存重算時寫的。
+        if ( apply_filters( 'ys_cache_rendered_term_meta', in_array( $key, [ 'thumbnail_id', 'display_type' ], true ) || $seo, $key, $term ) ) {
+            $this->addUrls( $seo ? self::termUrls( $term ) : self::termThumbnailUrls( $term ) );
         }
     }
 
@@ -910,6 +1048,17 @@ final class YSCacheInvalidation {
         if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
             $this->postChanged( $post );
         }
+    }
+
+    /**
+     * 設定頁不改值按儲存時，核心以嚴格比較判斷（null 對 ''、整數對字串），值沒變也會觸發 updated_option。資料庫存的都是字串：
+     * 新舊值都是純量（或 null）而且轉成字串相同時不算改變。陣列與物件由核心先比較過序列化的結果，有觸發就是改變了。
+     */
+    public function optionUpdated( $option, $old = null, $new = null ): void {
+        if ( func_num_args() >= 3 && ( $old === null || is_scalar( $old ) ) && ( $new === null || is_scalar( $new ) ) && (string) $old === (string) $new ) {
+            return;
+        }
+        $this->optionChanged( $option );
     }
 
     public function optionChanged( $option ): void {

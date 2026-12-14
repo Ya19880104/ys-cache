@@ -133,7 +133,8 @@ try {
     }
     foreach ( [ [ 'Accept-Language: en-US,en;q=0.9' ], [ 'Accept-Language: zh-TW', 'Cookie: pll_language=en' ] ] as $sent ) {
         $foreign = $fetch( '/offer/?utm_source=fb', $sent );
-        expect_same( [ 'WORDPRESS', 'language', '1', '%2Foffer%2F' ], [ $foreign['body'], $header( $foreign, 'x-ys-cache-early' ), $header( $foreign, 'x-test-buffers' ), $header( $foreign, 'x-test-uri' ) ],
+        // 兩層：最外層的緩衝，以及拿掉追蹤參數後補回轉址參數的那一層。
+        expect_same( [ 'WORDPRESS', 'language', '2', '%2Foffer%2F' ], [ $foreign['body'], $header( $foreign, 'x-ys-cache-early' ), $header( $foreign, 'x-test-buffers' ), $header( $foreign, 'x-test-uri' ) ],
             'Leave another language to WordPress: ' . implode( '; ', $sent ) );
     }
 
@@ -164,6 +165,31 @@ try {
                 'Keep tracking parameters on a redirect that a plugin sends itself: ' . $method . ' ' . $path );
         }
     }
+
+    // 網站在 drop-in 之前（wp-config.php、防火牆）登記的 header_register_callback() 照常執行：補回追蹤參數不能取代它（PHP 只保留最後一個）。
+    foreach ( [ '/landing/?utm_source=fb' => [ 200, null ], '/moved/?gclid=Cj0abc' => [ 302, 'https://' . $host . '/fr/?gclid=Cj0abc' ],
+        '/moved-slug/?fbclid=IwAR0abc' => [ 301, '/fr/page/?lang=fr&fbclid=IwAR0abc' ] ] as $uri => [ $status, $target ] ) {
+        foreach ( [ 'GET' => false, 'HEAD' => true ] as $method => $onlyHead ) {
+            $guarded = $fetch( $uri, [ 'X-Test-Header-Callback: 1' ], $onlyHead );
+            expect_same( [ $status, $target, 'kept' ], [ $guarded['status'], $header( $guarded, 'location' ), $header( $guarded, 'x-test-firewall' ) ],
+                'Keep the site\'s own header callback while restoring tracking parameters: ' . $method . ' ' . $uri );
+        }
+    }
+    // 外掛送出 Location 之後又輸出超過最外層緩衝大小的內容：標頭在中途送出，之後補參數的那一層不再改標頭，不會留下 PHP 警告。
+    $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+    $logged = stream_socket_get_name( $probe, false );
+    fclose( $probe );
+    $serve( $logged, [ 'log_errors=1', 'display_errors=0', 'error_log=' . $root . '/errors.log' ] );
+    $big = $fetch( '/moved-big/?gclid=Cj0abc', [], false, $logged );
+    expect_same( [ 302, '/fr/?gclid=Cj0abc', 2880000 ], [ $big['status'], $header( $big, 'location' ), strlen( $big['body'] ) ], 'Restore the parameters of a redirect with a large body' );
+    expect_same( false, str_contains( (string) @file_get_contents( $root . '/errors.log' ), 'Cannot modify header information' ), 'Leave the headers alone once they are sent' );
+    // 補回參數的那一層開在最外層的緩衝裡面（最外層要看得到 php.ini 開的緩衝），不寫入的 HEAD 請求只有這一層。它每 4 KB 往外送一次，
+    // 外掛以 PHP 送出的大檔案不會整個留在記憶體裡。
+    $restoring = 'YangSheep\Cache\YSCacheEarlyRequest::restoreLocation:4096';
+    $outermost = 'YangSheep\Cache\YSCacheEarlyOutput::finish:2097153';
+    expect_same( [ $outermost . ',' . $restoring, $restoring, $outermost ],
+        [ $header( $fetch( '/landing/?utm_source=fb' ), 'x-test-handlers' ), $header( $fetch( '/landing/?utm_source=fb', [], true ), 'x-test-handlers' ), $header( $fetch( '/landing/' ), 'x-test-handlers' ) ],
+        'The restoring layer sits inside the outermost buffer and only when parameters were stripped' );
 
     // YS CART 的商品網址依參數值各存一份；追蹤參數照樣不影響命中，其他值各自未命中。
     $product = $fetch( '/shop/?product=abc-soap' );
@@ -295,7 +321,7 @@ try {
 
     file_put_contents( $policy, "<?php // changed security policy\n" );
     $changed = $fetch( '/hello/?utm_medium=cpc' );
-    expect_same( [ 'policy', '1' ], [ $header( $changed, 'x-ys-cache-early' ), $header( $changed, 'x-test-buffers' ) ], 'Stop replaying headers after the security policy changes' );
+    expect_same( [ 'policy', '2' ], [ $header( $changed, 'x-ys-cache-early' ), $header( $changed, 'x-test-buffers' ) ], 'Stop replaying headers after the security policy changes' );
     expect_same( 'WORDPRESS', $changed['body'], 'Fall back to WordPress on policy change' );
     expect_same( [ '/hello/', 'utm_medium=cpc' ], [ rawurldecode( (string) $header( $changed, 'x-test-uri' ) ), rawurldecode( (string) $header( $changed, 'x-test-stripped' ) ) ], 'Strip tracking before re-rendering under the new policy' );
 

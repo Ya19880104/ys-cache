@@ -148,7 +148,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         public function query( string $query ): int { return 0; }
     };
 
-    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage' ] as $class ) {
+    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage' ] as $class ) {
         require ABSPATH . 'src/' . $class . '.php';
     }
     $cache = YangSheep\Cache\YSCache::instance();
@@ -251,7 +251,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
                 $crawler = $GLOBALS['path'] === '/edge-translated/' && str_contains( (string) ( $_SERVER['HTTP_USER_AGENT'] ?? '' ), 'Googlebot' );
                 if ( ! $crawler && str_contains( $output, '<p>fixture</p>' ) ) {
                     $output = str_replace( '<p>fixture</p>', $this->translate_page( '<p>Vorlage</p>' )
-                        . ( $GLOBALS['path'] === '/translated-token/' ? '<script>example = {"guestToken":"fixture"};</script>' : '' ), $output );
+                        . ( $GLOBALS['path'] === '/translated-token/' ? '<script>example = {"guestToken":"fixture"};</script>' : '' )
+                        . ( $GLOBALS['path'] === '/translated-nonce/' ? '<script nonce="fixture">example();</script>' : '' ), $output );
                 }
                 foreach ( str_ends_with( $GLOBALS['path'], '-translated-slug/' ) ? $GLOBALS['fixture_slug_hooks'] ?? [] : [] as $callback ) {
                     $callback( [ 'nodes' => [ [ 'type' => 'post_slug', 'post_id' => 7 ] ] ], [ 'Neuer Slug' ] );
@@ -294,6 +295,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     header( 'Cross-Origin-Resource-Policy: cross-origin' );
     if ( $path === '/already-private/' ) {
         header( 'Cache-Control: private' );
+    }
+    if ( str_ends_with( $path, '-jetpack-vary/' ) ) {
+        // 已連線的 Jetpack 在 init 判斷前台請求時送出的 Vary（Request::is_frontend()）。
+        header( 'Vary: accept, content-type' );
     }
     $cache->protectPrivateResponse();
     if ( in_array( $path, [ '/local-late-woo-cart/', '/local-late-ys-cart/', '/local-late-non-cart/' ], true ) ) {
@@ -352,6 +357,12 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     }
     if ( in_array( $path, [ '/guest-token/', '/native-guest-token/', '/nginx-guest-token/' ], true ) ) {
         echo '<!doctype html><html><script>example = {"guestToken":"fixture"};</script></html>';
+    } elseif ( str_ends_with( $path, '-inline-nonce/' ) ) {
+        // 網頁伺服器送出 nonce 型 CSP（WordPress 看不到），PHP 只把這次的 nonce 印進內嵌腳本。
+        echo '<!doctype html><html><script nonce="fixture">example();</script><p>fixture</p></html>';
+    } elseif ( str_ends_with( $path, '-fixed-nonce/' ) ) {
+        // Facebook 粉絲專頁的嵌入碼：外部腳本帶著固定的 nonce 屬性，網站沒有 nonce 型 CSP。
+        echo '<!doctype html><html><p>fixture</p><script async defer crossorigin="anonymous" src="https://connect.facebook.net/zh_TW/sdk.js#xfbml=1&version=v18.0" nonce="AbCdEf12"></script></html>';
     } elseif ( $noticed && ! Cookie_Notice()->bot_detect->is_crawler() ) {
         echo '<!doctype html><html><p>fixture</p><div id="cookie-notice">Cookies</div></html>';
     } else {
@@ -441,7 +452,7 @@ try {
     check( $headers['cross-origin-opener-policy'] ?? '', 'unsafe-none', 'COOP remains' );
     check( $headers['cross-origin-resource-policy'] ?? '', 'cross-origin', 'CORP remains' );
     // TranslatePress 的翻譯頁以翻譯後的整頁判斷能不能交給外層快取，不是先翻譯完的片段。
-    foreach ( [ '/translated-page/' => [ 'DELEGATED', false ], '/translated-token/' => [ 'BYPASS', true ], '/translated-snippet/' => [ 'BYPASS', true ] ] as $path => $expected ) {
+    foreach ( [ '/translated-page/' => [ 'DELEGATED', false ], '/translated-token/' => [ 'BYPASS', true ], '/translated-nonce/' => [ 'BYPASS', true ], '/translated-snippet/' => [ 'BYPASS', true ] ] as $path => $expected ) {
         [ $body, $headers ] = request( $address, $path );
         check( str_contains( (string) $body, '<p>Vorlage</p>' ), true, 'The visitor receives the translation of ' . $path );
         check( [ $headers['x-ys-cache'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], $expected, 'The whole translated page decides for ' . $path );
@@ -541,6 +552,29 @@ try {
     }
     [ , $headers ] = request( $address, '/late-timing/' );
     check( [ $headers['x-ys-cache'] ?? '', $headers['server-timing'] ?? '' ], [ 'DELEGATED', 'wp-before-template;dur=53.2' ], 'Harmless late headers do not keep a page from the server cache' );
+    // 外部腳本上的固定 nonce（Facebook 嵌入碼）與已連線的 Jetpack 的 Vary: accept, content-type 不影響共用；內嵌腳本帶 nonce 時每一層都不存。
+    foreach ( [ 'MISS', 'HIT' ] as $expected ) {
+        foreach ( [ '/local-fixed-nonce/', '/local-jetpack-vary/' ] as $path ) {
+            [ , $headers ] = request( $address, $path );
+            check( $headers['x-ys-cache'] ?? '', $expected, 'The local cache stores ' . $path . ': ' . $expected );
+        }
+        [ , $headers ] = request( $address, '/edge-fixed-nonce/' );
+        check( [ $headers['x-ys-cache'] ?? '', str_contains( $headers['cache-control'] ?? '', 's-maxage=' ) ], [ $expected, true ], 'A fixed nonce on an external script can enter the CDN cache: ' . $expected );
+    }
+    [ , $headers ] = request( $address, '/local-inline-nonce/' );
+    check( $headers['x-ys-cache'] ?? '', 'BYPASS', 'The local cache does not store a page whose inline script carries a nonce' );
+    [ , $headers ] = request( $address, '/edge-inline-nonce/' );
+    check( [ $headers['x-ys-cache'] ?? '', str_contains( $headers['cache-control'] ?? '', 's-maxage=' ) ], [ 'BYPASS', false ], 'An inline script with a nonce keeps the page out of the CDN' );
+    foreach ( [ '/native-fixed-nonce/' => 'public,max-age=300,esi=on', '/native-jetpack-vary/' => 'public,max-age=300,esi=on', '/native-inline-nonce/' => 'no-cache,esi=on' ] as $path => $expected ) {
+        [ , $headers ] = request( $address, $path );
+        check( $headers['x-litespeed-cache-control'] ?? '', $expected, 'LiteSpeed caching for ' . $path );
+    }
+    foreach ( [ '/nginx-fixed-nonce/', '/nginx-jetpack-vary/' ] as $path ) {
+        [ , $headers ] = request( $address, $path );
+        check( [ $headers['x-ys-cache'] ?? '', str_starts_with( $headers['x-accel-expires'] ?? '', '@' ) ], [ 'DELEGATED', true ], 'Nginx receives ' . $path );
+    }
+    [ , $headers ] = request( $address, '/nginx-inline-nonce/' );
+    check( [ $headers['x-accel-expires'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], [ '0', true ], 'Nginx does not store a page whose inline script carries a nonce' );
     // ys_cache_allow_html 的回呼丟出例外：頁面完整送出，任何一層都不存。
     foreach ( [ '/local-throwing/' => [ 'x-ys-cache', 'BYPASS' ], '/throwing/' => [ 'x-ys-cache', 'BYPASS' ], '/native-throwing/' => [ 'x-litespeed-cache-control', 'no-cache,esi=on' ] ] as $path => [ $name, $expected ] ) {
         [ $body, $headers ] = request( $address, $path );

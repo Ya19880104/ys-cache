@@ -571,7 +571,9 @@ final class YSCache {
         if ( YSCacheEarly::active( $settings ) ) {
             // 只有乾淨請求（無 session 或狀態 cookie；查詢字串只剩另外快取的參數）的渲染可以寫入早期快取。
             // 這時 WordPress 已替 $_SERVER、$_GET 與 $_COOKIE 加上魔術引號：去掉後才是瀏覽器送來的值，參數值含 \ ' " 時鍵才正確。
-            $request = YSCacheEarlyRequest::writerPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), wp_unslash( $_COOKIE ), YSCacheEarly::config( $settings ) );
+            // 外掛在 init 才寫進 $_COOKIE 的 cookie（例如 Simple Membership 替新訪客產生的 swpm_session）不是訪客帶來的，不算（sentCookies()）。
+            $cookies = YSCacheEarlyRequest::sentCookies( wp_unslash( $_COOKIE ), (string) wp_unslash( $_SERVER['HTTP_COOKIE'] ?? '' ), YSCacheEarly::config( $settings ) );
+            $request = YSCacheEarlyRequest::writerPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), $cookies, YSCacheEarly::config( $settings ) );
             // PHP 實際交給應用程式的參數必須與快取鍵相同（max_input_vars 等上限會讓 PHP 漏掉參數，頁面就不是這個鍵的內容）。
             if ( $request !== null && ! YSCacheEarlyRequest::queryMatches( (string) ( $request['query'] ?? '' ), (array) wp_unslash( $_GET ) ) ) {
                 $request = null;
@@ -600,7 +602,7 @@ final class YSCache {
             // 空購物車的迷你購物車片段（WooCommerce 在 template_redirect 處理 wc-ajax）：回應給所有空購物車的訪客共用，
             // 同樣不讓 PixelYourSite 開 session（它在 wp 開）。購物車是否真的是空的，等 WooCommerce 載入購物車後再確認。
             $fragments = $request === null && ! $forged && ! is_user_logged_in()
-                ? YSCacheEarlyRequest::fragmentsWriterPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), wp_unslash( $_COOKIE ), YSCacheEarly::config( $settings ) )
+                ? YSCacheEarlyRequest::fragmentsWriterPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), $cookies, YSCacheEarly::config( $settings ) )
                 : null;
             // 與頁面相同的請求層排除（earlyEligible()）：首頁列在排除路徑、依訪客所在地計價或換幣別的商店、站方以
             // ys_cache_allow_request 否決的請求、WooCommerce「即將推出」模式、外掛讓未登入訪客各有自己的 nonce、另一個快取外掛仍在作用。
@@ -1192,7 +1194,7 @@ final class YSCache {
         try {
             $refused = ! $this->liteSpeedCandidate || headers_sent() || ( $status !== false && $status !== 200 ) ||
                 ! self::isCompleteHtml( $html ) || ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
-                preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) || ! self::headersAllowCache( $headers ) ||
+                YSCacheEarlyStore::responseNonce( $html ) || ! self::headersAllowCache( $headers ) ||
                 self::headersProhibitSharedCache( $headers ) || ! $this->requestGenerationUnchanged() ||
                 $this->liteSpeedExpiry <= time() || $this->liteSpeedNonce !== YSCacheIntegrations::nonceVariant() ||
                 ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ! apply_filters( 'ys_cache_allow_html', true, $html );
@@ -1339,7 +1341,8 @@ final class YSCache {
                 ( strpos( $name, 'content-security-policy' ) === 0 && stripos( $value, 'nonce-' ) !== false ) ) {
                 return false;
             }
-            if ( $name === 'vary' && array_diff( preg_split( '/\s*,\s*/', strtolower( trim( $value ) ) ), [ 'accept-encoding' ] ) ) {
+            // 只因編碼或請求的類型（已連線的 Jetpack 送出的 accept、content-type）而變的 Vary 可以共用（YSCacheEarlyStore::shareableVary()）。
+            if ( $name === 'vary' && ! YSCacheEarlyStore::shareableVary( $value ) ) {
                 return false;
             }
         }
@@ -1813,9 +1816,16 @@ final class YSCache {
         }
         // 渲染期間這個頁面被清除過：不寫入，交給下一次請求重新產生。
         if ( $this->requestGenerationUnchanged() ) {
-            YSCacheEarlyStore::write( YSCacheEarly::directory(), YSCacheEarly::host(), $path, $this->earlySnapshot, $headers,
-                $html, $ttl, $this->earlyRequest['variant'], $this->earlyPolicy,
-                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, (string) ( $this->earlyRequest['query'] ?? '' ), $language );
+            $host = YSCacheEarly::host();
+            $variant = $this->earlyRequest['variant'];
+            $query = (string) ( $this->earlyRequest['query'] ?? '' );
+            $written = YSCacheEarlyStore::write( YSCacheEarly::directory(), $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy,
+                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, $query, $language );
+            // 回應本身讓它永遠不能存（例如內嵌腳本帶 nonce、同一個標頭有兩個不同的值、壓縮後仍太大）：標成 BYPASS 並恢復 no-store，
+            // 不要一直顯示 MISS。鎖被占住、渲染期間被清除是暫時的，維持 MISS，下一次請求再寫入。
+            if ( ! $written && ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language ) ) {
+                $this->abandonEarly();
+            }
         }
     }
 
@@ -1851,7 +1861,7 @@ final class YSCache {
                 $refused = ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) || YSCacheIntegrations::nonceVariant() !== $nonce ||
                     ! self::lateHeadersAllowCache( $baseline, $this->htmlResponseHeaders() ) || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ||
                     ! self::isCompleteHtml( $html ) ||
-                    preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) ||
+                    YSCacheEarlyStore::responseNonce( $html ) ||
                     $record === null || ( ! $fragments && ! YSCacheIntegrations::cacheableHtml( $html, $localContactForm ) ) ||
                     YSCacheIntegrations::requesterSpecific( $html ) ||
                     ! apply_filters( 'ys_cache_allow_html', true, $html );
@@ -1900,7 +1910,7 @@ final class YSCache {
         $remaining = $state['expiry'] - time();
         if ( $remaining <= 0 || headers_sent() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders() ) ||
             ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
-            preg_match( '~<(?:script|style)\s[^>]*\bnonce\s*=~i', $html ) ||
+            YSCacheEarlyStore::responseNonce( $html ) ||
             ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || $state['nonce'] !== YSCacheIntegrations::nonceVariant() ) {
             return;
         }

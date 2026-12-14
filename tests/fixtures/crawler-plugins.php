@@ -4,6 +4,7 @@
 // - iubenda（3.5.2 至 3.13.8）：爬蟲與帶著 X-Requested-With 的請求不封鎖追蹤腳本。
 // - Cookie Notice：爬蟲看不到同意聲明。新版多了 cn_is_bot 篩選器，WP_CACHE 開啟時一律輸出；2.5.5 以前沒有。
 // - Advanced Ads（1.x）「不對機器人顯示廣告」：預設關閉。2.x 改由 AdvancedAds\Utilities\Conditional::is_ua_bot() 判斷，由測試自己定義。
+//   2.0 起可以對某些 IP 隱藏廣告：2.0.5 以 get_user_ip_address() 取得 IP，之後的版本改名為 advads_get_user_ip_address()，由測試自己定義。
 
 final class iubendaParser {
     public static function bot_detected(): bool {
@@ -39,6 +40,6 @@ final class Advanced_Ads {
     }
 }
 
-function advads_get_user_ip_address() {
+function get_user_ip_address() {
     return $_SERVER['HTTP_CF_CONNECTING_IP'] ?? $_SERVER['REMOTE_ADDR'] ?? '';
 }

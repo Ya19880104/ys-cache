@@ -53,6 +53,8 @@ final class YSCacheEarlyRequest {
         'wcml_client_currency', 'trp_language', 'woo-share',
         // Weglot 的未公開語言：開過私人連結的訪客在語言切換選單看得到它。
         'weglot_allow_private',
+        // Jetpack 電子報的付費訂閱者看得到付費牆後面的內容（Jetpack 也替 WP Super Cache 登記這個 cookie）。
+        'wp-jp-premium-content-session',
     ];
     /**
      * 購物車可能有商品：WooCommerce（傳統流程與區塊的 Store API）加入商品時設定前兩個 cookie，購物車清空時刪掉；它們在瀏覽器關閉時
@@ -278,6 +280,26 @@ final class YSCacheEarlyRequest {
             }
         }
         return $request;
+    }
+
+    /**
+     * 瀏覽器送來的 cookie：$cookies（$_COOKIE）去掉外掛在這次請求才寫進去、Cookie 標頭裡沒有的名稱，例如 Simple Membership 在 init 替
+     * 每位新訪客產生、只用來找表單訊息的 swpm_session。這種 cookie 不是訪客帶來的狀態，與渲染時送出的回應 cookie 相同：不存入副本，
+     * 名稱代表個人化或值印在頁面上時不寫入（YSCache::earlyHeaders()、YSCacheIntegrations::printsRequestIdentity()）。排除清單與購物車的
+     * cookie 一律保留，照舊不寫入。
+     */
+    public static function sentCookies( array $cookies, string $header, array $config ): array {
+        $sent = [];
+        // PHP 以「;」分段、去掉名稱開頭的空白字元，名稱不解碼；之後換掉空白、「.」與「[」的規則與查詢字串相同：
+        // 把名稱編碼後交給 parse_str()，得到的鍵就是這個名稱在 $_COOKIE 裡的鍵。
+        foreach ( explode( ';', $header ) as $pair ) {
+            parse_str( rawurlencode( ltrim( explode( '=', $pair, 2 )[0], " \t\n\r\v\f" ) ) . '=', $parsed );
+            if ( $parsed ) {
+                $sent[ array_key_first( $parsed ) ] = true;
+            }
+        }
+        $keep = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::CART_COOKIES ];
+        return array_filter( $cookies, static fn ( $name ): bool => isset( $sent[ $name ] ) || self::matches( (string) $name, $keep ), ARRAY_FILTER_USE_KEY );
     }
 
     /**
@@ -580,25 +602,36 @@ final class YSCacheEarlyRequest {
         return $base . $joiner . implode( '&', $missing ) . $fragment;
     }
 
+    /** restoreRedirects() 記下的追蹤參數段落與網站主機（restoreLocation() 使用）。 */
+    private static array $restore = [];
+
     /**
      * PHP 送出標頭之前，替轉到本站的 Location 補回讀取器拿掉的追蹤參數。Weglot、GTranslate、Linguise 與 ConveyThis 依瀏覽器語言轉址時直接
-     * 送出標頭，不經過 wp_redirect 篩選器；Weglot 的 slug 轉址則在 YS CACHE 載入之前。PHP 只保留最後登記的回呼：別的外掛也登記時，
-     * WordPress 的轉址仍由篩選器補回（YSCache::restoreStrippedQuery()）。
+     * 送出標頭，不經過 wp_redirect 篩選器；Weglot 的 slug 轉址則在 YS CACHE 載入之前。
+     *
+     * 以一層只改 Location 的輸出緩衝處理，不用 header_register_callback()：PHP 只保留最後登記的那一個，會取代網站在 wp-config.php 或
+     * 防火牆先登記的回呼（例如加上安全標頭）。這一層開在最外層的緩衝（YSCacheEarlyOutput）裡面，內容原樣通過，每 4 KB 往外送一次，
+     * PHP 逐段送出的大檔案不會留在記憶體裡。外掛關掉這一層之後才送出的 Location 補不到參數，WordPress 的轉址仍由篩選器補回
+     * （YSCache::restoreStrippedQuery()）。
      *
      * @param string $authority 網站主機，可以帶連接埠。
      */
     public static function restoreRedirects( string $stripped, string $authority ): void {
-        if ( ! function_exists( 'header_register_callback' ) ) {
-            return;
-        }
-        $host = (string) parse_url( 'https://' . $authority, PHP_URL_HOST );
-        header_register_callback( static function () use ( $stripped, $host ): void {
+        self::$restore = [ $stripped, (string) parse_url( 'https://' . $authority, PHP_URL_HOST ) ];
+        ob_start( [ self::class, 'restoreLocation' ], 4096 );
+    }
+
+    /** restoreRedirects() 那一層輸出緩衝的回呼：標頭還沒送出時補回 Location 的追蹤參數（可重複執行），內容原樣送出。 */
+    public static function restoreLocation( string $output ): string {
+        if ( self::$restore !== [] && ! headers_sent() ) {
+            [ $stripped, $host ] = self::$restore;
             foreach ( headers_list() as $header ) {
                 if ( stripos( $header, 'Location:' ) === 0 ) {
                     header( 'Location: ' . self::restoreQuery( trim( substr( $header, 9 ) ), $stripped, $host ), true, (int) http_response_code() );
                 }
             }
-        } );
+        }
+        return $output;
     }
 
     /**

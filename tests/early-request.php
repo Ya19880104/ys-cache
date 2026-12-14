@@ -253,7 +253,9 @@ foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc'
     'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session', 'ys_ec_tks_x',
     'blc_products_wish_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share',
     // Weglot 的未公開語言：開過私人連結的訪客看得到它，頁面與一般訪客不同。
-    'weglot_allow_private' ] as $name ) {
+    'weglot_allow_private',
+    // Jetpack 電子報的付費訂閱者：看得到付費牆後面的內容（Jetpack 也替 WP Super Cache 登記這個 cookie）。
+    'wp-jp-premium-content-session' ] as $name ) {
     expect_same( 'cookie', $hit( $request, $analytics + [ $name => '1' ] ), 'Bypass state cookie ' . $name );
 }
 // WooCommerce「地理位置（支援頁面快取）」：瀏覽器已記下訪客的所在地（woocommerce_geo_hash）、網址的 ?v= 卻是別處的（例如別國朋友

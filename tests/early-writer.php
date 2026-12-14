@@ -300,6 +300,10 @@ namespace {
                 'ttl' => $entry['expires'] - $entry['created'] ] );
             return;
         }
+        if ( $path === '/__early-directory/' ) {
+            echo YangSheep\Cache\YSCacheEarly::directory();
+            return;
+        }
         if ( $path === '/__purge-page/' ) {
             echo YangSheep\Cache\Database\YSCacheSettingsRepo::invalidatePage( (string) $_GET['path'] ) ? 'ok' : 'failed';
             return;
@@ -787,6 +791,19 @@ namespace {
             require __DIR__ . '/fixtures/pixelyoursite.php';
             $GLOBALS['fixture_pys'] = new PixelYourSite\LegacyPYS();
         }
+        // 外掛在 init 替還沒有這個 cookie 的訪客產生識別碼，寫進 $_COOKIE 給這次請求使用，並送出 Set-Cookie（Simple Membership 的
+        // swpm_session：只用來找這位訪客的表單訊息，新的識別碼沒有訊息）。名稱取自 X-Fixture-Made-Cookie；帶 X-Fixture-Made-Quiet 時
+        // 不送出 Set-Cookie。X-Fixture-Cookie-Names 回報 PHP 從 Cookie 標頭解析出的名稱。
+        if ( isset( $_SERVER['HTTP_X_FIXTURE_MADE_COOKIE'] ) ) {
+            header( 'X-Fixture-Cookie-Names: ' . implode( ',', array_keys( $_COOKIE ) ) );
+            $made = (string) $_SERVER['HTTP_X_FIXTURE_MADE_COOKIE'];
+            if ( ! isset( $_COOKIE[ $made ] ) ) {
+                $_COOKIE[ $made ] = md5( uniqid( '', true ) );
+                if ( ! isset( $_SERVER['HTTP_X_FIXTURE_MADE_QUIET'] ) ) {
+                    header( 'Set-Cookie: ' . $made . '=' . $_COOKIE[ $made ] . '; path=/; HttpOnly', false );
+                }
+            }
+        }
         $cache->captureGeneration();
         // do_action( 'wp' )：查詢物件已知、PixelYourSite 開 session 之前。
         $cache->reviewSharedRender();
@@ -919,6 +936,10 @@ namespace {
         if ( $path === '/vary-cookie/' ) {
             header( 'Vary: Accept-Encoding, Cookie' );
         }
+        if ( $path === '/vary-jetpack/' ) {
+            // 已連線的 Jetpack 在 init 判斷前台請求時送出的 Vary（Request::is_frontend()）。
+            header( 'Vary: accept, content-type' );
+        }
         if ( $path === '/validators/' ) {
             // SEO 外掛在 send_headers 替頁面送出自己的驗證標頭。
             header( 'ETag: "plugin-0a1b2c"' );
@@ -979,9 +1000,16 @@ namespace {
         }
         $lateHeader = [ '/late-vary/' => 'Vary: Cookie', '/late-type/' => 'Content-Type: application/xhtml+xml', '/late-download/' => 'Content-Disposition: attachment; filename="page.html"',
             '/late-nonce-policy/' => "Content-Security-Policy: script-src 'nonce-5f4dcc3b5aa765d6'", '/late-policy/' => "Content-Security-Policy: frame-ancestors 'self'",
-            '/late-nocache/' => 'Pragma: no-cache', '/late-edge-control/' => 'CDN-Cache-Control: no-store' ][ $path ] ?? null;
+            '/late-nocache/' => 'Pragma: no-cache', '/late-edge-control/' => 'CDN-Cache-Control: no-store',
+            // Jetpack 的區塊（表單、分享按鈕）在渲染時才判斷前台請求；另一個外掛先送了 Vary: Cookie 時 Jetpack 併在一起送出。
+            '/late-vary-jetpack/' => 'Vary: accept, content-type', '/late-vary-mixed/' => 'Vary: accept, content-type, cookie',
+            '/clear-site-data/' => 'Clear-Site-Data: "cache"' ][ $path ] ?? null;
         if ( $lateHeader !== null ) {
             header( $lateHeader );
+        }
+        if ( $path === '/repeated-frame/' || $path === '/conflicting-frame/' ) {
+            // 佈景與安全外掛各送一次 X-Frame-Options（header( …, false )）。
+            header( 'X-Frame-Options: ' . ( $path === '/repeated-frame/' ? 'SAMEORIGIN' : 'DENY' ), false );
         }
         if ( $path === '/late-guest-nonce/' ) {
             // 外掛在樣板輸出期間才讓每位未登入訪客有自己的 nonce 身分（template_include 時還沒登記）。
@@ -1054,6 +1082,8 @@ namespace {
             // WPForms prints this request's Referer into url_referer on the server.
             echo fixture_page( '<form id="wpforms-form-6" class="wpforms-validate wpforms-form" data-formid="6" method="post" data-token="53a4719a6f6b748701a53cebbac09451" data-token-time="1795843668">'
                 . '<input type="hidden" name="wpforms[id]" value="6"><input type="hidden" name="url_referer" value="' . htmlspecialchars( (string) ( $_SERVER['HTTP_REFERER'] ?? '' ) ) . '"><button type="submit">送出</button></form>' );
+        } elseif ( $path === '/member-printed/' ) {
+            echo fixture_page( '<script>var member = {"session":"' . htmlspecialchars( (string) ( $_COOKIE['swpm_session'] ?? '' ) ) . '"};</script>' );
         } elseif ( $path === '/form-identity/' ) {
             echo fixture_page( '<form class="frm-fluent-form"><input type="hidden" name="ga" value="' . htmlspecialchars( (string) ( $_COOKIE['_ga'] ?? '' ) ) . '"></form>' );
         } elseif ( $path === '/form-ip/' ) {
@@ -1066,6 +1096,12 @@ namespace {
             echo fixture_page( '<form class="jet-form-builder"><input type="hidden" name="_jet_engine_booking_form_id" value="9"><input type="hidden" name="_jfb_csrf_token" value="7c1e5a9b"></form>' );
         } elseif ( $path === '/woo-minted-nonce/' ) {
             echo fixture_page( '<form class="woocommerce-form-login"><input type="hidden" name="woocommerce-login-nonce" value="a1b2c3d4e5"></form>' );
+        } elseif ( $path === '/fixed-nonce/' ) {
+            // Facebook 粉絲專頁的嵌入碼：外部腳本帶著固定的 nonce 屬性，網站沒有 CSP。
+            echo fixture_page( '<p>原始內容</p><div id="fb-root"></div><script async defer crossorigin="anonymous" src="https://connect.facebook.net/zh_TW/sdk.js#xfbml=1&version=v18.0" nonce="AbCdEf12"></script>' );
+        } elseif ( $path === '/inline-nonce/' ) {
+            // 網頁伺服器送出 nonce 型 CSP（WordPress 看不到），PHP 只把這次的 nonce 印進內嵌腳本。
+            echo fixture_page( '<p>原始內容</p><script nonce="AbCdEf12">fixtureInline();</script>' );
         } else {
             echo fixture_page( '<p>原始內容 ' . htmlspecialchars( $path ) . '</p>' );
         }
@@ -1545,6 +1581,31 @@ namespace {
         expect_same( [ 'MISS', 'yes' ], [ $header( $session, 'x-ys-cache' ), $header( $session, 'x-fixture-pys-skip-session' ) ], 'A PHP session visitor renders as a candidate without a PixelYourSite session' );
         expect_same( true, is_array( $stored( '/session-visitor/' ) ), 'The render of a PHP session visitor is stored' );
         expect_same( 'HIT', $header( $fetch( '/session-visitor/', [ 'Cookie: PHPSESSID=abc' ] ), 'x-ys-cache' ), 'A session cookie receives the shared page' );
+        // 外掛在這次渲染才產生、瀏覽器沒有送來的 cookie（Simple Membership 在 init 替每位新訪客寫進 $_COOKIE 的 swpm_session）不是
+        // 訪客帶來的狀態：與渲染時送出的回應 cookie 相同，不存入副本、照常寫入。瀏覽器送來的同名 cookie（含 PHP 解析成同一個名稱的
+        // 寫法）、排除清單上的名稱，以及值印在頁面上時，照舊不寫入。
+        $member = [ 'X-Fixture-Made-Cookie: swpm_session' ];
+        $madePage = $fetch( '/member-site/', $member );
+        $madeCookie = preg_match( '~\Aswpm_session=([0-9a-f]{32});~', $header( $madePage, 'set-cookie' ), $madeValue ) === 1 ? $madeValue[1] : '';
+        expect_same( [ 'MISS', true ], [ $header( $madePage, 'x-ys-cache' ), $madeCookie !== '' ], 'A cookie a plugin makes during the render does not stop the write' );
+        $memberEntry = $stored( '/member-site/' );
+        expect_same( [ true, false ], [ is_array( $memberEntry ), str_contains( implode( "\n", $memberEntry['headers'] ?? [] ), 'swpm_session' ) ], 'The page is stored without that cookie' );
+        expect_same( 'HIT', $header( $fetch( '/member-site/', [ 'Cookie: swpm_session=' . $madeCookie, ...$member ] ), 'x-ys-cache' ), 'The visitor who received the cookie gets the shared page' );
+        foreach ( [ 'swpm_session', 'swpm.session', 'swpm session', ' swpm_session', "\tswpm_session", 'swpm[session' ] as $index => $spelling ) {
+            $returning = $fetch( '/member-returning-' . $index . '/', [ 'Cookie: _ga=GA1.1.1; ' . $spelling . '=0123456789abcdef0123456789abcdef', ...$member ] );
+            expect_same( '_ga,swpm_session', $header( $returning, 'x-fixture-cookie-names' ), 'PHP reads the cookie sent as "' . $spelling . '" as swpm_session' );
+            $bypassed( $returning, 'A render with the cookie the browser sent as "' . $spelling . '"' );
+            expect_same( null, $stored( '/member-returning-' . $index . '/' ), 'Nothing was stored for the cookie sent as "' . $spelling . '"' );
+        }
+        // 名稱含有查詢字串符號的 cookie 也是瀏覽器送來的（另外帶一個寫入端接受的 cookie：全部濾掉時另有「標頭解析不出來」的規則擋下）。
+        $oddName = $fetch( '/member-odd-name/', [ 'Cookie: _ga=GA1.1.1; fixture&state=1', ...$member ] );
+        expect_same( '_ga,fixture&state', $header( $oddName, 'x-fixture-cookie-names' ), 'PHP keeps the ampersand in the cookie name' );
+        $bypassed( $oddName, 'A render with a cookie whose name has an ampersand' );
+        expect_same( null, $stored( '/member-odd-name/' ), 'Nothing was stored for a cookie whose name has an ampersand' );
+        $bypassed( $fetch( '/member-state/', [ 'X-Fixture-Made-Cookie: woocommerce_items_in_cart', 'X-Fixture-Made-Quiet: 1' ] ), 'A render with a cart cookie a plugin made without sending it' );
+        expect_same( null, $stored( '/member-state/' ), 'Nothing was stored for a cart cookie made during the render' );
+        $bypassed( $fetch( '/member-printed/', $member ), 'A page that prints the cookie made during the render' );
+        expect_same( null, $stored( '/member-printed/' ), 'Nothing was stored for a page that prints the cookie made during the render' );
         // WooCommerce 迷你購物車片段：cart-fragments.js 以 POST 送到首頁的 ?wc-ajax=get_refreshed_fragments。購物車是空的訪客由讀取器
         // 在 WordPress 載入前送出存下的 JSON（比照 WP Rocket）；購物車有商品時一律交給 WooCommerce。
         $post = static function ( string $path, array $extra = [], string $body = 'time=1796400000000' ) use ( $address ): array {
@@ -1651,6 +1712,13 @@ namespace {
         expect_same( [ 'fixture_consent=1; path=/', [ 'Content-Type: application/json; charset=UTF-8', 'X-Content-Type-Options: nosniff' ] ],
             [ $header( $consentFragments, 'set-cookie' ), $consentEntry['headers'] ?? null ], 'A reply with an unrelated new cookie is stored without the cookie' );
         expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the home page again' );
+        $nextSecond();
+        // 外掛在這次渲染才產生的 cookie（Simple Membership 的 swpm_session）同樣不妨礙片段寫入。
+        $madeFragments = $post( $fragmentsUrl, $member );
+        expect_same( [ true, [ 'Content-Type: application/json; charset=UTF-8', 'X-Content-Type-Options: nosniff' ] ],
+            [ str_starts_with( $header( $madeFragments, 'set-cookie' ), 'swpm_session=' ), $stored( '/', 'd', $fragmentsQuery )['headers'] ?? null ],
+            'A reply with a cookie a plugin made during the render is stored without the cookie' );
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the home page after the made cookie check' );
         $nextSecond();
         // 只帶 WooCommerce 工作階段 cookie：購物車是空的也交給 WooCommerce，回應不寫入。
         $sessionFragments = $post( $fragmentsUrl, [ $wooSessionCookie ] );
@@ -1777,7 +1845,31 @@ namespace {
             'A security header sent while the page renders is replayed' );
         foreach ( [ '/late-vary/' => 'A late Vary: Cookie', '/late-type/' => 'A late content type other than HTML', '/late-download/' => 'A late download header',
             '/late-nonce-policy/' => 'A late policy with a nonce', '/late-nocache/' => 'A late Pragma: no-cache',
-            '/late-edge-control/' => 'A late header that keeps the page out of a CDN', '/removed-cookie/' => 'A cart cookie that was removed again' ] as $path => $label ) {
+            '/late-edge-control/' => 'A late header that keeps the page out of a CDN', '/removed-cookie/' => 'A cart cookie that was removed again',
+            '/late-vary-mixed/' => 'A late Vary that adds the cookie to the request type' ] as $path => $label ) {
+            $bypassed( $fetch( $path ), $label );
+            expect_same( null, $stored( $path ), $label . ' is not stored' );
+        }
+        // 已連線的 Jetpack 在每個前台頁面送出 Vary: accept, content-type：寫入端只存一般瀏覽器請求的 HTML，照常寫入；副本不存這個 Vary，
+        // 讀取器命中時送出自己的 Vary: Accept-Encoding。
+        foreach ( [ '/vary-jetpack/', '/late-vary-jetpack/' ] as $path ) {
+            $jetpackMiss = $fetch( $path );
+            $jetpackHit = $fetch( $path );
+            expect_same( [ 'MISS', 'HIT', 'Accept-Encoding', $jetpackMiss['body'] ], [ $header( $jetpackMiss, 'x-ys-cache' ), $header( $jetpackHit, 'x-ys-cache' ), $header( $jetpackHit, 'vary' ), $jetpackHit['body'] ],
+                'A page with the Vary of a connected Jetpack is cached: ' . $path );
+            expect_same( [ 'Content-Type: text/html; charset=UTF-8', 'Strict-Transport-Security: max-age=63072000', 'X-Frame-Options: SAMEORIGIN' ], $stored( $path )['headers'] ?? null,
+                'The copy does not keep the Vary of Jetpack: ' . $path );
+        }
+        // 外部腳本上的固定 nonce（Facebook 嵌入碼）與再送一次的同一行標頭照常寫入，副本只存一行。
+        foreach ( [ '/fixed-nonce/' => 'A page with a fixed nonce on an external script', '/repeated-frame/' => 'A page that sends X-Frame-Options twice' ] as $path => $label ) {
+            $first = $fetch( $path );
+            $second = $fetch( $path );
+            expect_same( [ 'MISS', 'HIT', $first['body'], 'SAMEORIGIN' ], [ $header( $first, 'x-ys-cache' ), $header( $second, 'x-ys-cache' ), $second['body'], $header( $second, 'x-frame-options' ) ], $label . ' is cached' );
+        }
+        // 寫入時才被拒、而且每次都會被拒的回應標成 BYPASS 並恢復 no-store，不會一直顯示 MISS：內嵌腳本帶 nonce、同一個標頭有兩個不同的值、
+        // 要瀏覽器清除網站資料。渲染期間被清除這種暫時的拒絕仍是 MISS（見下面的 /purged-during-render/）。
+        foreach ( [ '/inline-nonce/' => 'A page whose inline script carries a nonce', '/conflicting-frame/' => 'A page with two different X-Frame-Options',
+            '/clear-site-data/' => 'A response that clears site data' ] as $path => $label ) {
             $bypassed( $fetch( $path ), $label );
             expect_same( null, $stored( $path ), $label . ' is not stored' );
         }
@@ -1839,6 +1931,14 @@ namespace {
         }
         expect_same( 'MISS', $header( $fetch( '/purged-during-render/' ), 'x-ys-cache' ), 'A purge during the render' );
         expect_same( null, $stored( '/purged-during-render/' ), 'A render that started before a purge is discarded' );
+        // 另一個請求正在寫入（鎖被占住）：這次寫不進去，但下一次請求就會寫入，所以維持 MISS，不標成 BYPASS。
+        $lock = fopen( $fetch( '/__early-directory/' )['body'] . '/.lock', 'r+b' );
+        expect_same( true, flock( $lock, LOCK_EX ), 'Hold the early store lock as a request that is writing' );
+        $busy = $fetch( '/lock-busy/' );
+        flock( $lock, LOCK_UN );
+        fclose( $lock );
+        expect_same( [ 'MISS', null ], [ $header( $busy, 'x-ys-cache' ), $stored( '/lock-busy/' ) ], 'A busy lock leaves the page a candidate' );
+        expect_same( [ 'MISS', true ], [ $header( $fetch( '/lock-busy/' ), 'x-ys-cache' ), is_array( $stored( '/lock-busy/' ) ) ], 'The next request stores the page' );
 
         // PixelYourSite：共用版本移除 noscript eid，當次回應保留。
         $pixelMiss = $fetch( '/pixel-ajax/' );

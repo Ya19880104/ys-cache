@@ -456,7 +456,11 @@ final class YSCachePreload {
                 YSCacheEarlyStore::prune( $directory, 2.0 );
             }
             $config = YSCacheEarly::config( $settings );
-            $locale = (string) get_locale();
+            // Polylang 開啟「偵測瀏覽器語言」時，首頁的語言依 Accept-Language 決定：以 Polylang 的預設語言送出，才會產生讀取器能送出的
+            // 預設語言副本。WP-Cron 裡沒有目前語言，get_locale() 是網站語言（WPLANG），可能是另一種語言；在某個語言的前台請求裡執行時
+            // （ALTERNATE_WP_CRON）則是那個語言。
+            $default = function_exists( 'pll_default_language' ) ? pll_default_language( 'locale' ) : false;
+            $locale = is_string( $default ) && $default !== '' ? $default : (string) get_locale();
             // 讀取器拒送安全政策不同的副本：政策改變後，這些副本要當成過期重新產生，覆蓋率也不算它們。
             $policy = YSCacheEarly::policyDigest();
             $variant = static fn ( string $path, string $device ): ?string => YSCacheEarlyRequest::variant(
@@ -1656,8 +1660,9 @@ final class YSCachePreload {
             'cooldown'      => [],
             'seq'           => self::number( $data['seq'] ?? 0 ),
             'full'          => ( $data['full'] ?? false ) === true,
-            // 上次整批預載的序號：比它新的是之後才單獨排入的（單頁清除）。
-            'full_seq'      => self::number( $data['full_seq'] ?? 0 ),
+            // 上次整批預載的序號：比它新的是之後才單獨排入的（單頁清除）。0.2.0-beta.5 的佇列檔沒有這一欄：剩下的項目都當成上次整批
+            // 之前排入的，升級時那次清除全站才會從首頁開始。
+            'full_seq'      => self::number( $data['full_seq'] ?? $data['seq'] ?? 0 ),
             'last_full'     => self::number( $data['last_full'] ?? 0 ),
             'last_run'      => self::number( $data['last_run'] ?? 0 ),
             'last_rendered' => self::number( $data['last_rendered'] ?? 0 ),

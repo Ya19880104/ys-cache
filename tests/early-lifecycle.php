@@ -894,6 +894,15 @@ namespace {
             run_hook( 'updated_option', [ $option ] );
             expect_same( $purges, $beforeOption !== Store::snapshot( $directory, $path ), 'Saving ' . $option );
         }
+        // Polylang 的設定與語言（language 分類）：讀取器依副本裡記下的預設語言與語言清單送出首頁，改了就清除提前快取（關閉自動清除時也一樣）。
+        // 新增語言時 polylang 選項不一定改變。一般分類照「自動清除」設定處理。
+        foreach ( [ [ 'updated_option', [ 'polylang' ], true ], [ 'created_term', [ 5, 5, 'language', [] ], true ], [ 'edited_term', [ 5, 5, 'language', [] ], true ],
+            [ 'delete_term', [ 5, 5, 'language', null, [] ], true ], [ 'created_term', [ 6, 6, 'category', [] ], false ], [ 'delete_term', [ 6, 6, 'post_tag', null, [] ], false ],
+            [ 'updated_option', [ 'polylang_wpml_strings' ], false ] ] as [ $hook, $args, $purges ] ) {
+            $beforeLanguage = Store::snapshot( $directory, $path );
+            run_hook( $hook, $args );
+            expect_same( $purges, $beforeLanguage !== Store::snapshot( $directory, $path ), $hook . ' ' . ( $args[2] ?? $args[0] ) );
+        }
         $resetRows = static function (): void {
             $GLOBALS['ys_products'] = [ 7 => [ 'slug' => 'soap', 'status' => 'publish' ], 9 => [ 'slug' => 'draft-soap', 'status' => 'draft' ],
                 10 => [ 'slug' => 'pretty', 'status' => 'publish' ], 11 => [ 'slug' => 'fresh', 'status' => 'draft' ] ];

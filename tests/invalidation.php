@@ -8,6 +8,14 @@ use YangSheep\Cache\YSCacheInvalidation;
 
 define( 'ABSPATH', __DIR__ );
 
+// 警告與通知也算失敗（例如把陣列轉成字串）；以 @ 抑制的除外。
+set_error_handler( static function ( int $severity, string $message, string $file, int $line ): bool {
+    if ( ! ( error_reporting() & $severity ) ) {
+        return false;
+    }
+    throw new ErrorException( $message, 0, $severity, $file, $line );
+} );
+
 final class WP_Post {
     public function __construct(
         public int $ID,
@@ -17,7 +25,9 @@ final class WP_Post {
         public string $post_name = '',
         public int $post_author = 0,
         public string $post_date = '0000-00-00 00:00:00',
-        public string $post_title = ''
+        public string $post_title = '',
+        public string $post_excerpt = '',
+        public string $post_content = ''
     ) {}
 }
 
@@ -53,6 +63,26 @@ final class FixtureDb {
             $value = array_shift( $args );
             return $placeholder[0] === '%d' ? (string) (int) $value : "'" . addslashes( (string) $value ) . "'";
         }, (string) preg_replace( '/\s+/', ' ', trim( $query ) ) );
+    }
+
+    public function esc_like( string $text ): string {
+        return addcslashes( $text, '_%\\' );
+    }
+
+    /** 組合商品的 _children 反查：db['grouped'] 是組合商品 ID => 子商品 ID，序列化後比對 LIKE 的片段（也會比對到陣列索引）。 */
+    public function get_results( string $query ): array {
+        $GLOBALS['queries'][] = $query;
+        if ( ! preg_match( "/^SELECT post_id, meta_value FROM wp_postmeta WHERE meta_key = '_children' AND meta_value LIKE '%(i:\d+;)%' LIMIT (\d+)$/", $query, $match ) ) {
+            throw new RuntimeException( 'Unexpected query: ' . $query );
+        }
+        $rows = [];
+        foreach ( $GLOBALS['db']['grouped'] ?? [] as $parent => $children ) {
+            $value = serialize( $children );
+            if ( str_contains( $value, $match[1] ) ) {
+                $rows[] = (object) [ 'post_id' => (string) $parent, 'meta_value' => $value ];
+            }
+        }
+        return array_slice( $rows, 0, (int) $match[2] );
     }
 
     public function get_var( string $query ): ?string {
@@ -103,6 +133,10 @@ function fire( string $name, ...$args ): void {
     }
 }
 
+function maybe_unserialize( $value ) {
+    return is_string( $value ) && ( $data = @unserialize( $value ) ) !== false ? $data : $value;
+}
+
 function doing_action( string $name ): bool {
     return in_array( $name, $GLOBALS['action_stack'], true );
 }
@@ -136,21 +170,28 @@ function get_taxonomy( string $taxonomy ): object {
     return (object) [ 'public' => $taxonomy === 'series', 'object_type' => match ( $taxonomy ) {
         'category' => [ 'page', 'post' ],
         'post_tag', 'series' => [ 'post' ],
-        'product_visibility', 'product_cat', 'product_tag' => [ 'product' ],
+        'product_visibility', 'product_cat', 'product_tag', 'product_brand', 'pa_color', 'product_shipping_class' => [ 'product' ],
         'shelf' => [ 'novel', 'tome' ],
+        // Polylang 的語言：不公開、不能瀏覽，註冊給要翻譯的文章類型。
+        'language' => [ 'post', 'page', 'product' ],
         default => [ 'user' ],
     } ];
 }
 
-/** department：可公開瀏覽、只註冊給使用者的分類法（使用者 ID 可能與文章 ID 相同）。shelf：novel 與 tome 共用的分類法。 */
+/**
+ * department：可公開瀏覽、只註冊給使用者的分類法（使用者 ID 可能與文章 ID 相同）。shelf：novel 與 tome 共用的分類法。
+ * extra_viewable：測試另外開放的分類法（品牌、商品屬性）；hidden_taxonomies：測試關掉的分類法。
+ */
 function is_taxonomy_viewable( string $taxonomy ): bool {
-    return in_array( $taxonomy, [ 'category', 'post_tag', 'product_cat', 'product_tag', 'department', 'shelf' ], true );
+    return in_array( $taxonomy, [ 'category', 'post_tag', 'product_cat', 'product_tag', 'department', 'shelf', ...( $GLOBALS['extra_viewable'] ?? [] ) ], true )
+        && ! in_array( $taxonomy, $GLOBALS['hidden_taxonomies'] ?? [], true );
 }
 
+/** extra_product_taxonomies：測試另外註冊給商品的分類法（品牌、商品屬性、運送類別）。 */
 function get_object_taxonomies( string $type ): array {
     return match ( $type ) {
         'post' => [ 'category', 'post_tag' ],
-        'product' => [ 'product_cat', 'product_tag', 'product_visibility' ],
+        'product' => [ 'product_cat', 'product_tag', 'product_visibility', ...( $GLOBALS['extra_product_taxonomies'] ?? [] ) ],
         'novel', 'tome' => [ 'shelf' ],
         default => [],
     };
@@ -244,14 +285,19 @@ function home_url( string $path ): string {
     return 'https://store.example.test' . $path;
 }
 
+/** catalog_term_ids：商品所屬的分類項目（預設是分類 9 與標籤 12）。沒有分類法時跟 WordPress 一樣直接回傳空陣列、不查詢。 */
 function wp_get_object_terms( array $ids, array $taxonomies ): array {
+    if ( ! $ids || ! $taxonomies ) {
+        return [];
+    }
     $GLOBALS['catalog_term_queries'][] = $ids;
-    return array_filter( $GLOBALS['terms'], static fn ( WP_Term $term ): bool => in_array( $term->taxonomy, $taxonomies, true ) && in_array( $term->term_id, [ 9, 12 ], true ) );
+    return array_filter( $GLOBALS['terms'], static fn ( WP_Term $term ): bool => in_array( $term->taxonomy, $taxonomies, true ) && in_array( $term->term_id, $GLOBALS['catalog_term_ids'] ?? [ 9, 12 ], true ) );
 }
 
 function get_ancestors( int $termId, string $taxonomy, string $type ): array {
     return match ( $termId ) {
         9 => [ 11 ],
+        13 => [ 14 ],
         5 => [ 4 ],
         default => [],
     };
@@ -427,6 +473,33 @@ expect_global( 'created_term', 7, 7, 'product_cat' );
 expect_global( 'delete_term', 12, 12, 'product_tag' );
 expect_global( 'added_option', 'widget_block', [] );
 expect_global( 'updated_option', 'show_on_front', 'posts', 'page' );
+// 網站標誌（區塊佈景主題的網站編輯器只存 site_logo）與「設定 › 討論」裡改變留言區的設定：每一頁的頁首或留言區都換了，清除全站。
+foreach ( [
+    'site_logo', 'show_avatars', 'avatar_default', 'avatar_rating', 'comment_registration', 'require_name_email', 'thread_comments',
+    'thread_comments_depth', 'page_comments', 'comments_per_page', 'default_comments_page', 'comment_order', 'show_comments_cookies_opt_in',
+    'close_comments_for_old_posts', 'close_comments_days_old',
+] as $option ) {
+    expect_global( 'updated_option', $option, '0', '1' );
+}
+expect_global( 'added_option', 'site_logo', 136 );
+expect_global( 'deleted_option', 'site_logo' );
+// 只影響審核、通知與新文章預設值的討論設定不改變已發佈的頁面。
+foreach ( [
+    'comment_moderation', 'comment_max_links', 'moderation_keys', 'disallowed_keys', 'comments_notify', 'moderation_notify',
+    'default_comment_status', 'default_ping_status', 'comment_previously_approved',
+] as $option ) {
+    expect_nothing( 'updated_option', $option, '0', '1' );
+}
+// 設定頁不改值按儲存：核心以嚴格比較判斷（null 對 ''、整數對字串），值沒變也觸發 updated_option。資料庫存的都是字串：
+// 兩邊都是純量（或 null）而且轉成字串相同時不算改變。陣列照舊由核心比較，有觸發就清除。
+foreach ( [ [ '5', 5 ], [ '', null ], [ null, '' ], [ '1', true ], [ '', false ] ] as [ $old, $new ] ) {
+    expect_nothing( 'updated_option', 'comments_per_page', $old, $new );
+    expect_nothing( 'updated_option', 'posts_per_page', $old, $new );
+}
+expect_global( 'updated_option', 'comments_per_page', '5', 10 );
+expect_global( 'updated_option', 'show_on_front', [ 'page' ], 'page' );
+expect_global( 'updated_option', 'show_on_front', 'page', [ 'page' ] );
+expect_global( 'updated_option', 'site_logo' );
 // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。掛鉤名稱是 trp_update_{類型}_slug，
 // Other Slugs 的類型是 other-slug（分頁前綴、附件與自訂文章類型前綴都屬於它）。
 foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other-slug_slug' ] as $slugHook ) {
@@ -559,6 +632,17 @@ foreach ( [
 }
 expect_global( 'woocommerce_after_product_ordering', $product->ID, [ $product->ID => 2 ] );
 expect_global( 'woocommerce_after_single_product_ordering', $product->ID, 2 );
+// 商品屬性改名稱、改 slug、關閉彙整或刪除（WooCommerce 直接改自己的資料表與 term_taxonomy，不觸發分類掛鉤）：商品頁的屬性表、
+// 篩選區塊與屬性彙整的連結都換了。新增的屬性還沒有值與商品，之後指派時由分類關係清除。
+expect_global( 'woocommerce_attribute_updated', 1, [ 'attribute_label' => 'Colour', 'attribute_name' => 'colour' ], 'colour' );
+expect_global( 'woocommerce_attribute_deleted', 1, 'colour', 'pa_colour' );
+expect_nothing( 'woocommerce_attribute_added', 1, [ 'attribute_label' => 'Colour', 'attribute_name' => 'colour' ] );
+// 後台拖曳排序商品分類（每個分類各寫一次 order，並觸發 woocommerce_after_set_term_order）：分類清單出現在任何頁面上。
+expect_global( 'woocommerce_after_set_term_order', new WP_Term( 'product_cat', 9 ), 2, 'product_cat' );
+expect_nothing( 'updated_term_meta', 3, 9, 'order' );
+expect_nothing( 'updated_term_meta', 3, 9, 'product_count_product_cat' );
+// 只用 REST 或 WP-CLI 改商品分類的顯示方式（只寫 term meta）：分類頁改成列出商品或子分類，與分類縮圖相同範圍。
+expect_scoped( urls( '/product_cat/9/', '/product_cat/11/', '/', '/shop/' ), 'updated_term_meta', 3, 9, 'display_type' );
 foreach ( [
     'woocommerce_permalinks', 'woocommerce_calc_taxes', 'woocommerce_tax_display_shop', 'woocommerce_hide_out_of_stock_items',
     'woocommerce_price_num_decimals', 'woocommerce_price_decimal_sep', 'woocommerce_price_thousand_sep', 'woocommerce_currency_pos',
@@ -687,6 +771,40 @@ foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $metaHook ) {
     fire( 'shutdown' );
     assert_scoped( [ $productUrls ], 'An empty field that the site shows on its pages: ' . $metaHook );
 }
+// SEO 外掛（Rank Math、Yoast）印在頁首的標題、描述、robots、canonical 與社群預覽：批次編輯與區塊編輯器的側欄只寫 meta，不經過文章儲存。
+foreach ( [
+    [ 'rank_math_title', 'x' ], [ 'rank_math_description', 'x' ], [ 'rank_math_robots', [ 'noindex' ] ], [ 'rank_math_advanced_robots', [ 'max-snippet' => '-1' ] ],
+    [ 'rank_math_canonical_url', 'https://e.test/' ], [ 'rank_math_facebook_title', 'x' ], [ 'rank_math_twitter_description', 'x' ],
+    [ '_yoast_wpseo_title', 'x' ], [ '_yoast_wpseo_metadesc', 'x' ], [ '_yoast_wpseo_canonical', 'x' ], [ '_yoast_wpseo_meta-robots-noindex', '1' ],
+    [ '_yoast_wpseo_opengraph-title', 'x' ], [ '_yoast_wpseo_twitter-description', 'x' ],
+] as [ $metaKey, $metaValue ] ) {
+    expect_scoped( $newsUrls, 'updated_post_meta', 1, $news->ID, $metaKey, $metaValue );
+    expect_scoped( $productUrls, 'updated_post_meta', 1, $product->ID, $metaKey, $metaValue );
+    expect_scoped( $newsUrls, 'added_post_meta', 1, $news->ID, $metaKey, $metaValue );
+    expect_scoped( $newsUrls, 'deleted_post_meta', [ 5 ], $news->ID, $metaKey );
+}
+// 外掛自己在 WP-Cron、前台渲染或分析時寫入的欄位不清除：內部連結紀錄、自動抓的 OG 圖片、分數與焦點關鍵字。
+foreach ( [
+    'rank_math_og_content_image', 'rank_math_internal_links_processed', 'rank_math_seo_score', 'rank_math_focus_keyword',
+    '_yoast_wpseo_focuskw', '_yoast_wpseo_linkdex', '_yoast_wpseo_content_score', 'yoast-structured-data-blocks-images-cache',
+] as $metaKey ) {
+    expect_nothing( 'updated_post_meta', 1, $news->ID, $metaKey, 'x' );
+}
+// 新增空值（有沒有這一列，頁面都相同）與草稿不清除。
+foreach ( [ [ 'rank_math_title', '' ], [ 'rank_math_robots', [] ], [ '_yoast_wpseo_meta-robots-noindex', '0' ] ] as [ $metaKey, $metaValue ] ) {
+    expect_nothing( 'added_post_meta', 1, $news->ID, $metaKey, $metaValue );
+}
+expect_nothing( 'updated_post_meta', 1, $productDraft->ID, 'rank_math_title', 'x' );
+// 分類的 SEO 欄位（Rank Math 存在 term meta）：只清那個分類與上層分類。
+expect_scoped( urls( '/product_cat/9/', '/product_cat/11/' ), 'updated_term_meta', 3, 9, 'rank_math_title' );
+expect_scoped( urls( '/product_cat/9/', '/product_cat/11/' ), 'deleted_term_meta', [ 3 ], 9, '_yoast_wpseo_opengraph-image' );
+expect_nothing( 'updated_term_meta', 3, 9, 'rank_math_focus_keyword' );
+// 沒有前台彙整的分類法（這裡是運送類別）：縮圖、顯示方式與 SEO 欄位都不清除。
+$GLOBALS['terms'][16] = new WP_Term( 'product_shipping_class', 16 );
+foreach ( [ 'thumbnail_id', 'display_type', 'rank_math_title' ] as $metaKey ) {
+    expect_nothing( 'updated_term_meta', 3, 16, $metaKey );
+}
+unset( $GLOBALS['terms'][16] );
 expect_scoped( $productUrls, 'wp_insert_comment', 4, $GLOBALS['comments'][4] );
 expect_scoped( $pageUrls, 'deleted_post_meta', [ 2 ], $page->ID, '_thumbnail_id' );
 expect_scoped( [ ...$pageUrls, home_url( '/category/2/' ) ], 'added_term_relationship', $page->ID, 2, 'category' );
@@ -776,9 +894,57 @@ fire( 'deleted_post', $media->ID, $media );
 fire( 'shutdown' );
 assert_count( 0, 'deleting a referenced library image' );
 assert_scoped( [ $imageUrls ], 'deleting a library image purges the pages that reference it' );
-if ( count( $GLOBALS['queries'] ) !== 2 ) {
+// 文章與分類引用各查一次，加上引用它的商品反查組合商品一次。
+if ( count( $GLOBALS['queries'] ) !== 3 ) {
     throw new RuntimeException( 'Image references should be looked up once per request, got ' . json_encode( $GLOBALS['queries'] ) );
 }
+
+// 編輯圖片的標題、說明或描述（核心更新附件時只觸發 attachment_updated，不經 wp_after_insert_post）：WooCommerce 商品相簿把標題與
+// 說明輸出在圖片屬性裡（燈箱顯示說明），頁面產生器的燈箱也會顯示描述。清除引用它的頁面。
+foreach ( [ 'post_title', 'post_excerpt', 'post_content' ] as $field ) {
+    $edited = clone $media;
+    $edited->$field = 'Linen shirt, front';
+    expect_scoped( $imageUrls, 'attachment_updated', $media->ID, $edited, $media );
+}
+// 沒有改變，或只改了上層文章（附加到別篇文章）：不清除，也不查詢。
+$reattached = clone $media;
+$reattached->post_parent = $news->ID;
+foreach ( [ 'unchanged' => clone $media, 'reattached' => $reattached ] as $case => $after ) {
+    expect_nothing( 'attachment_updated', $media->ID, $after, $media );
+    if ( $GLOBALS['queries'] !== [] ) {
+        throw new RuntimeException( 'An image edit without a visible change (' . $case . ') should not look up references: ' . json_encode( $GLOBALS['queries'] ) );
+    }
+}
+// 同一次請求先改標題再改說明：引用只查一次（文章與分類引用各一次，加上引用它的商品反查組合商品一次）。
+request();
+$titled = clone $media;
+$titled->post_title = 'Linen shirt';
+$captioned = clone $titled;
+$captioned->post_excerpt = 'Front view';
+fire( 'attachment_updated', $media->ID, $titled, $media );
+fire( 'attachment_updated', $media->ID, $captioned, $titled );
+fire( 'shutdown' );
+assert_count( 0, 'two edits of one image' );
+assert_scoped( [ $imageUrls ], 'two edits of one image purge the pages that reference it' );
+if ( count( $GLOBALS['queries'] ) !== 3 ) {
+    throw new RuntimeException( 'Two edits of one image should look up its references once, got ' . json_encode( $GLOBALS['queries'] ) );
+}
+// 上層是公開商品、沒有其他引用：清除上層商品。
+$GLOBALS['db'] = [];
+$captionedProductImage = clone $productImage;
+$captionedProductImage->post_excerpt = 'Detail';
+expect_scoped( $productUrls, 'attachment_updated', $productImage->ID, $captionedProductImage, $productImage );
+// 引用超過 100 筆：改為清除全站。
+$GLOBALS['db'] = [ 'galleries' => [ $media->ID => range( 3000, 3100 ) ] ];
+expect_global( 'attachment_updated', $media->ID, $titled, $media );
+// 不是圖片：其他類型由 wp_after_insert_post 處理。
+$GLOBALS['db'] = [];
+expect_nothing( 'attachment_updated', $page->ID, $retitled, $page );
+$GLOBALS['db'] = [
+    'thumbnails' => [ $media->ID => [ $news->ID ] ],
+    'galleries' => [ $media->ID => [ $product->ID, $productDraft->ID ] ],
+    'term_thumbnails' => [ $media->ID => [ 9 ] ],
+];
 
 // 分類縮圖引用超過 100 筆：改為清除全站。
 $GLOBALS['db'] = [ 'term_thumbnails' => [ $media->ID => range( 3000, 3100 ) ] ];
@@ -947,8 +1113,9 @@ fire( 'wp_after_insert_post', $product->ID, $retitledProduct, true, $product );
 fire( 'shutdown' );
 assert_count( 0, 'product title change without site-wide references' );
 assert_scoped( [ $productUrls ], 'product title change stays scoped' );
-if ( count( $GLOBALS['queries'] ) !== 1 ) {
-    throw new RuntimeException( 'A product title change should only look up menu items once, got ' . json_encode( $GLOBALS['queries'] ) );
+// 選單查一次，加上反查包含它的組合商品一次。
+if ( count( $GLOBALS['queries'] ) !== 2 ) {
+    throw new RuntimeException( 'A product title change should look up menu items and grouped products once each, got ' . json_encode( $GLOBALS['queries'] ) );
 }
 $GLOBALS['posts'] = $fixturePosts;
 
@@ -1045,6 +1212,118 @@ foreach ( [ [ 'add_term_relationship', 'added_term_relationship', 101 ], [ 'dele
     assert_scoped( [ $availabilityUrls ], $before . ' then ' . $after . ' after shutdown' );
     assert_content( [ false ], $before . ' then ' . $after . ' is a stock-only change' );
 }
+
+// 有貨狀態改變：品牌（WooCommerce 9.6 起內建）與公開的商品屬性彙整也列出這個商品（含上層品牌），跟內容變更清的彙整一樣；
+// 運送類別沒有前台彙整，不清。
+$GLOBALS['terms'] += [
+    13 => new WP_Term( 'product_brand', 13 ), 14 => new WP_Term( 'product_brand', 14 ),
+    15 => new WP_Term( 'pa_color', 15 ), 16 => new WP_Term( 'product_shipping_class', 16 ),
+];
+$GLOBALS['extra_viewable'] = [ 'product_brand', 'pa_color' ];
+$GLOBALS['extra_product_taxonomies'] = [ 'product_brand', 'pa_color', 'product_shipping_class' ];
+$GLOBALS['catalog_term_ids'] = [ 9, 12, 13, 15, 16 ];
+$GLOBALS['object_terms'][21] = [ 9, 12, 13, 15, 16 ];
+$brandUrls = [ ...$availabilityUrls, ...urls( '/product_brand/13/', '/product_brand/14/', '/pa_color/15/' ) ];
+expect_scoped( $brandUrls, 'wp_after_insert_post', $product->ID, $product, true, $product );
+expect_stock_scoped( $brandUrls, 'woocommerce_product_set_stock_status', $product->ID, 'outofstock', new WC_Product( $product->ID ) );
+expect_stock_scoped( $brandUrls, 'woocommerce_variation_set_stock_status', $variation->ID, 'instock', new WC_Product( $variation->ID ) );
+expect_stock_scoped( $brandUrls, 'updated_post_meta', 3, $product->ID, '_stock_status' );
+expect_stock_scoped( $brandUrls, 'added_term_relationship', $product->ID, 101, 'product_visibility' );
+expect_stock_scoped( $brandUrls, 'deleted_term_relationships', $product->ID, [ 101 ], 'product_visibility' );
+// 只改數量：仍只清商品頁，不查商品所屬的分類。
+expect_stock_scoped( [ $productUrl ], 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
+if ( $GLOBALS['catalog_term_queries'] ) {
+    throw new RuntimeException( 'A stock amount change should not query brands or attributes.' );
+}
+// 同一次請求裡多次改變有貨狀態：分類只查一次。
+request();
+fire( 'woocommerce_product_set_stock_status', $product->ID, 'outofstock', new WC_Product( $product->ID ) );
+fire( 'updated_post_meta', 3, $product->ID, '_stock_status' );
+fire( 'woocommerce_variation_set_stock_status', $variation->ID, 'outofstock', new WC_Product( $variation->ID ) );
+fire( 'shutdown' );
+assert_scoped( [ $brandUrls ], 'repeated availability changes in one request' );
+if ( $GLOBALS['catalog_term_queries'] !== [ [ $product->ID ] ] ) {
+    throw new RuntimeException( 'Repeated availability changes should look up the catalog once: ' . json_encode( $GLOBALS['catalog_term_queries'] ) );
+}
+// 商品分類與標籤都不公開的商店：只清商品頁、首頁與商店頁。
+$GLOBALS['hidden_taxonomies'] = [ 'product_cat', 'product_tag', 'product_brand', 'pa_color' ];
+expect_stock_scoped( urls( '/product/linen-shirt/', '/', '/shop/' ), 'woocommerce_product_set_stock_status', $product->ID, 'outofstock', new WC_Product( $product->ID ) );
+$GLOBALS['object_terms'][21] = [ 9, 12 ];
+unset( $GLOBALS['extra_viewable'], $GLOBALS['extra_product_taxonomies'], $GLOBALS['catalog_term_ids'], $GLOBALS['hidden_taxonomies'],
+    $GLOBALS['terms'][13], $GLOBALS['terms'][14], $GLOBALS['terms'][15], $GLOBALS['terms'][16] );
+
+// 組合商品（grouped）頁列出子商品的名稱、價格、庫存與購買欄位，列表上的價格區間也由子商品算出；子商品沒有指向組合商品的欄位，
+// 從組合商品的 _children 反查。50（公開）包含 21 與 30；51（草稿）包含 21；商品 1 只出現在 50 的陣列索引（i:1;），不是子商品。
+// 頁面 10 也有 _children（別的外掛用了同名的 meta），52 的值壞了（不是陣列）：兩者都不是組合商品。
+$GLOBALS['posts'] += [
+    50 => new WP_Post( 50, 'product', 'publish', 0, 'gift-set' ),
+    51 => new WP_Post( 51, 'product', 'draft', 0, 'draft-set' ),
+    52 => new WP_Post( 52, 'product', 'publish', 0, 'broken-set' ),
+    1 => new WP_Post( 1, 'product', 'publish', 0, 'one' ),
+];
+$GLOBALS['db']['grouped'] = [ 50 => [ 21, 30 ], 51 => [ 21 ], 10 => [ 21 ], 52 => 'i:21;' ];
+$setUrl = home_url( '/product/gift-set/' );
+// 內容變更（價格、名稱、變體價格）：組合商品比照一般商品清除（商品頁與它出現的列表）。
+expect_scoped( [ ...$productUrls, $setUrl ], 'updated_post_meta', 1, $product->ID, '_price' );
+expect_scoped( [ ...$productUrls, $setUrl ], 'wp_after_insert_post', $product->ID, $product, true, $product );
+expect_scoped( [ ...$productUrls, $setUrl ], 'updated_post_meta', 1, $variation->ID, '_price' );
+// 直接永久刪除已發佈的子商品（REST API 強制刪除、WP-CLI --force）：組合商品頁還列著它。
+expect_scoped( [ ...$productUrls, $setUrl ], 'before_delete_post', $product->ID, $product );
+// 只改數量：組合商品頁的庫存欄位，維持只有庫存的變更。
+expect_stock_scoped( [ $productUrl, $setUrl ], 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
+expect_stock_scoped( [ $productUrl, $setUrl ], 'woocommerce_variation_set_stock', new WC_Product( $variation->ID ) );
+// 有貨狀態改變：組合商品也清它出現的列表（「隱藏缺貨商品」時列表上的價格區間只算有貨的子商品）。
+expect_stock_scoped( [ $productUrl, $setUrl, ...array_slice( $availabilityUrls, 1 ) ], 'woocommerce_product_set_stock_status', $product->ID, 'outofstock', new WC_Product( $product->ID ) );
+if ( $GLOBALS['catalog_term_queries'] !== [ [ $product->ID, 50 ] ] ) {
+    throw new RuntimeException( 'A child availability change should purge the grouped product listings too: ' . json_encode( $GLOBALS['catalog_term_queries'] ) );
+}
+// 同一次請求先改有貨狀態、再只改數量：組合商品出現的列表仍要清。
+request();
+fire( 'woocommerce_product_set_stock_status', $product->ID, 'outofstock', new WC_Product( $product->ID ) );
+fire( 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
+fire( 'shutdown' );
+if ( $GLOBALS['catalog_term_queries'] !== [ [ $product->ID, 50 ] ] ) {
+    throw new RuntimeException( 'A later quantity change keeps the grouped product listings: ' . json_encode( $GLOBALS['catalog_term_queries'] ) );
+}
+// 陣列索引不是子商品。
+expect_stock_scoped( urls( '/product/one/' ), 'woocommerce_product_set_stock', new WC_Product( 1 ) );
+// 同一個商品在一次請求裡只反查一次。
+request();
+fire( 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
+fire( 'woocommerce_product_set_stock_status', $product->ID, 'outofstock', new WC_Product( $product->ID ) );
+fire( 'updated_post_meta', 1, $product->ID, '_price' );
+fire( 'wp_after_insert_post', $product->ID, $product, true, $product );
+fire( 'shutdown' );
+if ( count( $GLOBALS['queries'] ) !== 1 ) {
+    throw new RuntimeException( 'Grouped products should be looked up once per product and request, got ' . json_encode( $GLOBALS['queries'] ) );
+}
+// 已確定清除全站時不再反查。
+request();
+fire( 'switch_theme' );
+fire( 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
+fire( 'updated_post_meta', 1, $product->ID, '_price' );
+fire( 'shutdown' );
+assert_count( 1, 'grouped lookups after a site-wide purge' );
+if ( $GLOBALS['queries'] !== [] ) {
+    throw new RuntimeException( 'No grouped product lookup once the whole site is purged: ' . json_encode( $GLOBALS['queries'] ) );
+}
+// 一個商品被超過 100 個組合商品包含：改為清除全站；剛好 100 個仍逐頁清除。
+foreach ( [ 100 => [ 0, 1 ], 101 => [ 1, 0 ] ] as $count => [ $global, $scopedCalls ] ) {
+    request();
+    $GLOBALS['db']['grouped'] = [];
+    for ( $i = 0; $i < $count; $i++ ) {
+        $GLOBALS['posts'][ 4000 + $i ] = new WP_Post( 4000 + $i, 'product', 'publish', 0, 'set-' . $i );
+        $GLOBALS['db']['grouped'][ 4000 + $i ] = [ 21 ];
+    }
+    fire( 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
+    fire( 'shutdown' );
+    assert_count( $global, $count . ' grouped products contain the product' );
+    if ( count( $GLOBALS['scoped_purges'] ) !== $scopedCalls || ( $scopedCalls && count( $GLOBALS['scoped_purges'][0] ) !== $count + 1 ) ) {
+        throw new RuntimeException( $count . ' grouped products contain the product: unexpected scoped purge ' . json_encode( $GLOBALS['scoped_purges'] ) );
+    }
+}
+$GLOBALS['posts'] = $fixturePosts;
+$GLOBALS['db'] = [];
 
 // 只註冊給使用者的分類法：使用者 ID 與文章相同時不記下、也不清除那篇文章。
 request();
@@ -1275,6 +1554,9 @@ if ( ! function_exists( 'pll_get_post_language' ) ) {
     }
 
     function pll_get_post_language( int $id, string $field = 'slug' ) {
+        if ( ! empty( $GLOBALS['pll_language_fails'] ) ) {
+            throw new RuntimeException( 'Polylang language lookup failure' );
+        }
         return $GLOBALS['pll_posts'][ $id ] ?? false;
     }
 
@@ -1422,5 +1704,100 @@ unset( $GLOBALS['pll_broken_language'] );
 if ( [ [ 112 ], [ 12 ], [] ] !== array_map( [ YangSheep\Cache\YSCacheIntegrations::class, 'polylangTranslations' ], [ 12, 112, 151 ] ) ) {
     throw new RuntimeException( 'List the translations of a post without the post itself' );
 }
+
+// 改文章的語言：Polylang 以 wp_set_object_terms() 先加入新語言、再移除舊語言，shutdown 時算出的已經全是新語言的網址。
+// 舊語言那一側（舊網址、舊語言的首頁、文章列表頁、作者與日期彙整）要在第一次 add_term_relationship、資料庫還是舊語言時算出。
+$moving = new WP_Post( 41, 'post', 'publish', 0, 'moving', 3, '2026-11-20 08:00:00' );
+$GLOBALS['posts'][41] = $moving;
+$GLOBALS['object_terms'][41] = [];
+$moveLanguage = static function ( int $id, ?string $from, string $to, array $before = [] ): void {
+    request();
+    foreach ( $before as [ $hook, $object, $terms, $taxonomy ] ) {
+        fire( $hook, $object, $terms, $taxonomy );
+    }
+    if ( $from === null ) {
+        unset( $GLOBALS['pll_posts'][ $id ] );
+    } else {
+        $GLOBALS['pll_posts'][ $id ] = $from;
+    }
+    fire( 'add_term_relationship', $id, 201, 'language' );
+    $GLOBALS['pll_posts'][ $id ] = $to;
+    fire( 'added_term_relationship', $id, 201, 'language' );
+    fire( 'delete_term_relationships', $id, [ 200 ], 'language' );
+    fire( 'deleted_term_relationships', $id, [ 200 ], 'language' );
+    fire( 'shutdown' );
+};
+$expectSet = static function ( array $expected, string $label ): void {
+    assert_count( 0, $label . ' never purges the whole site' );
+    $got = $GLOBALS['scoped_purges'][0] ?? [];
+    sort( $got );
+    sort( $expected );
+    if ( count( $GLOBALS['scoped_purges'] ) !== 1 || $got !== array_values( array_unique( $expected ) ) ) {
+        throw new RuntimeException( $label . ': unexpected targeted URLs ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+    }
+};
+$englishSide = urls( '/en/blog/moving/', '/', '/blog/', '/author/3/', '/2026/', '/2026/11/', '/2026/11/20/',
+    '/en/home-en/', '/en/blog-en/', '/en/author/3/', '/en/2026/', '/en/2026/11/', '/en/2026/11/20/' );
+// 預設語言也使用前綴：舊語言的首頁與彙整是 /zh/ 底下的那一份。
+$GLOBALS['pll_default_prefix'] = '/zh';
+$chineseSide = urls( '/zh/blog/moving/', '/', '/blog/', '/zh/blog/', '/author/3/', '/2026/', '/2026/11/', '/2026/11/20/',
+    '/zh/', '/zh/author/3/', '/zh/2026/', '/zh/2026/11/', '/zh/2026/11/20/' );
+$moveLanguage( 41, 'zh', 'en' );
+$expectSet( [ ...$chineseSide, ...$englishSide, ...urls( '/zh/blog/' ) ], 'a post moved from Chinese to English' );
+// 同一次請求先換分類再換語言（固定網址的防重不能擋掉語言）：舊語言那一側照樣算。
+$moveLanguage( 41, 'zh', 'en', [ [ 'add_term_relationship', 41, 5, 'category' ], [ 'added_term_relationship', 41, 5, 'category' ] ] );
+$expectSet( [ ...$chineseSide, ...$englishSide, ...urls( '/zh/blog/', '/category/5/', '/category/4/' ) ], 'a category and a language change in one request' );
+unset( $GLOBALS['pll_default_prefix'] );
+$GLOBALS['object_terms'][41] = [];
+// 預設語言不帶前綴：舊的固定網址 /blog/moving/ 也要清。
+$moveLanguage( 41, 'zh', 'en' );
+$expectSet( [ ...urls( '/blog/moving/' ), ...$englishSide ], 'a post moved out of an unprefixed default language' );
+// 同一篇文章在一次請求裡觸發多次語言掛鉤：舊語言那一側只算一次。
+request();
+$GLOBALS['pll_posts'][41] = 'zh';
+fire( 'add_term_relationship', 41, 201, 'language' );
+$calls = $GLOBALS['permalink_calls'];
+fire( 'add_term_relationship', 41, 201, 'language' );
+if ( $GLOBALS['permalink_calls'] !== $calls ) {
+    throw new RuntimeException( 'The old language side of a post is computed once per request' );
+}
+// 原本沒有語言：不改成清每種語言，只清新語言那一側。
+$moveLanguage( 41, null, 'en' );
+$expectSet( $englishSide, 'a post that had no language' );
+// Polylang 查不到舊語言時（例如出錯）不中斷儲存，新語言那一側照常清除。
+request();
+$GLOBALS['pll_posts'][41] = 'zh';
+$GLOBALS['pll_language_fails'] = true;
+fire( 'add_term_relationship', 41, 201, 'language' );
+unset( $GLOBALS['pll_language_fails'] );
+$GLOBALS['pll_posts'][41] = 'en';
+fire( 'added_term_relationship', 41, 201, 'language' );
+fire( 'shutdown' );
+$expectSet( $englishSide, 'a failing Polylang language lookup' );
+// 草稿、變體與圖片沒有自己的公開網址可清。
+$GLOBALS['posts'][42] = new WP_Post( 42, 'post', 'draft', 0, 'unpublished', 3, '2026-11-20 08:00:00' );
+foreach ( [ 42, 22, 18 ] as $id ) {
+    $moveLanguage( $id, 'zh', 'en' );
+    assert_count( 0, 'a language change of post ' . $id );
+    assert_scoped( [], 'a language change of post ' . $id );
+}
+// 全站頁面（這裡是文章列表頁）換了語言：每一頁的連結都可能改變，清除全站。
+$moveLanguage( 30, 'zh', 'en' );
+assert_count( 1, 'a language change of the blog page' );
+// 已確定清除全站時，不再計算舊語言那一側。
+request();
+fire( 'switch_theme' );
+$GLOBALS['pll_posts'][41] = 'zh';
+$GLOBALS['permalink_calls'] = 0;
+fire( 'add_term_relationship', 41, 201, 'language' );
+$GLOBALS['pll_posts'][41] = 'en';
+fire( 'added_term_relationship', 41, 201, 'language' );
+fire( 'shutdown' );
+assert_count( 1, 'a language change after a site-wide change' );
+if ( $GLOBALS['permalink_calls'] !== 0 ) {
+    throw new RuntimeException( 'The old language side is not computed once the whole site is purged' );
+}
+$GLOBALS['pll_posts'][30] = 'zh';
+unset( $GLOBALS['pll_posts'][41], $GLOBALS['pll_posts'][42], $GLOBALS['pll_posts'][22], $GLOBALS['pll_posts'][18] );
 
 echo "Content invalidation checks passed.\n";
