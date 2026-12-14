@@ -116,6 +116,21 @@ try {
             'Store a page that varies only by the type a request accepts: ' . $label );
         expect_same( [ ...$headers, ...( $vary[0] === 'Vary: Accept-Encoding' ? [ 'Vary: Accept-Encoding' ] : [] ) ], YSCacheEarlyStore::read( $directory, $host, '/jetpack/', 'd' )['headers'] ?? null,
             'The copy does not keep that Vary: ' . $label );
+        // 但記下這一頁依請求的類型協商（ActivityPub 對 JSON 請求回 JSON）：讀取器把 JSON、XML 請求交給 WordPress。
+        expect_same( true, YSCacheEarlyStore::read( $directory, $host, '/jetpack/', 'd' )['negotiated'] ?? null, 'Remember that the page negotiates: ' . $label );
+    }
+    foreach ( [ [ 'Vary: Accept' ], [ 'Vary: Accept-Encoding', 'Vary: Accept' ], [ 'Vary: Content-Type' ] ] as $vary ) {
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/actor/', YSCacheEarlyStore::snapshot( $directory, '/actor/' ), [ ...$headers, ...$vary ], $html, 60, 'd' )
+            && ( YSCacheEarlyStore::read( $directory, $host, '/actor/', 'd' )['negotiated'] ?? null ) === true, 'Remember a page that negotiates by ' . implode( ' | ', $vary ) );
+    }
+    // 只因壓縮而變（或沒有 Vary）的頁面不必記，項目格式與舊版相同。
+    foreach ( [ [], [ 'Vary: Accept-Encoding' ], [ 'Vary: accept-encoding' ] ] as $vary ) {
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/plain/', YSCacheEarlyStore::snapshot( $directory, '/plain/' ), [ ...$headers, ...$vary ], $html, 60, 'd' ), 'Store a plain page' );
+        expect_same( false, YSCacheEarlyStore::read( $directory, $host, '/plain/', 'd' )['negotiated'] ?? null, 'A page that only varies by encoding does not negotiate: ' . implode( ' | ', $vary ) );
+        $files = glob( $directory . '/*/*.page' ) ?: [];
+        $lines = array_map( static fn ( string $file ): string => (string) strstr( (string) file_get_contents( $file ), "\n", true ), $files );
+        expect_same( [], array_values( array_filter( $lines, static fn ( string $line ): bool => str_contains( $line, '"/plain/"' ) && str_contains( $line, 'negotiated' ) ) ),
+            'The entry of a plain page keeps the older format' );
     }
     // 外掛以 header( …, false ) 再送一次同一行標頭：副本只存一行。同一個標頭有兩個不同的值時不知道瀏覽器用哪一個（上面的 X-Frame-Options: DENY），不寫入。
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/repeated/', YSCacheEarlyStore::snapshot( $directory, '/repeated/' ),
@@ -272,6 +287,16 @@ try {
     $decoded['headers'][] = 'Set-Cookie: synthetic=1';
     file_put_contents( $file, json_encode( $decoded, JSON_UNESCAPED_SLASHES ) . "\n" . $body );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $path, 'd' ), 'Revalidate security headers on disk before replay' );
+    // 協商旗標只能是布林值：其他值表示項目遭竄改，不送出。
+    foreach ( [ 'yes', 1, [ true ] ] as $flag ) {
+        $decoded = json_decode( $metadata, true, 8 );
+        $decoded['negotiated'] = $flag;
+        file_put_contents( $file, json_encode( $decoded, JSON_UNESCAPED_SLASHES ) . "\n" . $body );
+        expect_same( null, YSCacheEarlyStore::read( $directory, $host, $path, 'd' ), 'Do not serve a record whose negotiation flag is not a boolean: ' . json_encode( $flag ) );
+    }
+    $decoded['negotiated'] = true;
+    file_put_contents( $file, json_encode( $decoded, JSON_UNESCAPED_SLASHES ) . "\n" . $body );
+    expect_same( true, YSCacheEarlyStore::read( $directory, $host, $path, 'd' )['negotiated'] ?? null, 'Read the negotiation flag from the record' );
     file_put_contents( $file, $metadata . "\n" . gzencode( str_replace( 'fixture', 'corruption', $html ) ) );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $path, 'd' ), 'Do not serve corrupted HTML' );
     file_put_contents( $file, $record );

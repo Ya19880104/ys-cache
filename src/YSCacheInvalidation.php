@@ -54,6 +54,14 @@ final class YSCacheInvalidation {
         'show_avatars', 'avatar_default', 'avatar_rating', 'comment_registration', 'require_name_email', 'thread_comments',
         'thread_comments_depth', 'page_comments', 'comments_per_page', 'default_comments_page', 'comment_order',
         'show_comments_cookies_opt_in', 'close_comments_for_old_posts', 'close_comments_days_old',
+        // Rank Math 的「標題與 Meta」與「一般設定」：標題分隔符號與範本、robots 預設值、移除商品基底改變每一頁的標題、robots 或商品網址。
+        // 設定頁、設定精靈與匯入工具都寫這兩個選項，一般瀏覽與 WP-Cron 不寫。網站地圖與即時索引的設定不影響頁面，不列入。
+        'rank-math-options-titles', 'rank-math-options-general',
+    ];
+    /** 上面討論設定裡的核取方塊：WordPress 讀取時只看真假值（if ( get_option( … ) )），'0'、'' 與 null 在畫面上相同。 */
+    private const CHECKBOX_OPTIONS = [
+        'show_avatars', 'comment_registration', 'require_name_email', 'thread_comments', 'page_comments',
+        'show_comments_cookies_opt_in', 'close_comments_for_old_posts',
     ];
     /**
      * 維護模式、即將推出與全站密碼外掛的設定：Elementor、LightStart、SeedProd、Maintenance（4.30 起與更早的版本）、Under Construction、
@@ -1005,7 +1013,7 @@ final class YSCacheInvalidation {
 
     /**
      * 分類縮圖等會顯示的 term meta：清除該分類（含上層）、首頁與商店頁。SEO 外掛的分類欄位只出現在分類頁自己的頁首：只清該分類
-     * （含上層）。Polylang 的字串翻譯出現在每一頁：清除全站。
+     * （含上層）。Polylang 的字串翻譯與 WooCommerce 商品分類、品牌、屬性詞彙的排序出現在每一頁：清除全站。
      */
     public function termMetaChanged( $metaId, $termId, $key ): void {
         if ( $key === self::POLYLANG_STRINGS ) {
@@ -1013,12 +1021,22 @@ final class YSCacheInvalidation {
             return;
         }
         $term = get_term( (int) $termId );
-        if ( ! $term instanceof \WP_Term || ! is_taxonomy_viewable( $term->taxonomy ) ) {
+        if ( ! $term instanceof \WP_Term ) {
+            return;
+        }
+        // WooCommerce 依 order 排列商品分類、品牌與屬性詞彙（分類清單、篩選區塊、商品頁的屬性與變化選單），與拖曳排序
+        // （woocommerce_after_set_term_order）一樣清除全站：只用 REST API、批次或 WP-CLI 改 menu_order 時只寫這個 term meta。
+        // 屬性常常沒有彙整頁，所以不看分類法是否公開。
+        if ( $key === 'order' && ( in_array( $term->taxonomy, [ 'product_cat', 'product_brand' ], true ) || str_starts_with( $term->taxonomy, 'pa_' ) ) ) {
+            $this->mark();
+            return;
+        }
+        if ( ! is_taxonomy_viewable( $term->taxonomy ) ) {
             return;
         }
         $seo = self::seoMeta( (string) $key );
-        // display_type：WooCommerce 商品分類頁列出商品或子分類（只用 REST 或 WP-CLI 改時只寫 term meta）。order 由拖曳排序的
-        // woocommerce_after_set_term_order 處理；product_count_* 是訂單與庫存重算時寫的。
+        // display_type：WooCommerce 商品分類頁列出商品或子分類（只用 REST 或 WP-CLI 改時只寫 term meta）。product_count_* 是訂單與
+        // 庫存重算時寫的。
         if ( apply_filters( 'ys_cache_rendered_term_meta', in_array( $key, [ 'thumbnail_id', 'display_type' ], true ) || $seo, $key, $term ) ) {
             $this->addUrls( $seo ? self::termUrls( $term ) : self::termThumbnailUrls( $term ) );
         }
@@ -1053,9 +1071,12 @@ final class YSCacheInvalidation {
     /**
      * 設定頁不改值按儲存時，核心以嚴格比較判斷（null 對 ''、整數對字串），值沒變也會觸發 updated_option。資料庫存的都是字串：
      * 新舊值都是純量（或 null）而且轉成字串相同時不算改變。陣列與物件由核心先比較過序列化的結果，有觸發就是改變了。
+     * 討論設定的核取方塊（CHECKBOX_OPTIONS）以真假值比較：從沒儲存過討論設定的網站存著安裝時的 '0'，第一次儲存時沒勾的欄位
+     * 以 null 改存成空值，畫面沒有變。
      */
     public function optionUpdated( $option, $old = null, $new = null ): void {
-        if ( func_num_args() >= 3 && ( $old === null || is_scalar( $old ) ) && ( $new === null || is_scalar( $new ) ) && (string) $old === (string) $new ) {
+        if ( func_num_args() >= 3 && ( $old === null || is_scalar( $old ) ) && ( $new === null || is_scalar( $new ) ) &&
+            ( (string) $old === (string) $new || ( in_array( $option, self::CHECKBOX_OPTIONS, true ) && (bool) $old === (bool) $new ) ) ) {
             return;
         }
         $this->optionChanged( $option );

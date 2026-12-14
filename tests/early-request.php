@@ -167,10 +167,16 @@ foreach ( [
     'an excluded child path' => [ [], '/landing/spring/' ],
     'a public form path' => [ [], '/contact/' ],
     'an excluded path written in Chinese' => [ [], '/%e6%b4%bb%e5%8b%95/' ],
+    // 檔案的網址不寫入：PHP 送檔的程式照樣看到參數，也不必開補轉址參數的那一層（一次寫入的檔案會整份留在那一層）。
+    'a download' => [ [], '/files/demo.zip' ],
+    'a download with a trailing slash' => [ [], '/files/demo.mp4/' ],
+    'a document' => [ [ '_ga' => 'GA1.1.1.1' ], '/files/catalog.pdf' ],
 ] as $label => [ $cookies, $path ] ) {
     expect_same( false, Request::strippable( $tracked, $cookies, $stripConfig, $path ), 'Leave the query alone with ' . $label );
 }
 expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/landing-page/' ), 'Exclusions match whole path segments' );
+expect_same( [ true, true ], [ Request::strippable( $tracked, [], $stripConfig, '/sale.html' ), Request::strippable( $tracked, [], $stripConfig, '/v2.0/' ) ],
+    'Pages whose address has a dot are still cleaned' );
 expect_same( false, Request::strippable( $tracked, [], $config, '/sale/' ), 'An older drop-in without never-store paths leaves the query alone' );
 expect_same( false, Request::strippable( array_replace( $tracked, [ 'HTTP_X_FORWARDED_HOST' => 'evil.example' ] ), [], $stripConfig, '/sale/' ), 'Leave the query alone when proxy headers disagree' );
 expect_same( true, Request::pathListed( [ '/活動/' ], '/%e6%b4%bb%e5%8b%95/' ), 'Match decoded paths like the writer' );

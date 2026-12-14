@@ -35,6 +35,15 @@ if ( explode( '?', (string) ( $_SERVER['REQUEST_URI'] ?? '' ) )[0] === '/moved-b
     echo str_repeat( "<p>0123456789abcdef</p>\n", 120000 );
     exit;
 }
+// 下載外掛以 readfile() 一次送出整個檔案（例如保護下載的外掛、會員檔案）：送出前記下讀取器替它開了幾層緩衝。
+if ( explode( '?', (string) ( $_SERVER['REQUEST_URI'] ?? '' ) )[0] === '/files/big.zip' ) {
+    $file = (string) getenv( 'YS_TEST_BIG_FILE' );
+    header( 'X-Test-Buffers: ' . ( ob_get_level() - $levels ) );
+    header( 'Content-Type: application/zip' );
+    header( 'Content-Length: ' . filesize( $file ) );
+    readfile( $file );
+    exit;
+}
 // 讀取器交回 WordPress 時，WordPress 會看到的請求。
 header( 'X-Test-Uri: ' . rawurlencode( (string) ( $_SERVER['REQUEST_URI'] ?? '' ) ) );
 header( 'X-Test-Query: ' . rawurlencode( (string) ( $_SERVER['QUERY_STRING'] ?? '' ) ) );

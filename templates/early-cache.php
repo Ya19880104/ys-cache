@@ -134,6 +134,13 @@ return static function ( $config = null ): void {
         $handoff( 'miss' );
         return;
     }
+    // 依請求的類型協商的頁面（Vary: Accept 或 Content-Type，例如 ActivityPub 的作者頁與文章）：JSON、XML 請求由外掛回它自己的格式，
+    // 原樣交給 WordPress。寫入端不存這種請求的回應，所以不整理網址，也不開輸出緩衝。
+    if ( ! empty( $entry['negotiated'] ) && YSCacheEarlyRequest::dataRequest( $_SERVER ) ) {
+        $remember();
+        header( 'X-YS-Cache-Early: header' );
+        return;
+    }
     // 重播的安全標頭必須來自目前的主機安全政策：每份項目記錄寫入時的政策檔雜湊，政策改變後舊項目交回 WordPress 重新產生，
     // 新渲染的頁面帶著新的標頭與雜湊，立刻可以送出，不必等下次同步設定。
     $policy = (string) ( $config['policy_file'] ?? '' );

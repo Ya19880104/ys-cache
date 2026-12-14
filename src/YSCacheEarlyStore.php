@@ -198,10 +198,15 @@ final class YSCacheEarlyStore {
             $ttl < 1 || ! ( $fragments ? self::validFragments( $html ) : self::validHtml( $html ) ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $policy ) ) {
             return null;
         }
-        $headers = self::safeHeaders( $headers, $fragments );
-        if ( $headers === null ) {
+        $safe = self::safeHeaders( $headers, $fragments );
+        if ( $safe === null ) {
             return null;
         }
+        // 依請求的類型協商的頁面（negotiatedVary()）：副本不存這個 Vary，改記在中繼資料，讀取器據此把 JSON、XML 請求交給 WordPress。
+        // safeHeaders() 已確認每一行都是「名稱: 值」的字串。
+        $negotiated = ! $fragments && array_filter( $headers, static fn ( string $line ): bool =>
+            preg_match( '~\Avary:(.*)\z~i', $line, $parts ) === 1 && self::negotiatedVary( $parts[1] ) ) !== [];
+        $headers = $safe;
         $path = self::canonicalPath( $path );
         $body = gzencode( $html, 6 );
         if ( ! is_string( $body ) || strlen( $body ) > self::MAX_STORED ) {
@@ -209,12 +214,13 @@ final class YSCacheEarlyStore {
         }
         $host = strtolower( $host );
         $now = time();
-        // 沒有參數、語言與訪客無關的項目不寫 query 與 language 欄位，與舊版寫入的項目格式相同。
+        // 沒有參數、語言與訪客無關、沒有協商的項目不寫 query、language 與 negotiated 欄位，與舊版寫入的項目格式相同。
         $metadata = json_encode( [
             'format' => self::FORMAT,
             'host' => $host,
             'path' => $path,
-        ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) + [
+        ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) +
+            ( $negotiated ? [ 'negotiated' => true ] : [] ) + [
             'variant' => $variant,
             'generation' => $snapshot,
             'created' => $now,
@@ -232,9 +238,9 @@ final class YSCacheEarlyStore {
     }
 
     /**
-     * 讀取可送出的項目。
+     * 讀取可送出的項目。negotiated：這一頁依請求的類型協商（寫入時的 Vary 列出 Accept 或 Content-Type，見 negotiatedVary()）。
      *
-     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int,policy:string,language:array}|null
+     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int,policy:string,language:array,negotiated:bool}|null
      */
     public static function read( string $directory, string $host, string $path, string $variant, string $query = '' ): ?array {
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) || ! self::validCacheQuery( $query ) ) {
@@ -298,7 +304,7 @@ final class YSCacheEarlyStore {
             ! is_array( $data['headers'] ?? null ) || self::safeHeaders( $data['headers'], $query === self::FRAGMENTS_QUERY ) !== $data['headers'] ||
             ! in_array( $data['encoding'] ?? null, [ 'gzip' ], true ) ||
             ! is_string( $data['etag'] ?? null ) || ! preg_match( '~\A[a-f0-9]{32}\z~', $data['etag'] ) ||
-            ! is_string( $data['body_hash'] ?? null ) || ! is_array( $data['language'] ?? [] ) ||
+            ! is_string( $data['body_hash'] ?? null ) || ! is_array( $data['language'] ?? [] ) || ! is_bool( $data['negotiated'] ?? false ) ||
             ! is_string( $data['policy'] ?? null ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $data['policy'] ) ) {
             return null;
         }
@@ -315,6 +321,7 @@ final class YSCacheEarlyStore {
             'expires' => $data['expires'],
             'policy' => $data['policy'],
             'language' => $data['language'] ?? [],
+            'negotiated' => ( $data['negotiated'] ?? false ) === true,
         ];
     }
 
@@ -571,12 +578,21 @@ final class YSCacheEarlyStore {
     /**
      * Vary 只列出 Accept-Encoding、Accept 與 Content-Type：已連線的 Jetpack 在每個前台頁面送出 Vary: accept, content-type
      * （Request::is_frontend()，JSON、XML 請求另有回應）。寫入端只存一般瀏覽器請求的 HTML（YSCacheEarlyRequest::dataRequest() 的請求
-     * 不寫入，擷取時 Accept 固定為 HTML），所以同一份副本不會因這些請求標頭而不同。其他值（Cookie、User-Agent、Accept-Language、
-     * Origin、*）表示回應依訪客而變，不寫入。
+     * 不寫入，擷取時 Accept 固定為 HTML），所以同一份副本不會因這些請求標頭而不同；讀取器也不把列出 Accept、Content-Type 的頁面
+     * 送給這種請求（negotiatedVary()）。其他值（Cookie、User-Agent、Accept-Language、Origin、*）表示回應依訪客而變，不寫入。
      */
     public static function shareableVary( string $value ): bool {
         $tokens = array_filter( (array) preg_split( '~\s*,\s*~', strtolower( trim( $value ) ) ), static fn ( $token ): bool => $token !== '' );
         return array_diff( $tokens, [ 'accept-encoding', 'accept', 'content-type' ] ) === [];
+    }
+
+    /**
+     * Vary 列出 Accept 或 Content-Type：同一個網址可能依請求的類型回別的格式（ActivityPub 對 Mastodon 這類 JSON 請求回 JSON，
+     * Jetpack 另有 JSON、XML 回應）。提前快取記下這件事，讀取器把 JSON、XML 請求交給 WordPress；不一定依這些標頭分開存放的
+     * 其他共用快取層（LiteSpeed、Nginx、CDN）照 beta.5 不接收這種頁面（YSCache::headersAllowCache()）。
+     */
+    public static function negotiatedVary( string $value ): bool {
+        return array_intersect( (array) preg_split( '~\s*,\s*~', strtolower( trim( $value ) ) ), [ 'accept', 'content-type' ] ) !== [];
     }
 
     /**
@@ -613,7 +629,8 @@ final class YSCacheEarlyStore {
                 ( str_starts_with( $name, 'content-security-policy' ) && stripos( $value, 'nonce-' ) !== false ) ) {
                 return null;
             }
-            // 只因 Accept、Content-Type 而變的 Vary（shareableVary()）不存：讀取器命中時送出自己的 Vary: Accept-Encoding。
+            // 只因 Accept、Content-Type 而變的 Vary（shareableVary()）不存，改記在中繼資料（record() 的 negotiated）：
+            // 讀取器命中時送出自己的 Vary: Accept-Encoding。
             if ( ! isset( self::PUBLIC_HEADERS[ $name ] ) || ( $name === 'vary' && strcasecmp( $value, 'Accept-Encoding' ) !== 0 ) ) {
                 continue;
             }

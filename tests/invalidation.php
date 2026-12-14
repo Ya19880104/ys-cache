@@ -497,9 +497,32 @@ foreach ( [ [ '5', 5 ], [ '', null ], [ null, '' ], [ '1', true ], [ '', false ]
     expect_nothing( 'updated_option', 'posts_per_page', $old, $new );
 }
 expect_global( 'updated_option', 'comments_per_page', '5', 10 );
+// 「設定 › 討論」的核取方塊：WordPress 只看真假值。從沒儲存過討論設定的網站存著安裝時的 '0'，第一次儲存時沒勾的欄位
+// 以 null 存成空值，留言區沒有變，不清除；真正勾選或取消照常清除全站。文字選項照舊以字串比較（標語 '0' 與空白不同）。
+foreach ( [ 'show_avatars', 'comment_registration', 'require_name_email', 'thread_comments', 'page_comments', 'show_comments_cookies_opt_in', 'close_comments_for_old_posts' ] as $option ) {
+    foreach ( [ [ '0', null ], [ '0', '' ], [ null, '0' ], [ '1', true ] ] as [ $old, $new ] ) {
+        expect_nothing( 'updated_option', $option, $old, $new );
+    }
+    foreach ( [ [ '1', null ], [ '', '1' ], [ '0', '1' ] ] as [ $old, $new ] ) {
+        expect_global( 'updated_option', $option, $old, $new );
+    }
+}
+foreach ( [ [ '0', '' ], [ '0', null ] ] as [ $old, $new ] ) {
+    expect_global( 'updated_option', 'blogdescription', $old, $new );
+    expect_global( 'updated_option', 'comments_per_page', $old, $new );
+}
 expect_global( 'updated_option', 'show_on_front', [ 'page' ], 'page' );
 expect_global( 'updated_option', 'show_on_front', 'page', [ 'page' ] );
 expect_global( 'updated_option', 'site_logo' );
+// Rank Math 的「標題與 Meta」與「一般設定」（標題分隔符號與範本、robots 預設值、移除商品基底）：每一頁的標題、robots 或商品網址
+// 都換了，清除全站。設定精靈與匯入工具第一次寫入時也一樣。網站地圖的設定不影響頁面。
+$rankMathOld = [ 'title_separator' => '-', 'wc_remove_product_base' => 'off' ];
+$rankMathNew = [ 'title_separator' => '|', 'wc_remove_product_base' => 'on' ];
+foreach ( [ 'rank-math-options-titles', 'rank-math-options-general' ] as $option ) {
+    expect_global( 'updated_option', $option, $rankMathOld, $rankMathNew );
+    expect_global( 'added_option', $option, $rankMathNew );
+}
+expect_nothing( 'updated_option', 'rank-math-options-sitemap', $rankMathOld, $rankMathNew );
 // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。掛鉤名稱是 trp_update_{類型}_slug，
 // Other Slugs 的類型是 other-slug（分頁前綴、附件與自訂文章類型前綴都屬於它）。
 foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other-slug_slug' ] as $slugHook ) {
@@ -639,7 +662,23 @@ expect_global( 'woocommerce_attribute_deleted', 1, 'colour', 'pa_colour' );
 expect_nothing( 'woocommerce_attribute_added', 1, [ 'attribute_label' => 'Colour', 'attribute_name' => 'colour' ] );
 // 後台拖曳排序商品分類（每個分類各寫一次 order，並觸發 woocommerce_after_set_term_order）：分類清單出現在任何頁面上。
 expect_global( 'woocommerce_after_set_term_order', new WP_Term( 'product_cat', 9 ), 2, 'product_cat' );
-expect_nothing( 'updated_term_meta', 3, 9, 'order' );
+// 只用 REST API、批次或 WP-CLI 改商品分類的排序（menu_order）時只寫 order 這個 term meta，沒有上面的掛鉤：一樣清除全站。
+// 品牌的 REST 控制器沿用商品分類的；WooCommerce 11 起屬性詞彙也寫 order（商品頁的屬性、變化選單與篩選區塊依它排列）。
+// 屬性常常沒有彙整頁，商品分類沒有彙整頁時區塊與小工具也照樣列出分類，所以不看分類法是否公開。其他分類法的 order 不是排序。
+$GLOBALS['terms'][70] = new WP_Term( 'product_brand', 70 );
+$GLOBALS['terms'][71] = new WP_Term( 'pa_color', 71 );
+foreach ( [ 9, 70, 71 ] as $termId ) {
+    expect_global( 'updated_term_meta', 3, $termId, 'order' );
+    expect_global( 'added_term_meta', 3, $termId, 'order' );
+    expect_global( 'deleted_term_meta', [ 3 ], $termId, 'order' );
+}
+$GLOBALS['hidden_taxonomies'] = [ 'product_cat' ];
+expect_global( 'updated_term_meta', 3, 9, 'order' );
+unset( $GLOBALS['hidden_taxonomies'] );
+expect_nothing( 'updated_term_meta', 3, 2, 'order' );
+expect_nothing( 'updated_term_meta', 3, 12, 'order' );
+expect_nothing( 'updated_term_meta', 3, 71, 'order_pa_color' );
+unset( $GLOBALS['terms'][70], $GLOBALS['terms'][71] );
 expect_nothing( 'updated_term_meta', 3, 9, 'product_count_product_cat' );
 // 只用 REST 或 WP-CLI 改商品分類的顯示方式（只寫 term meta）：分類頁改成列出商品或子分類，與分類縮圖相同範圍。
 expect_scoped( urls( '/product_cat/9/', '/product_cat/11/', '/', '/shop/' ), 'updated_term_meta', 3, 9, 'display_type' );

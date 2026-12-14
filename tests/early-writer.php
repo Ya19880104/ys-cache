@@ -1859,6 +1859,10 @@ namespace {
                 'A page with the Vary of a connected Jetpack is cached: ' . $path );
             expect_same( [ 'Content-Type: text/html; charset=UTF-8', 'Strict-Transport-Security: max-age=63072000', 'X-Frame-Options: SAMEORIGIN' ], $stored( $path )['headers'] ?? null,
                 'The copy does not keep the Vary of Jetpack: ' . $path );
+            // 這個 Vary 表示同一個網址可能依請求的類型回別的格式（ActivityPub 對 JSON 請求回 JSON）：JSON、XML 請求交給 WordPress。
+            $data = $fetch( $path, [ 'Accept: application/activity+json, text/html;q=0.1' ] );
+            expect_same( [ 'header', false ], [ $header( $data, 'x-ys-cache-early' ), $header( $data, 'x-ys-cache' ) === 'HIT' ],
+                'A JSON request for a page that negotiates goes to WordPress: ' . $path );
         }
         // 外部腳本上的固定 nonce（Facebook 嵌入碼）與再送一次的同一行標頭照常寫入，副本只存一行。
         foreach ( [ '/fixed-nonce/' => 'A page with a fixed nonce on an external script', '/repeated-frame/' => 'A page that sends X-Frame-Options twice' ] as $path => $label ) {

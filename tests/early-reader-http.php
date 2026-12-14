@@ -44,6 +44,10 @@ try {
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/offer/', YSCacheEarlyStore::snapshot( $directory, '/offer/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '',
         [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ] ), 'Seed a copy for visitors who prefer the default language' );
 
+    // 依請求的類型協商的頁面：ActivityPub 對 JSON 請求回 JSON，回 HTML 時宣告 Vary: Accept。
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/actor/', YSCacheEarlyStore::snapshot( $directory, '/actor/' ), [ ...$headers, 'Vary: Accept' ], $html, 600, 'd', hash_file( 'sha256', $policy ) ),
+        'Seed a page that negotiates by the Accept header' );
+
     $fragments = (string) json_encode( [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content">' . str_repeat( 'No products in the cart. ', 40 ) . '</div>' ], 'cart_hash' => '' ] );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/', YSCacheEarlyStore::snapshot( $directory, '/' ), [ 'Content-Type: application/json; charset=UTF-8' ], $fragments, 600, 'd', hash_file( 'sha256', $policy ), null,
         YSCacheEarlyStore::FRAGMENTS_QUERY ), 'Seed the mini-cart fragments of an empty cart' );
@@ -53,6 +57,7 @@ try {
         'YS_TEST_POLICY' => $policy, 'YS_TEST_DIGEST' => hash_file( 'sha256', $policy ),
         'YS_TEST_CACHE_QUERY' => 'product,ys_ec_cat,ys_ec_page',
         'YS_TEST_NEVER_STORE' => '/members/*,/contact/',
+        'YS_TEST_BIG_FILE' => $root . '/big.zip',
     ] );
     // 各種 php.ini 設定各開一個伺服器；請求的 Host 一律是設定的主機。
     $serve = static function ( string $address, array $ini = [] ) use ( &$servers, $root, $env ): void {
@@ -127,6 +132,21 @@ try {
     $tracked = $fetch( '/hello/?utm_source=fb&fbclid=abc', [ 'Cookie: _ga=GA1.1.1.1; PHPSESSID=abc; pys_first_visit=1' ] );
     expect_same( 'HIT', $header( $tracked, 'x-ys-cache' ), 'Serve ad landings with analytics cookies' );
 
+    // 依請求的類型協商的頁面：瀏覽器照常命中。JSON、XML 請求（Mastodon 以網址查詢時把 text/html 列在低 q 值）原樣交給 WordPress，
+    // 由外掛回它自己的格式。沒有協商的頁面照常送給這種請求：WordPress 對它們也回同一份 HTML。
+    $mastodon = 'Accept: application/activity+json, application/ld+json; profile="https://www.w3.org/ns/activitystreams", text/html;q=0.1';
+    expect_same( [ 'HIT', $html ], [ $header( $fetch( '/actor/' ), 'x-ys-cache' ), $fetch( '/actor/', [ 'Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' ] )['body'] ],
+        'Serve a page that negotiates to browsers' );
+    foreach ( [ $mastodon, 'Accept: application/json, text/plain, */*', 'Accept: text/html, text/xml' ] as $accept ) {
+        foreach ( [ 'GET' => false, 'HEAD' => true ] as $method => $onlyHead ) {
+            $data = $fetch( '/actor/?utm_source=fb', [ $accept ], $onlyHead );
+            expect_same( [ null, 'header', '0', '/actor/?utm_source=fb' ],
+                [ $header( $data, 'x-ys-cache' ), $header( $data, 'x-ys-cache-early' ), $header( $data, 'x-test-buffers' ), rawurldecode( (string) $header( $data, 'x-test-uri' ) ) ],
+                'Leave a JSON or XML request for a page that negotiates to WordPress: ' . $method . ' ' . $accept );
+        }
+    }
+    expect_same( [ 'HIT', $html ], [ $header( $fetch( '/hello/', [ $mastodon ] ), 'x-ys-cache' ), $fetch( '/hello/', [ $mastodon ] )['body'] ], 'A page that does not negotiate is served to the same request' );
+
     // Polylang 依訪客偏好決定語言的頁面：副本是預設語言，偏好其他語言的訪客交給 WordPress。那次渲染也可能寫入，照樣整理網址、開啟緩衝。
     foreach ( [ [], [ 'Accept-Language: zh-TW,zh;q=0.9,en;q=0.8' ], [ 'Accept-Language: en', 'Cookie: pll_language=zh' ] ] as $sent ) {
         expect_same( 'HIT', $header( $fetch( '/offer/?utm_source=fb', $sent ), 'x-ys-cache' ), 'Serve the default language: ' . implode( '; ', $sent ) );
@@ -183,8 +203,28 @@ try {
     $big = $fetch( '/moved-big/?gclid=Cj0abc', [], false, $logged );
     expect_same( [ 302, '/fr/?gclid=Cj0abc', 2880000 ], [ $big['status'], $header( $big, 'location' ), strlen( $big['body'] ) ], 'Restore the parameters of a redirect with a large body' );
     expect_same( false, str_contains( (string) @file_get_contents( $root . '/errors.log' ), 'Cannot modify header information' ), 'Leave the headers alone once they are sent' );
-    // 補回參數的那一層開在最外層的緩衝裡面（最外層要看得到 php.ini 開的緩衝），不寫入的 HEAD 請求只有這一層。它每 4 KB 往外送一次，
-    // 外掛以 PHP 送出的大檔案不會整個留在記憶體裡。
+    // 下載外掛以 readfile() 一次送出的檔案：從電子報或 Facebook 點進來（帶追蹤參數）也完整送出。PHP 一次寫入的內容不會照緩衝大小
+    // 分段，經過任何一層輸出緩衝時整個檔案都要先收進那一層、再複製一份給回呼，記憶體不夠時訪客收到 0 位元組。
+    $big = $root . '/big.zip';
+    $chunk = str_repeat( 'PK0123456789abcdef', 4096 );
+    $handle = fopen( $big, 'wb' );
+    for ( $written = 0; $written < 16 * 1048576; $written += strlen( $chunk ) ) {
+        fwrite( $handle, $chunk );
+    }
+    fclose( $handle );
+    $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+    $tight = stream_socket_get_name( $probe, false );
+    fclose( $probe );
+    $serve( $tight, [ 'memory_limit=24M', 'log_errors=1', 'display_errors=0', 'error_log=' . $root . '/download.log' ] );
+    foreach ( [ '/files/big.zip', '/files/big.zip?utm_source=newsletter&utm_medium=email', '/files/big.zip?fbclid=IwAR0abc' ] as $uri ) {
+        $download = $fetch( $uri, [ 'Cookie: _ga=GA1.1.1.1' ], false, $tight );
+        expect_same( [ 200, '0', filesize( $big ), true ],
+            [ $download['status'], $header( $download, 'x-test-buffers' ), strlen( $download['body'] ), hash( 'sha256', $download['body'] ) === hash_file( 'sha256', $big ) ],
+            'Send a download written in one call whole: ' . $uri );
+    }
+    expect_same( '', trim( (string) @file_get_contents( $root . '/download.log' ) ), 'A download leaves no PHP errors' );
+    // 補回參數的那一層開在最外層的緩衝裡面（最外層要看得到 php.ini 開的緩衝），不寫入的 HEAD 請求只有這一層。逐段輸出的內容每 4 KB
+    // 往外送一次；一次寫入的檔案會整份收進這一層，所以檔案的網址不拿掉參數、不開這一層（見上面的下載）。
     $restoring = 'YangSheep\Cache\YSCacheEarlyRequest::restoreLocation:4096';
     $outermost = 'YangSheep\Cache\YSCacheEarlyOutput::finish:2097153';
     expect_same( [ $outermost . ',' . $restoring, $restoring, $outermost ],
@@ -271,6 +311,14 @@ try {
     ] as $uri => [ $levels, $label ] ) {
         $miss = $fetch( $uri );
         expect_same( [ 'miss', $levels ], [ $header( $miss, 'x-ys-cache-early' ), $header( $miss, 'x-test-buffers' ) ], 'Output buffers opened for ' . $label );
+    }
+    // 檔案的網址帶著追蹤參數也一樣：原樣交給 WordPress（與排除路徑相同），不拿掉參數，也不開補轉址參數的那一層。
+    foreach ( [ '/files/demo.zip?utm_source=fb', '/files/demo.pdf?fbclid=IwAR0abc', '/files/demo.mp4/?utm_medium=email&gclid=Cj0abc' ] as $uri ) {
+        foreach ( [ 'GET' => false, 'HEAD' => true ] as $method => $onlyHead ) {
+            $download = $fetch( $uri, [ 'Cookie: _ga=GA1.1.1.1' ], $onlyHead );
+            expect_same( [ 'miss', '0', $uri, '-' ], [ $header( $download, 'x-ys-cache-early' ), $header( $download, 'x-test-buffers' ), $seen( $download, 'x-test-uri' ), $seen( $download, 'x-test-stripped' ) ],
+                'Leave a download with tracking parameters untouched: ' . $method . ' ' . $uri );
+        }
     }
     expect_same( '0', $header( $fetch( '/landing/', [], true ), 'x-test-buffers' ), 'A HEAD request is never stored and gets no buffer' );
     // 帶同意聲明 cookie 的訪客：寫入端接受哪些 cookie 由篩選器決定，讀取器不知道，照常開啟。

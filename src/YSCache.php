@@ -714,7 +714,8 @@ final class YSCache {
             ! empty( $settings['providers']['litespeed']['rules_verified'] );
         $edgeHtml = $sharedSafe && $edgeHtml && ( ! $delegated || $fastcgi ) && ( ! $liteSpeedHtml || $liteSpeed );
         $local = self::usesLocalHtml( $settings );
-        if ( $local ? YSCacheStorage::directory() === '' : ( ! $fastcgi && ! $edgeHtml && ! $liteSpeed ) ) {
+        // 只交給其他共用快取層時，依請求的類型協商的頁面不會寫入（headersAllowCache() 的 $outside）。
+        if ( $local ? YSCacheStorage::directory() === '' : ( ( ! $fastcgi && ! $edgeHtml && ! $liteSpeed ) || ! self::headersAllowCache( $headers, true ) ) ) {
             return false;
         }
         return YSCacheIntegrations::languageVariant() !== null && YSCacheIntegrations::nonceVariant() !== null;
@@ -1194,7 +1195,7 @@ final class YSCache {
         try {
             $refused = ! $this->liteSpeedCandidate || headers_sent() || ( $status !== false && $status !== 200 ) ||
                 ! self::isCompleteHtml( $html ) || ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
-                YSCacheEarlyStore::responseNonce( $html ) || ! self::headersAllowCache( $headers ) ||
+                YSCacheEarlyStore::responseNonce( $html ) || ! self::headersAllowCache( $headers, true ) ||
                 self::headersProhibitSharedCache( $headers ) || ! $this->requestGenerationUnchanged() ||
                 $this->liteSpeedExpiry <= time() || $this->liteSpeedNonce !== YSCacheIntegrations::nonceVariant() ||
                 ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ! apply_filters( 'ys_cache_allow_html', true, $html );
@@ -1332,7 +1333,10 @@ final class YSCache {
             ( $expected['port'] ?? $defaultPort ) === ( $actual['port'] ?? $defaultPort );
     }
 
-    private static function headersAllowCache( array $headers ): bool {
+    /**
+     * 回應標頭允許共用。$outside：交給 YS CACHE 以外的共用快取層（LiteSpeed、Nginx、CDN）。
+     */
+    private static function headersAllowCache( array $headers, bool $outside = false ): bool {
         foreach ( $headers as $header ) {
             [ $name, $value ] = array_pad( explode( ':', $header, 2 ), 2, '' );
             $name = strtolower( trim( $name ) );
@@ -1341,8 +1345,10 @@ final class YSCache {
                 ( strpos( $name, 'content-security-policy' ) === 0 && stripos( $value, 'nonce-' ) !== false ) ) {
                 return false;
             }
-            // 只因編碼或請求的類型（已連線的 Jetpack 送出的 accept、content-type）而變的 Vary 可以共用（YSCacheEarlyStore::shareableVary()）。
-            if ( $name === 'vary' && ! YSCacheEarlyStore::shareableVary( $value ) ) {
+            // 只因編碼或請求的類型（已連線的 Jetpack 送出的 accept、content-type）而變的 Vary 可以存進 YS CACHE 自己的快取
+            // （YSCacheEarlyStore::shareableVary()）：讀取器不把這種頁面送給 JSON、XML 請求。其他快取層不一定依 Accept 分開存放
+            // （LiteSpeed、Cloudflare 只看網址），同一個網址依請求的類型回 JSON 的外掛（ActivityPub）會拿到 HTML，照 beta.5 只接受 Accept-Encoding。
+            if ( $name === 'vary' && ( ! YSCacheEarlyStore::shareableVary( $value ) || ( $outside && YSCacheEarlyStore::negotiatedVary( $value ) ) ) ) {
                 return false;
             }
         }
@@ -1369,10 +1375,10 @@ final class YSCache {
 
     /**
      * 渲染期間送出的標頭仍允許共用：快取控制標頭與開始擷取（$baseline）時相同，最後的清單也沒有不能共用的標頭。其他標頭
-     * （效能外掛的 Server-Timing、Link 預先載入提示、自訂的 X-*）與頁面能不能共用無關。
+     * （效能外掛的 Server-Timing、Link 預先載入提示、自訂的 X-*）與頁面能不能共用無關。$outside 見 headersAllowCache()。
      */
-    private static function lateHeadersAllowCache( array $baseline, array $headers ): bool {
-        return self::cacheControls( $baseline ) === self::cacheControls( $headers ) && self::headersAllowCache( $headers );
+    private static function lateHeadersAllowCache( array $baseline, array $headers, bool $outside = false ): bool {
+        return self::cacheControls( $baseline ) === self::cacheControls( $headers ) && self::headersAllowCache( $headers, $outside );
     }
 
     /** 宣告這次回應怎麼快取的標頭（給瀏覽器、CDN 與伺服器快取）：渲染期間變了，表示有外掛另外決定這次回應能不能共用。 */
@@ -1908,13 +1914,13 @@ final class YSCache {
             return;
         }
         $remaining = $state['expiry'] - time();
-        if ( $remaining <= 0 || headers_sent() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders() ) ||
+        if ( $remaining <= 0 || headers_sent() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders(), true ) ||
             ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
             YSCacheEarlyStore::responseNonce( $html ) ||
             ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || $state['nonce'] !== YSCacheIntegrations::nonceVariant() ) {
             return;
         }
-        if ( ! $this->requestGenerationUnchanged() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders() ) ) {
+        if ( ! $this->requestGenerationUnchanged() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders(), true ) ) {
             return;
         }
         header( $state['fastcgi'] ? 'X-Accel-Expires: @' . $state['expiry'] : 'X-Accel-Expires: 0', true );

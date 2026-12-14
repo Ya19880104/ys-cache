@@ -223,6 +223,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     if ( $path === '/local-early-cookie-pys/' ) {
         header( 'Set-Cookie: fixture-plugin=1; path=/', false );
     }
+    if ( str_ends_with( $path, 'jetpack-vary-pys/' ) ) {
+        // 已連線的 Jetpack 在 init 送出的 Vary，比 PixelYourSite 在 wp 開 session 更早。
+        header( 'Vary: accept, content-type' );
+    }
     if ( $path === '/local-guest-nonce-pys/' ) {
         $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
     }
@@ -552,7 +556,9 @@ try {
     }
     [ , $headers ] = request( $address, '/late-timing/' );
     check( [ $headers['x-ys-cache'] ?? '', $headers['server-timing'] ?? '' ], [ 'DELEGATED', 'wp-before-template;dur=53.2' ], 'Harmless late headers do not keep a page from the server cache' );
-    // 外部腳本上的固定 nonce（Facebook 嵌入碼）與已連線的 Jetpack 的 Vary: accept, content-type 不影響共用；內嵌腳本帶 nonce 時每一層都不存。
+    // 外部腳本上的固定 nonce（Facebook 嵌入碼）不影響共用；內嵌腳本帶 nonce 時每一層都不存。已連線的 Jetpack 的 Vary: accept, content-type
+    // 只進本機快取：WordPress 內的讀取器不把快取頁送給 JSON、XML 請求。CDN、Nginx 與 LiteSpeed 不一定依 Accept 分開存放，
+    // 同一個網址依請求的類型回 JSON 的外掛（ActivityPub）會拿到 HTML，所以照 beta.5 不交給它們。
     foreach ( [ 'MISS', 'HIT' ] as $expected ) {
         foreach ( [ '/local-fixed-nonce/', '/local-jetpack-vary/' ] as $path ) {
             [ , $headers ] = request( $address, $path );
@@ -560,19 +566,23 @@ try {
         }
         [ , $headers ] = request( $address, '/edge-fixed-nonce/' );
         check( [ $headers['x-ys-cache'] ?? '', str_contains( $headers['cache-control'] ?? '', 's-maxage=' ) ], [ $expected, true ], 'A fixed nonce on an external script can enter the CDN cache: ' . $expected );
+        [ , $headers ] = request( $address, '/edge-jetpack-vary/' );
+        check( [ $headers['x-ys-cache'] ?? '', preg_match( '~s-maxage=|public~', $headers['cache-control'] ?? '' ) ], [ $expected, 0 ],
+            'A page that negotiates by the request type stays out of the CDN while the local cache stores it: ' . $expected );
     }
     [ , $headers ] = request( $address, '/local-inline-nonce/' );
     check( $headers['x-ys-cache'] ?? '', 'BYPASS', 'The local cache does not store a page whose inline script carries a nonce' );
     [ , $headers ] = request( $address, '/edge-inline-nonce/' );
     check( [ $headers['x-ys-cache'] ?? '', str_contains( $headers['cache-control'] ?? '', 's-maxage=' ) ], [ 'BYPASS', false ], 'An inline script with a nonce keeps the page out of the CDN' );
-    foreach ( [ '/native-fixed-nonce/' => 'public,max-age=300,esi=on', '/native-jetpack-vary/' => 'public,max-age=300,esi=on', '/native-inline-nonce/' => 'no-cache,esi=on' ] as $path => $expected ) {
+    foreach ( [ '/native-fixed-nonce/' => 'public,max-age=300,esi=on', '/native-jetpack-vary/' => 'no-cache,esi=on', '/native-inline-nonce/' => 'no-cache,esi=on' ] as $path => $expected ) {
         [ , $headers ] = request( $address, $path );
         check( $headers['x-litespeed-cache-control'] ?? '', $expected, 'LiteSpeed caching for ' . $path );
     }
-    foreach ( [ '/nginx-fixed-nonce/', '/nginx-jetpack-vary/' ] as $path ) {
-        [ , $headers ] = request( $address, $path );
-        check( [ $headers['x-ys-cache'] ?? '', str_starts_with( $headers['x-accel-expires'] ?? '', '@' ) ], [ 'DELEGATED', true ], 'Nginx receives ' . $path );
-    }
+    [ , $headers ] = request( $address, '/nginx-fixed-nonce/' );
+    check( [ $headers['x-ys-cache'] ?? '', str_starts_with( $headers['x-accel-expires'] ?? '', '@' ) ], [ 'DELEGATED', true ], 'Nginx receives a page with a fixed nonce on an external script' );
+    [ , $headers ] = request( $address, '/nginx-jetpack-vary/' );
+    check( [ $headers['x-ys-cache'] ?? '', $headers['x-accel-expires'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], [ 'BYPASS', '0', true ],
+        'Nginx does not receive a page that negotiates by the request type' );
     [ , $headers ] = request( $address, '/nginx-inline-nonce/' );
     check( [ $headers['x-accel-expires'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], [ '0', true ], 'Nginx does not store a page whose inline script carries a nonce' );
     // ys_cache_allow_html 的回呼丟出例外：頁面完整送出，任何一層都不存。
@@ -678,10 +688,19 @@ try {
     [ , $headers ] = request( $address, '/local-old-pys/', [ 'Cookie: wp_woocommerce_session_mock=fixture' ] );
     check( [ $headers['x-ys-cache'] ?? '', $headers['set-cookie'] ?? '', $headers['x-fixture-pys-action'] ?? '' ], [ 'BYPASS', 'PHPSESSID=fixture-pys; path=/', 'kept' ],
         'A legacy PixelYourSite keeps the session of a visitor with a state cookie' );
+    // 依請求的類型協商的頁面（已連線的 Jetpack）照常寫入本機快取（/edge 也寫入本機），PixelYourSite 不開 session。
+    foreach ( [ 'MISS', 'HIT' ] as $expected ) {
+        foreach ( [ '/local-jetpack-vary-pys/', '/edge-jetpack-vary-pys/' ] as $path ) {
+            [ , $headers ] = request( $address, $path );
+            check( [ $headers['x-ys-cache'] ?? '', $headers['set-cookie'] ?? '' ], [ $expected, '' ], 'PixelYourSite does not start a session on a negotiated local render: ' . $path . ' ' . $expected );
+        }
+    }
     // 一定不會寫入或送出的渲染照常讓 PixelYourSite 開 session，它才記得到訪客的著陸頁：外部快取的規則未驗證、Nginx 沒有設定
-    // 清除、外掛在 wp 之前送出禁止快取或 Set-Cookie 標頭、訪客各有自己的 nonce、依瀏覽器自動切換語言、購物車頁。
+    // 清除、外掛在 wp 之前送出禁止快取或 Set-Cookie 標頭、訪客各有自己的 nonce、依瀏覽器自動切換語言、購物車頁，以及只交給
+    // Nginx、LiteSpeed 的協商頁面。
     foreach ( [ '/unverified-pys/', '/nginx-unverified-pys/', '/nginx-offline-pys/', '/native-unverified-pys/', '/local-early-private-pys/',
-        '/local-early-cookie-pys/', '/local-guest-nonce-pys/', '/local-autodetect-pys/', '/local-cart-pys/' ] as $path ) {
+        '/local-early-cookie-pys/', '/local-guest-nonce-pys/', '/local-autodetect-pys/', '/local-cart-pys/',
+        '/nginx-jetpack-vary-pys/', '/native-jetpack-vary-pys/', '/jetpack-vary-pys/' ] as $path ) {
         [ , $headers ] = request( $address, $path );
         check( $headers['set-cookie'] ?? '', 'PHPSESSID=fixture-pys; path=/', 'PixelYourSite keeps its session on a render that is never stored: ' . $path );
     }

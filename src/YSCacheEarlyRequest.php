@@ -305,7 +305,8 @@ final class YSCacheEarlyRequest {
     /**
      * WordPress 會當成 JSON 或 XML 的請求（wp_is_json_request()、wp_is_xml_request() 看 Accept 與 Content-Type）。瀏覽器開頁面不會這樣送，
      * 但 Accept 同時列出 text/html 就能通過讀取器，而且任何人都能送。外掛在載入時就依它決定怎麼處理這一頁（例如 Weglot 不翻譯、也不印
-     * 語言切換），比寫入端把 Accept 換成固定值（YSCache::captureEarly()）更早：渲染結果不寫入，已經存好的頁面照常送出。
+     * 語言切換），比寫入端把 Accept 換成固定值（YSCache::captureEarly()）更早：渲染結果不寫入，已經存好的頁面照常送出；
+     * 宣告依 Accept、Content-Type 協商的頁面除外（YSCacheEarlyStore::negotiatedVary()），外掛對這種請求回別的格式。
      */
     public static function dataRequest( array $server ): bool {
         return preg_match( '~json|text/xml|(?:rss|atom|rdf)\+xml|xml\+oembed~i',
@@ -509,10 +510,12 @@ final class YSCacheEarlyRequest {
      * 讀取器只在這次渲染可能寫入共用快取時才拿掉追蹤參數：排除路徑與公開表單路徑、帶有寫入端不接受的 cookie（同意聲明、
      * 工作階段等；PHP session cookie 可以寫入）或代理標頭不一致的請求不會寫入，拿掉參數只會讓頁面裡讀取 $_GET 的表單與外掛少了追蹤值，所以原樣交給 WordPress。
      * cookie 以寫入端預設的分析 cookie 清單判斷（ys_cache_writer_cookie_prefixes 篩選器加入的名稱不在 drop-in 裡，帶這些 cookie 的追蹤造訪照舊不寫入）。
+     * 檔案的網址（NOT_PAGE）也不寫入，同樣原樣交給 WordPress：送檔的程式看得到參數，也不必開補轉址參數的那一層
+     * （PHP 以 readfile() 一次寫入的檔案會整份收進那一層，見 restoreRedirects()）。
      */
     public static function strippable( array $server, array $cookies, array $config, string $path ): bool {
         // 升級途中，舊版 drop-in 仍以沒有 never_store_paths 的設定呼叫新的讀取器：不知道哪些路徑不寫入，就不拿掉參數。
-        if ( ! array_key_exists( 'never_store_paths', $config ) ||
+        if ( ! array_key_exists( 'never_store_paths', $config ) || preg_match( self::NOT_PAGE, rtrim( $path, '/' ) ) ||
             self::pathListed( (array) $config['never_store_paths'], $path ) ||
             ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return false;
@@ -610,9 +613,10 @@ final class YSCacheEarlyRequest {
      * 送出標頭，不經過 wp_redirect 篩選器；Weglot 的 slug 轉址則在 YS CACHE 載入之前。
      *
      * 以一層只改 Location 的輸出緩衝處理，不用 header_register_callback()：PHP 只保留最後登記的那一個，會取代網站在 wp-config.php 或
-     * 防火牆先登記的回呼（例如加上安全標頭）。這一層開在最外層的緩衝（YSCacheEarlyOutput）裡面，內容原樣通過，每 4 KB 往外送一次，
-     * PHP 逐段送出的大檔案不會留在記憶體裡。外掛關掉這一層之後才送出的 Location 補不到參數，WordPress 的轉址仍由篩選器補回
-     * （YSCache::restoreStrippedQuery()）。
+     * 防火牆先登記的回呼（例如加上安全標頭）。這一層開在最外層的緩衝（YSCacheEarlyOutput）裡面，內容原樣通過，逐段輸出的內容
+     * 每 4 KB 往外送一次。但 PHP 一次寫入的內容（readfile()、一次 echo 整個檔案）不會照這個大小分段，會整份收進這一層，
+     * 所以檔案的網址不拿掉參數，也就不開這一層（strippable()）。外掛關掉這一層之後才送出的 Location 補不到參數，
+     * WordPress 的轉址仍由篩選器補回（YSCache::restoreStrippedQuery()）。
      *
      * @param string $authority 網站主機，可以帶連接埠。
      */
