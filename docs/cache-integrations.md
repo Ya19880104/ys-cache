@@ -464,7 +464,7 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 
 #### 滑鼠停留時預先抓取連結
 
-開啟「滑鼠停留時預先抓取連結」且提前快取運作時，訪客的滑鼠停在連結上或按下連結，瀏覽器就先抓取該頁，點擊時快取頁面通常已經下載完成，對應 WP Rocket 的「預載連結」。支援推測規則的瀏覽器（例如 Chrome、Edge）使用 WordPress 的推測載入，YS CACHE 把它改為 `prefetch`、積極程度 `moderate`（停留約 200 毫秒）；其他外掛或自訂程式碼選定的模式或積極程度（例如 `prerender`、`conservative`）會保留。其他支援 `<link rel="prefetch">` 的瀏覽器（例如 Firefox），以及 WordPress 6.8 以前的版本，改由頁尾的一小段腳本處理：停留 100 毫秒後抓取，每秒最多 3 個連結，按下或觸碰連結時立即抓取；開啟省流量模式或在 2G 連線時不動作。Safari 兩種都不支援，照常開啟連結。
+開啟「滑鼠停留時預先抓取連結」且提前快取運作時，訪客的滑鼠停在連結上或按下連結，瀏覽器就先抓取該頁，點擊時快取頁面通常已經下載完成，對應 WP Rocket 的「預載連結」。支援推測規則的瀏覽器（例如 Chrome、Edge）使用 WordPress 的推測載入，YS CACHE 把它改為 `prefetch`、積極程度 `moderate`（停留約 200 毫秒）；其他外掛或自訂程式碼選定的模式或積極程度（例如 `prerender`、`conservative`）會保留。其他支援 `<link rel="prefetch">` 的瀏覽器（例如 Firefox），以及早於 6.8 的 WordPress，改由頁尾的一小段腳本處理：停留 100 毫秒後抓取，每秒最多 3 個連結，按下或觸碰連結時立即抓取；開啟省流量模式或在 2G 連線時不動作。Safari 兩種都不支援，照常開啟連結。
 
 兩種方式都略過其他網站的連結、帶查詢字串的連結、`rel="nofollow"` 與 `.no-prefetch` 的連結、WordPress 排除的路徑（`wp-admin`、`wp-*.php`、上傳、外掛與佈景主題），以及透過 `wp_speculation_rules_href_exclude_paths` 篩選器加入的路徑。YS CACHE 另外加上 WooCommerce 與 YS CART 的購物車、結帳與帳戶頁、登入頁、排除快取的前 30 條路徑、`/feed/` 與 `/category/news/feed/` 這類 feed，以及 `/refer/`、`/go/`、`/recommend/`、`/recommends/` 底下的聯盟行銷轉址。腳本也略過其他檔案的連結。登入的使用者兩種都不會啟用；網站關閉推測載入時，腳本也不會動作。依訪客所在地改變價格或幣別的商店，以及外掛讓每位未登入訪客各有自己 nonce 的網站，整站都不快取，所以維持 WordPress 的預設，也不印腳本。預設顧客位置是「地理位置（支援頁面快取）」的商店也維持預設：頁面裡的連結沒有 `?v=`，每次預先抓取都會先收到 WooCommerce 無法快取的轉址；WooCommerce 的腳本替連結補上 `?v=` 之後，連結又帶有查詢字串。預先抓取的請求和一般造訪一樣由提前快取送出。
 
