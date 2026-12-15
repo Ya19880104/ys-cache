@@ -4,12 +4,15 @@ namespace YangSheep\Cache;
 
 defined( 'ABSPATH' ) || exit;
 
+// 簽章與驗證在不依賴 WordPress 的 YSCachePreloadToken（drop-in 也用它）。不經過外掛的自動載入、直接載入這個檔案時也要找得到它。
+require_once __DIR__ . '/YSCachePreloadToken.php';
+
 /**
  * 早期快取預載：每分鐘的 WP-Cron 依序以桌機與手機身分渲染公開網址，訪客第一次造訪就能早期命中。
  *
  * - 佇列存在早期儲存區目錄（網站目錄外）的 preload.json（0600），讀改寫以 preload.lock 保護；
  *   執行期間另以 preload-run.lock（非阻塞）防止兩個 cron 同時預載。
- * - 預載請求不帶 cookie，以 HMAC 簽章的 X-YS-Cache-Preload 標頭證明身分；早期讀取器一律把這類請求交給 WordPress。
+ * - 預載請求不帶 cookie，以 HMAC 簽章的 X-YS-Cache-Preload 標頭證明身分（YSCachePreloadToken）；早期讀取器一律把這類請求交給 WordPress。
  * - 全站清除後排入全部網址，單頁清除後只排入該路徑（優先處理）；每小時補上快過期的頁面並清理過期項目。
  */
 final class YSCachePreload {
@@ -47,9 +50,7 @@ final class YSCachePreload {
     private const MIN_REFRESH_SECONDS = 300;
     /** 兩個裝置都無法寫入（排除、不可快取、轉址）的路徑，這段時間內不再由整批預載排入（清除全站後除外，見 withFull()）。 */
     private const COOLDOWN_SECONDS = 21600;
-    private const TOKEN_WINDOW = 300;
     private const MAX_ATTEMPTS = 2;
-    private const MAX_PATH_LENGTH = 512;
     private const MAX_STATE_BYTES = 4194304;
     private const MAX_ERROR_LENGTH = 300;
     /** 上次預載錯誤的欄位：PixelYourSite 讓預載暫停（其他錯誤見 failure()）。 */
@@ -262,24 +263,14 @@ final class YSCachePreload {
         return self::$preloadRequest = self::verify( YSCacheEarlyRequest::visitorServer( $_SERVER ), wp_salt( 'auth' ), time() );
     }
 
-    /**
-     * 簽章：<unix>.<HMAC-SHA256("ys-cache-preload|<unix>|<標準路徑>")>。路徑可帶另外快取的參數（/shop/?product=...）。
-     * 以標準路徑簽章：WordPress 的 HTTP 函式庫送出前會把 %e6 改成 %E6，伺服器端收到的寫法不同但仍是同一個網址。
-     */
+    /** 簽章：<unix>.<HMAC-SHA256("ys-cache-preload|<unix>|<標準路徑>")>（見 YSCachePreloadToken::sign()）。 */
     public static function sign( string $path, int $time, string $key ): string {
-        return $time . '.' . hash_hmac( 'sha256', 'ys-cache-preload|' . $time . '|' . YSCacheEarlyStore::canonicalPath( $path ), $key );
+        return YSCachePreloadToken::sign( $path, $time, $key );
     }
 
-    /** 驗證預載標頭：300 秒內、GET 或 HEAD、查詢字串只能是正規化的另外快取參數，且簽章對應這次的請求網址。 */
+    /** 驗證預載標頭：300 秒內、GET 或 HEAD、路徑是合格的預載項目，且簽章對應這次的請求網址（見 YSCachePreloadToken::verify()）。 */
     public static function verify( array $server, string $key, int $now ): bool {
-        $token = $server[ YSCacheEarlyRequest::PRELOAD_HEADER ] ?? null;
-        $path = YSCacheEarlyStore::canonicalPath( (string) ( $server['REQUEST_URI'] ?? '' ) );
-        if ( ! is_string( $token ) || $key === '' || ! preg_match( '~\A([0-9]{1,12})\.([a-f0-9]{64})\z~D', $token, $parts ) ||
-            abs( $now - (int) $parts[1] ) > self::TOKEN_WINDOW ||
-            ! in_array( $server['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) || ! self::validPath( $path ) ) {
-            return false;
-        }
-        return hash_equals( self::sign( $path, (int) $parts[1], $key ), $token );
+        return YSCachePreloadToken::verify( $server, $key, $now );
     }
 
     /** 預載請求參數（不帶 cookie、不跟隨轉址、回應內容最多收 8 MB）。 */
@@ -747,7 +738,7 @@ final class YSCachePreload {
     private static function failure( string $path, string $device, int $status, string $error ): array {
         return [
             'reason' => 'request',
-            'path'   => self::cut( $path, self::MAX_PATH_LENGTH ),
+            'path'   => self::cut( $path, YSCachePreloadToken::MAX_PATH_LENGTH ),
             'device' => $device === 'm' ? 'm' : 'd',
             'status' => max( 0, min( 999, $status ) ),
             'error'  => $status === 0 ? self::message( $error ) : '',
@@ -1471,23 +1462,18 @@ final class YSCachePreload {
         return false;
     }
 
-    /**
-     * 預載項目：可早期送出的路徑，或「路徑?另外快取的參數」（YSCacheEarlyStore::validCacheQuery() 的正規化寫法）。
-     */
+    /** 預載項目：可早期送出的路徑，或「路徑?另外快取的參數」（見 YSCachePreloadToken::validPath()）。 */
     private static function validPath( string $path ): bool {
-        [ $base, $query ] = self::split( $path );
-        return strlen( $base ) <= self::MAX_PATH_LENGTH && YSCacheEarlyStore::validRequestPath( $base )
-            && ( ! str_contains( $path, '?' ) || ( $query !== '' && YSCacheEarlyStore::validCacheQuery( $query ) ) );
+        return YSCachePreloadToken::validPath( $path );
     }
 
     /**
-     * 預載項目拆成路徑與另外快取的參數（沒有時為空字串）。
+     * 預載項目拆成路徑與另外快取的參數（沒有時為空字串；見 YSCachePreloadToken::split()）。
      *
      * @return array{0:string,1:string}
      */
     public static function split( string $item ): array {
-        $parts = explode( '?', $item, 2 );
-        return [ $parts[0], $parts[1] ?? '' ];
+        return YSCachePreloadToken::split( $item );
     }
 
     /** 路徑（可帶查詢字串）轉成標準預載項目：百分比編碼小寫、追蹤參數拿掉、另外快取的參數正規化；其他參數回傳 null。 */

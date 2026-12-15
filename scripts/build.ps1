@@ -62,6 +62,7 @@ $mainFiles = @(
     'src/YSCachePrefetch.php',
     'src/YSCachePreload.php',
     'src/YSCachePreloadRules.php',
+    'src/YSCachePreloadToken.php',
     'src/YSCacheProviders.php',
     'src/YSCachePublicForms.php',
     'src/YSCacheSitemaps.php',
