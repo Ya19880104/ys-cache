@@ -4,16 +4,22 @@ Build the installable WordPress ZIP file for YS CACHE.
 
 .DESCRIPTION
 The build copies only the runtime files listed below to dist/ys-cache.zip by default.
+Before packaging it runs tools/php80-lint.php with the PHP given by -Php (use PHP 8.5): the files the early cache
+loads before WordPress must keep PHP 8.0 syntax, and the build stops when the check finds PHP 8.1+ syntax or functions.
 
 .EXAMPLE
 pwsh -NoProfile -File .\scripts\build.ps1
 
 .EXAMPLE
 pwsh -NoProfile -File .\scripts\build.ps1 -OutputDirectory C:\builds\ys-cache
+
+.EXAMPLE
+pwsh -NoProfile -File .\scripts\build.ps1 -Php C:\php85\php.exe
 #>
 [CmdletBinding()]
 param(
-    [string] $OutputDirectory = (Join-Path $PSScriptRoot '..\dist')
+    [string] $OutputDirectory = (Join-Path $PSScriptRoot '..\dist'),
+    [string] $Php = 'php'
 )
 
 Set-StrictMode -Version Latest
@@ -21,6 +27,14 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+
+# The early cache reader (templates/early-cache.php and the src files it loads, listed in tools/php80-lint.php) runs before
+# WordPress on sites that may still use PHP 8.0, while the tests only run PHP 8.5. Stop before packaging when the check finds
+# PHP 8.1+ syntax or functions in those files, or cannot check them.
+& $Php (Join-Path $projectRoot 'tools/php80-lint.php')
+if ($LASTEXITCODE -ne 0) {
+    throw "tools/php80-lint.php failed with exit code $LASTEXITCODE. The drop-in files must keep PHP 8.0 syntax."
+}
 
 $mainFiles = @(
     'LICENSE',
