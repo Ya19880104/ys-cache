@@ -678,6 +678,42 @@ unset( $GLOBALS['hidden_taxonomies'] );
 expect_nothing( 'updated_term_meta', 3, 2, 'order' );
 expect_nothing( 'updated_term_meta', 3, 12, 'order' );
 expect_nothing( 'updated_term_meta', 3, 71, 'order_pa_color' );
+// 新增與刪除詞彙時寫入或刪掉的 order 不是排序改變：WooCommerce 在 create_term（優先序 5）替新的商品分類與屬性詞彙寫 order 0，
+// wp_delete_term() 逐筆刪掉 term meta。沒有彙整頁的屬性（例如香味）新增或刪除值時不清除全站：新的值還沒有商品，使用中的值
+// 由分類關係清除用到它的商品。可公開瀏覽的分類照舊由 created_term 與 pre_delete_term 清除全站。同一次請求改了其他詞彙的排序照常清除。
+$termLifecycle = static function ( array $steps ): void {
+    request();
+    foreach ( $steps as [ $hook, $args ] ) {
+        fire( $hook, ...$args );
+    }
+    fire( 'shutdown' );
+};
+foreach ( [ 70, 71 ] as $termId ) {
+    $termLifecycle( [ [ 'create_term', [ $termId, $termId, $GLOBALS['terms'][ $termId ]->taxonomy, [] ] ], [ 'added_term_meta', [ 3, $termId, 'order' ] ] ] );
+    assert_count( 0, 'Creating term ' . $termId . ' writes its first order' );
+    assert_scoped( [], 'Creating term ' . $termId );
+    $termLifecycle( [ [ 'create_term', [ $termId, $termId, $GLOBALS['terms'][ $termId ]->taxonomy, [] ] ], [ 'updated_term_meta', [ 3, $termId, 'order' ] ] ] );
+    assert_count( 0, 'A new term ' . $termId . ' saved with a menu order' );
+    $termLifecycle( [ [ 'pre_delete_term', [ $termId, $GLOBALS['terms'][ $termId ]->taxonomy ] ], [ 'deleted_term_meta', [ [ 3 ], $termId, 'order' ] ] ] );
+    assert_count( 0, 'Deleting term ' . $termId . ' removes its order' );
+    assert_scoped( [], 'Deleting term ' . $termId );
+}
+// WooCommerce 在 create_term 的優先序 5 寫入 order：要在它之前記下新詞彙。
+request();
+add_action( 'create_term', static function ( $termId ): void {
+    fire( 'added_term_meta', 3, $termId, 'order' );
+}, 5, 1 );
+fire( 'create_term', 71, 71, 'pa_color', [] );
+fire( 'shutdown' );
+assert_count( 0, 'WooCommerce writes the first order inside create_term' );
+$termLifecycle( [ [ 'create_term', [ 71, 71, 'pa_color', [] ] ], [ 'added_term_meta', [ 3, 71, 'order' ] ], [ 'updated_term_meta', [ 4, 70, 'order' ] ] ] );
+assert_count( 1, 'Reordering another term in the request that created one' );
+$termLifecycle( [ [ 'pre_delete_term', [ 71, 'pa_color' ] ], [ 'deleted_term_meta', [ [ 3 ], 71, 'order' ] ], [ 'updated_term_meta', [ 4, 9, 'order' ] ] ] );
+assert_count( 1, 'Reordering another term in the request that deleted one' );
+$termLifecycle( [ [ 'create_term', [ 9, 9, 'product_cat', [] ] ], [ 'added_term_meta', [ 3, 9, 'order' ] ], [ 'created_term', [ 9, 9, 'product_cat' ] ] ] );
+assert_count( 1, 'Creating a public product category' );
+$termLifecycle( [ [ 'pre_delete_term', [ 9, 'product_cat' ] ], [ 'deleted_term_meta', [ [ 3 ], 9, 'order' ] ] ] );
+assert_count( 1, 'Deleting a public product category' );
 unset( $GLOBALS['terms'][70], $GLOBALS['terms'][71] );
 expect_nothing( 'updated_term_meta', 3, 9, 'product_count_product_cat' );
 // 只用 REST 或 WP-CLI 改商品分類的顯示方式（只寫 term meta）：分類頁改成列出商品或子分類，與分類縮圖相同範圍。

@@ -155,6 +155,8 @@ final class YSCacheInvalidation {
     private array $termTranslations = [];
     /** 這次請求已算過舊語言那一側的文章 ID（languageChanging()）。 */
     private array $languageMoves = [];
+    /** 這次請求新增或正在刪除的詞彙 ID：新增時寫入、刪除時刪掉的 order 不是排序改變（見 termMetaChanged()）。 */
+    private array $orderSkip = [];
     private bool $dirty = false;
     private bool $flushed = false;
 
@@ -184,6 +186,8 @@ final class YSCacheInvalidation {
         foreach ( [ 'created_term', 'edited_term', 'delete_term' ] as $hook ) {
             add_action( $hook, [ $this, 'termChanged' ], 10, 3 );
         }
+        // 在 WooCommerce（create_term 優先序 5 替新的商品分類與屬性詞彙寫入 order）之前記下新詞彙。
+        add_action( 'create_term', [ $this, 'termCreating' ], 1, 1 );
         // 變更之前：固定網址含分類段（%category%、/product/%product_cat%/）時，換分類就換了網址，舊網址的副本也要清除。
         foreach ( [ 'add_term_relationship', 'delete_term_relationships' ] as $hook ) {
             add_action( $hook, [ $this, 'termRelationshipChanging' ], 10, 3 );
@@ -917,6 +921,11 @@ final class YSCacheInvalidation {
         }
     }
 
+    /** 新增的詞彙：隨後寫入的 order 是初始值，不是排序改變（見 termMetaChanged()）。 */
+    public function termCreating( $termId ): void {
+        $this->orderSkip[ (int) $termId ] = true;
+    }
+
     /**
      * 文章加入或移出分類之前：記下目前的固定網址。固定網址含分類段時，換分類之後舊網址就不會在 shutdown 算出的網址裡；
      * 沒有分類段時與之後算出的是同一個網址，flush 時丟掉。每篇文章每次請求只記一次。
@@ -978,8 +987,12 @@ final class YSCacheInvalidation {
         }
     }
 
-    /** 刪除可公開瀏覽的分類（delete_term 會清除全站）：在 WordPress 逐篇改指派分類之前就標記。 */
+    /**
+     * 刪除可公開瀏覽的分類（delete_term 會清除全站）：在 WordPress 逐篇改指派分類之前就標記。每種分類法都記下 ID：
+     * wp_delete_term() 接著逐筆刪除它的 term meta，刪掉的 order 不是排序改變（見 termMetaChanged()）。
+     */
     public function termDeleting( $term, $taxonomy ): void {
+        $this->orderSkip[ (int) $term ] = true;
         if ( is_string( $taxonomy ) && is_taxonomy_viewable( $taxonomy ) ) {
             $this->mark();
         }
@@ -1026,9 +1039,12 @@ final class YSCacheInvalidation {
         }
         // WooCommerce 依 order 排列商品分類、品牌與屬性詞彙（分類清單、篩選區塊、商品頁的屬性與變化選單），與拖曳排序
         // （woocommerce_after_set_term_order）一樣清除全站：只用 REST API、批次或 WP-CLI 改 menu_order 時只寫這個 term meta。
-        // 屬性常常沒有彙整頁，所以不看分類法是否公開。
+        // 屬性常常沒有彙整頁，所以不看分類法是否公開。這次請求新增或刪除的詞彙除外：新增時寫入、刪除時刪掉的 order 不是排序改變，
+        // 新增與刪除依分類法是否公開處理（created_term、pre_delete_term 與分類關係）。
         if ( $key === 'order' && ( in_array( $term->taxonomy, [ 'product_cat', 'product_brand' ], true ) || str_starts_with( $term->taxonomy, 'pa_' ) ) ) {
-            $this->mark();
+            if ( ! isset( $this->orderSkip[ (int) $termId ] ) ) {
+                $this->mark();
+            }
             return;
         }
         if ( ! is_taxonomy_viewable( $term->taxonomy ) ) {
