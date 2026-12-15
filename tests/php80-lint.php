@@ -1,9 +1,12 @@
 <?php
 // tools/php80-lint.php：drop-in 端的檔案（WordPress 載入前執行）語法要維持 PHP 8.0，scripts/build.ps1 在打包前執行這個檢查。
 // 這裡確認：
-// - 現有的 drop-in 端檔案是乾淨的，清單涵蓋 templates/early-cache.php 載入的每一個檔案（之後在 drop-in 加入新檔案、忘了加進清單會失敗）。
-// - 每一種 PHP 8.1 以後的語法與函式都會被找到，回報檔名、行號與名稱，結束碼不是 0。
-// - 看起來像新語法、其實 PHP 8.0 就能用的寫法不會被誤報（名為 never 的函式、->enum 屬性、展開參數、傳參考、字串裡的函式名稱……）。
+// - 現有的 drop-in 端檔案是乾淨的，清單涵蓋清單上的檔案載入的每一個檔案（之後在 drop-in 加入新檔案、忘了加進清單會失敗）。
+// - 每一種 PHP 8.1 以後的語法與函式都會被找到，回報檔名、行號與名稱，結束碼不是 0。常數運算式裡 PHP 8.0 不接受的寫法（轉型、->、
+//   match、函式呼叫……）在 PHP 8.0 是編譯錯誤，drop-in 的 try … catch 接不住，每個請求都會失敗，所以一律回報。
+// - 看起來像新語法、其實 PHP 8.0 就能用的寫法不會被誤報（名為 never 的函式、->enum 屬性、展開參數、傳參考、字串裡的函式名稱、
+//   同一個檔案宣告的 polyfill、attribute 的類別名稱……）。
+// - 不是命令列的 PHP（php-cgi）不檢查、結束碼 2；scripts/build.ps1 除了結束碼，還要看到這個工具的結論那一行。
 // 範例檔寫在下面：行尾的「// expect: 名稱」是那一行該回報的項目，多個以「; 」分隔；沒有標記的行不能有任何回報。
 
 if ( PHP_SAPI !== 'cli' ) {
@@ -16,9 +19,9 @@ function expect_same( $expected, $actual, string $message ): void {
     }
 }
 
-/** 以另一個 PHP 程序（不經過命令列殼層）執行檢查工具，回傳 [ 結束碼, 輸出 ]。 */
-function run_lint( array $arguments ): array {
-    $process = proc_open( array_merge( [ PHP_BINARY, dirname( __DIR__ ) . '/tools/php80-lint.php' ], $arguments ),
+/** 以另一個 PHP 程序（不經過命令列殼層）執行檢查工具，回傳 [ 結束碼, 輸出 ]。$binary 是執行的 PHP（預設是這個 PHP）。 */
+function run_lint( array $arguments, string $binary = PHP_BINARY ): array {
+    $process = proc_open( array_merge( [ $binary, dirname( __DIR__ ) . '/tools/php80-lint.php' ], $arguments ),
         [ 1 => [ 'pipe', 'w' ], 2 => [ 'redirect', 1 ] ], $pipes, dirname( __DIR__ ) );
     if ( ! is_resource( $process ) ) {
         throw new RuntimeException( 'Could not start a PHP process.' );
@@ -62,20 +65,54 @@ $root = dirname( __DIR__ );
 [ $code, $output ] = run_lint( [] );
 expect_same( 0, $code, "The drop-in files keep PHP 8.0 syntax:\n" . $output );
 expect_same( true, str_contains( $output, 'no PHP 8.1+ syntax or functions' ), 'Say the drop-in files are clean' );
+$summary = (string) array_slice( preg_split( '/\R/', trim( $output ) ) ?: [], -1 )[0];
 
-// 清單：設計 7.2 節列出的檔案，以及 templates/early-cache.php 載入的每一個 src 檔案。
+// scripts/build.ps1 在打包前執行檢查：結束碼是 0 還不夠（phpdbg 只編譯、不執行腳本，結束碼也是 0），最後一行要是上面這個結論。
+$build = (string) file_get_contents( $root . '/scripts/build.ps1' );
+expect_same( true, str_contains( $build, "Join-Path \$projectRoot 'tools/php80-lint.php'" ), 'build.ps1 runs the check' );
+expect_same( 1, preg_match( "~\\\$lint\\[-1\\] -notmatch '([^']+)'~", $build, $pattern ), 'build.ps1 checks the last line of the check' );
+expect_same( 1, preg_match( '~' . $pattern[1] . '~', $summary ), 'The pattern in build.ps1 matches the summary of a clean check: ' . $summary );
+
+// 清單：設計 7.2 節列出的檔案，以及清單上的檔案載入（require、include）的每一個檔案。載入的路徑要寫成 __DIR__ 或 dirname( __DIR__ )
+// 接上字串；其他寫法這裡認不得，測試失敗，要先更新這裡。
 [ $code, $output ] = run_lint( [ '--list' ] );
 $listed = preg_split( '/\R/', trim( $output ) ) ?: [];
 expect_same( 0, $code, 'List the drop-in files' );
 foreach ( [ 'templates/early-cache.php', 'src/YSCacheEarlyRequest.php', 'src/YSCacheEarlyStore.php', 'src/YSCacheEarlyOutput.php', 'src/YSCachePreloadToken.php' ] as $file ) {
     expect_same( true, in_array( $file, $listed, true ), 'Check ' . $file );
 }
+$loaded = [];
 foreach ( $listed as $file ) {
     expect_same( true, is_file( $root . '/' . $file ), 'A listed file exists: ' . $file );
+    $tokens = array_values( array_filter( token_get_all( (string) file_get_contents( $root . '/' . $file ) ),
+        static fn ( $token ): bool => ! is_array( $token ) || ! in_array( $token[0], [ T_WHITESPACE, T_COMMENT, T_DOC_COMMENT ], true ) ) );
+    foreach ( $tokens as $index => $token ) {
+        if ( ! is_array( $token ) || ! in_array( $token[0], [ T_REQUIRE, T_REQUIRE_ONCE, T_INCLUDE, T_INCLUDE_ONCE ], true ) ) {
+            continue;
+        }
+        $statement = '';
+        for ( $next = $index + 1; isset( $tokens[ $next ] ) && $tokens[ $next ] !== ';'; $next++ ) {
+            $statement .= is_array( $tokens[ $next ] ) ? $tokens[ $next ][1] : $tokens[ $next ];
+        }
+        $matched = preg_match( "~\A(dirname\(__DIR__\)|__DIR__)\.'(/[A-Za-z0-9_/.-]+\.php)'\z~", $statement, $path );
+        expect_same( 1, $matched, 'Recognize the path ' . $file . ' loads: ' . $statement );
+        $base = $path[1] === '__DIR__' ? dirname( $file ) : dirname( $file, 2 );
+        $loaded[] = ltrim( ( $base === '.' ? '' : $base ) . $path[2], '/' );
+    }
 }
-preg_match_all( "~require_once\s+dirname\(\s*__DIR__\s*\)\s*\.\s*'/(src/[A-Za-z0-9_/]+\.php)'~", (string) file_get_contents( $root . '/templates/early-cache.php' ), $required );
-expect_same( true, count( $required[1] ) >= 3, 'Find the files the drop-in loads' );
-expect_same( [], array_values( array_diff( $required[1], $listed ) ), 'Check every file the drop-in loads' );
+expect_same( true, in_array( 'src/YSCacheEarlyStore.php', $loaded, true ), 'Find the files the drop-in loads' );
+expect_same( [], array_values( array_diff( $loaded, $listed ) ), 'Check every file the drop-in loads' );
+
+// 不是命令列的 PHP（與 php 放在同一個資料夾的 php-cgi）：不檢查，結束碼 2。
+foreach ( [ 'php-cgi.exe', 'php-cgi' ] as $name ) {
+    $cgi = dirname( PHP_BINARY ) . DIRECTORY_SEPARATOR . $name;
+    if ( is_file( $cgi ) ) {
+        [ $code, $output ] = run_lint( [], $cgi );
+        expect_same( 2, $code, "Exit with 2 under php-cgi:\n" . $output );
+        expect_same( true, str_contains( $output, 'command-line PHP' ) && ! str_contains( $output, 'no PHP 8.1+' ), 'Say the check needs the command-line PHP' );
+        break;
+    }
+}
 
 // 二、範例檔：每一種 PHP 8.1 以後的語法。
 $cases = [
@@ -85,7 +122,8 @@ $cases = [
 namespace Fixture;
 
 use Other\Thing;
-use function Other\helper;
+use function Other\{helper, array_any};
+use Other\{Widget, function array_find_key};
 use const Other\LIMIT;
 
 const NEVER = 1;
@@ -146,6 +184,10 @@ final class Clean extends Base implements Shape {
 
     public static function json_validate( string $json ): bool {
         return $json !== '';
+    }
+
+    public function &array_all(): array {
+        return self::$instances;
     }
 }
 
@@ -215,6 +257,63 @@ trait Helper {
 
     public function help(): void {}
 }
+
+// 成員的 attribute、方法裡的字串插值（{$ 與 ${ 也是括號）之後還有成員。
+final class Annotated {
+    #[Marker( 'constant' )]
+    public const LIMIT = 1, NAME = 'a' . 'b', SIZE = -1 * ( 2 + 3 ) % 4, FLAGS = 1 | 2 & ~4, TEXT = __DIR__ . '/x' . PHP_EOL;
+    #[Marker( 'property' )]
+    public ?array $items = null;
+    public $map = [ 'a' => self::LIMIT, 'b' => Clean::class, 'c' => \PHP_INT_MAX >> 1 ], $flag = ! true || false && null ?? 1;
+
+    #[Marker( 'method' ), \ReturnTypeWillChange]
+    public function run( #[Marker( 'parameter' )] int $value = self::LIMIT, string $mode = PHP_OS === 'Linux' ? 'a' : 'b' ): ?int {
+        return "{$this->items[0]} ${value}" === '' ? null : $value;
+    }
+
+    public const AFTER = <<<'TEXT'
+    {$not} interpolated
+    TEXT;
+    public int $after = 0;
+}
+
+// 同一個檔案宣告的 polyfill、從別的命名空間匯入的同名函式、名稱和函式一樣的 attribute 類別：呼叫的都不是 PHP 8.1 以後的全域函式。
+function array_find( array $items, callable $callback ): mixed {
+    return null;
+}
+
+function &array_first( array &$items ): mixed {
+    return $items;
+}
+
+function polyfills( array $items ): array {
+    $class = Clean::class;
+    if ( $class !== '' ) {
+        $made = new Clean();
+    }
+    $copy = clone( $made );
+    return [ array_find( $items, 'is_int' ), namespace\array_find( $items, 'is_int' ), array_any( $items, 'is_int' ), $copy,
+        array_find_key( $items, 'is_int' ), new Widget(), array_first( $items ), new Json_Validate( '{}' ) ];
+}
+
+#[\Other\json_validate, array_all( 1 )]
+final class Named {}
+
+const CLOSED = 1 ?>
+<p>inline</p>
+<?php
+$reopened = new Clean();
+PHP,
+    'clean-global' => <<<'PHP'
+<?php
+// 沒有命名空間：polyfill 宣告在同一個檔案時，array_find() 與 \array_find() 呼叫的都是它。
+if ( ! function_exists( 'array_find' ) ) {
+    function array_find( array $items, callable $callback ) {
+        return null;
+    }
+}
+
+$found = array_find( [ 1 ], 'is_int' ) ?? \array_find( [ 2 ], 'is_int' ) ?? namespace\array_find( [ 3 ], 'is_int' );
 PHP,
     'enum' => <<<'PHP'
 <?php
@@ -275,6 +374,11 @@ final class Jobs {
 
 $abort = static function (): never { exit; }; // expect: never type (PHP 8.1)
 $quit = static fn (): never => exit(); // expect: never type (PHP 8.1)
+$guard = function () use ( $abort ): never { exit; }; // expect: never type (PHP 8.1)
+
+function &halt(): never { // expect: never type (PHP 8.1)
+    exit;
+}
 PHP,
     'new-in-initializer' => <<<'PHP'
 <?php
@@ -288,7 +392,7 @@ function make( Service $service = new Service() ): Service { // expect: new in i
     return $service;
 }
 
-#[Attr( new Service() )] // expect: new in initializer (PHP 8.1)
+#[Marker( 'x' ), Attr( new Service() )] // expect: new in initializer (PHP 8.1)
 final class Holder {}
 PHP,
     'first-class-callable' => <<<'PHP'
@@ -365,22 +469,39 @@ final class Config {
     const ?int LIMIT = null; // expect: typed class constant (PHP 8.3)
     const int|string KEY = 1, OTHER = 2; // expect: typed class constant (PHP 8.3)
     const PLAIN = 1, SECOND = 2;
+    #[Marker]
+    const int MARKED = 1; // expect: typed class constant (PHP 8.3)
+
+    public function describe( array $values ): string {
+        return "{$values[0]} ${values}";
+    }
+
+    const string AFTER = 'x'; // expect: typed class constant (PHP 8.3)
 }
 
 interface Settings {
     const array LIST = []; // expect: typed class constant (PHP 8.3)
 }
+
+$object = new class( static function (): int { return 1; } ) {
+    const int INSIDE = 1; // expect: typed class constant (PHP 8.3)
+};
 PHP,
     'octal' => <<<'PHP'
 <?php
 $mode = 0o755; // expect: explicit octal 0o (PHP 8.1)
 $mask = 0O17 | 017; // expect: explicit octal 0o (PHP 8.1)
+$huge = 0o7777777777777777777777777; // expect: explicit octal 0o (PHP 8.1)
 PHP,
     'dynamic-class-constant' => <<<'PHP'
 <?php
 $value = Config::{$name}; // expect: dynamic class constant fetch (PHP 8.3)
 $other = $class::{'LIMIT'}; // expect: dynamic class constant fetch (PHP 8.3)
 $call = Config::{'make'}();
+const LIMIT = Config::{'LIMIT'}; // expect: dynamic class constant fetch (PHP 8.3)
+
+#[Marker( Config::{'LIMIT'} )] // expect: dynamic class constant fetch (PHP 8.3)
+final class Holder {}
 PHP,
     'property-hooks' => <<<'PHP'
 <?php
@@ -398,6 +519,12 @@ final class Person {
         },
         public int $plain = 0,
     ) {}
+
+    public function describe(): string {
+        return "{$this->name} ${name}";
+    }
+
+    public string $after { get => 'y'; } // expect: property hooks (PHP 8.4)
 }
 
 interface Named {
@@ -423,6 +550,17 @@ class Base {
     public const PLAIN = 3;
 }
 PHP,
+    'final-property' => <<<'PHP'
+<?php
+class Holder {
+    final public int $count = 0; // expect: final property (PHP 8.4)
+    final $legacy; // expect: final property (PHP 8.4)
+    public final static $shared = 1; // expect: final property (PHP 8.4)
+    public $plain = 1;
+
+    final public function run(): void {}
+}
+PHP,
     'trait-constant' => <<<'PHP'
 <?php
 trait Limits {
@@ -440,7 +578,35 @@ function counter( array $items ): int {
     static $copy = PHP_EOL, $count = $items; // expect: non-constant static variable initializer (PHP 8.3)
     static $now = Clock::now(); // expect: non-constant static variable initializer (PHP 8.3)
     static $fine = [ 'a' => 1, 'b' => PHP_INT_MAX, 'c' => Clock::ZONE ], $sum = ( 1 + 2 ) * 3;
+    static $max = (int) PHP_INT_MAX; // expect: non-constant static variable initializer (PHP 8.3)
+    static $family = match ( PHP_OS_FAMILY ) { 'Windows' => 1, default => 2 }; // expect: non-constant static variable initializer (PHP 8.3)
+    static $config = include __DIR__ . '/config.php'; // expect: non-constant static variable initializer (PHP 8.3)
+    static $host = `hostname`; // expect: non-constant static variable initializer (PHP 8.3)
+    static $printed = print 'x'; // expect: non-constant static variable initializer (PHP 8.3)
+    static $stringable = PHP_EOL instanceof \Stringable; // expect: non-constant static variable initializer (PHP 8.3)
+    static $quiet = @PHP_EOL; // expect: non-constant static variable initializer (PHP 8.3)
+    static $double = static fn ( int $x ): int => $x * 2; // expect: non-constant static variable initializer (PHP 8.3)
+    static $label = "count: {$items[0]}"; // expect: non-constant static variable initializer (PHP 8.3)
+    static $absolute = \strlen( 'x' ); // expect: non-constant static variable initializer (PHP 8.3)
+    static $relative = namespace\helper(); // expect: non-constant static variable initializer (PHP 8.3)
+    static $qualified = Other\helper(); // expect: non-constant static variable initializer (PHP 8.3)
+    static $string = 'strlen'( 'x' ); // expect: non-constant static variable initializer (PHP 8.3)
+    static $grouped = ( 'strlen' )( 'x' ); // expect: non-constant static variable initializer (PHP 8.3)
+    static $listed = [ 'Clock', 'now' ](); // expect: non-constant static variable initializer (PHP 8.3)
+    static $text = <<<TEXT
+    plain text
+    TEXT;
     return $count;
+}
+
+final class Counter {
+    public const START = 1;
+
+    public function next(): int {
+        static $first = static::START; // expect: non-constant static variable initializer (PHP 8.3)
+        static $plain = self::START, $class = self::class, $name = Counter::class;
+        return $first + $plain;
+    }
 }
 PHP,
     'new-without-parentheses' => <<<'PHP'
@@ -448,7 +614,95 @@ PHP,
 $name = new Formatter()->format( 'x' ); // expect: new without parentheses (PHP 8.4)
 $constant = new Formatter()::DEFAULT; // expect: new without parentheses (PHP 8.4)
 $nullsafe = new Formatter( 1 )?->format( 'y' ); // expect: new without parentheses (PHP 8.4)
+$index = new Formatter()['x']; // expect: new without parentheses (PHP 8.4)
+$invoke = new Formatter()(); // expect: new without parentheses (PHP 8.4)
+$variable = new $class()->format( 'x' ); // expect: new without parentheses (PHP 8.4)
+$property = new $object->formatter()->format( 'x' ); // expect: new without parentheses (PHP 8.4)
+$dimension = new $classes['a']()->format( 'x' ); // expect: new without parentheses (PHP 8.4)
+$static = new Formatter::$default()->format( 'x' ); // expect: new without parentheses (PHP 8.4)
+$expression = new ( 'Formatter' )()->format( 'x' ); // expect: new without parentheses (PHP 8.4)
+$anonymous = new class {}->format(); // expect: new without parentheses (PHP 8.4)
+$arguments = new class( 1 ) { public function __construct( public int $x ) {} }->format(); // expect: new without parentheses (PHP 8.4)
+$attributed = new #[Marker] class {}->format(); // expect: new without parentheses (PHP 8.4)
 $wrapped = ( new Formatter() )->format( 'x' );
+$plain = new Formatter( 1 );
+$bare = new Formatter;
+$dynamic = new $class;
+$fetched = new $object->formatter;
+$called = new $object->formatter( 1 );
+$staticClass = new Formatter::$default( 1 );
+$list = [ new Formatter(), new $class(), new class {} ];
+PHP,
+    'cast-initializer' => <<<'PHP'
+<?php
+namespace Fixture;
+
+const LEVEL = (int) '1'; // expect: cast in constant expression (PHP 8.5)
+const FIRST = 1, SECOND = (string) 2; // expect: cast in constant expression (PHP 8.5)
+
+#[Attr( (bool) 1 )] // expect: cast in constant expression (PHP 8.5)
+final class Limits {
+    const MAX = (float) '1.5'; // expect: cast in constant expression (PHP 8.5)
+    public $count = (int) '1', $list = (array) 'a'; // expect: cast in constant expression (PHP 8.5)
+    public static $shared = (int) '2'; // expect: cast in constant expression (PHP 8.5)
+
+    public function run( $flag = (bool) 0 ): int { // expect: cast in constant expression (PHP 8.5)
+        return (int) $flag;
+    }
+}
+PHP,
+    'property-fetch-initializer' => <<<'PHP'
+<?php
+const SUIT = Suit::Hearts->value; // expect: property fetch in constant expression (PHP 8.2)
+
+final class Card {
+    const NAME = Suit::Hearts?->name; // expect: property fetch in constant expression (PHP 8.2)
+
+    public function label( string $name = Suit::Spades->name ): string { // expect: property fetch in constant expression (PHP 8.2)
+        return $name;
+    }
+}
+PHP,
+    'attribute-on-constant' => <<<'PHP'
+<?php
+namespace Fixture;
+
+#[\Deprecated]
+const OLD = 1; // expect: attribute on constant (PHP 8.5)
+
+#[Marker]
+#[Other( 'x' )]
+const OLDER = 2; // expect: attribute on constant (PHP 8.5)
+
+final class Holder {
+    #[\Deprecated]
+    public const KEPT = 1;
+}
+PHP,
+    'clone-with' => <<<'PHP'
+<?php
+$copy = clone( $original, [ 'name' => 'x' ] ); // expect: clone with (PHP 8.5)
+$named = clone( object: $original ); // expect: clone with (PHP 8.5)
+$spread = clone( ...$arguments ); // expect: clone with (PHP 8.5)
+$cloner = clone(...); // expect: first-class callable syntax (PHP 8.1)
+$plain = clone $original;
+$wrapped = clone( $original );
+$list = [ clone( $original ), $other ];
+PHP,
+    'function-imports' => <<<'PHP'
+<?php
+namespace Fixture;
+
+use function array_find as find; // expect: array_find() (PHP 8.4)
+use function \array_any as any, Other\helper; // expect: array_any() (PHP 8.4)
+
+$first = find( $items, 'is_int' ); // expect: array_find() (PHP 8.4)
+$some = any( $items, 'is_int' ) || helper( $items ); // expect: array_any() (PHP 8.4)
+PHP,
+    'function-relative' => <<<'PHP'
+<?php
+// 沒有命名空間：namespace\array_find() 就是全域的 array_find()。
+$first = namespace\array_find( $items, 'is_int' ); // expect: array_find() (PHP 8.4)
 PHP,
     'pipe' => <<<'PHP'
 <?php
@@ -471,6 +725,9 @@ const STEP = static function (): int { // expect: closure in constant expression
     return 2;
 };
 
+const LENGTH = strlen(...); // expect: first-class callable syntax (PHP 8.1)
+const MARKED = #[Marker] static function (): int { return 3; }; // expect: closure in constant expression (PHP 8.5)
+
 #[Attr( static function (): void {} )] // expect: closure in constant expression (PHP 8.5)
 final class Holder {}
 PHP,
@@ -490,7 +747,19 @@ $c = array_any(...); // expect: array_any() (PHP 8.4); first-class callable synt
 $d = Json_Validate( '{}' ) && mb_trim( ' x ' ); // expect: json_validate() (PHP 8.3); mb_trim() (PHP 8.4)
 $e = ini_parse_quantity( '1M' ); // expect: ini_parse_quantity() (PHP 8.2)
 $f = array_first( $items ) ?? array_last( $items ); // expect: array_first() (PHP 8.5); array_last() (PHP 8.5)
-$g = $object->array_find( 1 ) . Other\json_validate( '1' ) . 'array_all()';
+$g = $object->array_find( 1 ) . $object?->array_any( 2 ) . Other\json_validate( '1' ) . 'array_all()';
+$h = \array_find_key( $items, 'is_int' ); // expect: array_find_key() (PHP 8.4)
+
+// 這個命名空間的 polyfill：\array_find_key() 呼叫的仍是全域的函式。同名的方法不是 polyfill：mb_trim() 呼叫的仍是全域的函式。
+function array_find_key( array $items, callable $callback ): mixed {
+    return null;
+}
+
+final class Trimmer {
+    public function mb_trim( string $text ): string {
+        return $text;
+    }
+}
 PHP,
 ];
 

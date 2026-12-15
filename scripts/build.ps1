@@ -4,8 +4,9 @@ Build the installable WordPress ZIP file for YS CACHE.
 
 .DESCRIPTION
 The build copies only the runtime files listed below to dist/ys-cache.zip by default.
-Before packaging it runs tools/php80-lint.php with the PHP given by -Php (use PHP 8.5): the files the early cache
-loads before WordPress must keep PHP 8.0 syntax, and the build stops when the check finds PHP 8.1+ syntax or functions.
+Before packaging it runs tools/php80-lint.php with the PHP given by -Php (the PHP 8.5 command-line binary, not php-cgi
+or phpdbg): the files the early cache loads before WordPress must keep PHP 8.0 syntax, and the build stops when the
+check finds PHP 8.1+ syntax or functions, or does not end with its "no PHP 8.1+ syntax or functions" summary.
 
 .EXAMPLE
 pwsh -NoProfile -File .\scripts\build.ps1
@@ -30,10 +31,13 @@ $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 
 # The early cache reader (templates/early-cache.php and the src files it loads, listed in tools/php80-lint.php) runs before
 # WordPress on sites that may still use PHP 8.0, while the tests only run PHP 8.5. Stop before packaging when the check finds
-# PHP 8.1+ syntax or functions in those files, or cannot check them.
-& $Php (Join-Path $projectRoot 'tools/php80-lint.php')
-if ($LASTEXITCODE -ne 0) {
-    throw "tools/php80-lint.php failed with exit code $LASTEXITCODE. The drop-in files must keep PHP 8.0 syntax."
+# PHP 8.1+ syntax or functions in those files, or cannot check them. The exit code alone is not enough: phpdbg compiles the
+# script without running it and exits with 0, so the last line must be the summary of a clean check.
+$lint = @(& $Php (Join-Path $projectRoot 'tools/php80-lint.php'))
+$lintExitCode = $LASTEXITCODE
+$lint | ForEach-Object { Write-Host $_ }
+if ($lintExitCode -ne 0 -or $lint.Count -eq 0 -or $lint[-1] -notmatch 'no PHP 8\.1\+ syntax or functions') {
+    throw "tools/php80-lint.php did not pass (exit code $lintExitCode). The drop-in files must keep PHP 8.0 syntax; run the check with the PHP 8.5 command-line binary (php)."
 }
 
 $mainFiles = @(

@@ -7,29 +7,37 @@
  * 掃描 FILES 列出的檔案，回報「檔名:行號: 名稱」。
  *
  * - 語法：enum、readonly 屬性與類別、never 型別、initializer 裡的 new、first-class callable、交集型別、DNF 型別、獨立的 true／false／null
- *   型別、有型別的類別常數、0o 八進位、動態類別常數存取、property hooks、非對稱可見性；另外也找 final 類別常數、trait 裡的常數、
- *   靜態變數的非常數初始值、不加括號的 new、管線運算子、(void) 轉型、常數運算式裡的閉包、final 提升屬性。
- * - 函式：FUNCTIONS 列出的 PHP 8.1 以後才有的函式，只算函式呼叫（方法呼叫、字串、有命名空間的同名函式不算）。
- * - 要用 PHP 8.5 執行：比較舊的 PHP 解析不了的檔案（例如有 8.4 的 property hooks）只會回報無法解析，結束碼一樣不是 0。
+ *   型別、有型別的類別常數、0o 八進位、動態類別常數存取、property hooks、非對稱可見性；另外也找 final 類別常數、final 屬性、trait 裡的
+ *   常數、不加括號的 new、管線運算子、(void) 轉型、final 提升屬性、全域常數的 attribute、clone with。
+ * - 常數運算式（常數、類別常數、屬性與參數的預設值、attribute 參數、靜態變數的初始值）只接受 PHP 8.0 允許的寫法：字面值、常數、類別常數
+ *   與 ::class、魔術常數、陣列、括號與運算子，其他一律回報（new、轉型、->、閉包、函式呼叫、match……）。PHP 8.0 遇到這些是編譯錯誤，
+ *   不是 ParseError，drop-in 的 try … catch 接不住，整個網站每個請求都會失敗。
+ * - 函式：FUNCTIONS 列出的 PHP 8.1 以後才有的函式，算函式呼叫（含 use function 的別名、沒有命名空間時的 namespace\f()）與 use function
+ *   匯入；方法呼叫、字串、attribute 的類別名稱不算。呼叫的是這個檔案宣告的同名函式（polyfill：命名空間裡的 function array_find()，
+ *   或 use function 匯入的其他命名空間函式）時也不算；polyfill 寫在別的檔案時，請以 \命名空間\array_find() 或 namespace\array_find() 呼叫。
+ * - 要用 PHP 8.5 的命令列（php）執行：比較舊的 PHP 解析不了的檔案（例如有 8.4 的 property hooks）只會回報無法解析，結束碼一樣不是 0；
+ *   php-cgi 之類不是命令列的 PHP 不檢查，結束碼 2。
  *
  * 用法：
  *   php tools/php80-lint.php            檢查 FILES 列出的 drop-in 端檔案
  *   php tools/php80-lint.php 檔案 ...    檢查指定的檔案
  *   php tools/php80-lint.php --list     列出 FILES
- * 結束碼：0 沒有問題；1 找到 PHP 8.1 以後的語法或函式；2 有檔案無法檢查（讀不到，或這個 PHP 無法解析）。
- * scripts/build.ps1 在打包前執行，結束碼不是 0 就中止。
+ * 結束碼：0 沒有問題；1 找到 PHP 8.1 以後的語法或函式；2 有檔案無法檢查（讀不到，或這個 PHP 無法解析），或不是以命令列執行。
+ * scripts/build.ps1 在打包前執行，結束碼不是 0、或最後一行不是「no PHP 8.1+ syntax or functions」就中止。
  */
 
 namespace YangSheep\Cache\Tools;
 
 if ( PHP_SAPI !== 'cli' ) {
-    exit;
+    // php-cgi 之類：不檢查，也不能被當成通過。
+    echo 'php80-lint: run this check with the command-line PHP (php), not ', PHP_SAPI, "\n";
+    exit( 2 );
 }
 
 final class YSCachePhp80Lint {
     /**
      * drop-in 端的檔案（相對於外掛根目錄）：WordPress 載入前執行，語法要維持 PHP 8.0。drop-in 加入新的檔案時加在這裡，這是唯一的清單
-     * （tests/php80-lint.php 也確認 templates/early-cache.php 載入的檔案都在上面）。
+     * （tests/php80-lint.php 也確認這些檔案載入的檔案都在上面）。
      */
     public const FILES = [
         'templates/early-cache.php',
@@ -118,8 +126,8 @@ final class YSCachePhp80Lint {
         $tokens = self::tokens( $code );
         $pairs = self::pairs( $tokens );
         self::$found = [];
-        self::scanTokens( $tokens, $pairs );
-        self::scanDeclarations( $tokens, $pairs );
+        $declared = self::scanDeclarations( $tokens, $pairs );
+        self::scanTokens( $tokens, $pairs, $declared );
         $found = [];
         foreach ( self::$found as [ $line, $construct ] ) {
             $found[ $line . "\n" . $construct ] = [ $line, $construct ];
@@ -164,14 +172,32 @@ final class YSCachePhp80Lint {
         return $pairs;
     }
 
-    /** 只看單一 token（與它前後的 token）就能判斷的語法與函式呼叫。 */
-    private static function scanTokens( array $tokens, array $pairs ): void {
+    /**
+     * 只看單一 token（與它前後的 token）就能判斷的語法，以及函式呼叫與 use function。$declared 是這個檔案宣告的函式（小寫的完整名稱）。
+     */
+    private static function scanTokens( array $tokens, array $pairs, array $declared ): void {
         $setVisibility = [ self::token( 'T_PUBLIC_SET' ), self::token( 'T_PROTECTED_SET' ), self::token( 'T_PRIVATE_SET' ) ];
-        $className = [ T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_STATIC, T_VARIABLE ];
+        // 目前的命名空間（小寫，全域是空字串）、這個命名空間的 use function（別名 => 完整名稱）、attribute 的類別名稱位置。
+        $namespace = '';
+        $imports = [];
+        $attributeNames = [];
         foreach ( $tokens as $index => [ $id, $text, $line ] ) {
             $previous = $tokens[ $index - 1 ][0] ?? null;
             $next = $tokens[ $index + 1 ][0] ?? null;
-            if ( $id === self::token( 'T_ENUM' ) ) {
+            if ( $id === T_NAMESPACE ) {
+                $namespace = self::namespaceName( $tokens, $index );
+                $imports = [];
+            } elseif ( $id === T_USE ) {
+                foreach ( self::functionImports( $tokens, $index ) as $alias => [ $name, $importLine ] ) {
+                    $imports[ $alias ] = $name;
+                    // use function array_find [as af];：匯入 PHP 8.1 以後的全域函式（這個檔案沒有宣告同名的 polyfill）。
+                    if ( isset( self::FUNCTIONS[ $name ] ) && ! isset( $declared[ $name ] ) ) {
+                        self::add( $importLine, $name . '() (PHP ' . self::FUNCTIONS[ $name ] . ')' );
+                    }
+                }
+            } elseif ( $id === T_ATTRIBUTE ) {
+                $attributeNames += self::attributeNames( $tokens, $pairs, $index );
+            } elseif ( $id === self::token( 'T_ENUM' ) ) {
                 self::add( $line, 'enum (PHP 8.1)' );
             } elseif ( $id === self::token( 'T_READONLY' ) ) {
                 // readonly class 是 8.2（final、abstract 可以寫在中間）；屬性與建構子提升的參數是 8.1。
@@ -182,7 +208,8 @@ final class YSCachePhp80Lint {
                 self::add( $line, ( $tokens[ $after ][0] ?? null ) === T_CLASS ? 'readonly class (PHP 8.2)' : 'readonly property (PHP 8.1)' );
             } elseif ( in_array( $id, $setVisibility, true ) ) {
                 self::add( $line, 'asymmetric visibility (PHP 8.4)' );
-            } elseif ( $id === T_LNUMBER && preg_match( '~\A0[oO]~', $text ) ) {
+            } elseif ( ( $id === T_LNUMBER || $id === T_DNUMBER ) && preg_match( '~\A0[oO]~', $text ) ) {
+                // 超過整數範圍的 0o… 是 T_DNUMBER。
                 self::add( $line, 'explicit octal 0o (PHP 8.1)' );
             } elseif ( $id === '(' && $next === T_ELLIPSIS && ( $tokens[ $index + 2 ][0] ?? null ) === ')' ) {
                 // strlen(...)；f(...$args) 是展開參數，PHP 8.0 就有。
@@ -195,18 +222,26 @@ final class YSCachePhp80Lint {
             } elseif ( $id === self::token( 'T_VOID_CAST' ) ) {
                 self::add( $line, '(void) cast (PHP 8.5)' );
             } elseif ( $id === T_NEW ) {
-                // new Foo()->bar()：PHP 8.4 以前要寫成 ( new Foo() )->bar()。
-                $arguments = $index + 2;
-                if ( in_array( $next, $className, true ) && ( $tokens[ $arguments ][0] ?? null ) === '(' && isset( $pairs[ $arguments ] )
-                    && in_array( $tokens[ $pairs[ $arguments ] + 1 ][0] ?? null, [ T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, '[' ], true ) ) {
+                // new Foo()->bar()、new class {}->bar()、new Foo()()：PHP 8.4 以前要寫成 ( new Foo() )->bar()。
+                $after = self::afterNew( $tokens, $pairs, $index );
+                if ( $after !== null && in_array( $tokens[ $after ][0] ?? null, [ T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, '[', '(' ], true ) ) {
                     self::add( $line, 'new without parentheses (PHP 8.4)' );
                 }
-            } elseif ( ( $id === T_STRING || $id === T_NAME_FULLY_QUALIFIED ) && $next === '(' ) {
-                // 函式呼叫：array_find( 與 \array_find(。方法呼叫、靜態方法、宣告同名的函式或方法不算。
-                $name = strtolower( ltrim( $text, '\\' ) );
-                $declared = in_array( $previous, [ T_FUNCTION, T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_NEW ], true )
+            } elseif ( $id === T_CLONE && $next === '(' && isset( $pairs[ $index + 1 ] ) ) {
+                // clone( $a, [ … ] )、clone( object: $a )、clone( ...$a )：PHP 8.5 起 clone 可以像函式一樣接參數；clone( $a ) 只是括號。
+                $first = $tokens[ $index + 2 ][0] ?? null;
+                $second = $tokens[ $index + 3 ][0] ?? null;
+                if ( ( $tokens[ self::end( $tokens, $pairs, $index + 2, [ ',' ] ) ][0] ?? null ) === ','
+                    || ( $first === T_STRING && $second === ':' ) || ( $first === T_ELLIPSIS && $second !== ')' ) ) {
+                    self::add( $line, 'clone with (PHP 8.5)' );
+                }
+            } elseif ( in_array( $id, [ T_STRING, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE ], true ) && $next === '(' && ! isset( $attributeNames[ $index ] ) ) {
+                // 函式呼叫：array_find(、\array_find(、use function 的別名，以及沒有命名空間時的 namespace\array_find(。
+                // 方法、靜態方法、new 的類別、宣告同名的函式或方法、attribute 的類別名稱不算。
+                $declaration = in_array( $previous, [ T_FUNCTION, T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR, T_DOUBLE_COLON, T_NEW ], true )
                     || ( self::ampersand( $previous ) && ( $tokens[ $index - 2 ][0] ?? null ) === T_FUNCTION );
-                if ( isset( self::FUNCTIONS[ $name ] ) && ! $declared ) {
+                $name = $declaration ? null : self::calledFunction( $id, $text, $namespace, $imports, $declared );
+                if ( $name !== null && isset( self::FUNCTIONS[ $name ] ) ) {
                     self::add( $line, $name . '() (PHP ' . self::FUNCTIONS[ $name ] . ')' );
                 }
             }
@@ -214,12 +249,14 @@ final class YSCachePhp80Lint {
     }
 
     /**
-     * 要看宣告結構才能判斷的語法：參數、回傳值與屬性的型別，類別常數，property hooks，各種初始值。逐一走過 token，記下每個 { 是類別本體、
-     * 函式本體或其他區塊；類別本體第一層的每個成員交給 member()。
+     * 要看宣告結構才能判斷的語法：參數、回傳值與屬性的型別，類別常數，property hooks，各種初始值，attribute。逐一走過 token，記下每個 {
+     * 是類別本體、函式本體或其他區塊；類別本體第一層的每個成員交給 member()。回傳這個檔案宣告的函式（不含方法）：小寫的完整名稱 => true。
      */
-    private static function scanDeclarations( array $tokens, array $pairs ): void {
+    private static function scanDeclarations( array $tokens, array $pairs ): array {
         $bodies = [];
         $scopes = [];
+        $declared = [];
+        $namespace = '';
         $count = count( $tokens );
         for ( $index = 0; $index < $count; $index++ ) {
             $id = $tokens[ $index ][0];
@@ -233,13 +270,20 @@ final class YSCachePhp80Lint {
                 $scopes[] = [ $body[0], $body[1], $index + 1 ];
             } elseif ( $id === '}' ) {
                 array_pop( $scopes );
+            } elseif ( $id === T_NAMESPACE ) {
+                $namespace = self::namespaceName( $tokens, $index );
             } elseif ( $id === T_FUNCTION || $id === T_FN ) {
                 $body = self::signature( $tokens, $pairs, $index );
                 if ( $body !== null ) {
                     $bodies[ $body ] = [ 'function', '' ];
                 }
-            } elseif ( in_array( $id, [ T_CLASS, T_INTERFACE, T_TRAIT, self::token( 'T_ENUM' ) ], true ) && ( $tokens[ $index - 1 ][0] ?? null ) !== T_DOUBLE_COLON ) {
-                // 類別本體：跳過匿名類別的建構子參數，找到第一個 {。
+                // 函式宣告（不是方法、閉包）：呼叫同名的函式時用的是它（polyfill）。
+                $name = $index + ( self::ampersand( $tokens[ $index + 1 ][0] ?? null ) ? 2 : 1 );
+                if ( $id === T_FUNCTION && ! $inClass && ( $tokens[ $name ][0] ?? null ) === T_STRING && ( $tokens[ $name + 1 ][0] ?? null ) === '(' ) {
+                    $declared[ ltrim( $namespace . '\\' . strtolower( $tokens[ $name ][1] ), '\\' ) ] = true;
+                }
+            } elseif ( in_array( $id, [ T_CLASS, T_INTERFACE, T_TRAIT, self::token( 'T_ENUM' ) ], true ) ) {
+                // 類別本體：跳過匿名類別的建構子參數，找到第一個 {。Foo::class 的 class 在 TOKEN_PARSE 是 T_STRING，不會到這裡。
                 $body = $index + 1;
                 while ( $body < $count && $tokens[ $body ][0] !== '{' ) {
                     $body = $tokens[ $body ][0] === '(' ? self::skip( $pairs, $body ) : $body + 1;
@@ -247,13 +291,15 @@ final class YSCachePhp80Lint {
                 $bodies[ $body ] = [ 'class', strtolower( $tokens[ $index ][1] ) ];
             } elseif ( $id === T_CONST && ! $inClass && ( $tokens[ $index - 1 ][0] ?? null ) !== T_USE ) {
                 // 全域常數（類別常數在 member()）。
-                self::initializer( $tokens, $pairs, $index + 1, self::end( $tokens, $pairs, $index + 1, [ ';' ] ) );
+                self::declarators( $tokens, $pairs, $index + 1, self::end( $tokens, $pairs, $index + 1, [ ';' ] ), false );
             } elseif ( $id === T_STATIC && ( $tokens[ $index + 1 ][0] ?? null ) === T_VARIABLE && ! $inClass ) {
-                self::staticVariables( $tokens, $pairs, $index + 1 );
+                // 靜態變數：static $a = …, $b = …;
+                self::declarators( $tokens, $pairs, $index + 1, self::end( $tokens, $pairs, $index + 1, [ ';' ] ), true );
             } elseif ( $id === T_ATTRIBUTE && isset( $pairs[ $index ] ) ) {
-                self::initializer( $tokens, $pairs, $index + 1, $pairs[ $index ] );
+                self::attribute( $tokens, $pairs, $index, $inClass );
             }
         }
+        return $declared;
     }
 
     /** 類別本體第一層的一個成員（從 $start 開始），回傳它最後一個 token 的位置。$kind 是 class、interface、trait 或 enum。 */
@@ -293,7 +339,7 @@ final class YSCachePhp80Lint {
             if ( $equals - $index > 2 ) {
                 self::add( $line, 'typed class constant (PHP 8.3)' );
             }
-            self::initializer( $tokens, $pairs, $equals + 1, $end );
+            self::declarators( $tokens, $pairs, $index + 1, $end, false );
             return $end;
         }
         if ( $id === T_USE ) {
@@ -316,8 +362,12 @@ final class YSCachePhp80Lint {
         if ( ( $tokens[ $variable ][0] ?? null ) !== T_VARIABLE ) {
             return $variable - 1;
         }
+        if ( $final ) {
+            // final 屬性與 property hooks 一起在 PHP 8.4 加入；PHP 8.0 編譯時就失敗。
+            self::add( $line, 'final property (PHP 8.4)' );
+        }
         $end = self::end( $tokens, $pairs, $variable + 1, [ ';', '{' ] );
-        self::initializer( $tokens, $pairs, $variable + 1, $end );
+        self::declarators( $tokens, $pairs, $variable, $end, false );
         if ( ( $tokens[ $end ][0] ?? null ) === '{' ) {
             self::add( $tokens[ $variable ][2], 'property hooks (PHP 8.4)' );
             return $pairs[ $end ] ?? $end;
@@ -404,7 +454,7 @@ final class YSCachePhp80Lint {
         }
         $stop = min( self::end( $tokens, $pairs, $variable + 1, [ '{', ',' ] ), $end );
         if ( ( $tokens[ $variable + 1 ][0] ?? null ) === '=' ) {
-            self::initializer( $tokens, $pairs, $variable + 2, $stop );
+            self::expression( $tokens, $pairs, $variable + 2, $stop, false );
         }
         if ( $stop < $end && $tokens[ $stop ][0] === '{' ) {
             self::add( $tokens[ $variable ][2], 'property hooks (PHP 8.4)' );
@@ -447,46 +497,232 @@ final class YSCachePhp80Lint {
         }
     }
 
-    /** 常數運算式（參數預設值、常數、屬性預設值、attribute 參數）：PHP 8.1 起才能用 new，8.5 起才能放閉包。 */
-    private static function initializer( array $tokens, array $pairs, int $start, int $end ): void {
-        for ( $index = $start; $index < $end; $index++ ) {
-            $id = $tokens[ $index ][0];
-            if ( $id === T_NEW ) {
-                self::add( $tokens[ $index ][2], 'new in initializer (PHP 8.1)' );
-            } elseif ( $id === T_FUNCTION || $id === T_FN ) {
-                self::add( $tokens[ $index ][2], 'closure in constant expression (PHP 8.5)' );
-                $parts = self::parts( $tokens, $pairs, $index );
-                if ( $parts !== null && $parts[3] !== null ) {
-                    $index = $pairs[ $parts[3] ] ?? $index;
-                }
+    /**
+     * 宣告清單（$start 到 $end 之前）：A = …, B = …（常數）或 $a = …, $b = …（屬性、靜態變數），每個 = 後面是常數運算式。
+     */
+    private static function declarators( array $tokens, array $pairs, int $start, int $end, bool $static ): void {
+        for ( $index = $start; $index < $end; ) {
+            $stop = min( self::end( $tokens, $pairs, $index, [ ',', ';', '{' ] ), $end );
+            $equals = $index;
+            while ( $equals < $stop && $tokens[ $equals ][0] !== '=' ) {
+                $equals++;
             }
+            if ( $equals < $stop ) {
+                self::expression( $tokens, $pairs, $equals + 1, $stop, $static );
+            }
+            $index = $stop + 1;
         }
     }
 
-    /** static $a = …, $b = …; 的初始值：PHP 8.0 只接受常數運算式（8.1 起可以 new，8.3 起可以是任何運算式）。 */
-    private static function staticVariables( array $tokens, array $pairs, int $variable ): void {
-        $calls = [ T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_VARIABLE, T_STATIC, ')', ']', '}' ];
-        while ( ( $tokens[ $variable ][0] ?? null ) === T_VARIABLE ) {
-            $end = self::end( $tokens, $pairs, $variable + 1, [ ',', ';' ] );
-            for ( $index = ( $tokens[ $variable + 1 ][0] ?? null ) === '=' ? $variable + 2 : $end; $index < $end; $index++ ) {
-                $id = $tokens[ $index ][0];
-                if ( $id === T_NEW ) {
-                    self::add( $tokens[ $index ][2], 'new in initializer (PHP 8.1)' );
-                    // 類別名稱與建構子的參數屬於 new。
-                    $index++;
-                    if ( ( $tokens[ $index + 1 ][0] ?? null ) === '(' && isset( $pairs[ $index + 1 ] ) ) {
-                        $index = $pairs[ $index + 1 ];
-                    }
-                } elseif ( in_array( $id, [ T_VARIABLE, T_FUNCTION, T_FN, T_OBJECT_OPERATOR, T_NULLSAFE_OBJECT_OPERATOR ], true )
-                    || ( $id === '(' && in_array( $tokens[ $index - 1 ][0], $calls, true ) ) ) {
-                    self::add( $tokens[ $index ][2], 'non-constant static variable initializer (PHP 8.3)' );
-                }
+    /**
+     * 一個常數運算式（$start 到 $end 之前）。PHP 8.0 只接受字面值、常數、類別常數與 ::class、魔術常數、陣列（含展開）、括號與運算子，
+     * 其他寫法在 PHP 8.0 編譯時整個檔案失敗；回報第一個不接受的寫法就停止。$static 是靜態變數的初始值（PHP 8.3 起可以是任何運算式）；
+     * 其他位置是常數、類別常數、屬性與參數的預設值、attribute 參數：8.1 起可以 new，8.2 起可以 ->，8.5 起可以轉型與閉包。
+     */
+    private static function expression( array $tokens, array $pairs, int $start, int $end, bool $static ): void {
+        for ( $index = $start; $index < $end; $index++ ) {
+            $id = $tokens[ $index ][0];
+            $next = $tokens[ $index + 1 ][0] ?? null;
+            if ( $id === T_ATTRIBUTE && isset( $pairs[ $index ] ) ) {
+                // 閉包前面的 attribute：參數由 attribute() 另外檢查。
+                $index = $pairs[ $index ];
+                continue;
             }
-            if ( ( $tokens[ $end ][0] ?? null ) !== ',' ) {
-                return;
+            if ( self::constantToken( $id, $tokens[ $index - 1 ][0] ?? null, $next ) ) {
+                continue;
             }
-            $variable = $end + 1;
+            if ( $id === T_NEW ) {
+                $construct = 'new in initializer (PHP 8.1)';
+            } elseif ( $static ) {
+                $construct = 'non-constant static variable initializer (PHP 8.3)';
+            } elseif ( $id === T_FUNCTION || $id === T_FN || ( $id === T_STATIC && ( $next === T_FUNCTION || $next === T_FN ) ) ) {
+                $construct = 'closure in constant expression (PHP 8.5)';
+            } elseif ( in_array( $id, [ T_INT_CAST, T_DOUBLE_CAST, T_STRING_CAST, T_ARRAY_CAST, T_OBJECT_CAST, T_BOOL_CAST, T_UNSET_CAST ], true ) ) {
+                $construct = 'cast in constant expression (PHP 8.5)';
+            } elseif ( $id === T_OBJECT_OPERATOR || $id === T_NULLSAFE_OBJECT_OPERATOR ) {
+                $construct = 'property fetch in constant expression (PHP 8.2)';
+            } elseif ( $id === '(' && $next === T_ELLIPSIS && ( $tokens[ $index + 2 ][0] ?? null ) === ')' ) {
+                $construct = 'first-class callable syntax (PHP 8.1)';
+            } elseif ( $id === T_DOUBLE_COLON && $next === '{' && ( $tokens[ ( $pairs[ $index + 1 ] ?? $index ) + 1 ][0] ?? null ) !== '(' ) {
+                $construct = 'dynamic class constant fetch (PHP 8.3)';
+            } else {
+                $construct = 'not a PHP 8.0 constant expression';
+            }
+            self::add( $tokens[ $index ][2], $construct );
+            return;
         }
+    }
+
+    /**
+     * PHP 8.0 的常數運算式接受的 token：( 不能是呼叫，:: 後面只能是名稱（Foo::BAR；TOKEN_PARSE 把 Foo::class 的 class 也標成 T_STRING）。
+     */
+    private static function constantToken( $id, $previous, $next ): bool {
+        if ( $id === '(' ) {
+            return ! in_array( $previous, [ T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_STATIC, T_VARIABLE,
+                T_CONSTANT_ENCAPSED_STRING, ')', ']', '}' ], true );
+        }
+        if ( $id === T_DOUBLE_COLON ) {
+            return $next === T_STRING;
+        }
+        return self::ampersand( $id ) || in_array( $id, [
+            T_LNUMBER, T_DNUMBER, T_CONSTANT_ENCAPSED_STRING, T_START_HEREDOC, T_ENCAPSED_AND_WHITESPACE, T_END_HEREDOC,
+            T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_ARRAY,
+            T_LINE, T_FILE, T_DIR, T_FUNC_C, T_CLASS_C, T_METHOD_C, T_NS_C, T_TRAIT_C,
+            '[', ']', ')', ',', T_DOUBLE_ARROW, T_ELLIPSIS, '?', ':', T_COALESCE,
+            '+', '-', '*', '/', '%', T_POW, '.', T_SL, T_SR, '|', '^', '~', '!', '<', '>',
+            T_BOOLEAN_AND, T_BOOLEAN_OR, T_LOGICAL_AND, T_LOGICAL_OR, T_LOGICAL_XOR,
+            T_IS_EQUAL, T_IS_NOT_EQUAL, T_IS_IDENTICAL, T_IS_NOT_IDENTICAL, T_IS_SMALLER_OR_EQUAL, T_IS_GREATER_OR_EQUAL, T_SPACESHIP,
+        ], true );
+    }
+
+    /**
+     * 一組 attribute（#[A, B( … )]）：每個參數清單是常數運算式。接在全域常數前面是 PHP 8.5（類別常數、類別、函式、參數的 attribute
+     * 在 8.0 就能用）。
+     */
+    private static function attribute( array $tokens, array $pairs, int $attribute, bool $inClass ): void {
+        foreach ( array_keys( self::attributeNames( $tokens, $pairs, $attribute ) ) as $name ) {
+            if ( ( $tokens[ $name + 1 ][0] ?? null ) === '(' && isset( $pairs[ $name + 1 ] ) ) {
+                self::expression( $tokens, $pairs, $name + 2, $pairs[ $name + 1 ], false );
+            }
+        }
+        $after = $pairs[ $attribute ] + 1;
+        while ( ( $tokens[ $after ][0] ?? null ) === T_ATTRIBUTE && isset( $pairs[ $after ] ) ) {
+            $after = $pairs[ $after ] + 1;
+        }
+        if ( ( $tokens[ $after ][0] ?? null ) === T_CONST && ! $inClass ) {
+            self::add( $tokens[ $after ][2], 'attribute on constant (PHP 8.5)' );
+        }
+    }
+
+    /** attribute 群組（#[A, B( … )]）裡每個類別名稱的位置 => true：名稱後面的 ( 是建構子的參數，不是函式呼叫。 */
+    private static function attributeNames( array $tokens, array $pairs, int $attribute ): array {
+        $names = [];
+        $close = $pairs[ $attribute ] ?? $attribute;
+        $index = $attribute + 1;
+        while ( $index < $close ) {
+            $names[ $index ] = true;
+            $index++;
+            if ( ( $tokens[ $index ][0] ?? null ) === '(' ) {
+                $index = self::skip( $pairs, $index );
+            }
+            if ( ( $tokens[ $index ][0] ?? null ) !== ',' ) {
+                break;
+            }
+            $index++;
+        }
+        return $names;
+    }
+
+    /**
+     * new 運算式（類別與建構子參數）之後的位置：new 類別名稱(…)、new static(…)、new (運算式)(…)、new $變數->屬性[…](…)、匿名類別。
+     * 沒有建構子參數（new Foo、new $a->b）時回傳 null：PHP 8.4 不加括號的寫法一定要有參數的括號。
+     */
+    private static function afterNew( array $tokens, array $pairs, int $new ): ?int {
+        $index = $new + 1;
+        while ( ( $tokens[ $index ][0] ?? null ) === T_ATTRIBUTE && isset( $pairs[ $index ] ) ) {
+            $index = $pairs[ $index ] + 1;
+        }
+        while ( in_array( $tokens[ $index ][0] ?? null, [ self::token( 'T_READONLY' ), T_FINAL, T_ABSTRACT ], true ) ) {
+            $index++;
+        }
+        if ( ( $tokens[ $index ][0] ?? null ) === T_CLASS ) {
+            // 匿名類別：class [(參數)] [extends …] [implements …] { 本體 }
+            while ( isset( $tokens[ $index ] ) && $tokens[ $index ][0] !== '{' ) {
+                $index = self::skip( $pairs, $index );
+            }
+            return isset( $pairs[ $index ] ) ? $pairs[ $index ] + 1 : null;
+        }
+        $id = $tokens[ $index ][0] ?? null;
+        if ( in_array( $id, [ '(', T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE, T_STATIC, T_VARIABLE ], true ) ) {
+            $index = self::skip( $pairs, $index );
+        } else {
+            // $$a、${'a'}
+            while ( ( $tokens[ $index ][0] ?? null ) === '$' ) {
+                $index++;
+            }
+            if ( ! in_array( $tokens[ $index ][0] ?? null, [ T_VARIABLE, '{' ], true ) ) {
+                return null;
+            }
+            $index = self::skip( $pairs, $index );
+        }
+        // 類別是變數時可以接 ->屬性、?->屬性、::$靜態屬性、[索引]；類別名稱後面可以接 ::$靜態屬性。
+        while ( true ) {
+            $id = $tokens[ $index ][0] ?? null;
+            if ( $id === T_OBJECT_OPERATOR || $id === T_NULLSAFE_OBJECT_OPERATOR ) {
+                $index = self::skip( $pairs, $index + 1 );
+            } elseif ( $id === T_DOUBLE_COLON && ( $tokens[ $index + 1 ][0] ?? null ) === T_VARIABLE ) {
+                $index += 2;
+            } elseif ( $id === '[' ) {
+                $index = self::skip( $pairs, $index );
+            } else {
+                break;
+            }
+        }
+        return ( $tokens[ $index ][0] ?? null ) === '(' && isset( $pairs[ $index ] ) ? $pairs[ $index ] + 1 : null;
+    }
+
+    /**
+     * use 匯入的函式：[ 小寫的別名 => [ 小寫的完整名稱, 行號 ] ]。use function A\b [as c], …;、use function A\{b, c as d};、
+     * use A\{function b, C};。匯入類別或常數、閉包的 use ( … )、引入 trait 都沒有函式。
+     */
+    private static function functionImports( array $tokens, int $use ): array {
+        $index = $use + 1;
+        $functions = ( $tokens[ $index ][0] ?? null ) === T_FUNCTION;
+        $index += $functions ? 1 : 0;
+        $imports = [];
+        $prefix = '';
+        while ( true ) {
+            $function = $functions;
+            if ( $prefix !== '' && in_array( $tokens[ $index ][0] ?? null, [ T_FUNCTION, T_CONST ], true ) ) {
+                // 群組裡個別標示的 function、const。
+                $function = $tokens[ $index ][0] === T_FUNCTION;
+                $index++;
+            }
+            if ( ! in_array( $tokens[ $index ][0] ?? null, [ T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED ], true ) ) {
+                return $imports;
+            }
+            $name = ltrim( $tokens[ $index ][1], '\\' );
+            if ( $prefix === '' && ( $tokens[ $index + 1 ][0] ?? null ) === T_NS_SEPARATOR && ( $tokens[ $index + 2 ][0] ?? null ) === '{' ) {
+                // 群組：A\{ … }
+                $prefix = $name . '\\';
+                $index += 3;
+                continue;
+            }
+            $aliased = ( $tokens[ $index + 1 ][0] ?? null ) === T_AS;
+            $alias = $aliased ? (string) ( $tokens[ $index + 2 ][1] ?? '' ) : substr( (string) strrchr( '\\' . $name, '\\' ), 1 );
+            if ( $function ) {
+                $imports[ strtolower( $alias ) ] = [ strtolower( $prefix . $name ), $tokens[ $index ][2] ];
+            }
+            $index += $aliased ? 3 : 1;
+            if ( ( $tokens[ $index ][0] ?? null ) !== ',' ) {
+                return $imports;
+            }
+            $index++;
+        }
+    }
+
+    /**
+     * 函式呼叫用到的全域函式（小寫）：\f、沒有命名空間時的 namespace\f、use function 匯入的 f，以及命名空間裡沒有宣告同名函式時
+     * 退回全域的 f。呼叫的是命名空間裡的函式、或這個檔案宣告的函式（polyfill）時回傳 null。
+     */
+    private static function calledFunction( $id, string $text, string $namespace, array $imports, array $declared ): ?string {
+        $name = strtolower( $text );
+        if ( $id === T_NAME_FULLY_QUALIFIED ) {
+            $name = substr( $name, 1 );
+        } elseif ( $id === T_NAME_RELATIVE ) {
+            $name = ltrim( $namespace . '\\' . substr( $name, strlen( 'namespace\\' ) ), '\\' );
+        } elseif ( isset( $imports[ $name ] ) ) {
+            $name = $imports[ $name ];
+        } elseif ( isset( $declared[ ltrim( $namespace . '\\' . $name, '\\' ) ] ) ) {
+            return null;
+        }
+        return str_contains( $name, '\\' ) || isset( $declared[ $name ] ) ? null : $name;
+    }
+
+    /** namespace 宣告的名稱（小寫）；namespace { … } 是全域，回傳空字串。 */
+    private static function namespaceName( array $tokens, int $index ): string {
+        $name = $tokens[ $index + 1 ] ?? null;
+        return $name !== null && in_array( $name[0], [ T_STRING, T_NAME_QUALIFIED ], true ) ? strtolower( $name[1] ) : '';
     }
 
     /**
