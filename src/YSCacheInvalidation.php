@@ -183,9 +183,10 @@ final class YSCacheInvalidation {
         foreach ( [ 'updated_post_meta', 'deleted_post_meta' ] as $hook ) {
             add_action( $hook, [ $this, 'postMetaChanged' ], 10, 4 );
         }
-        foreach ( [ 'created_term', 'edited_term', 'delete_term' ] as $hook ) {
+        foreach ( [ 'created_term', 'delete_term' ] as $hook ) {
             add_action( $hook, [ $this, 'termChanged' ], 10, 3 );
         }
+        add_action( 'edited_term', [ $this, 'termEdited' ], 10, 3 );
         // 在 WooCommerce（create_term 優先序 5 替新的商品分類與屬性詞彙寫入 order）之前記下新詞彙。
         add_action( 'create_term', [ $this, 'termCreating' ], 1, 1 );
         // 變更之前：固定網址含分類段（%category%、/product/%product_cat%/）時，換分類就換了網址，舊網址的副本也要清除。
@@ -919,6 +920,18 @@ final class YSCacheInvalidation {
         if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || $taxonomy === 'product_visibility' ) ) {
             $this->mark();
         }
+    }
+
+    /**
+     * 詞彙改名、改代稱或說明：與新增、刪除相同，另外 WooCommerce 屬性詞彙沒有彙整頁時也清除全站——它的名稱出現在用到它的商品頁
+     *（其他資訊、變化選單）與商店、分類頁的屬性篩選。新增的值還沒有商品，刪除時由分類關係清除用到它的商品，所以只有編輯要這樣做。
+     */
+    public function termEdited( $termId, $taxonomyId, $taxonomy ): void {
+        if ( is_string( $taxonomy ) && str_starts_with( $taxonomy, 'pa_' ) ) {
+            $this->mark();
+            return;
+        }
+        $this->termChanged( $termId, $taxonomyId, $taxonomy );
     }
 
     /** 新增的詞彙：隨後寫入的 order 是初始值，不是排序改變（見 termMetaChanged()）。 */

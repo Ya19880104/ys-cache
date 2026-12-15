@@ -714,6 +714,12 @@ $termLifecycle( [ [ 'create_term', [ 9, 9, 'product_cat', [] ] ], [ 'added_term_
 assert_count( 1, 'Creating a public product category' );
 $termLifecycle( [ [ 'pre_delete_term', [ 9, 'product_cat' ] ], [ 'deleted_term_meta', [ [ 3 ], 9, 'order' ] ] ] );
 assert_count( 1, 'Deleting a public product category' );
+// 改名、改代稱或說明（wp_update_term）：沒有彙整頁的屬性值也出現在用到它的商品頁（其他資訊、變化選單）與商店、分類頁的屬性篩選，
+// 與可公開瀏覽的分類一樣清除全站。新增與刪除照上面的規則；其他不能瀏覽的分類法（運送類別）改名不清除。
+expect_global( 'edited_term', 71, 71, 'pa_color' );
+expect_nothing( 'created_term', 71, 71, 'pa_color' );
+expect_nothing( 'delete_term', 71, 71, 'pa_color' );
+expect_nothing( 'edited_term', 16, 16, 'product_shipping_class' );
 unset( $GLOBALS['terms'][70], $GLOBALS['terms'][71] );
 expect_nothing( 'updated_term_meta', 3, 9, 'product_count_product_cat' );
 // 只用 REST 或 WP-CLI 改商品分類的顯示方式（只寫 term meta）：分類頁改成列出商品或子分類，與分類縮圖相同範圍。

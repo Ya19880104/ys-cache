@@ -194,7 +194,7 @@ Unpublishing a page, making it private, changing its password or deleting it alw
 These changes clear the whole site:
 
 - Menus, widgets, the Customizer, theme changes, plugin activation and updates, and site appearance options, including the site logo and the discussion settings that change comment sections, such as avatars, who may comment, and comment paging, threading and order
-- Category and tag edits, renaming or deleting a WooCommerce product attribute, Woo Discount Rules rule changes, WooCommerce tax rate changes, and WooCommerce settings saves such as price format, tax display, out-of-stock visibility and permalinks, also when one setting that changes store pages is changed through the REST API or WP-CLI. Tax rates that an automatic tax plugin such as WooCommerce Tax saves while it calculates a customer's cart clear nothing.
+- Category and tag edits, editing a value of a WooCommerce product attribute, such as renaming it, also when the attribute has no archive pages, renaming or deleting a WooCommerce product attribute, Woo Discount Rules rule changes, WooCommerce tax rate changes, and WooCommerce settings saves such as price format, tax display, out-of-stock visibility and permalinks, also when one setting that changes store pages is changed through the REST API or WP-CLI. Tax rates that an automatic tax plugin such as WooCommerce Tax saves while it calculates a customer's cart clear nothing.
 - Finishing an import with the WordPress Importer or WooCommerce's tax rate CSV import
 - Drag-and-drop sorting of products, and changing the order of product categories, brands or attribute terms, by drag and drop or through the REST API or WP-CLI
 - Saving Rank Math's **Titles & Meta** or **General Settings**, such as the title separator, title templates, robots defaults or removing the product base
@@ -494,7 +494,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 - 選單、小工具、自訂器、佈景主題變更、外掛啟用與更新，以及網站外觀選項，包括網站標誌，以及「設定 › 討論」裡會改變留言區的設定（例如大頭貼、誰可以留言、留言分頁、巢狀留言與排列順序）
 - Polylang 的設定與字串翻譯、新增、修改或刪除 Polylang 的語言、TranslatePress 的設定，以及在 ConveyThis 後台改過的翻譯（它以 WP-Cron 檢查，最多每五分鐘通知一次）。Polylang 與 TranslatePress 的設定和 Polylang 的語言，即使關閉自動清除也會清除提前快取，因為快取頁是依產生當時的語言設定送出的。
 - 開啟或關閉維護模式、即將推出或全站密碼，或儲存它的設定：Elementor、LightStart（WP Maintenance Mode）、SeedProd、Maintenance、Under Construction、Minimal Coming Soon、CMP、WP Maintenance、Password Protected、My Private Site 與 Members。即使關閉自動清除，提前快取也會清除，否則會繼續送出舊頁面。在其他外掛開啟這類模式之後，請按「清除全站快取」。
-- 分類和標籤編輯、重新命名或刪除 WooCommerce 商品屬性、Woo Discount Rules 規則變更、WooCommerce 稅率變更，以及 WooCommerce 設定儲存，例如價格格式、稅金顯示、缺貨商品是否顯示與固定網址；以 REST API 或 WP-CLI 只改其中一個會影響商店頁面的設定時也一樣。自動計稅外掛（例如 WooCommerce Tax）在計算顧客購物車時存下的稅率不清除任何頁面。
+- 分類和標籤編輯、編輯 WooCommerce 商品屬性的值（例如改名，屬性沒有彙整頁時也一樣）、重新命名或刪除 WooCommerce 商品屬性、Woo Discount Rules 規則變更、WooCommerce 稅率變更，以及 WooCommerce 設定儲存，例如價格格式、稅金顯示、缺貨商品是否顯示與固定網址；以 REST API 或 WP-CLI 只改其中一個會影響商店頁面的設定時也一樣。自動計稅外掛（例如 WooCommerce Tax）在計算顧客購物車時存下的稅率不清除任何頁面。
 - 以 WordPress 匯入工具或 WooCommerce 的稅率 CSV 匯入完成時
 - 以拖曳方式排序商品，以及調整商品分類、品牌或屬性詞彙的順序（拖曳，或以 REST API、WP-CLI 修改）
 - 儲存 Rank Math 的「標題與 Meta」或「一般設定」，例如標題分隔符號、標題範本、robots 預設值或移除商品基底
