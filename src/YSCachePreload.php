@@ -5,7 +5,11 @@ namespace YangSheep\Cache;
 defined( 'ABSPATH' ) || exit;
 
 // 簽章與驗證在不依賴 WordPress 的 YSCachePreloadToken（drop-in 也用它）。不經過外掛的自動載入、直接載入這個檔案時也要找得到它。
-require_once __DIR__ . '/YSCachePreloadToken.php';
+// 類別已經存在時不再載入：drop-in 可能已經從另一份外掛（同一台主機上的網站複本、搬家留下的舊資料夾）載入同名的類別，再宣告一次是
+// 致命錯誤。
+if ( ! class_exists( YSCachePreloadToken::class, false ) ) {
+    require_once __DIR__ . '/YSCachePreloadToken.php';
+}
 
 /**
  * 早期快取預載：每分鐘的 WP-Cron 依序以桌機與手機身分渲染公開網址，訪客第一次造訪就能早期命中。

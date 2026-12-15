@@ -2,7 +2,7 @@
 // YSCachePreloadToken：預載請求的簽章與驗證（WordPress 端的 YSCachePreload 與 drop-in 共用），以及 drop-in 的預載判定
 // verdict()（設計 3.3 節「預載簽章」）。新金鑰 key() 由 wp-config 的 AUTH_KEY、AUTH_SALT 算出，常數的有效條件與 wp_salt() 相同：
 // 有定義、不是空值、不是預設字串，也不和另一個鹽值常數相同。常數定義之後無法取消，每一種常數組合都在另一個 PHP 程序檢查
-// （這個檔案以 --probe 執行）。
+// （這個檔案以 --probe 執行）。drop-in 已經從另一份外掛載入這個類別時，YSCachePreload.php 沿用它、不再宣告一次（以 --other-copy 執行）。
 
 use YangSheep\Cache\YSCacheEarlyRequest as Request;
 use YangSheep\Cache\YSCachePreloadToken as Token;
@@ -20,6 +20,16 @@ function expect_same( $expected, $actual, string $message ): void {
 define( 'ABSPATH', sys_get_temp_dir() . '/ys-cache-preload-token-test/' );
 require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
 require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
+
+// 子程序：drop-in 已經從另一份外掛（同主機的網站複本、搬家後留下的舊資料夾）載入 YSCachePreloadToken，WordPress 再載入這份外掛的
+// YSCachePreload.php。回報用的是哪一個檔案的類別。
+if ( ( $argv[1] ?? '' ) === '--other-copy' ) {
+    require $argv[2];
+    require dirname( __DIR__ ) . '/src/YSCachePreload.php';
+    echo ( new ReflectionClass( Token::class ) )->getFileName();
+    exit;
+}
+
 require dirname( __DIR__ ) . '/src/YSCachePreloadToken.php';
 
 // 子程序：定義指定的鹽值常數，回報常數能不能用、兩把金鑰，以及每個請求的判定。
@@ -37,16 +47,21 @@ if ( ( $argv[1] ?? '' ) === '--probe' ) {
     exit;
 }
 
-/** 在另一個 PHP 程序定義 $constants，回傳 constantsUsable()、key()、legacyKey() 與每個請求的 verdict()。 */
-function probe( array $constants, array $requests, int $now ): array {
-    $input = base64_encode( (string) json_encode( [ 'constants' => $constants, 'requests' => $requests, 'now' => $now ] ) );
-    $process = proc_open( [ PHP_BINARY, __FILE__, '--probe', $input ], [ 1 => [ 'pipe', 'w' ], 2 => [ 'redirect', 1 ] ], $pipes );
+/** 以另一個 PHP 程序執行這個檔案：[ 結束碼, 輸出 ]。 */
+function run_self( array $arguments ): array {
+    $process = proc_open( array_merge( [ PHP_BINARY, __FILE__ ], $arguments ), [ 1 => [ 'pipe', 'w' ], 2 => [ 'redirect', 1 ] ], $pipes );
     if ( ! is_resource( $process ) ) {
         throw new RuntimeException( 'Could not start a PHP process.' );
     }
     $output = (string) stream_get_contents( $pipes[1] );
     fclose( $pipes[1] );
-    proc_close( $process );
+    return [ proc_close( $process ), $output ];
+}
+
+/** 在另一個 PHP 程序定義 $constants，回傳 constantsUsable()、key()、legacyKey() 與每個請求的 verdict()。 */
+function probe( array $constants, array $requests, int $now ): array {
+    $input = base64_encode( (string) json_encode( [ 'constants' => $constants, 'requests' => $requests, 'now' => $now ] ) );
+    [ , $output ] = run_self( [ '--probe', $input ] );
     $result = json_decode( $output, true );
     if ( ! is_array( $result ) ) {
         throw new RuntimeException( 'The probe failed: ' . $output );
@@ -105,6 +120,9 @@ expect_same( false, Token::verify( array_replace( $signed, [ Request::PRELOAD_HE
 expect_same( false, Token::verify( array_diff_key( $signed, [ Request::PRELOAD_HEADER => true ] ), $key, $now ), 'Reject a request without the header' );
 expect_same( false, Token::verify( $signed, 'another-site-key', $now ), 'Reject a token signed with another key' );
 expect_same( false, Token::verify( $signed, '', $now ), 'Reject when no key is available' );
+// 沒有金鑰時（鹽值常數不能用）任何簽章都不接受，包括以空字串當金鑰簽的。
+expect_same( false, Token::verify( array_replace( $signed, [ Request::PRELOAD_HEADER => Token::sign( '/product/soap/', $now, '' ) ] ), '', $now ),
+    'Reject a token signed with the empty key' );
 
 // 預載項目：路徑，或「路徑?另外快取的參數」（正規化寫法）；路徑最長 512 字元。
 expect_same( [ '/store/', 'product=12' ], Token::split( '/store/?product=12' ), 'Split a query item' );
@@ -186,7 +204,7 @@ expect_same( [ true, hash_hmac( 'sha256', 'ys-cache-preload-v2', '1e3' . $salts[
     'Numeric strings that only compare equal are not duplicates' );
 
 // 常數不能用（WordPress 改用資料庫裡的鹽，drop-in 算不出來）：兩把金鑰都是空字串，一律 unknown。
-foreach ( [
+$unusable = [
     'no salt constants'                         => [],
     'AUTH_KEY missing'                          => array_diff_key( $salts, [ 'AUTH_KEY' => true ] ),
     'AUTH_SALT missing'                         => array_diff_key( $salts, [ 'AUTH_SALT' => true ] ),
@@ -196,16 +214,38 @@ foreach ( [
     'AUTH_SALT is the default phrase'           => array_replace( $salts, [ 'AUTH_SALT' => 'put your unique phrase here' ] ),
     'wp-config-sample.php left as it is'        => array_fill_keys( array_keys( $salts ), 'put your unique phrase here' ),
     'AUTH_KEY equals AUTH_SALT'                 => array_replace( $salts, [ 'AUTH_SALT' => $salts['AUTH_KEY'] ] ),
-    'AUTH_KEY duplicated by SECURE_AUTH_SALT'   => array_replace( $salts, [ 'SECURE_AUTH_SALT' => $salts['AUTH_KEY'] ] ),
-    'AUTH_SALT duplicated by NONCE_KEY'         => array_replace( $salts, [ 'NONCE_KEY' => $salts['AUTH_SALT'] ] ),
-    'AUTH_KEY duplicated by SECRET_KEY'         => $salts + [ 'SECRET_KEY' => $salts['AUTH_KEY'] ],
-    'AUTH_SALT duplicated by SECRET_SALT'       => $salts + [ 'SECRET_SALT' => $salts['AUTH_SALT'] ],
     'AUTH_KEY duplicated by a number'           => array_replace( $salts, [ 'AUTH_KEY' => '20261215', 'LOGGED_IN_KEY' => 20261215 ] ),
     'AUTH_KEY is not a string'                  => array_replace( $salts, [ 'AUTH_KEY' => 20261215 ] ),
-] as $label => $constants ) {
+];
+// wp_salt() 比對的其他八個鹽值常數，每一個和 AUTH_KEY 或 AUTH_SALT 相同都算重複（SECRET_KEY、SECRET_SALT 是另外加上的常數）。
+foreach ( [ 'SECURE_AUTH_KEY', 'SECURE_AUTH_SALT', 'LOGGED_IN_KEY', 'LOGGED_IN_SALT', 'NONCE_KEY', 'NONCE_SALT', 'SECRET_KEY', 'SECRET_SALT' ] as $other ) {
+    foreach ( [ 'AUTH_KEY', 'AUTH_SALT' ] as $duplicated ) {
+        $unusable[ $duplicated . ' duplicated by ' . $other ] = array_replace( $salts, [ $other => $salts[ $duplicated ] ] );
+    }
+}
+foreach ( $unusable as $label => $constants ) {
     $result = probe( $constants, $requests, $now );
     expect_same( [ false, '', '' ], [ $result['usable'], $result['key'], $result['legacy'] ], 'The constants are not usable: ' . $label );
     expect_same( array_fill_keys( array_keys( $requests ), 'unknown' ), $result['verdicts'], 'Unknown when the constants are not usable: ' . $label );
+}
+
+// drop-in 已經從另一份外掛載入 YSCachePreloadToken（drop-in 載入的外掛資料夾不一定是 WordPress 啟用的這一份）：WordPress 再載入
+// YSCachePreload.php 時沿用已經載入的類別，不能再宣告一次（致命錯誤，每個請求都會失敗）。
+$copy = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ys-cache-preload-token-copy-' . bin2hex( random_bytes( 6 ) );
+if ( ! mkdir( $copy, 0700 ) ) {
+    throw new RuntimeException( 'Could not create the directory for the other copy.' );
+}
+try {
+    $copied = $copy . DIRECTORY_SEPARATOR . 'YSCachePreloadToken.php';
+    copy( dirname( __DIR__ ) . '/src/YSCachePreloadToken.php', $copied );
+    [ $exitCode, $output ] = run_self( [ '--other-copy', $copied ] );
+    expect_same( 0, $exitCode, "Load YSCachePreload.php after another copy of YSCachePreloadToken:\n" . $output );
+    expect_same( realpath( $copied ), realpath( $output ), 'Keep the class the drop-in loaded' );
+} finally {
+    if ( is_file( $copy . DIRECTORY_SEPARATOR . 'YSCachePreloadToken.php' ) ) {
+        unlink( $copy . DIRECTORY_SEPARATOR . 'YSCachePreloadToken.php' );
+    }
+    rmdir( $copy );
 }
 
 echo "Preload token checks passed.\n";
