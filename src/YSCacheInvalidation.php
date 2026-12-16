@@ -1145,9 +1145,8 @@ final class YSCacheInvalidation {
             $this->mark();
             return;
         }
-        // WooCommerce 在前台補產生缺少的圖片尺寸（wp_get_attachment_image_src 篩選器裡的 maybe_resize_image()，
-        // class-wc-regenerate-images.php:39、379-463）：任何訪客請求都可能遇到，只清用到這張圖片的頁面，不查前後文章。
-        $resizing = doing_filter( 'wp_get_attachment_image_src' );
+        // 只是補產生缺少的圖片尺寸（generatingSizes()）：只清用到這張圖片的頁面，不查前後文章。
+        $resizing = self::generatingSizes();
         foreach ( $rows as $row ) {
             $postId = is_object( $row ) ? (int) ( $row->post_id ?? 0 ) : 0;
             $post = $postId > 0 && $postId !== $id ? get_post( $postId ) : null;
@@ -1170,6 +1169,31 @@ final class YSCacheInvalidation {
                 $this->addUrls( self::termThumbnailUrls( $term ) );
             }
         }
+    }
+
+    /**
+     * 正在替圖片補產生缺少的尺寸：不換檔案，舊尺寸的檔案也留著，前後文章快取裡的縮圖照常顯示。
+     * - 前台依需求補產生（resizingOnDemand()）：任何訪客請求都可能遇到。
+     * - WooCommerce 的背景重新產生：改商品圖片尺寸、換佈景或在工具頁重新產生縮圖之後，媒體庫的每張圖片各一個 admin-ajax 請求
+     *   （wp_ajax_ 與 wp_ajax_nopriv_wp_<網站 ID>_wc_regenerate_images）或 WP-Cron 請求（wp_<網站 ID>_wc_regenerate_images_cron），
+     *   只產生缺少的尺寸（class-wc-regenerate-images-request.php:31-34、92-194，wp-async-request.php:57-60，wp-background-process.php:58-61）。
+     * 其他重新產生縮圖的工具可能先刪除舊尺寸的檔案，照樣清除前後文章。
+     */
+    private static function generatingSizes(): bool {
+        if ( self::resizingOnDemand() ) {
+            return true;
+        }
+        $regenerate = 'wp_' . get_current_blog_id() . '_wc_regenerate_images';
+        return doing_action( 'wp_ajax_' . $regenerate ) || doing_action( 'wp_ajax_nopriv_' . $regenerate ) || doing_action( $regenerate . '_cron' );
+    }
+
+    /**
+     * 前台依需求補產生圖片尺寸：WooCommerce 的 maybe_resize_image()（wp_get_attachment_image_src 篩選器，class-wc-regenerate-images.php:39、
+     * 379-463），以及掛在 image_downsize 篩選器的即時縮圖外掛（wp_get_attachment_image_src() 先在 image_downsize() 套用這個篩選器，
+     * media.php:220，之後才套用 wp_get_attachment_image_src，1119）。
+     */
+    private static function resizingOnDemand(): bool {
+        return doing_filter( 'wp_get_attachment_image_src' ) || doing_filter( 'image_downsize' );
     }
 
     /**

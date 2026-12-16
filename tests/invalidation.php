@@ -157,6 +157,11 @@ function doing_filter( string $name ): bool {
     return in_array( $name, $GLOBALS['action_stack'], true );
 }
 
+/** 網站 ID（WooCommerce 背景工作的掛鉤名稱帶著它）：$GLOBALS['blog_id']，預設 1。 */
+function get_current_blog_id(): int {
+    return $GLOBALS['blog_id'] ?? 1;
+}
+
 function get_post( int $id ): ?WP_Post {
     return $GLOBALS['posts'][ $id ] ?? null;
 }
@@ -2457,24 +2462,34 @@ $scenario( static function () use ( $news, $save ): void {
     fire( 'wp_after_insert_post', 12, $news, true, $tome );
 }, $newsNeighbours, 'post type change from a type without neighbours' );
 
-// A40 WooCommerce 在前台補產生缺少的圖片尺寸：wp_get_attachment_image_src 篩選器裡的 maybe_resize_image() 寫入 _wp_attachment_metadata
-// （class-wc-regenerate-images.php:39、379-463），每個訪客請求都可能遇到。照舊清除用到這張圖片的頁面，不查前後篇，訪客的請求不多做查詢。
-// 同樣的寫入不在這個篩選器裡（例如後台編輯圖片）時照樣清除前後篇（A22）。
-foreach ( [ 'resizing for a visitor' => true, 'editing the image' => false ] as $label => $resizing ) {
+// A40 只是補產生缺少的圖片尺寸（不換檔案，舊尺寸的檔案也還在）：照舊清除用到這張圖片的頁面，不查前後篇。
+// - WooCommerce 在前台補產生：wp_get_attachment_image_src 篩選器裡的 maybe_resize_image() 寫入 _wp_attachment_metadata
+//   （class-wc-regenerate-images.php:39、379-463），每個訪客請求都可能遇到，訪客的請求不多做查詢。掛在 image_downsize 篩選器的即時縮圖
+//   外掛也一樣（media.php:220，在 wp_get_attachment_image_src 篩選器之前）。
+// - WooCommerce 的背景重新產生：改圖片尺寸或換佈景之後，每張圖片一個 admin-ajax（登入或未登入）或 WP-Cron 請求，掛鉤名稱帶著網站 ID
+//   （wp-async-request.php:57-60、wp-background-process.php:58-61）。
+// 同樣的寫入不在這些掛鉤裡（例如後台編輯圖片）時照樣清除前後篇（A22）。
+foreach ( [ 'resizing for a visitor' => 'wp_get_attachment_image_src', 'resizing in image_downsize' => 'image_downsize',
+    'regenerating in the background' => 'wp_ajax_wp_1_wc_regenerate_images', 'regenerating through a request without login' => 'wp_ajax_nopriv_wp_1_wc_regenerate_images',
+    'regenerating from WP-Cron' => 'wp_1_wc_regenerate_images_cron', 'regenerating on site 7' => 'wp_ajax_wp_7_wc_regenerate_images',
+    'editing the image' => null ] as $label => $hook ) {
+    $resizing = $hook !== null;
     $adjacentReset();
     $GLOBALS['db'] = [ 'thumbnails' => [ 18 => [ 12 ] ], 'galleries' => [ 18 => [ 603 ] ] ];
+    $GLOBALS['blog_id'] = $hook === 'wp_ajax_wp_7_wc_regenerate_images' ? 7 : 1;
     request();
     $resize = static function () use ( $media ): void {
         fire( 'updated_post_meta', 1, $media->ID, '_wp_attachment_metadata', [ 'width' => 600, 'height' => 600 ] );
     };
     if ( $resizing ) {
-        add_action( 'wp_get_attachment_image_src', $resize, 10, 0 );
-        fire( 'wp_get_attachment_image_src', false, $media->ID, 'woocommerce_thumbnail', false );
+        add_action( $hook, $resize, 10, 0 );
+        fire( $hook, false, $media->ID, 'woocommerce_thumbnail', false );
     } else {
         $resize();
     }
     fire( 'shutdown' );
     $GLOBALS['db'] = [];
+    unset( $GLOBALS['blog_id'] );
     assert_count( 0, $label );
     assert_scoped( [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ], ...( $resizing ? [] : [ $newsNeighbours ] ) ],
         $label . ' clears the pages that show the image' . ( $resizing ? ', not their neighbours' : ' and their neighbours' ) );
