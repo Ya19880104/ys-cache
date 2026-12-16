@@ -148,7 +148,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         public function query( string $query ): int { return 0; }
     };
 
-    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage' ] as $class ) {
+    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheGuard', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage' ] as $class ) {
         require ABSPATH . 'src/' . $class . '.php';
     }
     $cache = YangSheep\Cache\YSCache::instance();

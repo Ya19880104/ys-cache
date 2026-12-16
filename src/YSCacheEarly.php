@@ -39,6 +39,10 @@ final class YSCacheEarly {
                     // 關閉自動清除時也要清提前快取，快取頁的 hreflang 與語言切換連結才不會停在舊設定。Polylang 的設定也一樣，
                     // 讀取器還依副本裡記下的預設語言與「偵測瀏覽器語言」決定要不要送出首頁。
                     . 'trp_(?:settings|advanced_settings|language_switcher_settings|add_ons_settings|ald_settings)$|ys_tp_settings$|polylang$)/i', $option ) ) {
+                    // 清除紀錄記下是哪個選項造成這次全站清除（YSCacheGuard::notePurge()）。
+                    if ( class_exists( YSCacheGuard::class ) ) {
+                        YSCacheGuard::setTrigger( $option );
+                    }
                     self::invalidateSite();
                 }
             } );
@@ -723,8 +727,11 @@ final class YSCacheEarly {
         return self::pluginListed( '~(?:\A|/)woocommerce\.php\z~' ) && self::storedOption( 'woocommerce_default_customer_address' ) === 'geolocation_ajax';
     }
 
-    /** 外掛列在未經篩選的 active_plugins（逐頁停用外掛的工具只篩選 get_option() 的結果）；無法判斷時視為列在清單裡。 */
-    private static function pluginListed( string $pattern ): bool {
+    /**
+     * 外掛列在未經篩選的 active_plugins（逐頁停用外掛的工具只篩選 get_option() 的結果）；無法判斷時視為列在清單裡。
+     * DoS 防護收集執行期的值時也用它（YSCacheGuard::collect()）。
+     */
+    public static function pluginListed( string $pattern ): bool {
         if ( ! function_exists( 'wp_load_alloptions' ) ) {
             return true;
         }
@@ -789,9 +796,9 @@ final class YSCacheEarly {
      * 選項存在資料庫的原值，不套用 option_<名稱> 與 pre_option_<名稱> 篩選器：自動載入的取自 wp_load_alloptions()；其他的以
      * wp_prime_option_caches()（WordPress 6.4 起）從資料庫讀進 options 快取群組，再取快取裡的值。多語外掛以這些篩選器依這次請求的
      * 語言回傳各語言的頁面，drop-in 設定若跟著改變，每換一次語言就會改寫並清除全站。更舊的 WordPress 改由 get_option() 讀進快取
-     * （pre_option_<名稱> 直接回傳值時快取裡沒有原值）。
+     * （pre_option_<名稱> 直接回傳值時快取裡沒有原值）。DoS 防護的選項與 config.json 的來源也以它讀取（YSCacheGuard）。
      */
-    private static function storedOption( string $name ) {
+    public static function storedOption( string $name ) {
         $all = function_exists( 'wp_load_alloptions' ) ? wp_load_alloptions() : [];
         if ( is_array( $all ) && array_key_exists( $name, $all ) ) {
             return maybe_unserialize( $all[ $name ] );
@@ -893,8 +900,26 @@ final class YSCacheEarly {
             . '    $ysRead = require $ysReader;' . "\n"
             . '    if ( is_callable( $ysRead ) ) $ysRead( ' . var_export( $readerConfig, true ) . " );\n"
             . "} catch ( \\Throwable \$ysError ) {\n"
-            . "    // 讀取器與 drop-in 版本不一致或讀取失敗時，交給 WordPress 照常處理。\n"
+            . self::readerFailureCode( $config['directory'] )
             . "}\n";
+    }
+
+    /**
+     * drop-in 的 catch 區塊（設計 3.2 節）：讀取器載入或執行失敗（版本不一致、在舊版 PHP 載入新語法）時照常交給 WordPress，並在
+     * 早期儲存區的上一層（快取儲存區）寫 early-reader-error.json，讓後台提示（YSCacheGuard::readerError()）。每 60 秒最多寫一次，
+     * 只寫已存在的目錄、不建立目錄；寫不進去也不影響請求。早期儲存區不能用時（目錄是空字串）不寫標記。產生的程式碼維持 PHP 8.0 語法。
+     */
+    private static function readerFailureCode( string $directory ): string {
+        if ( $directory === '' ) {
+            return "    // 讀取器與 drop-in 版本不一致或讀取失敗時，交給 WordPress 照常處理。\n";
+        }
+        return "    // 讀取器載入或執行失敗：照常交給 WordPress，並留下標記，讓設定頁與全站後台提示（每 60 秒最多寫一次，不建立目錄）。\n"
+            . '    $ysMark = dirname( ' . var_export( $directory, true ) . " ) . '/early-reader-error.json';\n"
+            . "    if ( @is_dir( dirname( \$ysMark ) ) && ( ! @is_file( \$ysMark ) || (int) @filemtime( \$ysMark ) < time() - 60 ) ) {\n"
+            . "        @file_put_contents( \$ysMark, (string) json_encode( [ 't' => time(), 'class' => get_class( \$ysError ),\n"
+            . "            'message' => substr( \$ysError->getMessage(), 0, 300 ), 'file' => basename( \$ysError->getFile() ),\n"
+            . "            'line' => \$ysError->getLine(), 'php' => PHP_VERSION ], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE ), LOCK_EX );\n"
+            . "    }\n";
     }
 
     public static function sync( array $settings ): bool {
@@ -944,6 +969,10 @@ final class YSCacheEarly {
             if ( function_exists( 'opcache_invalidate' ) ) {
                 @opcache_invalidate( $file, true );
             }
+            // drop-in 改寫了：DoS 防護的 config.json 換一個版本（只遞增 rev，由下一個網頁請求重寫）。內容相同時不算。
+            if ( class_exists( YSCacheGuard::class ) ) {
+                YSCacheGuard::touch();
+            }
             return self::attached();
         } finally {
             if ( is_file( $tmp ) ) {
@@ -979,6 +1008,7 @@ final class YSCacheEarly {
         // 設定或版本變了（語言、排除規則、外掛更新），舊項目的變體與內容可能不再正確：同步成功後清除全站，交給預載補回。
         // 只在同步真的成功時清除，避免寫不進 drop-in 時每個請求都在清快取。
         if ( self::sync( $settings ) && $code !== null && self::owned() ) {
+            self::notePurge( 'site', 'dropin' );
             \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
         }
     }
@@ -1007,6 +1037,7 @@ final class YSCacheEarly {
         }
         update_option( self::REATTACH_OPTION, time(), true );
         if ( self::sync( $settings ) && self::owned() ) {
+            self::notePurge( 'site', 'reattach' );
             \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
         }
     }
@@ -1046,6 +1077,13 @@ final class YSCacheEarly {
         return YSCacheStorage::commandLine();
     }
 
+    /** DoS 防護的清除紀錄（YSCacheGuard::notePurge()）：觀察關閉時幾乎不花成本，也不會丟出例外。 */
+    private static function notePurge( string $scope, string $trigger = '' ): void {
+        if ( class_exists( YSCacheGuard::class ) ) {
+            YSCacheGuard::notePurge( $scope, $trigger );
+        }
+    }
+
     /** 早期儲存區不見時重建（只建立目錄、鎖與新的世代，不會讓任何舊資料復活）；每個請求只檢查一次。 */
     public static function ensureStore(): bool {
         if ( self::$storeReady !== null ) {
@@ -1083,6 +1121,7 @@ final class YSCacheEarly {
      * 舊頁面，預載也不會補回。
      */
     private static function invalidateSite(): void {
+        self::notePurge( 'site' );
         $settings = is_callable( [ YSCache::class, 'settings' ] ) ? YSCache::settings() : [];
         if ( ! empty( $settings['auto_purge'] ) && class_exists( \YangSheep\Cache\Database\YSCacheSettingsRepo::class ) ) {
             // 先清下層，免得重新補滿的上游又拿到舊 HTML（與 YSCache::invalidateOnChange() 相同）。
@@ -1098,13 +1137,14 @@ final class YSCacheEarly {
     }
 
     public static function invalidate( ?string $path = null ): bool {
-        if ( ! self::owned() ) {
-            self::postponeReattach();
-            return true;
-        }
         // 帶參數的網址屬於同一個路徑群組：清除路徑會連同所有另外快取的參數值一起失效。
         if ( $path !== null ) {
             $path = explode( '?', explode( '#', $path, 2 )[0], 2 )[0];
+        }
+        self::notePurge( $path ?? 'site' );
+        if ( ! self::owned() ) {
+            self::postponeReattach();
+            return true;
         }
         // 儲存區不會存放這種路徑（例如含 ; 或 %2f），沒有項目需要清除；不要因此卸下 drop-in。
         if ( $path !== null && ! YSCacheEarlyStore::purgeablePath( $path ) ) {

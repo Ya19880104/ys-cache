@@ -73,6 +73,7 @@ $mainFiles = @(
     'src/YSCacheCarousel.php',
     'src/YSCacheEnhanceIntegration.php',
     'src/YSCacheEnhancePurge.php',
+    'src/YSCacheGuard.php',
     'src/YSCacheIntegrations.php',
     'src/YSCacheInvalidation.php',
     'src/YSCacheLiteSpeed.php',

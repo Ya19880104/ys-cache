@@ -70,6 +70,9 @@ final class YSCache {
         add_action( 'init', static function (): void {
             YSCacheEarly::maybeUpgrade( self::settings() );
         }, 1, 0 );
+        // DoS 防護（YS_CACHE_GUARD 為 false 時只留讀取器失敗的提示）。在 maybeUpgrade() 之後登記：同一個 init 優先序 1 裡，
+        // drop-in 改寫遞增的 rev 由同一個請求的 ensure() 一次寫進 config.json。
+        YSCacheGuard::register();
 
         // 讀取器拿掉了追蹤參數（YS_CACHE_STRIPPED_QUERY）：WordPress 轉址到本站時補回，廣告歸因不會在轉址時遺失。
         if ( defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
