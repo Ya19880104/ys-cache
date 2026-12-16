@@ -11,8 +11,12 @@ defined( 'ABSPATH' ) || exit;
  *   彙整與商店頁、所屬公開分類與上層、文章的作者與日期彙整）。圖片另清把它當成精選圖片、商品相簿或分類縮圖的頁面。
  *   Polylang 之下，首頁與彙整另清內容所屬語言的那一份，以及同一篇文章的其他語言版本。
  * - 選單、小工具、佈景、範本、外觀選項、分類 term 本身、折扣規則、WooCommerce 設定與商品排序等版面共用內容：清除全站。
- * - 被選單、商店頁、首頁、文章頁或子頁面引用的文章，標題、網址或公開狀態改變時也清除全站；只改內容仍只清相關網址。
- * - 請求期間只收集，shutdown 時一次送出；同時有全站清除時以全站為準，網址超過 300 個也改為全站清除。
+ * - 被選單、商店頁、首頁、文章頁或子頁面引用的文章，標題、網址（含固定網址裡的日期）或公開狀態改變時也清除全站；只改內容或只改
+ *   日期（固定網址不含日期）仍只清相關網址（改日期另清舊日期的彙整）。
+ * - 文章或商品（ys_cache_purge_adjacent 可以增減類型）發佈、下架、刪除、改日期，或標題、網址、密碼、精選圖片、分類、語言改變時，
+ *   另清變更前後的上一篇／下一篇（adjacentUrls()）：本身的網址送出之後另送一批，以核心 get_adjacent_post() 依訪客視角計算，
+ *   最多查 60 次、補 30 個網址，不會因此改為清除全站。
+ * - 請求期間只收集，shutdown 時送出；同時有全站清除時以全站為準，本身的網址超過 300 個也改為全站清除。
  */
 final class YSCacheInvalidation {
     /** 版面共用的文章類型：內容會出現在任何頁面，變更時清除全站。可用 ys_cache_global_post_types 增減。 */
@@ -112,6 +116,12 @@ final class YSCacheInvalidation {
     private const MAX_URLS = 300;
     /** 一張圖片最多逐頁清除的引用文章或分類數，超過就改為全站清除。 */
     private const MAX_REFERENCES = 100;
+    /** 預設計算上一篇／下一篇的文章類型（佈景在單篇文章與商品頁顯示）；其他類型以 ys_cache_purge_adjacent 開啟。 */
+    private const ADJACENT_POST_TYPES = [ 'post', 'product' ];
+    /** 一次請求最多查詢幾次上一篇／下一篇（每次一個 SQL 查詢）；用完時其餘的前後文章不清除，也不改為清除全站。 */
+    private const MAX_ADJACENT_LOOKUPS = 60;
+    /** 一次請求最多補清幾個前後文章的網址（不含本身已在清除範圍的文章）；滿了就停止查詢，不改為清除全站。 */
+    private const MAX_ADJACENT_URLS = 30;
     /** Woo Discount Rules 後台 AJAX（wdr_ajax）中會改變規則的方法。 */
     private const DISCOUNT_RULE_METHODS = '/save|status|delete|duplicate|import|bulk/i';
     /**
@@ -157,13 +167,29 @@ final class YSCacheInvalidation {
     private array $languageMoves = [];
     /** 這次請求新增或正在刪除的詞彙 ID：新增時寫入、刪除時刪掉的 order 不是排序改變（見 termMetaChanged()）。 */
     private array $orderSkip = [];
+    /** 上一篇／下一篇要重新計算的文章 ID => true（依標記順序）。 */
+    private array $adjacent = [];
+    /**
+     * 變更前在上一篇／下一篇的位置：文章 ID => [ 'post' => 變更前的副本, 'terms' => [ 分類法 => 詞彙 ID ], 'language' => ?string ]；
+     * 不符合條件時是 false。每篇文章每次請求只記第一次（見 adjacentCapture()）。
+     */
+    private array $adjacentBefore = [];
+    /** 文章 ID => 這次請求第一次與 publish 有關的狀態轉換前的狀態。不是 publish 時，記下的副本不是請求開始時的已發佈位置。 */
+    private array $adjacentStatus = [];
+    /** 連結上顯示的內容改了、文章資料列卻看不出來的變更（精選圖片、含分類段的固定網址）：文章 ID => true。 */
+    private array $adjacentShown = [];
+    /** 文章類型 => 上一篇／下一篇限定同分類時用的分類法（ys_cache_adjacent_taxonomies 篩選後，同一次請求只算一次）。 */
+    private array $navTaxonomies = [];
+    /** 正在查詢的上一篇／下一篇：[ 參考文章 ID, 分類法或 null, 詞彙 ID ]；其他時候是 null，暫時篩選器據此判斷是否作用。 */
+    private ?array $adjacentQuery = null;
     private bool $dirty = false;
     private bool $flushed = false;
 
     /**
      * @param callable      $invalidate      清除全站。
      * @param callable|null $invalidatePages 立即清除這些網址：( array $urls, bool $content )。$urls 為本站的絕對網址；
-     *                                       $content 為 false 表示只有庫存變更，true 表示包含內容變更。
+     *                                       $content 為 false 表示只有庫存變更，true 表示包含內容變更。回傳 false 表示沒有逐頁清除
+     *                                       （關閉自動清除，或已改為清除全站），這時不再計算上一篇／下一篇；其他回傳值（含 void）照常計算。
      */
     public function __construct( callable $invalidate, ?callable $invalidatePages = null ) {
         $this->invalidate = \Closure::fromCallable( $invalidate );
@@ -300,7 +326,15 @@ final class YSCacheInvalidation {
             ( $this->invalidate )();
             return;
         }
-        ( $this->invalidatePages )( $urls, $content );
+        // 先送本身的網址。回呼回傳 false 表示沒有逐頁清除（關閉自動清除，或已改為清除全站），前後文章不必再算。
+        if ( ( $this->invalidatePages )( $urls, $content ) === false ) {
+            return;
+        }
+        // 上一篇／下一篇另送一批：不佔本身網址的 MAX_URLS 名額，排在本身的網址之後，也不會因此改為清除全站。
+        $neighbours = $this->adjacentUrls( $urls );
+        if ( $neighbours !== [] ) {
+            ( $this->invalidatePages )( $neighbours, true );
+        }
     }
 
     /**
@@ -330,6 +364,9 @@ final class YSCacheInvalidation {
         foreach ( $this->termPermalinks as $postId => $before ) {
             if ( is_string( $before ) && get_permalink( (int) $postId ) !== $before ) {
                 array_push( $urls, $before, ...( $this->termTranslations[ $postId ] ?? [] ) );
+                // 前後文章連到它的網址也換了（見 adjacentGroups()）。
+                $this->adjacentShown[ (int) $postId ] = true;
+                $this->adjacent[ (int) $postId ] ??= true;
             }
         }
         foreach ( $this->terms as $termTaxonomyId => $taxonomy ) {
@@ -472,6 +509,360 @@ final class YSCacheInvalidation {
         return $urls;
     }
 
+    /**
+     * 上一篇／下一篇：佈景以 get_adjacent_post() 在前後文章的頁面上顯示這篇文章的標題、網址與精選圖片（link-template.php:2344-2396）。
+     * 變更前與變更後的前後文章（adjacentGroups()）都要清除。回傳 $known（本身已送出的網址）以外的前後文章網址，最多 MAX_ADJACENT_URLS 個；
+     * 本身已在清除範圍的文章（$this->posts）不再算。只加入前後文章本身的網址，不展開它們的彙整（不放進 $this->posts，不算進
+     * globalPending() 的門檻）。下架、移到回收桶與刪除的文章排在前面：它們的前後文章連到已經不存在的網址。出錯時略過那一篇。
+     */
+    private function adjacentUrls( array $known ): array {
+        if ( ! $this->adjacent || ! function_exists( 'get_adjacent_post' ) || ! function_exists( 'add_filter' ) || ! function_exists( 'remove_filter' ) ) {
+            return [];
+        }
+        $removed = [];
+        $rest = [];
+        foreach ( array_keys( $this->adjacent ) as $id ) {
+            try {
+                foreach ( $this->adjacentGroups( (int) $id ) as $group ) {
+                    if ( $group['removed'] ) {
+                        $removed[] = $group;
+                    } else {
+                        $rest[] = $group;
+                    }
+                }
+            } catch ( \Throwable $failure ) {
+                continue;
+            }
+        }
+        if ( $removed === [] && $rest === [] ) {
+            return [];
+        }
+        try {
+            $ids = $this->adjacentLookups( [ ...$removed, ...$rest ], array_fill_keys( array_map( 'intval', array_keys( $this->posts ) ), true ) );
+        } catch ( \Throwable $failure ) {
+            return [];
+        }
+        $known = array_fill_keys( $known, true );
+        $urls = [];
+        foreach ( $ids as $id ) {
+            if ( count( $urls ) >= self::MAX_ADJACENT_URLS ) {
+                break;
+            }
+            try {
+                $neighbour = get_post( $id );
+                if ( ! $neighbour instanceof \WP_Post || $neighbour->post_status !== 'publish' || ! $this->ownAddress( $neighbour ) ) {
+                    continue;
+                }
+                $link = get_permalink( $neighbour );
+                $link = is_string( $link ) ? trim( $link ) : '';
+                if ( $link === '' || strlen( $link ) > 2048 || isset( $known[ $link ] ) ) {
+                    continue;
+                }
+                $known[ $link ] = true;
+                $urls[] = $link;
+            } catch ( \Throwable $failure ) {
+                continue;
+            }
+        }
+        return $urls;
+    }
+
+    /**
+     * 逐組查詢前後文章。查詢期間暫時掛上兩個篩選器（只在 adjacentNeighbour() 查詢時作用），結束時一定移除：
+     * - get_{previous|next}_post_where：再 AND 上 p.post_status = 'publish'。登入者另含私密文章（link-template.php:1911-1938），
+     *   快取的卻是訪客頁面；只收窄、不放寬。
+     * - get_object_terms：把參考文章的詞彙換成這一次查的詞彙。同分類是「至少共有一個詞彙」（1889-1903），逐一詞彙查詢才找得到
+     *   只和它共有其中一個詞彙的頁面。
+     * 累計到 MAX_ADJACENT_LOOKUPS 次，或找到的新文章（不在 $seen 裡）已有 MAX_ADJACENT_URLS 篇時停止。某一組出錯時略過那一組。
+     *
+     * @param array<int,true> $seen 不必再清的文章 ID（本身已在清除範圍）。
+     * @return int[] 新的前後文章 ID（依查詢順序，去除重複）。
+     */
+    private function adjacentLookups( array $groups, array $seen ): array {
+        $publishOnly = function ( $where, $inSameTerm = false, $excludedTerms = '', $taxonomy = '', $post = null ) {
+            $query = $this->adjacentQuery;
+            if ( $query === null || ! $post instanceof \WP_Post || (int) $post->ID !== $query[0] || ! is_string( $where )
+                || preg_match( '/\A\s*WHERE\s+(.+)\z/is', $where, $match ) !== 1 ) {
+                return $where;
+            }
+            return 'WHERE ( ' . $match[1] . " ) AND p.post_status = 'publish'";
+        };
+        $singleTerm = function ( $terms, $objectIds = [], $taxonomies = [], $args = [] ) {
+            $query = $this->adjacentQuery;
+            if ( $query === null || $query[1] === null || $objectIds !== [ $query[0] ] || $taxonomies !== [ $query[1] ]
+                || ! is_array( $args ) || ( $args['fields'] ?? '' ) !== 'ids' ) {
+                return $terms;
+            }
+            return [ $query[2] ];
+        };
+        $hooks = [
+            [ 'get_previous_post_where', $publishOnly, PHP_INT_MAX, 5 ],
+            [ 'get_next_post_where', $publishOnly, PHP_INT_MAX, 5 ],
+            [ 'get_object_terms', $singleTerm, PHP_INT_MAX, 4 ],
+        ];
+        foreach ( $hooks as $hook ) {
+            add_filter( ...$hook );
+        }
+        $found = [];
+        $lookups = 0;
+        try {
+            foreach ( $groups as $group ) {
+                if ( $lookups >= self::MAX_ADJACENT_LOOKUPS || count( $found ) >= self::MAX_ADJACENT_URLS ) {
+                    break;
+                }
+                $jobs = array_slice( self::adjacentJobs( $group ), 0, self::MAX_ADJACENT_LOOKUPS - $lookups );
+                $lookups += count( $jobs );
+                try {
+                    // 參考文章當作全域 $post（核心以 get_post() 取得，link-template.php:1832），語言固定成這一組的語言。
+                    $ids = self::withLanguage( $group['language'], fn (): array => self::withPost( $group['post'], fn (): array => array_map(
+                        fn ( array $job ): int => $this->adjacentNeighbour( $group['post'], ...$job ),
+                        $jobs
+                    ) ) );
+                } catch ( \Throwable $failure ) {
+                    continue;
+                }
+                foreach ( $ids as $id ) {
+                    if ( $id > 0 && ! isset( $seen[ $id ] ) ) {
+                        $seen[ $id ] = true;
+                        $found[] = $id;
+                    }
+                }
+            }
+        } finally {
+            foreach ( $hooks as $hook ) {
+                remove_filter( $hook[0], $hook[1], $hook[2] );
+            }
+            $this->adjacentQuery = null;
+        }
+        return $found;
+    }
+
+    /** 以核心 get_adjacent_post() 查一篇前後文章（全域 $post 已是參考文章）：已發佈、而且不是它自己時回傳 ID，否則是 0。 */
+    private function adjacentNeighbour( \WP_Post $post, ?string $taxonomy, int $term, bool $previous ): int {
+        $this->adjacentQuery = [ (int) $post->ID, $taxonomy, $term ];
+        try {
+            $neighbour = get_adjacent_post( $taxonomy !== null, '', $previous, $taxonomy ?? 'category' );
+        } finally {
+            $this->adjacentQuery = null;
+        }
+        return $neighbour instanceof \WP_Post && $neighbour->post_status === 'publish' && (int) $neighbour->ID !== (int) $post->ID
+            ? (int) $neighbour->ID : 0;
+    }
+
+    /**
+     * 一篇變更的文章要查的組：
+     * - 變更前：請求開始時已發佈、符合條件的位置（adjacentCapture() 記下的副本；這次請求第一次與 publish 有關的轉換，舊狀態不是
+     *   publish 時，副本是之後才記的，不算）。變更後：目前已發佈、符合條件的位置。
+     * - 只有一邊時（發佈、下架、刪除，或沒有記到變更前的精選圖片變更）：那一邊查不限分類與每個詞彙。只有變更前的是「移除」
+     *   （下架、移到回收桶、刪除），adjacentUrls() 先查。
+     * - 兩邊都有，類型、日期、排序或語言改了：位置換了，兩邊都全查。網站以 get_{previous|next}_post_excluded_terms 排除詞彙
+     *   （1879、1906-1908，不限分類時也套用）而這篇文章的分類關係改了時，它可能剛被排除或剛恢復：也當成位置換了。
+     * - 位置沒變：移出的詞彙查變更前；連結顯示的內容（標題、網址、密碼、上層、精選圖片）改了時查變更後的全部，否則只查加入的詞彙。
+     *   只改內文時沒有要查的組。
+     */
+    private function adjacentGroups( int $id ): array {
+        $snapshot = $this->adjacentBefore[ $id ] ?? null;
+        $before = is_array( $snapshot ) && ( $this->adjacentStatus[ $id ] ?? 'publish' ) === 'publish' ? $snapshot : null;
+        $post = get_post( $id );
+        $after = $post instanceof \WP_Post && $this->adjacentEligible( $post ) ? $this->adjacentPosition( $post ) : null;
+        if ( $before === null || $after === null ) {
+            $groups = [];
+            if ( $before !== null ) {
+                $groups[] = self::adjacentGroup( $before, true, $before['terms'], true );
+            }
+            if ( $after !== null ) {
+                $groups[] = self::adjacentGroup( $after, true, $after['terms'] );
+            }
+            return $groups;
+        }
+        $old = $before['post'];
+        $new = $after['post'];
+        if ( (string) $old->post_type !== (string) $new->post_type || (string) $old->post_date !== (string) $new->post_date
+            || (int) ( $old->menu_order ?? 0 ) !== (int) ( $new->menu_order ?? 0 ) || $before['language'] !== $after['language']
+            || ( array_key_exists( $id, $this->termPermalinks ) && self::excludesTerms() ) ) {
+            return [
+                self::adjacentGroup( $before, true, $before['terms'] ),
+                self::adjacentGroup( $after, true, $after['terms'] ),
+            ];
+        }
+        $shown = isset( $this->adjacentShown[ $id ] ) || (string) $old->post_title !== (string) $new->post_title
+            || (string) $old->post_name !== (string) $new->post_name || (int) $old->post_parent !== (int) $new->post_parent
+            || (string) ( $old->post_password ?? '' ) !== (string) ( $new->post_password ?? '' );
+        $groups = [
+            self::adjacentGroup( $before, false, self::adjacentTermDiff( $before['terms'], $after['terms'] ) ),
+            self::adjacentGroup( $after, $shown, $shown ? $after['terms'] : self::adjacentTermDiff( $after['terms'], $before['terms'] ) ),
+        ];
+        return array_values( array_filter( $groups, static fn ( array $group ): bool => $group['plain'] || $group['terms'] !== [] ) );
+    }
+
+    /**
+     * 一組查詢：參考文章（變更前的副本或目前的文章）、它的語言、是否查不限分類的前後篇、要逐一查的詞彙（分類法 => 詞彙 ID），
+     * 以及文章是否已經不在上一篇／下一篇裡（removed）。
+     */
+    private static function adjacentGroup( array $position, bool $plain, array $terms, bool $removed = false ): array {
+        return [ 'post' => $position['post'], 'language' => $position['language'], 'plain' => $plain, 'terms' => $terms, 'removed' => $removed ];
+    }
+
+    /** 網站是否以篩選器排除上一篇／下一篇的詞彙（佈景直接傳入的排除參數看不到，見規格的已知缺口）。 */
+    private static function excludesTerms(): bool {
+        return function_exists( 'has_filter' )
+            && ( has_filter( 'get_previous_post_excluded_terms' ) || has_filter( 'get_next_post_excluded_terms' ) );
+    }
+
+    /** $terms 有、$other 沒有的詞彙（分類法 => 詞彙 ID），沿用 $terms 的順序，去掉空的分類法。 */
+    private static function adjacentTermDiff( array $terms, array $other ): array {
+        $diff = [];
+        foreach ( $terms as $taxonomy => $ids ) {
+            $left = array_values( array_diff( $ids, $other[ $taxonomy ] ?? [] ) );
+            if ( $left !== [] ) {
+                $diff[ $taxonomy ] = $left;
+            }
+        }
+        return $diff;
+    }
+
+    /** 一組要做的查詢：[ 分類法或 null, 詞彙 ID, 是否為上一篇 ]。先不限分類，再依分類法（篩選器的順序）與詞彙 ID 由小到大，各查上一篇與下一篇。 */
+    private static function adjacentJobs( array $group ): array {
+        $jobs = $group['plain'] ? [ [ null, 0, true ], [ null, 0, false ] ] : [];
+        foreach ( $group['terms'] as $taxonomy => $ids ) {
+            foreach ( $ids as $term ) {
+                array_push( $jobs, [ (string) $taxonomy, (int) $term, true ], [ (string) $taxonomy, (int) $term, false ] );
+            }
+        }
+        return $jobs;
+    }
+
+    /**
+     * 變更寫入之前記下文章在上一篇／下一篇的位置（pre_post_update、before_delete_post、第一次分類或語言變更）。每篇文章每次請求只記
+     * 第一次，也就是請求開始時的狀態；記副本（adjacentSnapshot()），之後的寫入不影響它。不符合條件或計算出錯時記 false（只查變更後）。
+     * 一律標記：變更前不符合條件的文章（例如從頁面或自訂文章類型改成文章），變更後可能符合，shutdown 時判斷。
+     * 已確定清除全站，或已記滿 MAX_URLS 篇時不記（批次編輯、匯入）。只讀取分類快取與語言，不計算固定網址。
+     */
+    private function adjacentCapture( \WP_Post $post ): void {
+        $id = (int) $post->ID;
+        if ( $id <= 0 || array_key_exists( $id, $this->adjacentBefore ) || $this->globalPending() || count( $this->adjacentBefore ) >= self::MAX_URLS ) {
+            return;
+        }
+        try {
+            $this->adjacentBefore[ $id ] = $this->adjacentEligible( $post ) ? $this->adjacentPosition( self::adjacentSnapshot( $post ) ) : false;
+        } catch ( \Throwable $failure ) {
+            // 網站的篩選器或語言外掛出錯：不擋下這次儲存，變更前的位置也不再重試；shutdown 時照樣查變更後（那時符合條件才查）。
+            $this->adjacentBefore[ $id ] = false;
+        }
+        $this->adjacent[ $id ] ??= true;
+    }
+
+    /**
+     * 變更前的副本：比較位置與連結只用到類型、日期、ID、排序、標題、網址、上層與密碼，內文與摘要清空以免批次編輯時佔用記憶體。
+     * 必須是副本：傳入的是物件快取裡的文章，清空它會改到這次請求之後讀到的內容。
+     */
+    private static function adjacentSnapshot( \WP_Post $post ): \WP_Post {
+        $snapshot = clone $post;
+        foreach ( [ 'post_content', 'post_content_filtered', 'post_excerpt' ] as $field ) {
+            if ( isset( $snapshot->$field ) ) {
+                $snapshot->$field = '';
+            }
+        }
+        return $snapshot;
+    }
+
+    /**
+     * 會出現在上一篇／下一篇的文章：已發佈（訪客的條件只有 publish，link-template.php:1938）、有自己網址的公開類型（不是圖片、變體或
+     * 版面共用類型），預設只有文章與商品（ADJACENT_POST_TYPES）。可用 ys_cache_purge_adjacent 個別開關（例如佈景在頁面或自訂文章類型
+     * 也顯示上一篇／下一篇）。
+     */
+    private function adjacentEligible( \WP_Post $post ): bool {
+        return $post->post_status === 'publish' && $this->ownAddress( $post ) && $this->publicPost( $post )
+            && (bool) apply_filters( 'ys_cache_purge_adjacent', in_array( $post->post_type, self::ADJACENT_POST_TYPES, true ), $post );
+    }
+
+    /** 文章在上一篇／下一篇的位置：文章本身（類型、日期、ID、排序）、導覽分類法裡的詞彙與語言。 */
+    private function adjacentPosition( \WP_Post $post ): array {
+        return [ 'post' => $post, 'terms' => $this->adjacentTerms( $post ), 'language' => self::postLanguage( (int) $post->ID ) ];
+    }
+
+    /** 文章在導覽分類法裡的詞彙 ID（由小到大）：分類法 => int[]。讀取分類快取（get_the_terms()），沒有快取時才查詢。 */
+    private function adjacentTerms( \WP_Post $post ): array {
+        $terms = [];
+        foreach ( $this->adjacentTaxonomies( (string) $post->post_type ) as $taxonomy ) {
+            $ids = [];
+            $list = get_the_terms( $post, $taxonomy );
+            foreach ( is_array( $list ) ? $list : [] as $term ) {
+                if ( $term instanceof \WP_Term && (int) $term->term_id > 0 ) {
+                    $ids[] = (int) $term->term_id;
+                }
+            }
+            $ids = array_values( array_unique( $ids ) );
+            sort( $ids );
+            $terms[ $taxonomy ] = $ids;
+        }
+        return $terms;
+    }
+
+    /**
+     * 上一篇／下一篇限定同分類時用的分類法：文章是 category（核心 get_adjacent_post() 的預設），商品是 product_cat，其他類型沒有。
+     * ys_cache_adjacent_taxonomies 可以增減（例如 OceanWP 的文章用 post_tag）；只接受註冊給這個類型、而且公開或可公開瀏覽的分類法：
+     * termRelationshipChanging() 只在這種分類法變更之前記下位置。
+     */
+    private function adjacentTaxonomies( string $type ): array {
+        if ( ! isset( $this->navTaxonomies[ $type ] ) ) {
+            $defaults = match ( $type ) {
+                'post' => [ 'category' ],
+                'product' => [ 'product_cat' ],
+                default => [],
+            };
+            $list = [];
+            foreach ( (array) apply_filters( 'ys_cache_adjacent_taxonomies', $defaults, $type ) as $taxonomy ) {
+                $object = is_string( $taxonomy ) && ! in_array( $taxonomy, $list, true ) ? get_taxonomy( $taxonomy ) : false;
+                if ( $object && in_array( $type, (array) $object->object_type, true ) && ( ! empty( $object->public ) || is_taxonomy_viewable( $taxonomy ) ) ) {
+                    $list[] = $taxonomy;
+                }
+            }
+            $this->navTaxonomies[ $type ] = $list;
+        }
+        return $this->navTaxonomies[ $type ];
+    }
+
+    /** Polylang：文章的語言 slug；沒有 Polylang、沒有語言或查詢出錯時是 null。 */
+    private static function postLanguage( int $postId ): ?string {
+        if ( ! function_exists( 'pll_get_post_language' ) ) {
+            return null;
+        }
+        try {
+            $language = pll_get_post_language( $postId );
+        } catch ( \Throwable $failure ) {
+            return null;
+        }
+        return is_string( $language ) && $language !== '' ? $language : null;
+    }
+
+    /**
+     * Polylang：以 $language 當作目前語言執行 $callback，之後還原。Polylang 的上一篇／下一篇篩選器依請求的目前語言加上語言條件
+     * （filters.php:214-215、230-231；篩選器以參照指向 $polylang->curlang，filters.php:50）：後台「顯示所有語言」、REST、WP-Cron 與
+     * WP-CLI 可能沒有目前語言，或是別的語言。$language 是 null、沒有 Polylang 或語言物件不存在時照原樣執行；Polylang 丟出的例外照樣
+     * 丟出（adjacentLookups() 略過那一組）。
+     *
+     * @param callable(): array $callback
+     */
+    private static function withLanguage( ?string $language, callable $callback ): array {
+        if ( $language === null || ! function_exists( 'PLL' ) ) {
+            return $callback();
+        }
+        $polylang = PLL();
+        $object = is_object( $polylang ) && property_exists( $polylang, 'curlang' ) && isset( $polylang->model ) && is_object( $polylang->model )
+            ? $polylang->model->get_language( $language ) : null;
+        if ( ! is_object( $object ) ) {
+            return $callback();
+        }
+        $previous = $polylang->curlang;
+        $polylang->curlang = $object;
+        try {
+            return $callback();
+        } finally {
+            $polylang->curlang = $previous;
+        }
+    }
+
     /** 分類縮圖會出現在該分類（含上層）、首頁與商店頁（Polylang 另含分類所屬語言的首頁與商店頁）。 */
     private static function termThumbnailUrls( \WP_Term $term ): array {
         $urls = self::termUrls( $term );
@@ -595,24 +986,40 @@ final class YSCacheInvalidation {
         ) );
     }
 
-    /** 更新寫入資料庫前：網址即將改變或文章即將下架時，記下變更前的網址與所屬分類。 */
+    /**
+     * 更新寫入資料庫前：網址即將改變、改日期或文章即將下架時，記下變更前的網址與所屬分類；也記下上一篇／下一篇的位置
+     * （adjacentCapture()）。
+     */
     public function postUpdating( $postId, $data ): void {
         $before = get_post( (int) $postId );
         if ( ! $before instanceof \WP_Post || ! is_array( $data ) || ! $this->publicPost( $before ) || ! $this->ownAddress( $before ) ) {
             return;
         }
+        $this->adjacentCapture( $before );
         $status = is_string( $data['post_status'] ?? null ) ? $data['post_status'] : $before->post_status;
+        $date = is_string( $data['post_date'] ?? null ) ? $data['post_date'] : $before->post_date;
         // 改文章類型（例如從文章改成自訂文章類型）也換了網址：舊類型的固定網址與彙整要清除。
         $moved = (string) ( $data['post_name'] ?? $before->post_name ) !== (string) $before->post_name
             || (int) ( $data['post_parent'] ?? $before->post_parent ) !== (int) $before->post_parent
             || (string) ( $data['post_type'] ?? $before->post_type ) !== (string) $before->post_type
             || ! $this->publicPost( $before, $status );
-        if ( $moved ) {
+        // 改日期：舊的年、月、日彙整不再列出它；固定網址含日期時網址也換了。
+        $redated = (string) $date !== (string) $before->post_date;
+        if ( $moved || $redated ) {
             $this->addUrls( self::postUrls( $before ) );
         }
-        if ( $moved || (string) ( $data['post_title'] ?? $before->post_title ) !== (string) $before->post_title ) {
+        // 被全站引用的文章：選單與麵包屑顯示標題與網址，不顯示日期；改日期只有在網址跟著換時才清除全站。
+        if ( $moved || (string) ( $data['post_title'] ?? $before->post_title ) !== (string) $before->post_title
+            || ( $redated && self::linkChangesWithDate( $before, $date ) ) ) {
             $this->markIfReferenced( $before );
         }
+    }
+
+    /** 固定網址是否含日期（%year% 等）：以變更前的副本換上新日期，比較固定網址（核心依物件的 post_date 產生，link-template.php:274）。 */
+    private static function linkChangesWithDate( \WP_Post $post, string $date ): bool {
+        $redated = clone $post;
+        $redated->post_date = $date;
+        return get_permalink( $redated ) !== get_permalink( $post );
     }
 
     public function postSaved( $id, $post, $update = false, $before = null ): void {
@@ -626,13 +1033,15 @@ final class YSCacheInvalidation {
         }
         $moved = $before instanceof \WP_Post && ( (string) $before->post_name !== (string) $post->post_name
             || (int) $before->post_parent !== (int) $post->post_parent || (string) $before->post_type !== (string) $post->post_type );
-        // 後備：沒有經過 pre_post_update 的更新也要清除舊網址。
-        if ( $wasPublic && $this->ownAddress( $before ) && ( ! $public || $moved ) ) {
+        $redated = $before instanceof \WP_Post && (string) $before->post_date !== (string) $post->post_date;
+        // 後備：沒有經過 pre_post_update 的更新也要清除舊網址（改日期時是舊的日期彙整）。
+        if ( $wasPublic && $this->ownAddress( $before ) && ( ! $public || $moved || $redated ) ) {
             $this->addUrls( self::postUrls( $before ) );
         }
-        // 新文章不會已被引用；更新時標題、網址或公開狀態改變才查詢（例如草稿發佈、排程文章上線）。
+        // 新文章不會已被引用；更新時標題、網址或公開狀態改變才查詢（例如草稿發佈、排程文章上線）。改日期只有固定網址含日期時才算。
         if ( $before instanceof \WP_Post && $this->ownAddress( $post )
-            && ( $moved || $public !== $wasPublic || (string) $before->post_title !== (string) $post->post_title ) ) {
+            && ( $moved || $public !== $wasPublic || (string) $before->post_title !== (string) $post->post_title
+                || ( $redated && get_permalink( $before ) !== get_permalink( $post ) ) ) ) {
             $this->markIfReferenced( $post );
         }
         $this->postChanged( $post );
@@ -641,6 +1050,12 @@ final class YSCacheInvalidation {
     public function postStatusChanged( $new, $old, $post ): void {
         if ( ! $post instanceof \WP_Post || $new === $old ) {
             return;
+        }
+        // 發佈或下架改變了前後文章的連結。記下這次請求第一次轉換前的狀態：不是 publish 時，之前記下的位置不是請求開始時的已發佈位置
+        // （新文章、草稿或排程文章發佈；REST 在發佈之後才寫分類），見 adjacentGroups()。
+        if ( ( $new === 'publish' || $old === 'publish' ) && $this->ownAddress( $post ) && ! $this->globalPending() ) {
+            $this->adjacentStatus[ (int) $post->ID ] ??= (string) $old;
+            $this->adjacent[ (int) $post->ID ] ??= true;
         }
         if ( $this->publicPost( $post, (string) $new ) || $this->publicPost( $post, (string) $old ) ) {
             $this->postChanged( $post );
@@ -654,6 +1069,8 @@ final class YSCacheInvalidation {
             return;
         }
         if ( $this->ownAddress( $post ) ) {
+            // before_delete_post 先觸發（分類關係還在）；deleted_post 時已記過，不再覆寫。
+            $this->adjacentCapture( $post );
             $this->addUrls( self::postUrls( $post ) );
             $this->groupedChanged( $post );
             return;
@@ -699,11 +1116,12 @@ final class YSCacheInvalidation {
         }
         $this->attachments[ $id ] = true;
         $limit = self::MAX_REFERENCES + 1;
-        $postIds = $wpdb->get_col( $wpdb->prepare(
-            "SELECT DISTINCT post_id FROM {$wpdb->postmeta}
+        // featured：這張圖片是不是該文章的精選圖片（上一篇／下一篇也顯示精選圖片，商品相簿不會）。
+        $rows = $wpdb->get_results( $wpdb->prepare(
+            "SELECT post_id, MAX( meta_key = '_thumbnail_id' ) AS featured FROM {$wpdb->postmeta}
             WHERE ( meta_key = '_thumbnail_id' AND meta_value = %s )
                 OR ( meta_key = '_product_image_gallery' AND FIND_IN_SET( %s, meta_value ) )
-            LIMIT %d",
+            GROUP BY post_id LIMIT %d",
             (string) $id,
             (string) $id,
             $limit
@@ -713,16 +1131,23 @@ final class YSCacheInvalidation {
             (string) $id,
             $limit
         ) );
-        $postIds = is_array( $postIds ) ? $postIds : [];
+        $rows = is_array( $rows ) ? $rows : [];
         $termIds = is_array( $termIds ) ? $termIds : [];
-        if ( count( $postIds ) > self::MAX_REFERENCES || count( $termIds ) > self::MAX_REFERENCES ) {
+        if ( count( $rows ) > self::MAX_REFERENCES || count( $termIds ) > self::MAX_REFERENCES ) {
             $this->mark();
             return;
         }
-        foreach ( $postIds as $postId ) {
-            $post = (int) $postId !== $id ? get_post( (int) $postId ) : null;
-            if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
-                $this->postChanged( $post );
+        foreach ( $rows as $row ) {
+            $postId = is_object( $row ) ? (int) ( $row->post_id ?? 0 ) : 0;
+            $post = $postId > 0 && $postId !== $id ? get_post( $postId ) : null;
+            if ( ! $post instanceof \WP_Post || ! $this->publicPost( $post ) ) {
+                continue;
+            }
+            $this->postChanged( $post );
+            // 換檔案、編輯或刪除精選圖片：前後文章顯示的縮圖也換了（與 postMetaChanged() 的 _thumbnail_id 相同）。
+            if ( ! empty( $row->featured ) && $this->ownAddress( $post ) && ! $this->globalPending() ) {
+                $this->adjacentShown[ $postId ] = true;
+                $this->adjacent[ $postId ] ??= true;
             }
         }
         foreach ( $termIds as $termId ) {
@@ -775,6 +1200,11 @@ final class YSCacheInvalidation {
         }
         if ( apply_filters( 'ys_cache_rendered_post_meta', in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ), $key, $post ) ) {
             $this->postChanged( $post );
+            // 精選圖片也顯示在前後文章的上一篇／下一篇（Blocksy、Storefront 商品、OceanWP 商品）。
+            if ( $key === '_thumbnail_id' && $this->ownAddress( $post ) && ! $this->globalPending() ) {
+                $this->adjacentShown[ $postId ] = true;
+                $this->adjacent[ $postId ] ??= true;
+            }
             if ( $post->post_type === 'attachment' && in_array( $key, self::ATTACHMENT_FILE_META, true ) ) {
                 $this->attachmentReferencesChanged( $post );
             }
@@ -967,6 +1397,8 @@ final class YSCacheInvalidation {
             $this->mark();
             return;
         }
+        // 上一篇／下一篇：分類變更前的位置與詞彙（第一次分類變更時，資料庫還是舊的分類）。
+        $this->adjacentCapture( $post );
         $link = get_permalink( $post );
         $this->termPermalinks[ $id ] = is_string( $link ) && $link !== '' ? $link : null;
         if ( $this->termPermalinks[ $id ] !== null && class_exists( YSCacheIntegrations::class ) ) {
@@ -989,6 +1421,8 @@ final class YSCacheInvalidation {
             return;
         }
         $this->languageMoves[ $id ] = true;
+        // 上一篇／下一篇：舊語言的位置（第一次 add_term_relationship 時資料庫還是舊語言）。
+        $this->adjacentCapture( $post );
         try {
             $language = pll_get_post_language( $id );
         } catch ( \Throwable $failure ) {

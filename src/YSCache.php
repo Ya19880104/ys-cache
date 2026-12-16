@@ -471,15 +471,16 @@ final class YSCache {
     /**
      * 立即清除這些頁面：本機快取同步清除（同時通知預載重新產生），CDN 與主機層照舊排入背景佇列。
      * $content 為 true 表示包含庫存以外的內容變更：YS CLOUD 只能整站清除，Weglot、ConveyThis 的翻譯頁網址換算不出來，這時改清全站。
+     * 回傳 false 表示沒有逐頁清除（關閉自動清除，或已改清全站）：YSCacheInvalidation 不再計算上一篇／下一篇。
      */
-    public function invalidateStockOnChange( array $urls, bool $content = false ): void {
+    public function invalidateStockOnChange( array $urls, bool $content = false ): bool {
         $settings = self::settings();
         if ( empty( $settings['auto_purge'] ) ) {
-            return;
+            return false;
         }
         if ( $content && ( self::delegatesToCloud( $settings ) || YSCacheIntegrations::hasUnmappedTranslations() ) ) {
             $this->invalidateOnChange();
-            return;
+            return false;
         }
         $aliases = (array) ( $settings['providers']['alias_hosts'] ?? [] );
         $languages = YSCacheIntegrations::languageHosts();
@@ -503,7 +504,7 @@ final class YSCache {
         // 不排進預載。
         $extras = array_diff( [ ...YSCacheIntegrations::paginationGroupPaths( $urls ), ...array_keys( $languagePaths ) ], array_keys( $paths ) );
         if ( $paths === [] && $extras === [] ) {
-            return;
+            return true;
         }
         if ( self::usesLocalHtml( $settings ) ) {
             // 早期儲存區清除失敗時 YSCacheEarly 會卸下 drop-in，背景工作的 purgeStockPages() 便會再清一次本機頁面。
@@ -515,6 +516,7 @@ final class YSCache {
             }
         }
         YSCacheEnhancePurge::onStockChange( $settings, array_keys( $targets ) );
+        return true;
     }
 
     /** Called by the background worker. Keep inventory purges limited to known pages. */

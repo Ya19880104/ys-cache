@@ -194,7 +194,12 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         }
         if ( str_starts_with( $path, '/auto-' ) ) {
             $cache->invalidateOnChange();
-            echo json_encode( [ 'generation' => YangSheep\Cache\Database\YSCacheSettingsRepo::generation() ] );
+            $result = [ 'generation' => YangSheep\Cache\Database\YSCacheSettingsRepo::generation() ];
+            if ( $path === '/auto-off-purge/' ) {
+                // 關閉自動清除時逐頁清除也不做：回傳 false，YSCacheInvalidation 不再計算上一篇／下一篇。
+                $result['pages'] = $cache->invalidateStockOnChange( [ home_url( '/local-other/' ) ], true );
+            }
+            echo json_encode( $result );
             return;
         }
         $results = $path === '/site-purge/' ? $cache::purge( 'all' ) : $cache::purgePage( home_url() . '/local' );
@@ -500,6 +505,7 @@ try {
     check( $headers['x-ys-cache'] ?? '', 'HIT', 'Page purge preserves the unrelated warm page' );
     [ $offGeneration ] = request( $address, '/auto-off-purge/', [], 'POST' );
     check( json_decode( $offGeneration, true )['generation'] ?? '', '1', 'Master off preserves local files on content edits' );
+    check( json_decode( $offGeneration, true )['pages'] ?? null, false, 'Master off reports that no page was purged' );
     [ , $headers ] = request( $address, '/local-other/' );
     check( $headers['x-ys-cache'] ?? '', 'HIT', 'A content edit leaves HTML intact when automatic purge is off' );
     [ $onGeneration ] = request( $address, '/auto-on-purge/', [], 'POST' );

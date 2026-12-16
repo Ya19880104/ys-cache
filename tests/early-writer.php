@@ -309,8 +309,8 @@ namespace {
             return;
         }
         if ( $path === '/__stock/' ) {
-            YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ] );
-            echo 'ok';
+            // 回傳 true：已逐頁清除，YSCacheInvalidation 接著計算上一篇／下一篇。
+            echo YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ] ) === true ? 'ok' : 'not scoped';
             return;
         }
         if ( $path === '/__purge-stock/' ) {
@@ -418,9 +418,10 @@ namespace {
             $settings = YangSheep\Cache\YSCache::settings();
             $settings['providers']['enhance'] = [ 'enabled' => true, 'delegate_html' => true ];
             YangSheep\Cache\Database\YSCacheSettingsRepo::save( $settings );
-            YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], true );
-            YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], false );
-            echo 'ok';
+            // 內容變更改清全站時回傳 false（不再計算上一篇／下一篇），純庫存變更逐頁清除時回傳 true。
+            $content = YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], true );
+            $stock = YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], false );
+            echo $content === false && $stock === true ? 'ok' : 'unexpected result';
             return;
         }
         if ( $path === '/__translation-service-change/' ) {
@@ -430,9 +431,11 @@ namespace {
             } elseif ( $_GET['plugin'] === 'conveythis' ) {
                 eval( 'final class ConveyThis {}' );
             }
-            YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], true );
-            YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], false );
-            echo 'ok';
+            // 回傳值：改清全站時是 false（不再計算上一篇／下一篇），逐頁清除時是 true。
+            echo json_encode( [
+                YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], true ),
+                YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], false ),
+            ] );
             return;
         }
         if ( $path === '/__speculation-config/' ) {
@@ -2342,7 +2345,8 @@ namespace {
         foreach ( [ 'weglot' => "purged all\ncontent\n", 'conveythis' => "purged all\ncontent\n",
             'none' => "purged /stock-item/\nstock https://" . FIXTURE_HOST . "/stock-item/\n" ] as $plugin => $expected ) {
             @unlink( $root . '/events.log' );
-            expect_same( 'ok', $fetch( '/__translation-service-change/?plugin=' . $plugin )['body'], 'Change content and stock with ' . $plugin );
+            expect_same( json_encode( [ $plugin === 'none', true ] ), $fetch( '/__translation-service-change/?plugin=' . $plugin )['body'],
+                'Change content and stock with ' . $plugin . ' (whether each change was purged page by page)' );
             expect_same( $expected . "purged /stock-item/\nstock https://" . FIXTURE_HOST . "/stock-item/\n", (string) @file_get_contents( $root . '/events.log' ),
                 'What a content change and a stock change clear with ' . $plugin );
         }
