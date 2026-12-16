@@ -1713,3 +1713,19 @@ msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* �
 #: templates/admin/settings.php
 msgid "While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading; a mode or eagerness that another plugin or custom code sets for it is kept. Other browsers that support <link rel=\"prefetch\">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, the login page, the first 30 path rules under Exclusions, feeds, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected."
 msgstr "提前快取運作時，訪客的滑鼠停在連結上或按下連結，瀏覽器就會先抓取該頁，點擊時快取頁面幾乎立即顯示。Chrome 與 Edge 使用 WordPress 的推測載入（speculative loading），其他外掛或自訂程式碼替它設定的模式或積極程度會保留；其他支援 <link rel=\"prefetch\"> 的瀏覽器（例如 Firefox），以及早於 6.8 的 WordPress，改用一小段腳本。購物車、結帳與帳戶頁、登入頁、「排除」分頁裡前 30 條路徑規則、feed、/go/ 與 /refer/ 等聯盟行銷轉址，以及帶查詢字串的連結都不會預先抓取。登入的使用者不受影響。"
+
+#: src/YSCacheGuard.php
+msgid "The early cache reader failed to load, so WordPress is generating every page."
+msgstr "提前快取的讀取器載入失敗，目前所有頁面都由 WordPress 產生。"
+
+#. translators: 1: PHP error class and message, 2: file name, 3: line number, 4: PHP version.
+#: src/YSCacheGuard.php
+#, php-format
+msgid "Error: %1$s (%2$s line %3$d, PHP %4$s)."
+msgstr "錯誤：%1$s（%2$s 第 %3$d 行，PHP %4$s）。"
+
+#. translators: %d: how many automatic rewrites are allowed in an hour.
+#: src/YSCacheGuard.php
+#, php-format
+msgid "The DoS protection settings file was rewritten automatically more than %d times in an hour, so automatic rewrites have stopped and the last file stays in use."
+msgstr "DoS 防護的設定檔一小時內自動改寫超過 %d 次，已停止自動改寫，沿用最後一份。"

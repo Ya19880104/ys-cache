@@ -1599,6 +1599,10 @@ final class YSCacheInvalidation {
         if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$)/', $option ) ||
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true ) ) ) {
+            // 清除紀錄記下是哪個選項造成請求結束時的全站清除（YSCacheGuard::notePurge()）。
+            if ( class_exists( YSCacheGuard::class ) ) {
+                YSCacheGuard::setTrigger( $option );
+            }
             $this->mark();
         }
     }

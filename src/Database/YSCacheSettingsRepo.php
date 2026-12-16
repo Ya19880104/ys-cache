@@ -99,6 +99,12 @@ final class YSCacheSettingsRepo {
             return false;
         }
         self::$settings[ $table ] = $settings;
+        // 主設定改變：DoS 防護的 config.json 換一個版本（只遞增 rev，由下一個網頁請求重寫）。呼叫這裡的都是管理員或命令列的動作
+        // （設定頁、匯入、啟用、停用），下一次改寫算管理員的寫入，不計入自動改寫一小時 6 次的上限：設定期間多存幾次不會擋下真正需要的
+        // 自動改寫。
+        if ( class_exists( '\YangSheep\Cache\YSCacheGuard' ) ) {
+            \YangSheep\Cache\YSCacheGuard::touch( true );
+        }
         return true;
     }
 
@@ -111,6 +117,10 @@ final class YSCacheSettingsRepo {
 
     public static function invalidate(): bool {
         global $wpdb;
+        // DoS 防護的清除紀錄；由選項或 drop-in 改寫觸發時，外層已記下同一次清除（巢狀的呼叫只寫一行）。
+        if ( class_exists( '\YangSheep\Cache\YSCacheGuard' ) ) {
+            \YangSheep\Cache\YSCacheGuard::notePurge( 'site', 'settings' );
+        }
         if ( class_exists( '\YangSheep\Cache\YSCacheEarly' ) && ! \YangSheep\Cache\YSCacheEarly::invalidate() ) {
             return false;
         }
