@@ -1274,6 +1274,36 @@ namespace {
         $pending = Preload::readState( $directory )['pending'];
         expect_same( [ true, true ], [ isset( $pending['/while-off/'] ), isset( $pending['/after-cancel/'] ) ],
             'A checkpoint that wrote nothing or was cancelled does not skip the shutdown write' );
+        // 儲存區寫不進去的 checkpoint() 也不算寫入，shutdown 照常寫入：儲存區目錄不見了，或鎖檔打不開（這裡是同名的資料夾）。
+        mkdir( $root . '/lock-taken/preload.lock', 0700, true );
+        foreach ( [ 'missing' => $root . '/missing-storage', 'lock' => $root . '/lock-taken' ] as $case => $refused ) {
+            YSCacheEarly::$directory = $refused;
+            Preload::purgedPage( '/refused-' . $case . '/' );
+            Preload::checkpoint();
+            YSCacheEarly::$directory = $directory;
+            Preload::persist();
+            expect_same( true, isset( Preload::readState( $directory )['pending'][ '/refused-' . $case . '/' ] ),
+                'A checkpoint the storage refused does not skip the shutdown write: ' . $case );
+        }
+        // 整批預載：checkpoint() 之前要求的跟著先寫入，之後沒有再排入時不再寫一次；checkpoint() 之後才要求的（沒有新路徑）由 shutdown 寫入。
+        file_put_contents( $directory . '/preload.json', '{"pending":{},"seq":1}' );
+        Preload::enqueueAll();
+        Preload::checkpoint();
+        expect_same( true, Preload::readState( $directory )['full'], 'Write a whole-site request at the checkpoint' );
+        Preload::persist();
+        file_put_contents( $directory . '/preload.json', '{"pending":{},"seq":1}' );
+        Preload::enqueueAll();
+        Preload::purgedPage( '/with-full/' );
+        Preload::checkpoint();
+        // 預載在這之間展開了整批清單。
+        file_put_contents( $directory . '/preload.json', '{"pending":{},"seq":5}' );
+        Preload::persist();
+        expect_same( false, Preload::readState( $directory )['full'], 'Do not write a whole-site request twice' );
+        Preload::purgedPage( '/before-full/' );
+        Preload::checkpoint();
+        Preload::enqueueAll();
+        Preload::persist();
+        expect_same( true, Preload::readState( $directory )['full'], 'Shutdown writes a whole-site request made after the checkpoint' );
         // preload.lock 裡遇到攔不到的致命錯誤（例如 WP-Cron 的預載讀寫大佇列時記憶體用盡）：finally 不會執行，鎖要到請求結束才釋放。
         // 同一個請求之後的 shutdown 函式（清除後的 checkpoint() 與 persist()）以新的檔案代號加鎖會永遠等下去，還擋住其他要寫佇列的
         // 請求，所以改為放棄寫入。在另一個 PHP 程序執行（約 3 MB 的佇列，記憶體上限只多 4 MB），最多等 20 秒。
