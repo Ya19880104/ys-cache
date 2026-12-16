@@ -469,7 +469,7 @@ final class YSCache {
     }
 
     /**
-     * 立即清除這些頁面：本機快取同步清除（同時通知預載重新產生），CDN 與主機層照舊排入背景佇列。
+     * 立即清除這些頁面：本機快取同步清除（同時通知預載重新產生，預載佇列也立即寫入），CDN 與主機層照舊排入背景佇列。
      * $content 為 true 表示包含庫存以外的內容變更：YS CLOUD 只能整站清除，Weglot、ConveyThis 的翻譯頁網址換算不出來，這時改清全站。
      * 回傳 false 表示沒有逐頁清除（關閉自動清除，或已改清全站）：YSCacheInvalidation 不再計算上一篇／下一篇。
      */
@@ -514,6 +514,10 @@ final class YSCache {
             foreach ( $extras as $path ) {
                 YSCacheSettingsRepo::invalidatePage( $path, false );
             }
+            // 預載佇列現在就寫入，不等 PHP 的 shutdown 函式：YSCacheInvalidation 接著在同一個 shutdown 查上一篇／下一篇，遇到攔不到的
+            // 致命錯誤（記憶體用盡、執行時間上限）時，之後的 shutdown 函式都不會執行，已清除的頁面就不會預載。checkpoint() 留著這些路徑，
+            // 之後清除的前後篇寫入時仍排在它們後面。
+            YSCachePreload::checkpoint();
         }
         YSCacheEnhancePurge::onStockChange( $settings, array_keys( $targets ) );
         return true;

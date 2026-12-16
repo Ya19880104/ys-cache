@@ -81,10 +81,12 @@ final class YSCachePreload {
     private static bool $sessionSkipped = false;
     /** 最近一次 paths() 遇到、但因為帶查詢字串而略過的本站網址。 */
     private static array $queryUrls = [];
-    /** 這次請求排入、shutdown 才寫入的路徑。 */
+    /** 這次請求排入、shutdown 才寫入的路徑（checkpoint() 先寫入的也留到 shutdown）。 */
     private static array $queued = [];
     private static bool $queuedAll = false;
     private static bool $persistScheduled = false;
+    /** checkpoint() 上次寫入時已排入的 [路徑數, 是否整批預載]：之後沒有再排入時不必再寫一次。 */
+    private static array $checkpointed = [ 0, false ];
 
     public static function register(): void {
         add_filter( 'cron_schedules', [ self::class, 'cronSchedules' ] );
@@ -131,6 +133,7 @@ final class YSCachePreload {
     public static function cancel(): void {
         self::$queued = [];
         self::$queuedAll = false;
+        self::$checkpointed = [ 0, false ];
         wp_clear_scheduled_hook( self::HOOK );
         YSCacheSitemaps::forget();
     }
@@ -162,7 +165,7 @@ final class YSCachePreload {
 
     /**
      * 失效通常在 YSCacheInvalidation 的 shutdown（PHP_INT_MAX）才送出，之後才加的同優先序 shutdown 不會執行，
-     * 所以改用 PHP 的 shutdown 函式，在 WordPress 的 shutdown 全部跑完後才寫入一次。
+     * 所以改用 PHP 的 shutdown 函式，在 WordPress 的 shutdown 全部跑完後才寫入一次（逐頁清除另以 checkpoint() 先寫入）。
      */
     private static function schedulePersist(): void {
         if ( ! self::$persistScheduled ) {
@@ -171,29 +174,50 @@ final class YSCachePreload {
         }
     }
 
-    /** 把這次請求排入的路徑寫入佇列（shutdown 呼叫；測試可直接呼叫）。 */
+    /**
+     * 現在就把這次請求排入的路徑寫入佇列，但留著它們：之後再寫入時（下一次 checkpoint() 或 shutdown 的 persist()）連同它們依排入
+     * 順序一起寫，因為 withQueued() 把每次寫入的路徑放在佇列最前面，分開寫會讓後來排入的排到前面。YSCache::invalidateStockOnChange()
+     * 清除後呼叫：YSCacheInvalidation 接著在同一個 shutdown 查上一篇／下一篇，遇到攔不到的致命錯誤（記憶體用盡、執行時間上限）時，
+     * 之後的 shutdown 函式都不會執行，已清除的頁面仍已排入預載。
+     */
+    public static function checkpoint(): void {
+        $queued = [ count( self::$queued ), self::$queuedAll ];
+        if ( $queued === [ 0, false ] || $queued === self::$checkpointed ) {
+            return;
+        }
+        if ( self::write( array_map( 'strval', array_keys( self::$queued ) ), self::$queuedAll ) ) {
+            self::$checkpointed = $queued;
+        }
+    }
+
+    /** 把這次請求排入的路徑寫入佇列（shutdown 呼叫；測試可直接呼叫）。checkpoint() 寫入後沒有再排入時不再寫一次。 */
     public static function persist(): void {
         $paths = array_map( 'strval', array_keys( self::$queued ) );
         $full = self::$queuedAll;
+        $written = [ count( $paths ), $full ] === self::$checkpointed;
         self::$queued = [];
         self::$queuedAll = false;
+        self::$checkpointed = [ 0, false ];
         // 之後的 shutdown 函式若又排入路徑，會再登記一次。
         self::$persistScheduled = false;
-        if ( $paths === [] && ! $full ) {
+        if ( ( $paths === [] && ! $full ) || $written ) {
             return;
         }
+        self::write( $paths, $full );
+    }
+
+    /** 寫入佇列，回傳是否寫入了。 */
+    private static function write( array $paths, bool $full ): bool {
         // 先看設定：沒有預載、或這個網站用不了提前快取（設定關閉、多站台、WP_CACHE 關閉，或網站位址是 http 而且 drop-in 不是我們的）時
         // 不碰儲存區（命令列不會因此記下存取不到儲存區的提示）。網站位址是 http、網頁由代理提供 https 時，drop-in 是我們的就算
         // possible()（純 http 的請求也是），清掉的頁面照樣排入。語言網域存成 http:// 的請求（前台工具列「清除此頁」、語言網域
         // 觸發的 WP-Cron）裡 possible() 是 false，網站本身的提前快取卻照常運作，清掉的網站本身頁面照樣排入預載。
         $settings = YSCache::settings();
         if ( empty( $settings['preload'] ) || ( ! YSCacheEarly::possible( $settings ) && ! YSCacheEarly::activeOnSite( $settings ) ) ) {
-            return;
+            return false;
         }
         $directory = YSCacheEarly::directory();
-        if ( self::directoryReady( $directory ) ) {
-            self::writeQueue( $directory, $paths, $full );
-        }
+        return self::directoryReady( $directory ) && self::writeQueue( $directory, $paths, $full );
     }
 
     /**

@@ -1216,6 +1216,39 @@ namespace {
         $pending = Preload::readState( $directory )['pending'];
         expect_same( [ true, false ], [ isset( $pending['/language-purge/'] ), isset( $pending['/http-only/'] ) ],
             'Queue purges from an http language domain while the site serves early, but not on an http-only site' );
+        // 逐頁清除後先寫入（checkpoint()，見 YSCache::invalidateStockOnChange()）：YSCacheInvalidation 接著查上一篇／下一篇時遇到攔不到的
+        // 致命錯誤、shutdown 的 persist() 不會執行時，已清除的頁面仍已排入。之後清除的前後篇排在它們後面（withQueued() 把寫入的路徑放在
+        // 最前面，所以連同先寫入的依排入順序重送）；沒有新排入時不再寫一次，預載在這之間處理完的頁面不會被排回去。
+        file_put_contents( $directory . '/preload.json', '{"pending":{"/older/":1},"seq":1}' );
+        Preload::purgedPage( '/own/' );
+        Preload::checkpoint();
+        expect_same( [ '/own/', '/older/' ], array_keys( Preload::readState( $directory )['pending'] ), 'Write the purged pages before looking up their neighbours' );
+        Preload::purgedPage( '/neighbour/' );
+        Preload::checkpoint();
+        expect_same( [ '/own/', '/neighbour/', '/older/' ], array_keys( Preload::readState( $directory )['pending'] ), 'Queue the neighbours behind the pages purged first' );
+        file_put_contents( $directory . '/preload.json', '{"pending":{"/neighbour/":3},"seq":3}' );
+        Preload::checkpoint();
+        Preload::persist();
+        expect_same( [ '/neighbour/' ], array_keys( Preload::readState( $directory )['pending'] ), 'Write nothing again when nothing new was queued' );
+        Preload::purgedPage( '/own-2/' );
+        Preload::checkpoint();
+        Preload::purgedPage( '/late/' );
+        Preload::persist();
+        expect_same( [ '/own-2/', '/late/', '/neighbour/' ], array_keys( Preload::readState( $directory )['pending'] ), 'Shutdown queues a later purge behind the earlier ones' );
+        // 沒有寫入的 checkpoint()（預載關閉）或取消後再排入的路徑：shutdown 照常寫入。
+        YSCache::$settings['preload'] = false;
+        Preload::purgedPage( '/while-off/' );
+        Preload::checkpoint();
+        YSCache::$settings['preload'] = true;
+        Preload::persist();
+        Preload::purgedPage( '/before-cancel/' );
+        Preload::checkpoint();
+        Preload::cancel();
+        Preload::purgedPage( '/after-cancel/' );
+        Preload::persist();
+        $pending = Preload::readState( $directory )['pending'];
+        expect_same( [ true, true ], [ isset( $pending['/while-off/'] ), isset( $pending['/after-cancel/'] ) ],
+            'A checkpoint that wrote nothing or was cancelled does not skip the shutdown write' );
 
         file_put_contents( $directory . '/preload.json', '{"pending":{"/ok/":3,"/../x/":4,"/neg/":-1},"attempts":{"/ok/":[7,"x"]},"seq":3,"full":"yes","last_error":"bad\u0001byte"}' );
         $state = Preload::readState( $directory );
