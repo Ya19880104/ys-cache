@@ -1236,6 +1236,12 @@ final class YSCacheInvalidation {
             $this->deferredPriceWrites[ $postId ] = true;
             return;
         }
+        // Customizer 預覽裡 WooCommerce 補產生圖片尺寸（wp_get_attachment_image_src 篩選器）：改產生只在預覽使用的 <尺寸>_preview
+        // （class-wc-regenerate-images.php:406-457），正式頁面用不到，圖片的上層文章與用到它的頁面都不清。真正改尺寸要等發佈，
+        // customize_save_after 清除全站。換檔案（_wp_attached_file）照常清除。
+        if ( $key === '_wp_attachment_metadata' && $post->post_type === 'attachment' && doing_filter( 'wp_get_attachment_image_src' ) && is_customize_preview() ) {
+            return;
+        }
         if ( apply_filters( 'ys_cache_rendered_post_meta', in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ), $key, $post ) ) {
             $this->postChanged( $post );
             // 精選圖片也顯示在前後文章的上一篇／下一篇（Blocksy、Storefront 商品、OceanWP 商品）。

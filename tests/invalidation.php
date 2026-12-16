@@ -162,6 +162,11 @@ function get_current_blog_id(): int {
     return $GLOBALS['blog_id'] ?? 1;
 }
 
+/** Customizer 預覽：$GLOBALS['customize_preview']，預設不是。 */
+function is_customize_preview(): bool {
+    return ! empty( $GLOBALS['customize_preview'] );
+}
+
 function get_post( int $id ): ?WP_Post {
     return $GLOBALS['posts'][ $id ] ?? null;
 }
@@ -2494,6 +2499,42 @@ foreach ( [ 'resizing for a visitor' => 'wp_get_attachment_image_src', 'resizing
     assert_scoped( [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ], ...( $resizing ? [] : [ $newsNeighbours ] ) ],
         $label . ' clears the pages that show the image' . ( $resizing ? ', not their neighbours' : ' and their neighbours' ) );
     assert_lookups( $resizing ? 0 : 4, $label );
+}
+
+// A59 Customizer 預覽裡 WooCommerce 補產生圖片尺寸：改產生只在預覽使用的 <尺寸>_preview，寫進 _wp_attachment_metadata
+// （class-wc-regenerate-images.php:406-457），正式頁面用不到。圖片的上層商品與用到圖片的頁面都不清，也不查引用；真正改尺寸要等發佈，
+// customize_save_after 清除全站。預覽裡其他的寫入照 A40：image_downsize 的即時縮圖外掛產生的是正式尺寸，換檔案（_wp_attached_file，
+// 例如核心產生尺寸時順便轉換圖片格式，image.php:294-349）是正式的改變，不在篩選器裡的寫入照樣清除前後篇。
+$imagePages = [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ];
+foreach ( [
+    'a preview size of a library image' => [ 'wp_get_attachment_image_src', $media, '_wp_attachment_metadata', [] ],
+    'a preview size of a product image' => [ 'wp_get_attachment_image_src', $productImage, '_wp_attachment_metadata', [] ],
+    'a size from image_downsize' => [ 'image_downsize', $media, '_wp_attachment_metadata', [ $imagePages ] ],
+    'a new file while resizing' => [ 'wp_get_attachment_image_src', $media, '_wp_attached_file', [ $imagePages ] ],
+    'editing the image' => [ null, $media, '_wp_attachment_metadata', [ $imagePages, $newsNeighbours ] ],
+] as $label => [ $hook, $image, $key, $expected ] ) {
+    $adjacentReset();
+    $GLOBALS['db'] = [ 'thumbnails' => [ 18 => [ 12 ] ], 'galleries' => [ 18 => [ 603 ] ] ];
+    $GLOBALS['customize_preview'] = true;
+    request();
+    $write = static function () use ( $image, $key ): void {
+        fire( 'updated_post_meta', 1, $image->ID, $key, $key === '_wp_attached_file' ? '2026/11/soap.webp' : [ 'width' => 600, 'height' => 600 ] );
+    };
+    if ( $hook !== null ) {
+        add_action( $hook, $write, 10, 0 );
+        fire( $hook, false, $image->ID, 'woocommerce_thumbnail', false );
+    } else {
+        $write();
+    }
+    fire( 'shutdown' );
+    $GLOBALS['db'] = [];
+    unset( $GLOBALS['customize_preview'] );
+    assert_count( 0, $label . ' in the Customizer preview' );
+    assert_scoped( $expected, $label . ' in the Customizer preview' );
+    assert_lookups( $hook === null ? 4 : 0, $label . ' in the Customizer preview' );
+    if ( $expected === [] && $GLOBALS['queries'] !== [] ) {
+        throw new RuntimeException( $label . ' in the Customizer preview looks up no references: ' . json_encode( $GLOBALS['queries'] ) );
+    }
 }
 
 // A41 固定網址含作者（%author%）時改作者：網址換了，前後篇連到它的網址也換了，查變更後的全部。固定網址沒有作者時不查（上一篇／下一篇
