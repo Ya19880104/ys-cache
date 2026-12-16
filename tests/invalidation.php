@@ -256,11 +256,13 @@ function get_permalink( int|WP_Post $post ): string|false {
     }
     $language = language_prefix( $GLOBALS['pll_posts'][ $post->ID ] ?? '' );
     // category_permalinks：文章的固定網址含第一個分類（%category%）。date_permalinks：含年與月（%year%/%monthnum%），取自物件的 post_date。
+    // author_permalinks：含作者（%author%），取自物件的 post_author（link-template.php:264-268）。
     $category = empty( $GLOBALS['category_permalinks'] ) ? '' : ( $GLOBALS['object_terms'][ $post->ID ][0] ?? 0 ) . '/';
     $date = empty( $GLOBALS['date_permalinks'] ) ? '' : str_replace( '-', '/', substr( $post->post_date, 0, 7 ) ) . '/';
+    $author = empty( $GLOBALS['author_permalinks'] ) ? '' : 'by-' . $post->post_author . '/';
     return match ( $post->post_type ) {
         'page' => home_url( $language . '/' . $post->post_name . '/' ),
-        'post' => home_url( $language . '/blog/' . $date . $category . $post->post_name . '/' ),
+        'post' => home_url( $language . '/blog/' . $date . $author . $category . $post->post_name . '/' ),
         'product' => home_url( $language . '/product/' . $post->post_name . '/' ),
         'novel', 'tome' => home_url( $language . '/' . $post->post_type . 's/' . $post->post_name . '/' ),
         default => home_url( '/?p=' . $post->ID ),
@@ -1285,6 +1287,48 @@ fire( 'wp_after_insert_post', $redated->ID, $redated, true, $news );
 fire( 'shutdown' );
 assert_count( 1, 're-dating a post in a menu after the save when the permalink has the date' );
 unset( $GLOBALS['date_permalinks'] );
+$GLOBALS['posts'] = $fixturePosts;
+
+// 改作者：舊作者的彙整不再列出它（固定網址含作者時網址也換了）。與改日期相同：寫入前記下舊網址與彙整，沒有經過 pre_post_update 的儲存
+// 由儲存後的比較補上；被選單引用的文章只在固定網址跟著換時才清除全站（選單與麵包屑不顯示作者）。
+$reauthored = new WP_Post( 12, 'post', 'publish', 0, 'news', 4, '2026-11-20 08:00:00' );
+$reauthoring = [ 'post_name' => 'news', 'post_parent' => 0, 'post_status' => 'publish', 'post_author' => 4 ];
+// U1 只有 pre_post_update。
+request();
+fire( 'pre_post_update', $news->ID, $reauthoring );
+$GLOBALS['posts'][12] = $reauthored;
+fire( 'shutdown' );
+assert_count( 0, 'changing the author of a post in a menu' );
+assert_scoped( [ $newsUrls ], 'changing the author captures the old address and author archive before the update' );
+if ( $GLOBALS['queries'] !== [] ) {
+    throw new RuntimeException( 'Changing the author without the author in the permalink should not look up site-wide references: ' . json_encode( $GLOBALS['queries'] ) );
+}
+$GLOBALS['posts'] = $fixturePosts;
+// U2 只有 wp_after_insert_post。
+request();
+$GLOBALS['posts'][12] = $reauthored;
+fire( 'wp_after_insert_post', $reauthored->ID, $reauthored, true, $news );
+fire( 'shutdown' );
+assert_count( 0, 'changing the author of a post in a menu without pre_post_update' );
+assert_scoped( [ [ ...$newsUrls, home_url( '/author/4/' ) ] ], 'changing the author without pre_post_update' );
+if ( $GLOBALS['queries'] !== [] ) {
+    throw new RuntimeException( 'Changing the author after the save should not look up site-wide references: ' . json_encode( $GLOBALS['queries'] ) );
+}
+$GLOBALS['posts'] = $fixturePosts;
+// U3、U4 固定網址含作者（author_permalinks）：網址換了，選單裡的連結也換了，清除全站（兩條路徑各自判斷）。
+$GLOBALS['author_permalinks'] = true;
+request();
+fire( 'pre_post_update', $news->ID, $reauthoring );
+$GLOBALS['posts'][12] = $reauthored;
+fire( 'shutdown' );
+assert_count( 1, 'changing the author of a post in a menu when the permalink has the author' );
+$GLOBALS['posts'] = $fixturePosts;
+request();
+$GLOBALS['posts'][12] = $reauthored;
+fire( 'wp_after_insert_post', $reauthored->ID, $reauthored, true, $news );
+fire( 'shutdown' );
+assert_count( 1, 'changing the author of a post in a menu after the save when the permalink has the author' );
+unset( $GLOBALS['author_permalinks'] );
 $GLOBALS['posts'] = $fixturePosts;
 $GLOBALS['db'] = [];
 
@@ -2407,6 +2451,23 @@ $scenario( static function () use ( $news, $save ): void {
     fire( 'transition_post_status', 'publish', 'publish', $news );
     fire( 'wp_after_insert_post', 12, $news, true, $tome );
 }, $newsNeighbours, 'post type change from a type without neighbours' );
+
+// A41 固定網址含作者（%author%）時改作者：網址換了，前後篇連到它的網址也換了，查變更後的全部。固定網址沒有作者時不查（上一篇／下一篇
+// 不顯示作者），只清新舊作者的彙整。
+$byOther = new WP_Post( 12, 'post', 'publish', 0, 'news', 4, '2026-11-20 08:00:00' );
+$GLOBALS['author_permalinks'] = true;
+$scenario( static function () use ( $news, $save, $byOther ): void {
+    $save( $news, $byOther, [ 'post_author' => 4 ] );
+    fire( 'wp_after_insert_post', 12, $byOther, true, $news );
+}, urls( '/blog/by-3/hotel/', '/blog/by-3/india/', '/blog/by-3/bravo/', '/blog/by-3/echo/' ), 'author change with the author in the permalink' );
+unset( $GLOBALS['author_permalinks'] );
+$adjacentReset();
+request();
+$save( $news, $byOther, [ 'post_author' => 4 ] );
+fire( 'wp_after_insert_post', 12, $byOther, true, $news );
+fire( 'shutdown' );
+assert_scoped( [ [ ...$newsUrls, home_url( '/author/4/' ) ] ], 'an author change clears the old and the new author archive' );
+assert_lookups( 0, 'an author change without the author in the permalink looks up no neighbours' );
 
 // A42 前後篇的網址超過 2048 個字元：略過（與本身網址的上限相同）。
 $adjacentReset();

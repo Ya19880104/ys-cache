@@ -657,8 +657,8 @@ final class YSCacheInvalidation {
      *   （下架、移到回收桶、刪除），adjacentUrls() 先查。
      * - 兩邊都有，類型、日期、排序或語言改了：位置換了，兩邊都全查。網站以 get_{previous|next}_post_excluded_terms 排除詞彙
      *   （1879、1906-1908，不限分類時也套用）而這篇文章的分類關係改了時，它可能剛被排除或剛恢復：也當成位置換了。
-     * - 位置沒變：移出的詞彙查變更前；連結顯示的內容（標題、網址、密碼、上層、精選圖片）改了時查變更後的全部，否則只查加入的詞彙。
-     *   只改內文時沒有要查的組。
+     * - 位置沒變：移出的詞彙查變更前；連結顯示的內容（標題、網址、密碼、上層、精選圖片）改了時查變更後的全部（固定網址含作者時，
+     *   改作者也換了網址），否則只查加入的詞彙。只改內文時沒有要查的組。
      */
     private function adjacentGroups( int $id ): array {
         $snapshot = $this->adjacentBefore[ $id ] ?? null;
@@ -687,7 +687,8 @@ final class YSCacheInvalidation {
         }
         $shown = isset( $this->adjacentShown[ $id ] ) || (string) $old->post_title !== (string) $new->post_title
             || (string) $old->post_name !== (string) $new->post_name || (int) $old->post_parent !== (int) $new->post_parent
-            || (string) ( $old->post_password ?? '' ) !== (string) ( $new->post_password ?? '' );
+            || (string) ( $old->post_password ?? '' ) !== (string) ( $new->post_password ?? '' )
+            || ( (int) $old->post_author !== (int) $new->post_author && get_permalink( $old ) !== get_permalink( $new ) );
         $groups = [
             self::adjacentGroup( $before, false, self::adjacentTermDiff( $before['terms'], $after['terms'] ) ),
             self::adjacentGroup( $after, $shown, $shown ? $after['terms'] : self::adjacentTermDiff( $after['terms'], $before['terms'] ) ),
@@ -987,7 +988,7 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * 更新寫入資料庫前：網址即將改變、改日期或文章即將下架時，記下變更前的網址與所屬分類；也記下上一篇／下一篇的位置
+     * 更新寫入資料庫前：網址即將改變、改日期或作者，或文章即將下架時，記下變更前的網址與所屬分類；也記下上一篇／下一篇的位置
      * （adjacentCapture()）。
      */
     public function postUpdating( $postId, $data ): void {
@@ -998,28 +999,34 @@ final class YSCacheInvalidation {
         $this->adjacentCapture( $before );
         $status = is_string( $data['post_status'] ?? null ) ? $data['post_status'] : $before->post_status;
         $date = is_string( $data['post_date'] ?? null ) ? $data['post_date'] : $before->post_date;
+        $author = is_numeric( $data['post_author'] ?? null ) ? (int) $data['post_author'] : (int) $before->post_author;
         // 改文章類型（例如從文章改成自訂文章類型）也換了網址：舊類型的固定網址與彙整要清除。
         $moved = (string) ( $data['post_name'] ?? $before->post_name ) !== (string) $before->post_name
             || (int) ( $data['post_parent'] ?? $before->post_parent ) !== (int) $before->post_parent
             || (string) ( $data['post_type'] ?? $before->post_type ) !== (string) $before->post_type
             || ! $this->publicPost( $before, $status );
-        // 改日期：舊的年、月、日彙整不再列出它；固定網址含日期時網址也換了。
+        // 改日期或作者：舊的年、月、日彙整或舊作者的彙整不再列出它；固定網址含日期或作者時網址也換了。
         $redated = (string) $date !== (string) $before->post_date;
-        if ( $moved || $redated ) {
+        $reauthored = $author !== (int) $before->post_author;
+        if ( $moved || $redated || $reauthored ) {
             $this->addUrls( self::postUrls( $before ) );
         }
-        // 被全站引用的文章：選單與麵包屑顯示標題與網址，不顯示日期；改日期只有在網址跟著換時才清除全站。
+        // 被全站引用的文章：選單與麵包屑顯示標題與網址，不顯示日期與作者；改日期或作者只有在網址跟著換時才清除全站。
         if ( $moved || (string) ( $data['post_title'] ?? $before->post_title ) !== (string) $before->post_title
-            || ( $redated && self::linkChangesWithDate( $before, $date ) ) ) {
+            || ( ( $redated || $reauthored ) && self::linkChanges( $before, $date, $author ) ) ) {
             $this->markIfReferenced( $before );
         }
     }
 
-    /** 固定網址是否含日期（%year% 等）：以變更前的副本換上新日期，比較固定網址（核心依物件的 post_date 產生，link-template.php:274）。 */
-    private static function linkChangesWithDate( \WP_Post $post, string $date ): bool {
-        $redated = clone $post;
-        $redated->post_date = $date;
-        return get_permalink( $redated ) !== get_permalink( $post );
+    /**
+     * 固定網址是否含日期或作者（%year%、%author% 等）：以變更前的副本換上新的日期與作者，比較固定網址（核心依物件的 post_date 與
+     * post_author 產生，link-template.php:264-274）。
+     */
+    private static function linkChanges( \WP_Post $post, string $date, int $author ): bool {
+        $changed = clone $post;
+        $changed->post_date = $date;
+        $changed->post_author = $author;
+        return get_permalink( $changed ) !== get_permalink( $post );
     }
 
     public function postSaved( $id, $post, $update = false, $before = null ): void {
@@ -1034,14 +1041,15 @@ final class YSCacheInvalidation {
         $moved = $before instanceof \WP_Post && ( (string) $before->post_name !== (string) $post->post_name
             || (int) $before->post_parent !== (int) $post->post_parent || (string) $before->post_type !== (string) $post->post_type );
         $redated = $before instanceof \WP_Post && (string) $before->post_date !== (string) $post->post_date;
-        // 後備：沒有經過 pre_post_update 的更新也要清除舊網址（改日期時是舊的日期彙整）。
-        if ( $wasPublic && $this->ownAddress( $before ) && ( ! $public || $moved || $redated ) ) {
+        $reauthored = $before instanceof \WP_Post && (int) $before->post_author !== (int) $post->post_author;
+        // 後備：沒有經過 pre_post_update 的更新也要清除舊網址（改日期或作者時是舊的日期與作者彙整）。
+        if ( $wasPublic && $this->ownAddress( $before ) && ( ! $public || $moved || $redated || $reauthored ) ) {
             $this->addUrls( self::postUrls( $before ) );
         }
-        // 新文章不會已被引用；更新時標題、網址或公開狀態改變才查詢（例如草稿發佈、排程文章上線）。改日期只有固定網址含日期時才算。
+        // 新文章不會已被引用；更新時標題、網址或公開狀態改變才查詢（例如草稿發佈、排程文章上線）。改日期或作者只有固定網址跟著換時才算。
         if ( $before instanceof \WP_Post && $this->ownAddress( $post )
             && ( $moved || $public !== $wasPublic || (string) $before->post_title !== (string) $post->post_title
-                || ( $redated && get_permalink( $before ) !== get_permalink( $post ) ) ) ) {
+                || ( ( $redated || $reauthored ) && get_permalink( $before ) !== get_permalink( $post ) ) ) ) {
             $this->markIfReferenced( $post );
         }
         $this->postChanged( $post );
