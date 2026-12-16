@@ -1145,6 +1145,9 @@ final class YSCacheInvalidation {
             $this->mark();
             return;
         }
+        // WooCommerce 在前台補產生缺少的圖片尺寸（wp_get_attachment_image_src 篩選器裡的 maybe_resize_image()，
+        // class-wc-regenerate-images.php:39、379-463）：任何訪客請求都可能遇到，只清用到這張圖片的頁面，不查前後文章。
+        $resizing = doing_filter( 'wp_get_attachment_image_src' );
         foreach ( $rows as $row ) {
             $postId = is_object( $row ) ? (int) ( $row->post_id ?? 0 ) : 0;
             $post = $postId > 0 && $postId !== $id ? get_post( $postId ) : null;
@@ -1152,6 +1155,9 @@ final class YSCacheInvalidation {
                 continue;
             }
             $this->postChanged( $post );
+            if ( $resizing ) {
+                continue;
+            }
             // 換檔案、編輯或刪除精選圖片：前後文章顯示的縮圖也換了（與 postMetaChanged() 的 _thumbnail_id 相同）。
             if ( ! empty( $row->featured ) && $this->ownAddress( $post ) && ! $this->globalPending() ) {
                 $this->adjacentShown[ $postId ] = true;

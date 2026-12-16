@@ -152,6 +152,11 @@ function doing_action( string $name ): bool {
     return in_array( $name, $GLOBALS['action_stack'], true );
 }
 
+/** 正在執行的篩選器（plugin.php 的 doing_filter() 與 doing_action() 看同一個堆疊）：測試以 fire() 觸發篩選器。 */
+function doing_filter( string $name ): bool {
+    return in_array( $name, $GLOBALS['action_stack'], true );
+}
+
 function get_post( int $id ): ?WP_Post {
     return $GLOBALS['posts'][ $id ] ?? null;
 }
@@ -2451,6 +2456,30 @@ $scenario( static function () use ( $news, $save ): void {
     fire( 'transition_post_status', 'publish', 'publish', $news );
     fire( 'wp_after_insert_post', 12, $news, true, $tome );
 }, $newsNeighbours, 'post type change from a type without neighbours' );
+
+// A40 WooCommerce 在前台補產生缺少的圖片尺寸：wp_get_attachment_image_src 篩選器裡的 maybe_resize_image() 寫入 _wp_attachment_metadata
+// （class-wc-regenerate-images.php:39、379-463），每個訪客請求都可能遇到。照舊清除用到這張圖片的頁面，不查前後篇，訪客的請求不多做查詢。
+// 同樣的寫入不在這個篩選器裡（例如後台編輯圖片）時照樣清除前後篇（A22）。
+foreach ( [ 'resizing for a visitor' => true, 'editing the image' => false ] as $label => $resizing ) {
+    $adjacentReset();
+    $GLOBALS['db'] = [ 'thumbnails' => [ 18 => [ 12 ] ], 'galleries' => [ 18 => [ 603 ] ] ];
+    request();
+    $resize = static function () use ( $media ): void {
+        fire( 'updated_post_meta', 1, $media->ID, '_wp_attachment_metadata', [ 'width' => 600, 'height' => 600 ] );
+    };
+    if ( $resizing ) {
+        add_action( 'wp_get_attachment_image_src', $resize, 10, 0 );
+        fire( 'wp_get_attachment_image_src', false, $media->ID, 'woocommerce_thumbnail', false );
+    } else {
+        $resize();
+    }
+    fire( 'shutdown' );
+    $GLOBALS['db'] = [];
+    assert_count( 0, $label );
+    assert_scoped( [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ], ...( $resizing ? [] : [ $newsNeighbours ] ) ],
+        $label . ' clears the pages that show the image' . ( $resizing ? ', not their neighbours' : ' and their neighbours' ) );
+    assert_lookups( $resizing ? 0 : 4, $label );
+}
 
 // A41 固定網址含作者（%author%）時改作者：網址換了，前後篇連到它的網址也換了，查變更後的全部。固定網址沒有作者時不查（上一篇／下一篇
 // 不顯示作者），只清新舊作者的彙整。
