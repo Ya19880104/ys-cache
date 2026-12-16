@@ -12,6 +12,8 @@ defined( 'ABSPATH' ) || exit;
  */
 final class YSCacheEarly {
     private const MARK = "<?php\n// YS CACHE guest reader v1";
+    /** drop-in 的 catch 這一行：開頭到這一行（含）的 md5 是這份 drop-in 的編號（dropinId()）。 */
+    private const CATCH_LINE = "} catch ( \\Throwable \$ysError ) {\n";
     private const NONCE_MARGIN = 300;
     /** 最近一次算出的語言建議清單（見 suggestionLanguages()）。 */
     public const LANGUAGES_OPTION = 'ys_cache_suggestion_languages';
@@ -889,7 +891,7 @@ final class YSCacheEarly {
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $restoreEmpty = is_file( $file ) && ( filesize( $file ) === 0 || str_contains( (string) file_get_contents( $file ), "// Restore empty drop-in\n" ) );
         $version = defined( 'YS_CACHE_VERSION' ) ? (string) YS_CACHE_VERSION : '';
-        return self::MARK . "\n// YS CACHE early cache v4 " . preg_replace( '~[^A-Za-z0-9._-]~', '', $version ) . "\n"
+        $head = self::MARK . "\n// YS CACHE early cache v4 " . preg_replace( '~[^A-Za-z0-9._-]~', '', $version ) . "\n"
             . ( $restoreEmpty ? "// Restore empty drop-in\n" : '' )
             . "if ( ! defined( 'ABSPATH' ) || defined( 'MULTISITE' ) && MULTISITE ) return;\n"
             . "// opcache 不重新檢查檔案（validate_timestamps=0）時，清空或刪除這個檔案之後仍會執行已編譯的版本：檔案是空的或不在就不送出。\n"
@@ -899,24 +901,39 @@ final class YSCacheEarly {
             . "try {\n"
             . '    $ysRead = require $ysReader;' . "\n"
             . '    if ( is_callable( $ysRead ) ) $ysRead( ' . var_export( $readerConfig, true ) . " );\n"
-            . "} catch ( \\Throwable \$ysError ) {\n"
-            . self::readerFailureCode( $config['directory'] )
-            . "}\n";
+            . self::CATCH_LINE;
+        return $head . self::readerFailureCode( $config['directory'], md5( $head ) ) . "}\n";
+    }
+
+    /**
+     * drop-in 的編號：開頭到 catch 這一行（含）的 md5（dropinCode() 寫進讀取器失敗標記的同一個值）。YSCacheGuard::readerError() 以它
+     * 判斷標記是不是目前這份 drop-in 留下的：外掛更新後，舊的 drop-in 載入新讀取器失敗、同一個請求就改寫了 drop-in 時，標記與 drop-in 的
+     * 修改時間常落在同一秒。設定與讀取器路徑以 var_export() 寫入，單一反斜線不會出現在字串裡，catch 這一行只會是真正的那一行。
+     * 沒有這一行（不是 YS CACHE 的 drop-in）時是空字串。
+     */
+    public static function dropinId( string $code ): string {
+        $end = strpos( $code, self::CATCH_LINE );
+        return $end === false ? '' : md5( substr( $code, 0, $end + strlen( self::CATCH_LINE ) ) );
     }
 
     /**
      * drop-in 的 catch 區塊（設計 3.2 節）：讀取器載入或執行失敗（版本不一致、在舊版 PHP 載入新語法）時照常交給 WordPress，並在
-     * 早期儲存區的上一層（快取儲存區）寫 early-reader-error.json，讓後台提示（YSCacheGuard::readerError()）。每 60 秒最多寫一次，
-     * 只寫已存在的目錄、不建立目錄；寫不進去也不影響請求。早期儲存區不能用時（目錄是空字串）不寫標記。產生的程式碼維持 PHP 8.0 語法。
+     * 早期儲存區的上一層（快取儲存區）寫 early-reader-error.json（記下這份 drop-in 的編號 $id），讓後台提示（YSCacheGuard::readerError()）。
+     * 每 60 秒最多寫一次，只寫已存在的目錄、不建立目錄；寫不進去也不影響請求。命令列（WP-CLI、系統排程的 php wp-cron.php）不寫：
+     * 命令列的 PHP 版本與使用者可能與網站不同（例如 PHP 7.4 的命令列載入 PHP 8 語法的讀取器必定失敗），網頁的提前快取卻正常；
+     * 以 root 執行時寫出的標記網頁使用者也改寫不了。早期儲存區不能用時（目錄是空字串）不寫標記。產生的程式碼維持 PHP 8.0 語法，
+     * 條件只用舊版 PHP 也能解析的寫法。
      */
-    private static function readerFailureCode( string $directory ): string {
+    private static function readerFailureCode( string $directory, string $id ): string {
         if ( $directory === '' ) {
             return "    // 讀取器與 drop-in 版本不一致或讀取失敗時，交給 WordPress 照常處理。\n";
         }
         return "    // 讀取器載入或執行失敗：照常交給 WordPress，並留下標記，讓設定頁與全站後台提示（每 60 秒最多寫一次，不建立目錄）。\n"
+            . "    // 命令列不寫：它的 PHP 版本與使用者可能與網站不同，網頁的提前快取卻正常。\n"
             . '    $ysMark = dirname( ' . var_export( $directory, true ) . " ) . '/early-reader-error.json';\n"
-            . "    if ( @is_dir( dirname( \$ysMark ) ) && ( ! @is_file( \$ysMark ) || (int) @filemtime( \$ysMark ) < time() - 60 ) ) {\n"
-            . "        @file_put_contents( \$ysMark, (string) json_encode( [ 't' => time(), 'class' => get_class( \$ysError ),\n"
+            . "    if ( ! in_array( PHP_SAPI, [ 'cli', 'phpdbg' ], true ) && ! ( defined( 'WP_CLI' ) && WP_CLI ) && @is_dir( dirname( \$ysMark ) )\n"
+            . "        && ( ! @is_file( \$ysMark ) || (int) @filemtime( \$ysMark ) < time() - 60 ) ) {\n"
+            . "        @file_put_contents( \$ysMark, (string) json_encode( [ 't' => time(), 'dropin' => " . var_export( $id, true ) . ", 'class' => get_class( \$ysError ),\n"
             . "            'message' => substr( \$ysError->getMessage(), 0, 300 ), 'file' => basename( \$ysError->getFile() ),\n"
             . "            'line' => \$ysError->getLine(), 'php' => PHP_VERSION ], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE ), LOCK_EX );\n"
             . "    }\n";

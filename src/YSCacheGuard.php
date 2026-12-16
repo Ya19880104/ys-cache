@@ -10,23 +10,30 @@ defined( 'ABSPATH' ) || exit;
  * - 防護資料夾（directory()）：快取儲存區旁的「<儲存區名稱>-guard」，與 drop-in 端用同一條路徑規則（3.4 節）。只由網頁請求建立
  *   （命令列可能是 root 或部署帳號，會建出網頁使用者用不了的資料夾）；權限 0700、擁有者是這個程序的使用者、不可以是 symlink。
  * - config.json：drop-in 端的防護讀的設定，內容只由選項決定（configPayload()），先寫暫存檔再改名（writeConfig()）。init 優先序 1 的
- *   ensure() 在 rev、修改時間或內容與選項記下的不一致時重寫；自動改寫（auto、repair）一小時最多 6 次，管理員與命令列不受限。
+ *   ensure() 在 rev、修改時間、擁有者、權限或內容與選項記下的不一致時重寫；自動改寫（auto、repair）一小時最多 6 次，管理員（包括主設定
+ *   的儲存）與命令列不受限。可能讀到舊選項的請求（rev 在它開始之後才遞增）不改寫也不刪除；寫入失敗後 60 秒內不再嘗試。
  * - 觀察模式預設關閉，只有管理員（manage_options）與命令列能開啟（saveSettings()）。rescueOff() 寫入 guard.off 立即停用；
  *   ensure() 永遠不刪 guard.off，只有 rescueOn() 刪除。
  * - YS_CACHE_GUARD 定義為 false 時完全不動作：不建立資料夾、不寫 config.json、不記清除。讀取器失敗的提示與防護無關，照常顯示。
  * - 選項（9.4 節）：ys_cache_guard 自動載入；_rev、_state、_secret、_runtime、_learned、_stats 不自動載入。這些名稱不符合
  *   YSCacheEarly::observeChanges() 與 YSCacheInvalidation::optionChanged() 的清除規則，儲存它們不會清除快取。
- * - 清除紀錄（setTrigger()、notePurge()）：防護資料夾的 purges.tsv。
- * - 讀取器失敗（readerError()、notices()）：drop-in 載入讀取器失敗時在快取儲存區留下 early-reader-error.json，所有網站的後台都提示。
+ *   寫入 ys_cache_guard、_runtime、_learned、_secret 而改變 configPayload() 結果的程式都要遞增 rev（bumpRev() 或 touch()）：ensure() 的
+ *   快路徑只比 rev 與檔案，不比內容。
+ * - 清除紀錄（setTrigger()、notePurge()）：防護資料夾的 purges.tsv，在 purges.lock 的鎖裡輪替與寫入。
+ * - 讀取器失敗（readerError()、notices()）：drop-in 在網頁請求載入讀取器失敗時在快取儲存區留下 early-reader-error.json（記下 drop-in
+ *   的編號），所有網站的後台都提示。
  */
 final class YSCacheGuard {
-    /** 管理員設定（自動載入）：mode、workers、cron_sources、cf_ranges、tele_routes、tele_actions，見 sanitize()。 */
+    /** 管理員設定（自動載入）：mode、workers、cron_sources、cron_exclude、cf_ranges、tele_routes、tele_actions，見 sanitize()。 */
     public const OPTION = 'ys_cache_guard';
-    /** config.json 的版本：['rev' => 遞增的整數, 'time' => 遞增當時的 Unix 秒]。 */
+    /**
+     * config.json 的版本：['rev' => 遞增的整數, 'time' => 遞增當時的 Unix 秒, 'admin' => 是否由管理員或命令列的動作遞增（下一次改寫
+     * 不計入、也不受一小時 6 次的上限限制）]。
+     */
     public const REV_OPTION = 'ys_cache_guard_rev';
     /**
      * 上次成功寫入的 config.json：['rev', 'mtime', 'hash'（整個檔案的 sha256）, 'auto'（一小時內成功的自動改寫時間）,
-     * 'blocked'（最近一次自動改寫被上限擋下的時間，最多每 5 分鐘更新）]。
+     * 'blocked'（最近一次自動改寫被上限擋下的時間，最多每 5 分鐘更新）, 'failed'（ensure() 最近一次寫入失敗的時間，成功後是 0）]。
      */
     public const STATE_OPTION = 'ys_cache_guard_state';
     /** 來源雜湊的金鑰：64 個小寫十六進位字元。 */
@@ -42,6 +49,8 @@ final class YSCacheGuard {
     public const CONFIG_FILE = 'config.json';
     public const OFF_FILE = 'guard.off';
     public const PURGE_FILE = 'purges.tsv';
+    /** 清除紀錄的鎖：量大小、輪替與寫入都在它的鎖裡。 */
+    public const PURGE_LOCK = 'purges.lock';
     /** 讀取器失敗標記：放在快取儲存區（YSCacheStorage::directory()），不在防護資料夾。 */
     public const READER_ERROR_FILE = 'early-reader-error.json';
     public const MAX_CONFIG_BYTES = 8192;
@@ -57,20 +66,26 @@ final class YSCacheGuard {
     /** W 已知時池大小是 W 加這個數；W 未知時池大小是 UNKNOWN_SLOTS。 */
     private const SLOT_MARGIN = 4;
     private const UNKNOWN_SLOTS = 32;
-    /** 手動的內部排程來源最多 4 個，學到的再取最近看到的 4 個。 */
+    /** 內部排程來源最多 4 個（3.8 節）：手動的優先，其餘取學到的、最近看到的來源。 */
     private const MAX_CRON_SOURCES = 4;
-    /** cf_ranges、tele_routes、tele_actions 各自的上限。 */
+    /** cron_exclude、cf_ranges、tele_routes、tele_actions 各自的上限。 */
     private const MAX_LIST = 16;
     private const MAX_ROUTE_LENGTH = 96;
     private const MAX_PATHS = 12;
+    /** 網址語言前綴的上限。 */
+    private const MAX_LANGUAGES = 12;
     /** 路徑前綴與端點名稱解碼後的長度上限（UTF-8 bytes）：寫進 config.json 時非 ASCII 字元最多膨脹成三倍。 */
     private const MAX_PREFIX_BYTES = 64;
     private const PURGE_LOG_BYTES = 1048576;
     /** 同一範圍的清除在這段時間（秒）內只記一次：巢狀的呼叫（invalidateSite() → YSCacheSettingsRepo::invalidate() → invalidate()）。 */
     private const PURGE_COLLAPSE = 1.0;
+    /** 一個請求最多記得這麼多個清除範圍，超過時只留最近的一半。 */
+    private const NOTED_LIMIT = 256;
     private const READER_ERROR_AGE = 86400;
     /** 改寫上限的提示紀錄（state 的 blocked）最多每隔這麼多秒更新一次。 */
     private const BLOCKED_REFRESH = 300;
+    /** ensure() 寫入失敗之後，這段時間（秒）內的請求不再收集、不再嘗試。 */
+    private const FAILURE_BACKOFF = 60;
     /** 測試用：取代 DIRECTORY_SEPARATOR（'/' 時檢查權限位元；'\\' 是 Windows，rename 失敗時退避重試）。 */
     private static ?string $separator = null;
     /** 測試用：取代 fpm_get_status()。 */
@@ -101,7 +116,9 @@ final class YSCacheGuard {
 
     /**
      * 儲存管理員設定。$source 是 admin（有 manage_options 的網頁請求）或 cli（命令列）；自動來源不能改設定，所以只有管理員與命令列
-     * 能開啟觀察。值有變才寫入並遞增 rev：關閉時刪除 config.json（不建立資料夾），開啟時重新收集執行期的值並立即寫入。
+     * 能開啟觀察。值有變才寫入並遞增 rev，開啟時重新收集執行期的值並立即寫入。結果是關閉時不論值有沒有變都刪除 config.json
+     * （不建立資料夾）：設定被刪除時設定頁顯示關閉，留下的檔案卻還在作用。設定在資料庫裡卻不在自動載入的清單時（其他工具關掉了
+     * 自動載入；值與資料庫相同時 update_option() 不改旗標）改回自動載入，settings() 與 ensure() 只讀自動載入的原值。
      * 寫入失敗（例如命令列碰不到資料夾）時設定照樣存下，交給下一個網頁請求的 ensure()。
      */
     public static function saveSettings( array $input, string $source ): bool {
@@ -111,17 +128,22 @@ final class YSCacheGuard {
         try {
             $before = self::settings();
             $next = self::sanitize( array_replace( $before, $input ) );
-            if ( $next === $before ) {
-                return true;
+            $changed = $next !== $before;
+            if ( $changed ) {
+                update_option( self::OPTION, $next, true );
+                self::bumpRev( true );
             }
-            update_option( self::OPTION, $next, true );
-            self::bumpRev();
+            if ( self::storedSettings() === null && function_exists( 'wp_set_option_autoload' ) ) {
+                wp_set_option_autoload( self::OPTION, true );
+            }
             if ( $next['mode'] !== 'observe' ) {
                 self::removeConfig();
                 return true;
             }
-            self::collect();
-            self::writeConfig( $source );
+            if ( $changed ) {
+                self::collect();
+                self::writeConfig( $source );
+            }
             return true;
         } catch ( \Throwable $error ) {
             return false;
@@ -145,8 +167,8 @@ final class YSCacheGuard {
             return;
         }
         update_option( self::SECRET_OPTION, bin2hex( random_bytes( 32 ) ), false );
-        if ( self::settings()['mode'] === 'observe' ) {
-            self::bumpRev();
+        if ( self::observing() ) {
+            self::bumpRev( true );
             self::writeConfig( YSCacheStorage::commandLine() ? 'cli' : 'admin' );
         }
     }
@@ -175,8 +197,10 @@ final class YSCacheGuard {
 
     /**
      * config.json 的內容：選項的純函式（ys_cache_guard、ys_cache_guard_runtime、ys_cache_guard_learned、ys_cache_guard_secret，
-     * 加上 ys_cache_guard_rev 的 rev 與時間）。不經過篩選器、home_url()、get_locale()、請求的主機或任何隨請求改變的值，
-     * 同樣的選項寫出逐位元組相同的檔案（多台主機各自的 config.json 也相同）。檔案的寫法見 configBytes()。
+     * 加上 ys_cache_guard_rev 的 rev 與時間）。不經過 home_url()、get_locale()、請求的主機或任何隨請求改變的值，同樣的選項寫出逐位元組
+     * 相同的檔案（多台主機各自的 config.json 也相同）。經過篩選器的只有收集當時的 woo_cookie、woo_handler（WooCommerce 自己也用這兩個
+     * 篩選器的結果）與 salt_fp（wp_salt() 經過 salt 篩選器，這是刻意的：篩選器改了鹽時 drop-in 算出的指紋不同，就知道自己的鹽不能用）。
+     * 改變這些選項、也改變這裡結果的程式都要遞增 rev，否則 ensure() 不會重寫檔案。檔案的寫法見 configBytes()。
      *
      * 結構（v 1，鍵依下列順序；讀取端（drop-in 第 1a 階段）缺少的鍵用預設值，型別不對或超過上限時整份不作用，認不得的鍵略過）：
      * - v：int，1。不是 1 時整份不作用。
@@ -186,7 +210,7 @@ final class YSCacheGuard {
      * - workers：int 0–256，預設 0（W 未知）。手動值（ys_cache_guard 的 workers，2–256）、FPM 回報的 w_fpm、drop-in 看到的 w_seen
      *   （ys_cache_guard_runtime）三者取最大，上限 256。
      * - workers_src：string，''、'manual'、'fpm' 或 'seen'，預設 ''。決定 workers 的來源；同值時依 manual、fpm、seen 的順序；W 未知時是 ''。
-     * - slots：int，workers 已知時是 workers + 4（最多 260），未知時 32，預設 32。g 池的槽位數。
+     * - slots：int，workers 已知時是 workers + 4（最多 260），未知時 32；缺少時依 workers 算出，有值時必須等於這個算式。g 池的槽位數。
      * - secret：string，64 個小寫十六進位字元，預設 ''（不計算來源雜湊）。ys_cache_guard_secret（寫入前一定先建立）。
      * - salt_fp：string，64 個小寫十六進位字元或 ''，預設 ''。hash_hmac( 'sha256', 'ys-cache-guard-salt-probe|v1', wp_salt( 'auth' ) )：
      *   drop-in 以 wp-config.php 的常數算出同樣的值，相同才表示它的鹽與 WordPress 一致。
@@ -195,22 +219,32 @@ final class YSCacheGuard {
      * - woo_handler：string，[A-Za-z0-9_\\] 1–100 個字元或 ''，預設 ''。woocommerce_session_handler 篩選器（預設 WC_Session_Handler）。
      * - login_cookie：string，同 woo_cookie 的格式，預設 ''。LOGGED_IN_COOKIE。
      * - locale：string，[A-Za-z0-9_] 2–20 個字元或 ''，預設 ''。已存的 WPLANG（選項不存在時用 WPLANG 常數；空值是 en_US）。
-     * - paths：list，每項 [ 種類, 前綴 ]，最多 12 項，預設 []。種類是 cart、checkout、thankyou、account、shop、product、category、tag；
+     * - lang_prefixes：list<string>，[a-z0-9_-] 1–32 個字元，排序，最多 12 個，預設 []。TranslatePress 的網址語言前綴：未經篩選的
+     *   外掛清單列出 TranslatePress 時，取已存的 trp_settings 的 url-slugs（ASCII 小寫），預設語言只在「預設語言也加子目錄」時列入。
+     * - paths：list，每項 [ 種類, 前綴, 精確 ]，最多 12 項，預設 []。種類是 cart、checkout、thankyou、account、shop、product、category、tag；
      *   前綴是網站路徑與語言前綴之後的路徑：解碼後的 UTF-8、ASCII 小寫、不以 / 開頭、以 / 結尾、沒有空的路徑段，不含空白、控制字元
-     *   與 " # % ? \，最多 64 bytes。依長度（bytes）由長到短、同長依字串排序，讀取端取第一個符合的前綴。來源：WooCommerce 的購物車、
-     *   結帳、我的帳號、商店頁與 YS CART 的購物車、結帳、付款完成、會員頁（已存的頁面 ID 加 post_name 鏈），以及 woocommerce_permalinks
-     *   的商品、分類、標籤基底原值（空值用 product、product-category、product-tag，%product_cat% 之後不算）；前綴重複時先收集的優先。
+     *   與 " # % ? \，最多 64 bytes。精確是 0 或 1：1 只比對前綴本身與「前綴 + page/<數字>/」，0 比對以前綴開頭的所有路徑。依前綴長度
+     *   （bytes）由長到短、同長依字串排序、同前綴時精確的在前，讀取端取第一個符合的項目。來源：WooCommerce 的購物車、結帳、我的帳號、
+     *   商店頁（精確）與 YS CART 的購物車、結帳、付款完成、會員頁（已存的頁面 ID 加 post_name 鏈），以及 woocommerce_permalinks 的商品、
+     *   分類、標籤基底原值（空值用 product、product-category、product-tag，%product_cat% 之後不算）；前綴與精確都相同時先收集的優先。
+     *   商品基底在商店頁底下（/shop/%product_cat%/）時，商店頁本身與分頁是 shop，其他路徑是 product。
      * - endpoints：object { order_received, order_pay }，各是一個路徑段（格式同前綴但不含 /），預設 'order-received'、'order-pay'。
-     *   woocommerce_checkout_order_received_endpoint、woocommerce_checkout_pay_endpoint 的原值。
-     * - cron_sources：list<string>，標準寫法的 IP（IPv4 對應的 IPv6 寫成 IPv4），排序，最多 8 個，預設 []。ys_cache_guard 的
-     *   cron_sources（最多 4 個）加上 ys_cache_guard_learned 最近看到的 4 個（同時間依 IP 排序）。
-     * - cf_ranges：list<string>，標準寫法的 CIDR（IPv4 前綴 8–32、IPv6 16–128），排序，最多 16 個，預設 []。另外信任的 Cloudflare 範圍。
-     * - tele_routes：list<string>，小寫的 REST 路由（[a-z0-9_-]+ 加一段以上的 /[a-z0-9_.-]+，不含 /wp-json/），最多 96 字元，排序，
+     *   woocommerce_checkout_order_received_endpoint、woocommerce_checkout_pay_endpoint 的原值解碼後（WooCommerce 以 sanitize_title()
+     *   存成百分比編碼）去掉頭尾的 / 並轉 ASCII 小寫；不合格時用預設值。
+     * - cron_sources：list<string>，標準寫法的 IP（IPv4 對應的 IPv6 寫成 IPv4），排序，最多 4 個，預設 []。ys_cache_guard 的 cron_sources
+     *   （手動，優先）加上 ys_cache_guard_learned 最近看到的來源（同時間依 IP 排序；ys_cache_guard 的 cron_exclude 列出的不算），共 4 個。
+     * - cf_ranges：list<string>，標準寫法的 CIDR（IPv4 前綴 8–32、IPv6 16–128；主機位元為 0；IPv4 對應的 IPv6 範圍寫成 IPv4），排序，
+     *   最多 16 個，預設 []。另外信任的 Cloudflare 範圍。
+     * - tele_routes：list<string>，小寫的 REST 路由（[a-z0-9_-]+ 加一段以上的 /[a-z0-9_.-]+，wp-json/ 之後的部分），最多 96 字元，排序，
      *   最多 16 條，預設 []。
      * - tele_actions：list<string>，admin-ajax 的 action（[A-Za-z0-9_-] 1–64 字元），排序，最多 16 個，預設 []。
      * - hash：string，64 個小寫十六進位字元：去掉 hash 成員之後的內容的 sha256。不符時整份不作用。
-     * 語言前綴與網站路徑不在這裡：drop-in 端用它本來就有的 $config（home_path、languages、language_slugs）去掉。
-     * 所有欄位都填到上限時約 7.6 KB，不超過 MAX_CONFIG_BYTES（8192）。
+     * 讀取端的比對：REMOTE_ADDR 先以 inet_pton()、inet_ntop() 寫成標準寫法（::ffff: 開頭的寫成 IPv4），與 cron_sources 完全相等、與
+     * cf_ranges 以遮罩比對。路徑先去掉網站路徑（drop-in 的 $config 的 home_path），整段 rawurldecode 後轉 ASCII 小寫，第一段是
+     * lang_prefixes 的值或 $config 的 language_slugs 的鍵時去掉，再依序比對 paths；種類是 checkout、而且接著是 endpoints 的名稱時是
+     * 付款完成或付款頁，種類是 thankyou 時也是付款完成。REST 路由取 /wp-json/ 之後的部分或 rest_route 參數的值，rawurldecode、
+     * 轉 ASCII 小寫、去掉頭尾的 / 之後與 tele_routes 完全相等。
+     * 所有欄位都填到上限時約 7.9 KB，不超過 MAX_CONFIG_BYTES（8192）。
      */
     public static function configPayload(): array {
         $settings = self::settings();
@@ -221,8 +255,6 @@ final class YSCacheGuard {
         if ( $workers > 0 ) {
             $source = $workers === $settings['workers'] ? 'manual' : ( $workers === $runtime['w_fpm'] ? 'fpm' : 'seen' );
         }
-        $sources = array_values( array_unique( array_merge( $settings['cron_sources'], self::learned() ) ) );
-        sort( $sources, SORT_STRING );
         return [
             'v'            => self::CONFIG_VERSION,
             'rev'          => $rev['rev'],
@@ -237,9 +269,10 @@ final class YSCacheGuard {
             'woo_handler'  => $runtime['woo_handler'],
             'login_cookie' => $runtime['login_cookie'],
             'locale'       => $runtime['locale'],
+            'lang_prefixes' => $runtime['lang_prefixes'],
             'paths'        => $runtime['paths'],
             'endpoints'    => $runtime['endpoints'],
-            'cron_sources' => $sources,
+            'cron_sources' => self::cronSources( $settings ),
             'cf_ranges'    => $settings['cf_ranges'],
             'tele_routes'  => $settings['tele_routes'],
             'tele_actions' => $settings['tele_actions'],
@@ -251,14 +284,14 @@ final class YSCacheGuard {
      * 讀取端驗證：檔案不超過 8192 bytes；以 ~,"hash":"([0-9a-f]{64})"\}\z~ 取出 hash，把這一段換成 } 之後的 sha256 要相同。
      * 先寫同一個資料夾裡的暫存檔（0600）再改名；Windows 上改名失敗時間隔 1–5 毫秒重試 3 次（被讀取中的檔案改名會失敗）。
      * $source 是 admin、cli、auto 或 repair：auto 與 repair 一小時內最多成功 6 次（失敗與重試不算），超過時不寫，沿用最後一份並提示；
-     * admin 與 cli 永遠允許、不計入。觀察關閉時不寫。
+     * admin 與 cli 永遠允許、不計入。觀察關閉時不寫。成功時清掉 ensure() 記下的寫入失敗。
      */
     public static function writeConfig( string $source ): bool {
         if ( self::disabled() || ! in_array( $source, self::SOURCES, true ) ) {
             return false;
         }
         try {
-            if ( self::settings()['mode'] !== 'observe' ) {
+            if ( ! self::observing() ) {
                 return false;
             }
             $now = time();
@@ -285,6 +318,7 @@ final class YSCacheGuard {
             $state['mtime'] = (int) @filemtime( $file );
             $state['hash'] = hash( 'sha256', $bytes );
             $state['auto'] = $counted ? array_merge( $recent, [ $now ] ) : $recent;
+            $state['failed'] = 0;
             self::saveState( $state );
             return true;
         } catch ( \Throwable $error ) {
@@ -293,21 +327,20 @@ final class YSCacheGuard {
     }
 
     /**
-     * init 優先序 1，只在網頁請求：觀察開啟時確認 config.json 是目前這一版，不一致才重寫（rev 改變是 auto，先重新收集執行期的值；
-     * 檔案缺少或內容不符是 repair）。只有修改時間不同、內容正確時不寫任何東西（多台主機共用資料庫時各自的檔案修改時間不同）。
-     * 觀察關閉時刪除 config.json，不再寫回。永遠不碰 guard.off。從沒儲存過防護設定的網站直接返回，不多任何查詢。
+     * init 優先序 1，只在網頁請求：觀察開啟時確認 config.json 是目前這一版，不一致才重寫。rev 改變時先重新收集執行期的值：由管理員或
+     * 命令列的動作遞增的（rev 的 admin）是 admin，其他是 auto；rev 沒變、檔案缺少、內容不符、不屬於資料夾的擁有者或 POSIX 上群組與
+     * 其他人有權限（3.9 節）是 repair。只有修改時間不同、內容正確時不寫任何東西（多台主機共用資料庫時各自的檔案修改時間不同）。
+     * 觀察關閉（或設定不在自動載入的清單：被刪除、資料庫還原、其他工具關掉了自動載入）時刪除 config.json，不再寫回；從沒儲存過
+     * 防護設定的網站只多一次 stat。rev 在這個請求開始之後才遞增時（stale()），這個請求的 alloptions 可能是舊的：不改寫也不刪除，
+     * 交給下一個請求。寫入失敗後 60 秒內的請求不再收集、不再嘗試。永遠不碰 guard.off。
      */
     public static function ensure(): void {
         if ( self::disabled() || YSCacheStorage::commandLine() ) {
             return;
         }
         try {
-            $stored = self::storedSettings();
-            if ( $stored === null ) {
-                return;
-            }
-            if ( self::sanitize( $stored )['mode'] !== 'observe' ) {
-                self::removeConfig();
+            if ( ( self::storedSettings()['mode'] ?? '' ) !== 'observe' ) {
+                self::removeConfig( true );
                 return;
             }
             $directory = self::directory( true );
@@ -315,26 +348,33 @@ final class YSCacheGuard {
                 return;
             }
             self::prime();
-            $rev = self::rev()['rev'];
+            $now = time();
+            $revision = self::rev();
+            $rev = $revision['rev'];
             $state = self::state();
             $file = $directory . '/' . self::CONFIG_FILE;
             clearstatcache( true, $file );
             $mtime = ! is_link( $file ) && is_file( $file ) ? (int) @filemtime( $file ) : 0;
-            if ( $mtime > 0 && $state['rev'] === $rev && $state['mtime'] === $mtime ) {
+            $sound = $mtime > 0 && self::sound( $file, $directory );
+            if ( $sound && $state['rev'] === $rev && $state['mtime'] === $mtime ) {
                 return;
             }
-            $source = $state['rev'] === $rev ? 'repair' : 'auto';
-            if ( $source === 'auto' ) {
-                if ( count( self::recent( $state['auto'], time() ) ) >= self::AUTO_WRITES_PER_HOUR ) {
-                    self::noteCapped( $state, time() );
-                    return;
-                }
+            if ( self::stale( $revision, $now ) || ( $state['failed'] > $now - self::FAILURE_BACKOFF && $state['failed'] <= $now ) ) {
+                return;
+            }
+            $source = $state['rev'] === $rev ? 'repair' : ( $revision['admin'] ? 'admin' : 'auto' );
+            $capped = $source !== 'admin' && count( self::recent( $state['auto'], $now ) ) >= self::AUTO_WRITES_PER_HOUR;
+            if ( $capped && $source === 'auto' ) {
+                self::noteCapped( $state, $now );
+                return;
+            }
+            if ( $source !== 'repair' ) {
                 self::collect();
             }
             self::secret();
             $payload = self::configPayload();
             $bytes = self::configBytes( $payload );
-            if ( $bytes !== '' && $mtime > 0 && (string) @file_get_contents( $file, false, null, 0, self::MAX_CONFIG_BYTES + 1 ) === $bytes ) {
+            if ( $sound && $bytes !== '' && (string) @file_get_contents( $file, false, null, 0, self::MAX_CONFIG_BYTES + 1 ) === $bytes ) {
                 // 內容已經是這一版（另一台主機寫的，或只有修改時間變了）：rev 或內容與紀錄不同時才記下。
                 $hash = hash( 'sha256', $bytes );
                 if ( $state['rev'] !== $payload['rev'] || $state['hash'] !== $hash ) {
@@ -345,19 +385,32 @@ final class YSCacheGuard {
                 }
                 return;
             }
-            self::writeConfig( $source );
+            if ( $capped ) {
+                self::noteCapped( $state, $now );
+                return;
+            }
+            if ( ! self::writeConfig( $source ) ) {
+                // 寫入失敗（資料夾滿了、唯讀、Windows 上檔案被開著）：60 秒內的請求不再收集、不再嘗試。不計入上限。
+                $failed = self::state();
+                $failed['failed'] = time();
+                self::saveState( $failed );
+            }
         } catch ( \Throwable $error ) {
         }
     }
 
-    /** 主設定儲存、drop-in 改寫之後：只遞增 rev（觀察開啟時），config.json 由下一個網頁請求的 ensure() 重寫。 */
-    public static function touch(): void {
+    /**
+     * 主設定儲存（$admin 為 true：管理員或命令列的動作，下一次改寫不計入上限）、drop-in 改寫之後：只遞增 rev（觀察開啟時），
+     * config.json 由下一個網頁請求的 ensure() 重寫。之後的批次改變 ys_cache_guard_runtime、ys_cache_guard_learned 而改變
+     * configPayload() 的結果時也呼叫它（見類別說明）。
+     */
+    public static function touch( bool $admin = false ): void {
         if ( self::disabled() ) {
             return;
         }
         try {
-            if ( self::settings()['mode'] === 'observe' ) {
-                self::bumpRev();
+            if ( self::observing() ) {
+                self::bumpRev( $admin );
             }
         } catch ( \Throwable $error ) {
         }
@@ -375,7 +428,7 @@ final class YSCacheGuard {
             $settings = self::settings();
             if ( $settings['mode'] !== 'off' ) {
                 update_option( self::OPTION, array_replace( $settings, [ 'mode' => 'off' ] ), true );
-                self::bumpRev();
+                self::bumpRev( true );
             }
             $directory = self::directory( ! YSCacheStorage::commandLine() );
             if ( $directory === '' ) {
@@ -421,34 +474,36 @@ final class YSCacheGuard {
     }
 
     /**
-     * 執行期的值（觀察開啟時；啟用、儲存設定與 rev 改變後的自動改寫前各收集一次）：WooCommerce 的 session cookie 名稱與 handler、
-     * 登入 cookie 名稱、鹽指紋、網站語言、商店頁的路徑前綴、付款完成與付款頁的端點名稱，以及 FPM 回報的工作程序上限 W_fpm。
-     * 只取已存的資料（未經篩選的外掛清單、頁面 ID 與 post_name 鏈、固定網址與端點的原值）；WooCommerce 的 cookie 與 handler
-     * 取它自己也用的篩選器結果。值有變才寫入 ys_cache_guard_runtime 並遞增 rev（下一次改寫算自動來源，受上限限制）。
+     * 執行期的值（觀察開啟時；啟用、儲存設定與 rev 改變後的改寫前各收集一次）：WooCommerce 的 session cookie 名稱與 handler、
+     * 登入 cookie 名稱、鹽指紋、網站語言、TranslatePress 的網址語言前綴、商店頁的路徑前綴、付款完成與付款頁的端點名稱，以及 FPM 回報的
+     * 工作程序上限 W_fpm。只取已存的資料（未經篩選的外掛清單、頁面 ID 與 post_name 鏈、固定網址與端點的原值、trp_settings）；
+     * WooCommerce 的 cookie 與 handler 取它自己也用的篩選器結果。值有變才寫入 ys_cache_guard_runtime 並遞增 rev（沿用目前 rev 的
+     * admin：管理員的動作之後收集到的改變一起算管理員的寫入，其他的算自動來源，受上限限制）。
      */
     public static function collect(): array {
         $current = self::runtime();
-        if ( self::disabled() || self::settings()['mode'] !== 'observe' ) {
+        if ( self::disabled() || ! self::observing() ) {
             return $current;
         }
         $woo = YSCacheEarly::pluginListed( '~(?:\A|/)woocommerce\.php\z~' );
         $cookie = $woo && defined( 'COOKIEHASH' ) && function_exists( 'apply_filters' ) ? apply_filters( 'woocommerce_cookie', 'wp_woocommerce_session_' . COOKIEHASH ) : '';
         $handler = $woo && function_exists( 'apply_filters' ) ? apply_filters( 'woocommerce_session_handler', 'WC_Session_Handler' ) : '';
         $next = self::cleanRuntime( [
-            'woo_cookie'   => is_string( $cookie ) ? $cookie : '',
-            'woo_handler'  => is_string( $handler ) ? $handler : '',
-            'login_cookie' => defined( 'LOGGED_IN_COOKIE' ) && is_string( LOGGED_IN_COOKIE ) ? LOGGED_IN_COOKIE : '',
-            'salt_fp'      => function_exists( 'wp_salt' ) ? hash_hmac( 'sha256', self::SALT_PROBE, (string) wp_salt( 'auth' ) ) : '',
-            'locale'       => self::locale(),
-            'paths'        => self::collectPaths( $woo, YSCacheEarly::ysCartActive() ),
-            'endpoints'    => [
-                'order_received' => self::lower( trim( (string) self::scalarOption( 'woocommerce_checkout_order_received_endpoint' ) ) ),
-                'order_pay'      => self::lower( trim( (string) self::scalarOption( 'woocommerce_checkout_pay_endpoint' ) ) ),
+            'woo_cookie'    => is_string( $cookie ) ? $cookie : '',
+            'woo_handler'   => is_string( $handler ) ? $handler : '',
+            'login_cookie'  => defined( 'LOGGED_IN_COOKIE' ) && is_string( LOGGED_IN_COOKIE ) ? LOGGED_IN_COOKIE : '',
+            'salt_fp'       => function_exists( 'wp_salt' ) ? hash_hmac( 'sha256', self::SALT_PROBE, (string) wp_salt( 'auth' ) ) : '',
+            'locale'        => self::locale(),
+            'lang_prefixes' => self::languagePrefixes(),
+            'paths'         => self::collectPaths( $woo, YSCacheEarly::ysCartActive() ),
+            'endpoints'     => [
+                'order_received' => self::endpoint( 'woocommerce_checkout_order_received_endpoint' ),
+                'order_pay'      => self::endpoint( 'woocommerce_checkout_pay_endpoint' ),
             ],
         ] + self::workers( $current, self::fpmStatus(), self::settings()['workers'] ) );
         if ( $next !== $current ) {
             update_option( self::RUNTIME_OPTION, $next, false );
-            self::bumpRev();
+            self::bumpRev( self::rev()['admin'] );
         }
         return $next;
     }
@@ -482,7 +537,8 @@ final class YSCacheGuard {
      * 清除紀錄：在防護資料夾的 purges.tsv 加一行「Unix 毫秒、範圍、觸發來源、掛勾、使用者 ID、是否命令列（1 或 0）」，以 tab 分隔。
      * 範圍是 site 或路徑（去掉控制字元與空白，最多 200 bytes）；觸發來源是 setTrigger() 的選項名稱（只用在它之後的第一筆全站清除）、
      * 呼叫端給的名稱（settings、dropin、reattach）或 -；掛勾是 current_filter()；使用者在 WordPress 決定登入者之後才記，之前是 0。
-     * 同一範圍 1 秒內（setTrigger() 之後重新計算）只記一次，巢狀的清除只寫一行。檔案達到 1 MB 時改名成 purges.tsv.1。
+     * 同一範圍 1 秒內（setTrigger() 之後重新計算）只記一次，巢狀的清除只寫一行；記過的範圍最多留 256 個（超過時只留最近的一半，
+     * 長時間的命令列工作清除成千上萬個路徑時記憶體不會一直增加）。寫入見 appendPurge()：檔案達到 1 MB 時改名成 purges.tsv.1。
      * 觀察關閉、資料夾不存在或檢查不過（不建立）、紀錄檔是 symlink 時不寫；任何錯誤都不往外丟。
      */
     public static function notePurge( string $scope, string $trigger = '' ): void {
@@ -490,7 +546,7 @@ final class YSCacheGuard {
             return;
         }
         try {
-            if ( self::settings()['mode'] !== 'observe' ) {
+            if ( ! self::observing() ) {
                 return;
             }
             $scope = substr( (string) preg_replace( '~[\x00-\x20\x7f]+~', '', $scope ), 0, 200 );
@@ -499,7 +555,12 @@ final class YSCacheGuard {
             if ( isset( self::$noted[ $scope ] ) && $now - self::$noted[ $scope ] < self::PURGE_COLLAPSE ) {
                 return;
             }
+            // 最近記的排在最後。
+            unset( self::$noted[ $scope ] );
             self::$noted[ $scope ] = $now;
+            if ( count( self::$noted ) > self::NOTED_LIMIT ) {
+                self::$noted = array_slice( self::$noted, - intdiv( self::NOTED_LIMIT, 2 ), null, true );
+            }
             if ( $scope === 'site' && self::$trigger !== '' ) {
                 $trigger = self::$trigger;
                 self::$trigger = '';
@@ -510,9 +571,35 @@ final class YSCacheGuard {
             }
             $hook = function_exists( 'current_filter' ) ? current_filter() : '';
             $user = function_exists( 'did_action' ) && did_action( 'set_current_user' ) && function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
-            $line = (int) floor( $now * 1000 ) . "\t" . $scope . "\t" . self::field( $trigger ) . "\t" . self::field( is_string( $hook ) ? $hook : '' )
-                . "\t" . $user . "\t" . ( YSCacheStorage::commandLine() ? '1' : '0' ) . "\n";
-            $file = $directory . '/' . self::PURGE_FILE;
+            self::appendPurge( $directory, (int) floor( $now * 1000 ) . "\t" . $scope . "\t" . self::field( $trigger ) . "\t"
+                . self::field( is_string( $hook ) ? $hook : '' ) . "\t" . $user . "\t" . ( YSCacheStorage::commandLine() ? '1' : '0' ) . "\n" );
+        } catch ( \Throwable $error ) {
+        }
+    }
+
+    /**
+     * 在 purges.lock 的鎖裡把一行加到 purges.tsv：拿到鎖之後才量大小，達到 1 MB 時改名成 purges.tsv.1。量大小、改名與寫入都在鎖裡，
+     * 另一個程序剛輪替完時不會再輪替一次（把它剛寫的新檔改名、蓋掉 1 MB 的 .1）。鎖檔或紀錄檔是 symlink、拿不到鎖時不寫。
+     * 這個程序建立的檔案不屬於資料夾的擁有者時（沒有 posix 擴充、以 root 執行的命令列，usable() 無從比對使用者）刪掉，不留給網頁
+     * 使用者寫不進去的檔案；不屬於資料夾擁有者的鎖檔也刪掉，這一行不記。
+     */
+    private static function appendPurge( string $directory, string $line ): void {
+        $lock = $directory . '/' . self::PURGE_LOCK;
+        $file = $directory . '/' . self::PURGE_FILE;
+        clearstatcache( true, $lock );
+        $fresh = ! is_file( $lock );
+        $handle = is_link( $lock ) ? false : @fopen( $lock, 'c' );
+        if ( $handle === false ) {
+            return;
+        }
+        $owned = self::ownedBy( $lock, $directory );
+        try {
+            if ( ! $owned || ! flock( $handle, LOCK_EX ) ) {
+                return;
+            }
+            if ( $fresh ) {
+                @chmod( $lock, 0600 );
+            }
             clearstatcache( true, $file );
             if ( is_link( $file ) ) {
                 return;
@@ -520,18 +607,32 @@ final class YSCacheGuard {
             $size = @filesize( $file );
             if ( is_int( $size ) && $size >= self::PURGE_LOG_BYTES ) {
                 @rename( $file, $file . '.1' );
+                clearstatcache( true, $file );
             }
             $created = ! is_file( $file );
-            if ( @file_put_contents( $file, $line, FILE_APPEND | LOCK_EX ) !== false && $created ) {
-                @chmod( $file, 0600 );
+            if ( @file_put_contents( $file, $line, FILE_APPEND ) === false || ! $created ) {
+                return;
             }
-        } catch ( \Throwable $error ) {
+            if ( self::ownedBy( $file, $directory ) ) {
+                @chmod( $file, 0600 );
+            } else {
+                @unlink( $file );
+            }
+        } finally {
+            // 關閉檔案同時放開鎖。
+            fclose( $handle );
+            if ( ! $owned ) {
+                @unlink( $lock );
+            }
         }
     }
 
     /**
-     * 讀取器失敗標記（drop-in 寫在快取儲存區的 early-reader-error.json）：24 小時內、比目前的 drop-in 新，而且 drop-in 是 YS CACHE 的
-     * 才算數（外掛更新改寫 drop-in 之後，舊的失敗就過去了）。內容讀不懂時仍算失敗，只是沒有細節。沒有時回傳 null。
+     * 讀取器失敗標記（drop-in 寫在快取儲存區的 early-reader-error.json）：24 小時內、drop-in 是 YS CACHE 的，而且是目前這份 drop-in
+     * 留下的才算數（外掛更新改寫 drop-in 之後，舊的失敗就過去了）。標記記下 drop-in 的編號（YSCacheEarly::dropinId()）時，編號要是
+     * 目前這份的、時間不早於 drop-in 的修改時間：舊的 drop-in 失敗、同一個請求就改寫了 drop-in 時兩者常落在同一秒，只比整秒的時間分不出
+     * 先後。沒有編號（內容讀不懂）時只比時間，與 drop-in 的修改時間同一秒算過去了（目前這份仍失敗時 60 秒內會再寫一次）。
+     * 內容讀不懂時仍算失敗，只是沒有細節。沒有時回傳 null。
      *
      * @return array{t:int,class:string,message:string,file:string,line:int,php:string}|null
      */
@@ -550,8 +651,18 @@ final class YSCacheGuard {
             $record = is_string( $raw ) ? json_decode( $raw, true ) : null;
             $record = is_array( $record ) ? $record : [];
             $time = is_int( $record['t'] ?? null ) ? $record['t'] : (int) @filemtime( $file );
-            $dropin = (int) @filemtime( WP_CONTENT_DIR . '/advanced-cache.php' );
-            if ( $time <= time() - self::READER_ERROR_AGE || $time < $dropin ) {
+            $id = is_string( $record['dropin'] ?? null ) ? $record['dropin'] : '';
+            $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
+            $changed = (int) @filemtime( $dropin );
+            if ( $time <= time() - self::READER_ERROR_AGE ) {
+                return null;
+            }
+            if ( $id !== '' ) {
+                $code = @file_get_contents( $dropin, false, null, 0, 1048576 );
+                if ( $time < $changed || $id !== YSCacheEarly::dropinId( is_string( $code ) ? $code : '' ) ) {
+                    return null;
+                }
+            } elseif ( $time <= $changed ) {
                 return null;
             }
             $text = static fn ( $value ): string => is_string( $value ) && strlen( $value ) <= 1200 ? $value : '';
@@ -595,7 +706,7 @@ final class YSCacheGuard {
                 }
                 self::printNotice( 'notice-error', $sentences, $link );
             }
-            if ( ! self::disabled() && self::settings()['mode'] === 'observe' && self::state()['blocked'] > time() - 3600 ) {
+            if ( ! self::disabled() && self::observing() && self::state()['blocked'] > time() - 3600 ) {
                 self::printNotice( 'notice-warning', [ esc_html( sprintf(
                     /* translators: %d: how many automatic rewrites are allowed in an hour. */
                     __( 'The DoS protection settings file was rewritten automatically more than %d times in an hour, so automatic rewrites have stopped and the last file stays in use.', 'ys-cache' ),
@@ -650,14 +761,18 @@ final class YSCacheGuard {
         return ( self::$separator ?? DIRECTORY_SEPARATOR ) === '/';
     }
 
-    /** 先寫同一個資料夾裡的暫存檔再改名；Windows 上改名失敗時退避重試 3 次。暫存檔一定刪除。 */
+    /**
+     * 先寫同一個資料夾裡的暫存檔再改名；Windows 上改名失敗時退避重試 3 次。暫存檔不屬於資料夾的擁有者時（沒有 posix 擴充、以 root
+     * 執行的命令列，usable() 無從比對使用者）不用：drop-in 端不接受這樣的 config.json（3.4 節）。暫存檔一定刪除。
+     */
     private static function replace( string $directory, string $file, string $bytes ): bool {
         $tmp = @tempnam( $directory, '.config-' );
         if ( ! is_string( $tmp ) || $tmp === '' ) {
             return false;
         }
         try {
-            if ( realpath( dirname( $tmp ) ) !== realpath( $directory ) || @file_put_contents( $tmp, $bytes ) !== strlen( $bytes ) ) {
+            if ( realpath( dirname( $tmp ) ) !== realpath( $directory ) || ! self::ownedBy( $tmp, $directory )
+                || @file_put_contents( $tmp, $bytes ) !== strlen( $bytes ) ) {
                 return false;
             }
             @chmod( $tmp, 0600 );
@@ -687,13 +802,49 @@ final class YSCacheGuard {
         return substr( $body, 0, -1 ) . ',"hash":"' . hash( 'sha256', $body ) . '"}';
     }
 
-    /** 觀察關閉：刪除 config.json（只在資料夾通過檢查時，不建立資料夾）。 */
-    private static function removeConfig(): void {
+    /**
+     * 觀察關閉：刪除 config.json（只在資料夾通過檢查時，不建立資料夾）。先看檔案在不在：從沒開過觀察的網站只多一次 stat，不查選項。
+     * $request 為 true 時是 ensure()：可能讀到舊選項的請求（stale()）不刪，交給下一個請求。
+     */
+    private static function removeConfig( bool $request = false ): void {
         $path = self::path();
         $file = $path === '' ? '' : $path . '/' . self::CONFIG_FILE;
-        if ( $file !== '' && ( is_file( $file ) || is_link( $file ) ) && self::directory() !== '' ) {
-            @unlink( $file );
+        if ( $file === '' || ! ( is_file( $file ) || is_link( $file ) ) || ( $request && self::stale( self::rev(), time() ) ) || self::directory() === '' ) {
+            return;
         }
+        @unlink( $file );
+    }
+
+    /**
+     * 這個請求可能讀到舊選項：rev 在請求開始（REQUEST_TIME）之後才遞增（同一秒也算）。請求開始時載入的 alloptions（沒有持久物件快取時
+     * 是這個請求自己的快取，有的話也只在開始時取一次）可能還沒有那次儲存的值，以它寫出的檔案會把舊設定蓋上新的 rev，之後的請求都以為
+     * 檔案是最新的。rev 的時間在未來時（多台主機的時鐘不同）不算，否則一直不寫。
+     */
+    private static function stale( array $revision, int $now ): bool {
+        $started = (int) ( $_SERVER['REQUEST_TIME'] ?? 0 );
+        return $started > 0 && $revision['time'] >= $started && $revision['time'] <= $now;
+    }
+
+    /** 檔案屬於資料夾的擁有者（沒有 posix 擴充時 usable() 無從比對使用者，以這個確認這個程序建立的檔案）。 */
+    private static function ownedBy( string $file, string $directory ): bool {
+        clearstatcache( true, $file );
+        $owner = @fileowner( $file );
+        return $owner !== false && $owner === @fileowner( $directory );
+    }
+
+    /**
+     * config.json 屬於資料夾的擁有者，POSIX 上群組與其他人也沒有任何權限（3.9 節：不符時重寫；chmod、chown 不改修改時間）。
+     * 呼叫端剛以 filemtime() 讀過這個檔案，權限與擁有者取自同一份 stat 快取。
+     */
+    private static function sound( string $file, string $directory ): bool {
+        $perms = @fileperms( $file );
+        $owner = @fileowner( $file );
+        return $perms !== false && $owner !== false && ( ! self::posix() || ( $perms & 0077 ) === 0 ) && $owner === @fileowner( $directory );
+    }
+
+    /** 觀察開啟：只看自動載入的原值的 mode，不做完整的 sanitize()（清除紀錄與 touch() 在每次清除、儲存時呼叫）。 */
+    private static function observing(): bool {
+        return ( self::storedSettings()['mode'] ?? '' ) === 'observe';
     }
 
     /** 誰能改設定：admin 是有 manage_options 的網頁請求，cli 是命令列；自動來源（auto、repair）不能。 */
@@ -716,24 +867,41 @@ final class YSCacheGuard {
 
     /**
      * 管理員設定的格式：mode 是 observe 或 off（預設）；workers 是手動的工作程序上限 W（2–256，其他是 0，代表自動偵測）；
-     * cron_sources（內部排程來源的 IP，最多 4 個）、cf_ranges（另外信任的 Cloudflare CIDR，最多 16 個）、tele_routes（遙測 REST 路由，
-     * 最多 16 條）、tele_actions（遙測 admin-ajax action，最多 16 個）接受陣列，或以空白、換行、逗號分隔的字串；不合格的丟掉，
-     * 換成標準寫法後去除重複、排序，再截到上限。
+     * cron_sources（手動的內部排程來源 IP，最多 4 個）、cron_exclude（不採用的學到的來源 IP，最多 16 個，只在 WordPress 端使用）、
+     * cf_ranges（另外信任的 Cloudflare CIDR，最多 16 個，見 canonicalRange()）、tele_routes（遙測 REST 路由，最多 16 條，見 route()）、
+     * tele_actions（遙測 admin-ajax action，最多 16 個）接受陣列，或以空白、換行、逗號分隔的字串；不合格的丟掉，換成標準寫法後去除重複、
+     * 排序，再截到上限。
      */
     private static function sanitize( array $input ): array {
         $workers = $input['workers'] ?? 0;
         $workers = is_int( $workers ) || ( is_string( $workers ) && preg_match( '~\A\s*[0-9]{1,6}\s*\z~', $workers ) === 1 ) ? (int) $workers : 0;
+        $ip = static fn ( string $value ): string => self::canonicalIp( $value );
         return [
             'mode'         => ( $input['mode'] ?? '' ) === 'observe' ? 'observe' : 'off',
             'workers'      => $workers >= self::MIN_WORKERS && $workers <= self::MAX_WORKERS ? $workers : 0,
-            'cron_sources' => self::sortedList( $input['cron_sources'] ?? [], static fn ( string $value ): string => self::canonicalIp( $value ), self::MAX_CRON_SOURCES ),
+            'cron_sources' => self::sortedList( $input['cron_sources'] ?? [], $ip, self::MAX_CRON_SOURCES ),
+            'cron_exclude' => self::sortedList( $input['cron_exclude'] ?? [], $ip, self::MAX_LIST ),
             'cf_ranges'    => self::sortedList( $input['cf_ranges'] ?? [], static fn ( string $value ): string => self::canonicalRange( $value ), self::MAX_LIST ),
-            'tele_routes'  => self::sortedList( $input['tele_routes'] ?? [], static function ( string $value ): string {
-                $route = self::lower( trim( $value, '/' ) );
-                return strlen( $route ) <= self::MAX_ROUTE_LENGTH && preg_match( '~\A[a-z0-9_-]+(?:/[a-z0-9_.-]+)+\z~', $route ) === 1 ? $route : '';
-            }, self::MAX_LIST ),
+            'tele_routes'  => self::sortedList( $input['tele_routes'] ?? [], static fn ( string $value ): string => self::route( $value ), self::MAX_LIST ),
             'tele_actions' => self::sortedList( $input['tele_actions'] ?? [], static fn ( string $value ): string => preg_match( '~\A[A-Za-z0-9_-]{1,64}\z~', $value ) === 1 ? $value : '', self::MAX_LIST ),
         ];
+    }
+
+    /**
+     * 遙測 REST 路由的標準寫法，與讀取端處理請求的步驟相同：?rest_route=… 取參數的值，rawurldecode、轉 ASCII 小寫、去掉頭尾的 /，
+     * 含 wp-json 這一段時（貼上 /wp-json/…、/en/wp-json/… 或完整網址）只取它之後的部分。不合格（只有一段、含其他字元、超過 96 字元）
+     * 時是空字串。
+     */
+    private static function route( string $value ): string {
+        if ( preg_match( '~(?:\A|[?&])rest_route=([^&#]*)~i', $value, $match ) === 1 ) {
+            $value = $match[1];
+        }
+        $route = trim( self::lower( rawurldecode( $value ) ), '/' );
+        $at = strpos( '/' . $route . '/', '/wp-json/' );
+        if ( $at !== false ) {
+            $route = trim( substr( $route, $at + 8 ), '/' );
+        }
+        return strlen( $route ) <= self::MAX_ROUTE_LENGTH && preg_match( '~\A[a-z0-9_-]+(?:/[a-z0-9_.-]+)+\z~', $route ) === 1 ? $route : '';
     }
 
     /** 清單：陣列或以空白、逗號分隔的字串，每項換成標準寫法（不合格是空字串），去除重複、排序後截到上限。 */
@@ -764,19 +932,35 @@ final class YSCacheGuard {
         return is_string( $ip ) ? $ip : '';
     }
 
-    /** CIDR 的標準寫法；前綴 IPv4 要 8–32、IPv6 要 16–128（太寬的範圍等於信任所有人）。不合格時是空字串。 */
+    /**
+     * CIDR 的標準寫法：網路位址（主機位元歸零，inet_ntop() 的寫法）加前綴，同一個範圍只有一種寫法。IPv4 對應的 IPv6 範圍
+     * （::ffff:0:0/96 之內）寫成 IPv4、前綴減 96：讀取端把 ::ffff: 開頭的 REMOTE_ADDR 寫成 IPv4 再比對，IPv6 的寫法永遠比對不到。
+     * 前綴 IPv4 要 8–32、IPv6 要 16–128（太寬的範圍等於信任所有人）。不合格時是空字串。
+     */
     private static function canonicalRange( string $value ): string {
         $parts = explode( '/', $value );
         if ( count( $parts ) !== 2 || preg_match( '~\A[0-9]{1,3}\z~', $parts[1] ) !== 1 || filter_var( $parts[0], FILTER_VALIDATE_IP ) === false ) {
             return '';
         }
         $packed = @inet_pton( $parts[0] );
-        $ip = is_string( $packed ) ? @inet_ntop( $packed ) : false;
         $bits = (int) $parts[1];
-        if ( ! is_string( $ip ) || $bits > strlen( $packed ) * 8 || $bits < ( strlen( $packed ) === 4 ? 8 : 16 ) ) {
+        if ( ! is_string( $packed ) ) {
             return '';
         }
-        return $ip . '/' . $bits;
+        if ( strlen( $packed ) === 16 && $bits >= 96 && strncmp( $packed, str_repeat( "\0", 10 ) . "\xff\xff", 12 ) === 0 ) {
+            $packed = substr( $packed, 12 );
+            $bits -= 96;
+        }
+        $length = strlen( $packed );
+        if ( $bits > $length * 8 || $bits < ( $length === 4 ? 8 : 16 ) ) {
+            return '';
+        }
+        for ( $byte = 0; $byte < $length; $byte++ ) {
+            $keep = max( 0, min( 8, $bits - $byte * 8 ) );
+            $packed[ $byte ] = chr( ord( $packed[ $byte ] ) & ( 0xff << ( 8 - $keep ) & 0xff ) );
+        }
+        $ip = @inet_ntop( $packed );
+        return is_string( $ip ) ? $ip . '/' . $bits : '';
     }
 
     /** 只轉 ASCII 的小寫（PHP 8.2 以前的 strtolower() 依 locale，會改到 UTF-8 的位元組）；drop-in 端用同樣的規則比對。 */
@@ -789,7 +973,10 @@ final class YSCacheGuard {
         return self::cleanRuntime( YSCacheEarly::storedOption( self::RUNTIME_OPTION ) );
     }
 
-    /** 執行期的值的格式（見 configPayload() 的說明）：只檢查、不改寫，不合格的欄位換成預設值；paths 去掉重複、截到 12 項後排序。 */
+    /**
+     * 執行期的值的格式（見 configPayload() 的說明）：只檢查、不改寫，不合格的欄位換成預設值；lang_prefixes 去掉重複、排序後截到 12 個；
+     * paths 去掉重複、截到 12 項後排序。
+     */
     private static function cleanRuntime( $value ): array {
         $value = is_array( $value ) ? $value : [];
         $text = static fn ( $field, string $pattern ): string => is_string( $field ) && preg_match( $pattern, $field ) === 1 ? $field : '';
@@ -797,38 +984,52 @@ final class YSCacheGuard {
         $endpoints = is_array( $value['endpoints'] ?? null ) ? $value['endpoints'] : [];
         $cookie = '~\A[A-Za-z0-9!#$%&\'*+.^_`|\~-]{1,128}\z~';
         return [
-            'woo_cookie'   => $text( $value['woo_cookie'] ?? '', $cookie ),
-            'woo_handler'  => $text( $value['woo_handler'] ?? '', '~\A[A-Za-z0-9_\\\\]{1,100}\z~' ),
-            'login_cookie' => $text( $value['login_cookie'] ?? '', $cookie ),
-            'salt_fp'      => $text( $value['salt_fp'] ?? '', '~\A[0-9a-f]{64}\z~' ),
-            'locale'       => $text( $value['locale'] ?? '', '~\A[A-Za-z0-9_]{2,20}\z~' ),
-            'paths'        => self::cleanPaths( $value['paths'] ?? [] ),
-            'endpoints'    => [
+            'woo_cookie'    => $text( $value['woo_cookie'] ?? '', $cookie ),
+            'woo_handler'   => $text( $value['woo_handler'] ?? '', '~\A[A-Za-z0-9_\\\\]{1,100}\z~' ),
+            'login_cookie'  => $text( $value['login_cookie'] ?? '', $cookie ),
+            'salt_fp'       => $text( $value['salt_fp'] ?? '', '~\A[0-9a-f]{64}\z~' ),
+            'locale'        => $text( $value['locale'] ?? '', '~\A[A-Za-z0-9_]{2,20}\z~' ),
+            'lang_prefixes' => self::cleanLanguages( $value['lang_prefixes'] ?? [] ),
+            'paths'         => self::cleanPaths( $value['paths'] ?? [] ),
+            'endpoints'     => [
                 'order_received' => self::segment( $endpoints['order_received'] ?? '' ) ? $endpoints['order_received'] : 'order-received',
                 'order_pay'      => self::segment( $endpoints['order_pay'] ?? '' ) ? $endpoints['order_pay'] : 'order-pay',
             ],
-            'w_fpm'        => $count( $value['w_fpm'] ?? 0 ),
-            'fpm_start'    => is_int( $value['fpm_start'] ?? null ) && $value['fpm_start'] >= 0 ? $value['fpm_start'] : 0,
-            'w_seen'       => $count( $value['w_seen'] ?? 0 ),
+            'w_fpm'         => $count( $value['w_fpm'] ?? 0 ),
+            'fpm_start'     => is_int( $value['fpm_start'] ?? null ) && $value['fpm_start'] >= 0 ? $value['fpm_start'] : 0,
+            'w_seen'        => $count( $value['w_seen'] ?? 0 ),
         ];
     }
 
+    /** 網址語言前綴：[a-z0-9_-] 1–32 個字元，去掉重複、排序後截到 12 個。 */
+    private static function cleanLanguages( $value ): array {
+        $languages = array_values( array_unique( array_filter( is_array( $value ) ? $value : [],
+            static fn ( $language ): bool => is_string( $language ) && preg_match( '~\A[a-z0-9_-]{1,32}\z~', $language ) === 1 ) ) );
+        sort( $languages, SORT_STRING );
+        return array_slice( $languages, 0, self::MAX_LANGUAGES );
+    }
+
+    /**
+     * paths 的每一項是 [ 種類, 前綴, 精確（0 或 1）]（缺少的精確是 0）。前綴與精確都相同的只留先收集的，截到 12 項後依前綴長度由長到短、
+     * 同長依字串、同前綴時精確的在前排序。
+     */
     private static function cleanPaths( $value ): array {
         $paths = [];
         $seen = [];
         foreach ( is_array( $value ) ? $value : [] as $path ) {
             $kind = is_array( $path ) ? ( $path[0] ?? null ) : null;
             $prefix = is_array( $path ) ? ( $path[1] ?? null ) : null;
-            if ( ! in_array( $kind, self::KINDS, true ) || ! is_string( $prefix ) || isset( $seen[ $prefix ] ) || ! self::validPrefix( $prefix ) ) {
+            $exact = is_array( $path ) && ( $path[2] ?? 0 ) === 1 ? 1 : 0;
+            if ( ! in_array( $kind, self::KINDS, true ) || ! is_string( $prefix ) || isset( $seen[ $exact . $prefix ] ) || ! self::validPrefix( $prefix ) ) {
                 continue;
             }
-            $seen[ $prefix ] = true;
-            $paths[] = [ $kind, $prefix ];
+            $seen[ $exact . $prefix ] = true;
+            $paths[] = [ $kind, $prefix, $exact ];
             if ( count( $paths ) === self::MAX_PATHS ) {
                 break;
             }
         }
-        usort( $paths, static fn ( array $a, array $b ): int => strlen( $b[1] ) <=> strlen( $a[1] ) ?: strcmp( $a[1], $b[1] ) );
+        usort( $paths, static fn ( array $a, array $b ): int => strlen( $b[1] ) <=> strlen( $a[1] ) ?: strcmp( $a[1], $b[1] ) ?: $b[2] <=> $a[2] );
         return $paths;
     }
 
@@ -843,28 +1044,29 @@ final class YSCacheGuard {
     }
 
     /**
-     * 商店頁的路徑前綴，依收集的順序（前綴重複時先收集的優先，超過 12 項時後面的不收）：WooCommerce 的購物車、結帳、我的帳號、商店頁，
-     * YS CART 的購物車、結帳、付款完成、會員頁，最後是 WooCommerce 的商品、分類、標籤基底。頁面 ID 取已存的原值（多語外掛以篩選器
-     * 依語言回傳別的頁面），路徑取資料庫存的 post_name 鏈（YSCacheAliases::storedPageUri()）。
+     * 商店頁的路徑前綴，依收集的順序（前綴與精確都相同時先收集的優先，超過 12 項時後面的不收）：WooCommerce 的購物車、結帳、我的帳號、
+     * 商店頁（精確：只有商店頁本身與分頁，商品基底可能就在它底下，例如「商店基底」的 /shop/%product_cat%/），YS CART 的購物車、結帳、
+     * 付款完成、會員頁，最後是 WooCommerce 的商品、分類、標籤基底。頁面 ID 取已存的原值（多語外掛以篩選器依語言回傳別的頁面），
+     * 路徑取資料庫存的 post_name 鏈（YSCacheAliases::storedPageUri()）。
      *
-     * @return array<int,array{0:string,1:string}>
+     * @return array<int,array{0:string,1:string,2:int}>
      */
     private static function collectPaths( bool $woo, bool $ysCart ): array {
         $pages = [];
         if ( $woo ) {
-            array_push( $pages, [ 'cart', 'woocommerce_cart_page_id' ], [ 'checkout', 'woocommerce_checkout_page_id' ], [ 'account', 'woocommerce_myaccount_page_id' ],
-                [ 'shop', 'woocommerce_shop_page_id' ] );
+            array_push( $pages, [ 'cart', 'woocommerce_cart_page_id', 0 ], [ 'checkout', 'woocommerce_checkout_page_id', 0 ],
+                [ 'account', 'woocommerce_myaccount_page_id', 0 ], [ 'shop', 'woocommerce_shop_page_id', 1 ] );
         }
         if ( $ysCart ) {
-            array_push( $pages, [ 'cart', 'ys_ec_page_cart_id' ], [ 'checkout', 'ys_ec_page_checkout_id' ], [ 'thankyou', 'ys_ec_page_thankyou_id' ],
-                [ 'account', 'ys_ec_page_dashboard_id' ] );
+            array_push( $pages, [ 'cart', 'ys_ec_page_cart_id', 0 ], [ 'checkout', 'ys_ec_page_checkout_id', 0 ], [ 'thankyou', 'ys_ec_page_thankyou_id', 0 ],
+                [ 'account', 'ys_ec_page_dashboard_id', 0 ] );
         }
         $paths = [];
-        foreach ( $pages as [ $kind, $option ] ) {
+        foreach ( $pages as [ $kind, $option, $exact ] ) {
             $id = YSCacheEarly::storedOption( $option );
             $post = is_scalar( $id ) && (int) $id > 0 && function_exists( 'get_post' ) ? get_post( (int) $id ) : null;
             if ( $post instanceof \WP_Post ) {
-                $paths[] = [ $kind, self::prefix( rawurldecode( YSCacheAliases::storedPageUri( $post ) ) ) ];
+                $paths[] = [ $kind, self::prefix( rawurldecode( YSCacheAliases::storedPageUri( $post ) ) ), $exact ];
             }
         }
         if ( $woo ) {
@@ -873,10 +1075,34 @@ final class YSCacheGuard {
             foreach ( [ 'product' => [ 'product_base', 'product' ], 'category' => [ 'category_base', 'product-category' ], 'tag' => [ 'tag_base', 'product-tag' ] ]
                 as $kind => [ $key, $default ] ) {
                 $base = $bases[ $key ] ?? '';
-                $paths[] = [ $kind, self::basePrefix( is_string( $base ) && trim( $base, " /\t\n\r\0\x0B" ) !== '' ? $base : $default ) ];
+                $paths[] = [ $kind, self::basePrefix( is_string( $base ) && trim( $base, " /\t\n\r\0\x0B" ) !== '' ? $base : $default ), 0 ];
             }
         }
         return $paths;
+    }
+
+    /**
+     * TranslatePress 的網址語言前綴：未經篩選的外掛清單列出 TranslatePress 時，取已存的 trp_settings（不經篩選器）的 url-slugs，
+     * 轉 ASCII 小寫。預設語言的網址不帶前綴，只在「預設語言也加子目錄」時列入。格式見 cleanLanguages()。
+     */
+    private static function languagePrefixes(): array {
+        $settings = YSCacheEarly::pluginListed( '~\Atranslatepress-multilingual/index\.php\z~' ) ? YSCacheEarly::storedOption( 'trp_settings' ) : null;
+        if ( ! is_array( $settings ) || ! is_array( $settings['url-slugs'] ?? null ) ) {
+            return [];
+        }
+        $default = ( $settings['add-subdirectory-to-default-language'] ?? '' ) === 'yes' ? null : ( $settings['default-language'] ?? null );
+        $prefixes = [];
+        foreach ( $settings['url-slugs'] as $language => $slug ) {
+            if ( is_string( $slug ) && $language !== $default ) {
+                $prefixes[] = self::lower( $slug );
+            }
+        }
+        return self::cleanLanguages( $prefixes );
+    }
+
+    /** 端點名稱：已存的原值解碼後（WooCommerce 以 sanitize_title() 存成百分比編碼）去掉頭尾的 / 與空白，轉 ASCII 小寫。 */
+    private static function endpoint( string $option ): string {
+        return self::lower( trim( rawurldecode( self::scalarOption( $option ) ), " /\t\n\r\0\x0B" ) );
     }
 
     /**
@@ -952,13 +1178,30 @@ final class YSCacheGuard {
         return [ 'w_fpm' => $fpm, 'fpm_start' => $start, 'w_seen' => $seen ];
     }
 
-    /** 學到的內部排程來源：最近看到的 4 個（同時間依 IP 排序），不合格的略過。 */
-    private static function learned(): array {
+    /**
+     * config.json 的內部排程來源（3.8 節，最多 4 個）：手動的來源優先，其餘依序取學到的、最近看到的來源（管理員排除的不算），排序。
+     */
+    private static function cronSources( array $settings ): array {
+        $sources = $settings['cron_sources'];
+        foreach ( self::learned( $settings['cron_exclude'] ) as $ip ) {
+            if ( count( $sources ) >= self::MAX_CRON_SOURCES ) {
+                break;
+            }
+            if ( ! in_array( $ip, $sources, true ) ) {
+                $sources[] = $ip;
+            }
+        }
+        sort( $sources, SORT_STRING );
+        return $sources;
+    }
+
+    /** 學到的內部排程來源：最近看到的 4 個（同時間依 IP 排序），不合格的與 $exclude 列出的略過。 */
+    private static function learned( array $exclude ): array {
         $value = YSCacheEarly::storedOption( self::LEARNED_OPTION );
         $rows = [];
         foreach ( is_array( $value ) ? $value : [] as $ip => $seen ) {
             $ip = self::canonicalIp( (string) $ip );
-            if ( $ip !== '' && is_int( $seen ) && $seen > 0 ) {
+            if ( $ip !== '' && is_int( $seen ) && $seen > 0 && ! in_array( $ip, $exclude, true ) ) {
                 $rows[ $ip ] = max( $seen, $rows[ $ip ] ?? 0 );
             }
         }
@@ -970,21 +1213,23 @@ final class YSCacheGuard {
         return array_column( array_slice( $sorted, 0, self::MAX_CRON_SOURCES ), 0 );
     }
 
-    /** @return array{rev:int,time:int} */
+    /** @return array{rev:int,time:int,admin:bool} */
     private static function rev(): array {
         $value = YSCacheEarly::storedOption( self::REV_OPTION );
         $value = is_array( $value ) ? $value : [];
         return [
-            'rev'  => is_int( $value['rev'] ?? null ) && $value['rev'] >= 0 ? $value['rev'] : 0,
-            'time' => is_int( $value['time'] ?? null ) && $value['time'] >= 0 ? $value['time'] : 0,
+            'rev'   => is_int( $value['rev'] ?? null ) && $value['rev'] >= 0 ? $value['rev'] : 0,
+            'time'  => is_int( $value['time'] ?? null ) && $value['time'] >= 0 ? $value['time'] : 0,
+            'admin' => ( $value['admin'] ?? false ) === true,
         ];
     }
 
-    private static function bumpRev(): void {
-        update_option( self::REV_OPTION, [ 'rev' => self::rev()['rev'] + 1, 'time' => time() ], false );
+    /** 遞增 rev；$admin 是這次改變是否來自管理員或命令列的動作（下一次改寫算 admin，不計入、不受一小時 6 次的上限）。 */
+    private static function bumpRev( bool $admin ): void {
+        update_option( self::REV_OPTION, [ 'rev' => self::rev()['rev'] + 1, 'time' => time(), 'admin' => $admin ], false );
     }
 
-    /** @return array{rev:int,mtime:int,hash:string,auto:int[],blocked:int} */
+    /** @return array{rev:int,mtime:int,hash:string,auto:int[],blocked:int,failed:int} */
     private static function state(): array {
         $value = YSCacheEarly::storedOption( self::STATE_OPTION );
         $value = is_array( $value ) ? $value : [];
@@ -995,6 +1240,7 @@ final class YSCacheGuard {
             'hash'    => is_string( $value['hash'] ?? null ) ? $value['hash'] : '',
             'auto'    => array_slice( $auto, -32 ),
             'blocked' => is_int( $value['blocked'] ?? null ) ? $value['blocked'] : 0,
+            'failed'  => is_int( $value['failed'] ?? null ) ? $value['failed'] : 0,
         ];
     }
 

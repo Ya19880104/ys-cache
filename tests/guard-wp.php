@@ -2,12 +2,15 @@
 // DoS 防護的 WordPress 端（YSCacheGuard，設計 9.6 第 4、8、9 步）。這裡確認：
 // - 防護資料夾：路徑規則、只在網頁請求建立（命令列不建立）、symlink、權限與擁有者檢查（3.4 節）。
 // - config.json：結構與鍵的順序（configPayload() 的說明）、hash、同樣的設定寫兩次逐位元組相同、ensure() 只在不一致時重寫、
-//   模式關閉時刪除 config.json、永遠不碰 guard.off；改寫上限只算成功的 auto 與 repair，管理員與命令列不受限；Windows 上 rename 退避重試。
+//   模式關閉（或設定不在自動載入的清單）時刪除 config.json、永遠不碰 guard.off；改寫上限只算成功的 auto 與 repair，管理員（包括主設定的
+//   儲存）與命令列不受限；Windows 上 rename 退避重試；寫入失敗後 60 秒內不再嘗試；可能讀到舊選項的請求（rev 在它開始之後才遞增）
+//   不改寫也不刪除；不屬於資料夾擁有者、權限過寬的檔案重寫，這個程序建立的檔案不屬於資料夾擁有者時不用。
 // - 救援：rescueOff()、rescueOn()；只有管理員與命令列能開啟觀察模式。
 // - 儲存防護設定不會清除快取：YSCacheEarly::observeChanges() 與 YSCacheInvalidation::optionChanged() 都不認 ys_cache_guard*。
-// - 清除紀錄：每個呼叫位置各寫一行（巢狀的清除只算一次）、觸發來源、掛勾、使用者、命令列旗標、達到 1 MB 輪替、不在防護資料夾以外寫入。
-// - 讀取器失敗標記：產生的 drop-in 在子程序裡載入會丟出例外的讀取器，標記出現、60 秒內不重寫、不建立資料夾，頁面照常交給
-//   WordPress；設定頁與全站後台的提示。
+// - 清除紀錄：每個呼叫位置各寫一行（巢狀的清除只算一次）、觸發來源、掛勾、使用者、命令列旗標、達到 1 MB 輪替（在鎖裡重新量大小）、
+//   不在防護資料夾以外寫入、記過的範圍有上限。
+// - 讀取器失敗標記：產生的 drop-in 在網頁子程序（php -S）裡載入會丟出例外的讀取器，標記出現（記下 drop-in 的編號）、60 秒內不重寫、
+//   不建立資料夾，頁面照常交給 WordPress；命令列不寫標記；設定頁與全站後台的提示（每個欄位都經過跳脫）。
 // - 停用外掛的清理；YS_CACHE_GUARD 為 false 時（子程序）完全不動作，讀取器失敗提示照常顯示。
 // Windows 沒有 posix 擴充：以 posix_geteuid() 替身，以及 YangSheep\Cache 命名空間裡的 is_link()、fileperms()、fileowner()、rename()
 // 替身模擬 symlink、權限、擁有者與 rename 失敗。
@@ -50,9 +53,21 @@ namespace YangSheep\Cache {
         return $GLOBALS['fake_perms'][ guard_test_key( (string) $path ) ] ?? \fileperms( $path );
     }
 
-    /** 測試替身：$GLOBALS['fake_owner'] 列出的路徑屬於指定的使用者。 */
+    /**
+     * 測試替身：$GLOBALS['fake_owner'] 列出的路徑屬於指定的使用者；$GLOBALS['fake_owner_inside'] 列出的資料夾裡的檔案（不含資料夾本身）
+     * 都屬於指定的使用者（沒有 posix 擴充時，以 root 執行的命令列在網頁使用者的資料夾裡建立的檔案）。
+     */
     function fileowner( $path ) {
-        return $GLOBALS['fake_owner'][ guard_test_key( (string) $path ) ] ?? \fileowner( $path );
+        $key = guard_test_key( (string) $path );
+        if ( isset( $GLOBALS['fake_owner'][ $key ] ) ) {
+            return $GLOBALS['fake_owner'][ $key ];
+        }
+        foreach ( $GLOBALS['fake_owner_inside'] ?? [] as $folder => $owner ) {
+            if ( str_starts_with( strtolower( $key ), strtolower( $folder ) . '/' ) ) {
+                return $owner;
+            }
+        }
+        return \fileowner( $path );
     }
 
     /** 測試替身：$GLOBALS['rename_failures'] 是 config.json 接下來 rename 失敗的次數（例如 Windows 上別的程序正開著它）；每次嘗試都記在 config_renames。 */
@@ -84,16 +99,40 @@ namespace {
     use YangSheep\Cache\YSCacheInvalidation as Invalidation;
     use YangSheep\Cache\YSCacheStorage as Storage;
 
+    // 網頁子程序（php -S 以這支測試當路由器，PHP_SAPI 是 cli-server）：與 --dropin 相同，在 WordPress 載入前的位置執行產生的 drop-in，
+    // 之後印出 wordpress。
+    if ( PHP_SAPI === 'cli-server' && getenv( 'YS_GUARD_DROPIN' ) ) {
+        define( 'ABSPATH', (string) getenv( 'YS_GUARD_ABSPATH' ) );
+        include (string) getenv( 'YS_GUARD_DROPIN' );
+        echo 'wordpress';
+        return;
+    }
+
     if ( PHP_SAPI !== 'cli' ) {
         exit;
     }
 
-    // 子程序：在 WordPress 載入前的位置執行產生的 drop-in（與 wp-settings.php 相同，ABSPATH 已經定義），之後印出 wordpress：
+    // 子程序（命令列）：在 WordPress 載入前的位置執行產生的 drop-in（與 wp-settings.php 相同，ABSPATH 已經定義），之後印出 wordpress：
     // 代表 drop-in 沒有任何輸出，請求照常交給 WordPress。
     if ( ( $argv[1] ?? '' ) === '--dropin' ) {
         define( 'ABSPATH', (string) ( $argv[3] ?? '' ) );
         include (string) ( $argv[2] ?? '' );
         echo 'wordpress';
+        exit( 0 );
+    }
+
+    // 子程序：另一個正在輪替清除紀錄的程序。拿著 purges.lock 的鎖，告訴父程序之後把 purges.tsv 改名成 .1、寫一行新的紀錄，再放開鎖。
+    if ( ( $argv[1] ?? '' ) === '--rotate' ) {
+        $folder = (string) ( $argv[2] ?? '' );
+        $lock = fopen( $folder . '/purges.lock', 'c' );
+        flock( $lock, LOCK_EX );
+        fwrite( STDOUT, "locked\n" );
+        fflush( STDOUT );
+        usleep( 500000 );
+        rename( $folder . '/purges.tsv', $folder . '/purges.tsv.1' );
+        file_put_contents( $folder . '/purges.tsv', "1765000000000\tsite\tother-process\t-\t0\t0\n" );
+        flock( $lock, LOCK_UN );
+        fclose( $lock );
         exit( 0 );
     }
     $disabled = ( $argv[1] ?? '' ) === '--disabled';
@@ -220,6 +259,20 @@ namespace {
         return true;
     }
 
+    /** 與 WordPress 6.4 起相同：只改自動載入旗標（選項不存在時回傳 false），alloptions 跟著更新。 */
+    function wp_set_option_autoload( string $name, $autoload ): bool {
+        if ( ! array_key_exists( $name, $GLOBALS['options'] ?? [] ) ) {
+            return false;
+        }
+        $GLOBALS['autoload'][ $name ] = (bool) $autoload;
+        if ( $autoload ) {
+            $GLOBALS['alloptions'][ $name ] = maybe_serialize( $GLOBALS['options'][ $name ] );
+        } else {
+            unset( $GLOBALS['alloptions'][ $name ] );
+        }
+        return true;
+    }
+
     /** 直接改「資料庫」，不經過 update_option()（例如另一個程序改了設定）。 */
     function guard_store( string $name, $value, bool $autoload = false ): void {
         $GLOBALS['options'][ $name ] = $value;
@@ -294,8 +347,9 @@ namespace {
         return isset( $GLOBALS['screen'] ) ? (object) [ 'id' => $GLOBALS['screen'] ] : null;
     }
 
+    /** $GLOBALS['admin_url_tail'] 接在後面：篩選器改過、含特殊字元的網址。 */
     function admin_url( string $path = '' ): string {
-        return 'https://store.example.test/wp-admin/' . $path;
+        return 'https://store.example.test/wp-admin/' . $path . ( $GLOBALS['admin_url_tail'] ?? '' );
     }
 
     function esc_html( $text ): string {
@@ -379,6 +433,69 @@ namespace {
         $reflection->setValue( null, $value );
     }
 
+    function get_static( string $class, string $property ) {
+        $reflection = new ReflectionProperty( $class, $property );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $reflection->setAccessible( true );
+        }
+        return $reflection->getValue();
+    }
+
+    /**
+     * 新的網頁請求：在目前為止所有的 rev 遞增之後才開始（REQUEST_TIME 比現在晚一秒），執行 init 優先序 1 的 ensure()。
+     * rev 在請求開始之後才遞增時，ensure() 把這個請求當成可能讀到舊選項的請求，不改寫也不刪除。
+     */
+    function guard_request(): void {
+        $_SERVER['REQUEST_TIME'] = time() + 1;
+        Guard::ensure();
+    }
+
+    /**
+     * 網頁子程序：php -S 以這支測試當路由器，每個請求執行一次產生的 drop-in（PHP_SAPI 是 cli-server，代表網頁請求）。
+     * 回傳 [ 程序, 位址, 管線 ]，用完以 stop_web() 結束。
+     */
+    function start_web( string $dropin, string $log ): array {
+        $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+        if ( ! $probe ) {
+            throw new RuntimeException( 'Could not reserve a local port.' );
+        }
+        $address = stream_socket_get_name( $probe, false );
+        fclose( $probe );
+        $environment = array_merge( getenv(), [ 'YS_GUARD_DROPIN' => $dropin, 'YS_GUARD_ABSPATH' => ABSPATH ] );
+        // 內建伺服器不受 opcache.enable_cli 限制：關掉 OPcache，否則請求之間換掉的讀取器在 revalidate_freq 秒內仍是舊的編譯結果。
+        $process = proc_open( [ PHP_BINARY, '-d', 'opcache.enable=0', '-S', $address, __FILE__ ], [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $log, 'a' ], 2 => [ 'file', $log, 'a' ] ],
+            $pipes, __DIR__, $environment );
+        if ( ! is_resource( $process ) ) {
+            throw new RuntimeException( 'Could not start the PHP web server.' );
+        }
+        $server = [ $process, $address, $pipes ];
+        for ( $attempt = 0; $attempt < 100; $attempt++ ) {
+            $socket = @stream_socket_client( 'tcp://' . $address, $code, $error, 0.1 );
+            if ( $socket ) {
+                fclose( $socket );
+                return $server;
+            }
+            usleep( 50000 );
+        }
+        stop_web( $server );
+        throw new RuntimeException( "The PHP web server did not start:\n" . (string) @file_get_contents( $log ) );
+    }
+
+    function stop_web( array $server ): void {
+        [ $process, , $pipes ] = $server;
+        if ( is_resource( $process ) ) {
+            fclose( $pipes[0] );
+            proc_terminate( $process );
+            proc_close( $process );
+        }
+    }
+
+    /** 對網頁子程序發一個請求，回傳內容（drop-in 交給 WordPress 時是 wordpress）。 */
+    function web_get( array $server ): string {
+        $context = stream_context_create( [ 'http' => [ 'timeout' => 10, 'ignore_errors' => true ] ] );
+        return (string) @file_get_contents( 'http://' . $server[1] . '/', false, $context );
+    }
+
     /** 以另一個 PHP 程序（不經過命令列殼層）執行，回傳 [ 結束碼, 輸出 ]。 */
     function run_php( array $arguments ): array {
         $process = proc_open( array_merge( [ PHP_BINARY ], $arguments ), [ 1 => [ 'pipe', 'w' ], 2 => [ 'redirect', 1 ] ], $pipes, __DIR__ );
@@ -442,9 +559,11 @@ namespace {
         return count( array_keys( $GLOBALS['actions'] ?? [], 'ys_cache_purged_all', true ) );
     }
 
-    // 讀取器的替身：被呼叫時丟出例外（讀取器與 drop-in 版本不一致）；語法錯誤（在 PHP 8.0 載入 PHP 8.1 的語法）。
+    // 讀取器的替身：被呼叫時丟出例外（讀取器與 drop-in 版本不一致）；語法錯誤（在 PHP 8.0 載入 PHP 8.1 的語法）；訊息有 305 bytes，
+    // 開頭是無效的 UTF-8，第 300 個 byte 切在中文字中間。
     $readerThrows = "<?php\nreturn static function ( array \$config ): void {\n    throw new \\RuntimeException( 'Reader exploded for the guard test' );\n};\n";
     $readerBroken = "<?php\nreturn static fn ( array \$config ) => ;\n";
+    $readerLong = "<?php\nreturn static function ( array \$config ): void {\n    throw new \\RuntimeException( \"\\xff\" . str_repeat( 'a', 298 ) . '訂單' );\n};\n";
 
     $root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ys-cache-guard-test-' . bin2hex( random_bytes( 8 ) );
     define( 'ABSPATH', $root . '/public/' );
@@ -503,8 +622,8 @@ namespace {
             expect_same( [ false, false, false ], [ Guard::saveSettings( [ 'mode' => 'observe' ], 'admin' ), Guard::writeConfig( 'admin' ), Guard::rescueOn() ],
                 'Nothing can turn the guard on' );
             expect_same( [ false, [] ], [ file_exists( $guardDir ), $GLOBALS['option_writes'] ], 'No folder and no option write' );
-            file_put_contents( $marker, json_encode( [ 't' => time(), 'class' => 'ParseError', 'message' => 'syntax error', 'file' => 'early-cache.php',
-                'line' => 12, 'php' => '8.0.30' ] ) );
+            file_put_contents( $marker, json_encode( [ 't' => time(), 'dropin' => Early::dropinId( (string) file_get_contents( WP_CONTENT_DIR . '/advanced-cache.php' ) ),
+                'class' => 'ParseError', 'message' => 'syntax error', 'file' => 'early-cache.php', 'line' => 12, 'php' => '8.0.30' ] ) );
             expect_same( true, str_contains( guard_notices(), 'The early cache reader failed to load' ), 'The reader-failure notice does not depend on the guard' );
             echo "YS_CACHE_GUARD false keeps the guard inert.\n";
             // return（不是 exit）：finally 照樣刪掉這個子程序的暫存目錄。
@@ -522,8 +641,8 @@ namespace {
         expect_same( true, in_array( [ [ Guard::class, 'notices' ], 1, 10 ], $GLOBALS['hooks']['admin_notices'] ?? [], true ), 'The notices are registered' );
 
         // 一、沒有設定：觀察模式關閉，網頁請求的 ensure() 不建立資料夾、不查詢也不寫入任何選項；清除紀錄與 touch() 也不動作。
-        expect_same( [ 'mode' => 'off', 'workers' => 0, 'cron_sources' => [], 'cf_ranges' => [], 'tele_routes' => [], 'tele_actions' => [] ], Guard::settings(),
-            'Observation is off by default' );
+        expect_same( [ 'mode' => 'off', 'workers' => 0, 'cron_sources' => [], 'cron_exclude' => [], 'cf_ranges' => [], 'tele_routes' => [], 'tele_actions' => [] ],
+            Guard::settings(), 'Observation is off by default' );
         $GLOBALS['option_reads'] = [];
         $GLOBALS['option_writes'] = [];
         $GLOBALS['primed'] = [];
@@ -576,7 +695,9 @@ namespace {
             'Automatic sources and a web request that claims to be the command line cannot turn observation on' );
         expect_same( false, file_exists( $guardDir ), 'Refused saves create nothing' );
         // 執行期的值只取已存的資料：未經篩選的外掛清單、頁面 ID 的原值（option_ 篩選器改成別頁也不理會）、post_name 鏈、固定網址前綴。
-        guard_store( 'active_plugins', [ 'woocommerce/woocommerce.php', 'ys-cart/ys-cart.php', 'ys-cache/ys-cache.php' ], true );
+        guard_store( 'active_plugins', [ 'woocommerce/woocommerce.php', 'ys-cart/ys-cart.php', 'translatepress-multilingual/index.php', 'ys-cache/ys-cache.php' ], true );
+        guard_store( 'trp_settings', [ 'default-language' => 'zh_TW', 'add-subdirectory-to-default-language' => 'no',
+            'url-slugs' => [ 'zh_TW' => 'zh', 'en_US' => 'EN', 'ja' => 'ja', 'fr_FR' => 'bad slug!' ] ], true );
         guard_store( 'woocommerce_cart_page_id', '7', true );
         guard_store( 'woocommerce_checkout_page_id', '8', true );
         guard_store( 'woocommerce_myaccount_page_id', '9', true );
@@ -597,9 +718,15 @@ namespace {
         $GLOBALS['ancestors'] = [ 8 => [ 10 ], 11 => [ 8, 10 ] ];
         $GLOBALS['fpm_status'] = [ 'pool' => 'www', 'process manager' => 'dynamic', 'start time' => 1765000000, 'total processes' => 5,
             'max active processes' => 6, 'max children reached' => 0, 'procs' => [] ];
+        // Cloudflare 範圍：IPv4 對應的 IPv6 範圍寫成 IPv4（前綴減 96），主機位元歸零，重複的只留一個。遙測路由：貼上 /wp-json/…、?rest_route=…
+        // 或完整網址都存成 wp-json/ 之後、解碼後的小寫路由。
         expect_same( true, Guard::saveSettings( [ 'mode' => 'observe', 'workers' => '8', 'cron_sources' => "10.169.0.69\n127.0.0.1 bogus, ::ffff:10.0.0.5\n10.169.0.69",
-            'cf_ranges' => [ '2400:cb00::/32', '173.245.48.0/20', '10.0.0.0/33', '0.0.0.0/7', '2000::/15', 'x' ], 'tele_routes' => [ 'PYS/v1/Events', 'pys-facebook/v1/event', 'bad route', 'single' ],
+            'cron_exclude' => '10.9.9.9 bogus', 'cf_ranges' => [ '2400:cb00::/32', '173.245.48.0/20', '10.0.0.0/33', '0.0.0.0/7', '2000::/15', 'x',
+            '::ffff:173.245.48.0/116', '103.21.244.9/22', '2400:cb00::1/32', '::ffff:10.0.0.0/100', '::ffff:198.41.128.0/113' ],
+            'tele_routes' => [ 'PYS/v1/Events', 'pys-facebook/v1/event', 'bad route', 'single', '/wp-json/pys/v1/collect', '?rest_route=%2FPYS%2Fv1%2Ftrack%2F', '/wp-json/',
+            'https://store.example.test/en/wp-json/pys/v1/lead/' ],
             'tele_actions' => [ 'pys_api_event', 'bad action!' ] ], 'admin' ), 'An administrator turns observation on' );
+        expect_same( [ '10.9.9.9' ], Guard::settings()['cron_exclude'], 'Learned cron sources the administrator removed' );
         expect_same( true, is_file( $config ), 'Turning it on writes config.json' );
         expect_same( [ true, false, false, false, false ], [ $GLOBALS['autoload'][ Guard::OPTION ], $GLOBALS['autoload'][ Guard::REV_OPTION ],
             $GLOBALS['autoload'][ Guard::STATE_OPTION ], $GLOBALS['autoload'][ Guard::SECRET_OPTION ], $GLOBALS['autoload'][ Guard::RUNTIME_OPTION ] ],
@@ -611,7 +738,7 @@ namespace {
         expect_same( hash( 'sha256', $body ), $hash[1], 'The hash is the sha256 of the file without the hash member' );
         $decoded = json_decode( $body, true );
         expect_same( [ 'v', 'rev', 'written', 'mode', 'workers', 'workers_src', 'slots', 'secret', 'salt_fp', 'woo_cookie', 'woo_handler', 'login_cookie', 'locale',
-            'paths', 'endpoints', 'cron_sources', 'cf_ranges', 'tele_routes', 'tele_actions' ], array_keys( $decoded ), 'The documented keys in the documented order' );
+            'lang_prefixes', 'paths', 'endpoints', 'cron_sources', 'cf_ranges', 'tele_routes', 'tele_actions' ], array_keys( $decoded ), 'The documented keys in the documented order' );
         expect_same( $decoded, Guard::configPayload(), 'The file is exactly the payload' );
         expect_same( 1, preg_match( '~\A\{[\x20-\x7e]+\}\z~', $bytes ), 'One line of printable ASCII' );
         expect_same( [ 1, 'observe', 8, 'manual', 12 ], [ $decoded['v'], $decoded['mode'], $decoded['workers'], $decoded['workers_src'], $decoded['slots'] ],
@@ -623,14 +750,17 @@ namespace {
         expect_same( hash_hmac( 'sha256', 'ys-cache-guard-salt-probe|v1', wp_salt( 'auth' ) ), $decoded['salt_fp'], 'The salt fingerprint' );
         expect_same( [ 'wp_woocommerce_session_' . COOKIEHASH, 'WC_Session_Handler', LOGGED_IN_COOKIE, 'zh_TW' ],
             [ $decoded['woo_cookie'], $decoded['woo_handler'], $decoded['login_cookie'], $decoded['locale'] ], 'Values the drop-in cannot compute itself' );
-        expect_same( [ [ 'thankyou', 'store/結帳/thankyou/' ], [ 'category', 'product-category/' ], [ 'checkout', 'store/結帳/' ], [ 'tag', 'product-tag/' ],
-            [ 'account', 'my-account/' ], [ 'cart', 'cart/' ], [ 'shop', 'shop/' ] ], $decoded['paths'],
-            'Page paths from stored IDs and post_name chains, and the stored permalink bases, longest first (the product base under shop/ gives way to the shop page)' );
+        // 商店頁只比對自己與分頁（精確），商品基底在商店頁底下時兩個都留下：/shop/ 與 /shop/page/2/ 是 shop，/shop/香皂/x/ 是 product。
+        expect_same( [ [ 'thankyou', 'store/結帳/thankyou/', 0 ], [ 'category', 'product-category/', 0 ], [ 'checkout', 'store/結帳/', 0 ], [ 'tag', 'product-tag/', 0 ],
+            [ 'account', 'my-account/', 0 ], [ 'cart', 'cart/', 0 ], [ 'shop', 'shop/', 1 ], [ 'product', 'shop/', 0 ] ], $decoded['paths'],
+            'Page paths from stored IDs and post_name chains, and the stored permalink bases, longest first; the exact shop page comes before the product base under it' );
+        expect_same( [ 'en', 'ja' ], $decoded['lang_prefixes'], 'TranslatePress language prefixes from the stored settings, without the default language' );
         expect_same( [ 'order_received' => 'order-received', 'order_pay' => 'order-pay' ], $decoded['endpoints'], 'Stored endpoint names, with the default when missing' );
         expect_same( [ '10.0.0.5', '10.169.0.69', '127.0.0.1' ], $decoded['cron_sources'], 'Valid internal cron sources, canonical and sorted' );
-        expect_same( [ '173.245.48.0/20', '2400:cb00::/32' ], $decoded['cf_ranges'], 'Valid extra Cloudflare ranges (wider than /8 or /16 means trusting everyone)' );
-        expect_same( [ [ 'pys-facebook/v1/event', 'pys/v1/events' ], [ 'pys_api_event' ] ], [ $decoded['tele_routes'], $decoded['tele_actions'] ],
-            'Valid telemetry routes and actions' );
+        expect_same( [ '103.21.244.0/22', '173.245.48.0/20', '198.41.128.0/17', '2400:cb00::/32' ], $decoded['cf_ranges'],
+            'Valid extra Cloudflare ranges (wider than /8 or /16 means trusting everyone), as the network address, IPv4-mapped ranges as IPv4, without duplicates' );
+        expect_same( [ [ 'pys-facebook/v1/event', 'pys/v1/collect', 'pys/v1/events', 'pys/v1/lead', 'pys/v1/track' ], [ 'pys_api_event' ] ],
+            [ $decoded['tele_routes'], $decoded['tele_actions'] ], 'Valid telemetry routes (the part after wp-json/) and actions' );
 
         // 四、同樣的設定寫兩次逐位元組相同：written 是 rev 的時間，不是寫入的時間。ensure() 只在 rev、mtime 或內容不一致時重寫。
         $rev = $GLOBALS['options'][ Guard::REV_OPTION ];
@@ -642,32 +772,47 @@ namespace {
         expect_same( $first, (string) file_get_contents( $config ), 'The same settings give a byte-identical file' );
         $GLOBALS['config_renames'] = 0;
         $GLOBALS['option_writes'] = [];
-        Guard::ensure();
+        guard_request();
         expect_same( [ 0, [], $first ], [ $GLOBALS['config_renames'], $GLOBALS['option_writes'], (string) file_get_contents( $config ) ],
             'ensure() leaves a matching file alone without writing anything' );
         guard_set_auto( [] );
         unlink( $config );
-        Guard::ensure();
+        guard_request();
         expect_same( [ 1, $first, 1 ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ), count( guard_state()['auto'] ) ],
             'ensure() puts a missing file back with the same bytes, and the repair counts toward the hourly limit' );
         file_put_contents( $config, '{"v":1}' );
         touch( $config, time() - 120 );
-        Guard::ensure();
+        guard_request();
         expect_same( [ 2, $first ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ) ], 'ensure() rewrites a file that changed' );
         touch( $config, time() - 300 );
         $GLOBALS['option_writes'] = [];
-        Guard::ensure();
+        guard_request();
         expect_same( [ 2, $first, [] ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ), $GLOBALS['option_writes'] ],
             'Only the modification time changed: nothing is rewritten' );
         $GLOBALS['option_writes'] = [];
         Guard::touch();
         expect_same( [ [ Guard::REV_OPTION ], $rev['rev'] + 1, $first ], [ $GLOBALS['option_writes'], $GLOBALS['options'][ Guard::REV_OPTION ]['rev'], (string) file_get_contents( $config ) ],
             'touch() only bumps the revision' );
-        $GLOBALS['fpm_status'] = false;
+        // 可能讀到舊選項的請求（3.10 節）：請求開始之後，另一個程序才存了設定並遞增 rev（REQUEST_TIME 不晚於 rev 的時間），這個請求開始時
+        // 載入的 alloptions 可能還是舊的。它不改寫，交給下一個請求；否則舊設定會蓋上新的 rev，之後的請求都以為檔案是最新的。
+        $fresh = $GLOBALS['alloptions'][ Guard::OPTION ];
+        $GLOBALS['alloptions'][ Guard::OPTION ] = maybe_serialize( array_replace( Guard::settings(), [ 'tele_actions' => [ 'stale_action' ] ] ) );
+        $_SERVER['REQUEST_TIME'] = $GLOBALS['options'][ Guard::REV_OPTION ]['time'];
         Guard::ensure();
+        expect_same( [ 2, $first ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ) ],
+            'A request that started before the revision changed may hold old options: it leaves the new revision to the next request' );
+        $GLOBALS['alloptions'][ Guard::OPTION ] = $fresh;
+        $GLOBALS['fpm_status'] = false;
+        guard_request();
         $second = (string) file_get_contents( $config );
-        expect_same( [ 3, $rev['rev'] + 1, 3 ], [ $GLOBALS['config_renames'], json_decode( $second, true )['rev'], count( guard_state()['auto'] ) ],
-            'The next web request writes the new revision as an automatic rewrite' );
+        expect_same( [ 3, $rev['rev'] + 1, 3, [ 'pys_api_event' ] ], [ $GLOBALS['config_renames'], json_decode( $second, true )['rev'], count( guard_state()['auto'] ),
+            json_decode( $second, true )['tele_actions'] ], 'The next web request writes the new revision as an automatic rewrite' );
+        unlink( $config );
+        $_SERVER['REQUEST_TIME'] = $GLOBALS['options'][ Guard::REV_OPTION ]['time'];
+        Guard::ensure();
+        expect_same( [ 3, false ], [ $GLOBALS['config_renames'], is_file( $config ) ], 'Such a request does not put a missing file back either' );
+        guard_request();
+        expect_same( [ 4, $second, 4 ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ), count( guard_state()['auto'] ) ], 'The next request does' );
         // 內容只依選項：這次請求的主機、home_url() 的語言前綴都不影響。
         $_SERVER['HTTP_HOST'] = 'other.example.test';
         $GLOBALS['home_url_prefix'] = '/en';
@@ -677,18 +822,44 @@ namespace {
         $oldSecret = $decoded['secret'];
         Guard::resetSecret();
         $third = json_decode( (string) file_get_contents( $config ), true );
-        expect_same( [ true, $rev['rev'] + 2, 3 ], [ $third['secret'] !== $oldSecret && $third['secret'] === $GLOBALS['options'][ Guard::SECRET_OPTION ], $third['rev'],
+        expect_same( [ true, $rev['rev'] + 2, 4 ], [ $third['secret'] !== $oldSecret && $third['secret'] === $GLOBALS['options'][ Guard::SECRET_OPTION ], $third['rev'],
             count( guard_state()['auto'] ) ], 'Resetting the secret writes the new secret right away' );
-        // 主設定儲存（YSCacheSettingsRepo::save()）只遞增 rev；下一個網頁請求的自動改寫先重新收集執行期的值（設計 3.10 節）。
+        // 主設定儲存（YSCacheSettingsRepo::save()）只遞增 rev；下一個網頁請求的改寫先重新收集執行期的值（設計 3.10 節）。
         guard_store( 'WPLANG', 'ja', true );
         expect_same( true, Repo::save( Repo::defaults() ), 'Save the main settings' );
         expect_same( [ $rev['rev'] + 3, $third['rev'] ], [ $GLOBALS['options'][ Guard::REV_OPTION ]['rev'], json_decode( (string) file_get_contents( $config ), true )['rev'] ],
             'Saving the main settings bumps the revision and leaves config.json to the next web request' );
-        Guard::ensure();
+        guard_request();
         $fourth = json_decode( (string) file_get_contents( $config ), true );
-        expect_same( [ 'ja', $rev['rev'] + 4 ], [ $fourth['locale'], $fourth['rev'] ], 'The automatic rewrite collects the runtime values first' );
+        expect_same( [ 'ja', $rev['rev'] + 4 ], [ $fourth['locale'], $fourth['rev'] ], 'The rewrite collects the runtime values first' );
+        // config.json 不屬於資料夾的擁有者（沒有 posix 擴充時以 root 執行的命令列寫的），或 POSIX 上群組、其他人讀得到（主機的「修正權限」
+        // 工具，chmod 不改修改時間）：rev 與修改時間都對也重寫（3.9 節），內容相同也一樣。
+        guard_set_auto( [] );
+        $GLOBALS['config_renames'] = 0;
+        $GLOBALS['fake_owner'][ key_of( $config ) ] = posix_geteuid() + 1;
+        guard_request();
+        unset( $GLOBALS['fake_owner'] );
+        $written = (string) file_get_contents( $config );
+        expect_same( 1, $GLOBALS['config_renames'], 'A config.json that belongs to another user is written again by the web user' );
+        set_static( Guard::class, 'separator', '/' );
+        $GLOBALS['fake_perms'][ key_of( $guardDir ) ] = 040700;
+        $GLOBALS['fake_perms'][ key_of( $config ) ] = 0100644;
+        guard_request();
+        // Windows 的檔案一律回報 0666，這裡以 0600 代替。
+        $GLOBALS['fake_perms'][ key_of( $config ) ] = 0100600;
+        guard_request();
+        unset( $GLOBALS['fake_perms'] );
+        set_static( Guard::class, 'separator', null );
+        expect_same( [ 2, $written ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ) ],
+            'So is a config.json that others may read on POSIX hosts; a private one is left alone' );
+        // 這個程序建立的暫存檔不屬於資料夾的擁有者（沒有 posix 擴充，usable() 無從比對）：不用它，刪掉，寫入失敗。
+        $GLOBALS['fake_owner_inside'][ key_of( $guardDir ) ] = posix_geteuid() + 1;
+        expect_same( false, Guard::writeConfig( 'admin' ), 'A temporary file that belongs to another user is not used' );
+        unset( $GLOBALS['fake_owner_inside'] );
+        expect_same( [ 2, [ 'config.json' ] ], [ $GLOBALS['config_renames'], array_values( array_diff( scandir( $guardDir ) ?: [], [ '.', '..' ] ) ) ],
+            'and it is removed' );
 
-        // 五、改寫上限：一小時內最多 6 次成功的 auto 與 repair；失敗、管理員與命令列的寫入都不算，也不受限。
+        // 五、改寫上限：一小時內最多 6 次成功的 auto 與 repair；失敗、管理員（包括主設定的儲存）與命令列的寫入都不算，也不受限。
         guard_set_auto( [] );
         $writes = [];
         for ( $index = 0; $index < 6; $index++ ) {
@@ -704,14 +875,31 @@ namespace {
         expect_same( [ true, true, 6 ], [ Guard::writeConfig( 'admin' ), Guard::writeConfig( 'cli' ), count( guard_state()['auto'] ) ],
             'Administrator and command-line writes are never limited and never counted' );
         unlink( $config );
-        Guard::ensure();
+        guard_request();
         expect_same( false, is_file( $config ), 'ensure() respects the limit' );
         Guard::touch();
         guard_store( 'WPLANG', 'fr_FR', true );
         $runtime = $GLOBALS['options'][ Guard::RUNTIME_OPTION ];
-        Guard::ensure();
+        guard_request();
         expect_same( [ false, $runtime ], [ is_file( $config ), $GLOBALS['options'][ Guard::RUNTIME_OPTION ] ],
             'An automatic rewrite after touch() respects the limit too, without collecting the runtime values' );
+        // 主設定的儲存是管理員的動作（YSCacheSettingsRepo::save() 以 touch( true ) 遞增 rev）：下一個請求的改寫不受上限限制、也不計入。
+        expect_same( true, Repo::save( Repo::defaults() ), 'Save the main settings while the limit is reached' );
+        guard_request();
+        expect_same( [ true, 6, 'fr_FR' ], [ is_file( $config ), count( guard_state()['auto'] ), json_decode( (string) file_get_contents( $config ), true )['locale'] ?? null ],
+            'The rewrite after a main settings save is not blocked and not counted, and it collects first' );
+        // 管理員的動作之後收集到的改變也算管理員的寫入（collect() 沿用 rev 的 admin）：這次寫入失敗，60 秒後的請求再寫時仍不受上限限制。
+        guard_store( 'WPLANG', 'de_DE', true );
+        expect_same( true, Repo::save( Repo::defaults() ), 'Save the main settings again while the limit is reached' );
+        $GLOBALS['rename_failures'] = 4;
+        guard_request();
+        $GLOBALS['rename_failures'] = 0;
+        $state = guard_state();
+        $state['failed'] = time() - 60;
+        guard_store( Guard::STATE_OPTION, $state );
+        guard_request();
+        expect_same( [ 'de_DE', 6 ], [ json_decode( (string) file_get_contents( $config ), true )['locale'] ?? null, count( guard_state()['auto'] ) ],
+            'A change collected after an administrator action is still the administrator\'s write after a failed attempt' );
         guard_store( 'WPLANG', 'zh_TW', true );
         $now = time();
         guard_set_auto( [ $now - 3600, $now + 600, $now - 10, $now - 10, $now - 10, $now - 10, $now - 10 ] );
@@ -745,17 +933,37 @@ namespace {
         expect_same( [ false, 1 ], [ Guard::writeConfig( 'auto' ), $GLOBALS['config_renames'] ], 'Other systems do not retry' );
         unset( $GLOBALS['fake_perms'] );
         set_static( Guard::class, 'separator', null );
+        // 寫入失敗（這裡是改名失敗）之後的 60 秒內，網頁請求不再收集執行期的值、也不再嘗試寫入；之後才重試。
+        guard_set_auto( [] );
+        unlink( $config );
+        $GLOBALS['rename_failures'] = 4;
+        $GLOBALS['config_renames'] = 0;
+        guard_request();
+        expect_same( [ false, 4, true ], [ is_file( $config ), $GLOBALS['config_renames'], ( guard_state()['failed'] ?? 0 ) > time() - 5 ], 'A failed rewrite is recorded' );
+        $GLOBALS['rename_failures'] = 0;
+        guard_request();
+        expect_same( [ false, 4 ], [ is_file( $config ), $GLOBALS['config_renames'] ], 'For 60 seconds after a failure no request tries again' );
+        $state = guard_state();
+        $state['failed'] = time() - 60;
+        guard_store( Guard::STATE_OPTION, $state );
+        guard_request();
+        expect_same( [ true, 5, 0 ], [ is_file( $config ), $GLOBALS['config_renames'], guard_state()['failed'] ],
+            'After 60 seconds the next request writes the file and clears the failure' );
         $GLOBALS['rename_failures'] = 0;
         expect_same( [ 'config.json' ], array_values( array_diff( scandir( $guardDir ) ?: [], [ '.', '..' ] ) ), 'No temporary file is left behind' );
 
-        // 七、guard.off：ensure() 永遠不刪。模式關閉（另一個程序改了選項）時 ensure() 刪除 config.json，不再寫回。
+        // 七、guard.off：ensure() 永遠不刪。模式關閉（另一個程序改了選項）時 ensure() 刪除 config.json，不再寫回；可能讀到舊選項的請求
+        // （rev 在它開始之後才遞增）不刪。
         file_put_contents( $off, '' );
-        Guard::ensure();
+        guard_request();
         expect_same( [ true, true ], [ is_file( $off ), is_file( $config ) ], 'ensure() never deletes guard.off' );
         guard_store( Guard::OPTION, array_replace( Guard::settings(), [ 'mode' => 'off' ] ), true );
+        $_SERVER['REQUEST_TIME'] = $GLOBALS['options'][ Guard::REV_OPTION ]['time'];
         Guard::ensure();
+        expect_same( true, is_file( $config ), 'A request that may hold old options does not delete config.json' );
+        guard_request();
         expect_same( [ false, true ], [ is_file( $config ), is_file( $off ) ], 'With observation off, ensure() deletes config.json and keeps guard.off' );
-        Guard::ensure();
+        guard_request();
         expect_same( [ false, false ], [ is_file( $config ), Guard::writeConfig( 'admin' ) ], 'and never writes it back' );
         unlink( $off );
 
@@ -777,7 +985,7 @@ namespace {
         expect_same( [ 'off', true, false ], [ Guard::settings()['mode'], is_file( $config ), is_file( $off ) ], 'only changes the option' );
         unset( $GLOBALS['fake_owner'] );
         set_static( Storage::class, 'sapi', 'fpm-fcgi' );
-        Guard::ensure();
+        guard_request();
         expect_same( false, is_file( $config ), 'The next web request deletes config.json' );
         expect_same( true, Guard::rescueOn(), 'Turn it back on from the settings page' );
         set_static( Storage::class, 'sapi', 'cli' );
@@ -786,7 +994,7 @@ namespace {
             'and turns it back on' );
         guard_set_auto( [] );
         unlink( $config );
-        Guard::ensure();
+        guard_request();
         expect_same( false, is_file( $config ), 'ensure() does nothing on the command line' );
         set_static( Storage::class, 'sapi', 'fpm-fcgi' );
 
@@ -856,6 +1064,15 @@ namespace {
         expect_same( [ [ 'site', 'dropin', 'init', '7', '0' ] ], guard_purges( $purges ), 'The purge after a drop-in upgrade' );
         expect_same( $purgedBefore + 1, site_purges(), 'The upgrade purged the site once' );
         unlink( $purges );
+        // drop-in 被卸下之後由網頁請求接回（maybeReattach()）：接回後的清除記為 reattach。
+        unlink( WP_CONTENT_DIR . '/advanced-cache.php' );
+        guard_store( Early::REATTACH_OPTION, time() - 301, true );
+        Guard::setTrigger( '' );
+        in_hook( 'init', static function (): void {
+            Early::maybeUpgrade( array_replace( $GLOBALS['ys_settings'], [ 'exclude_agents' => "GuardBot\n" ] ) );
+        } );
+        expect_same( [ true, [ [ 'site', 'reattach', 'init', '7', '0' ] ] ], [ Early::owned(), guard_purges( $purges ) ], 'The purge after the drop-in is attached again' );
+        unlink( $purges );
         // 命令列的清除；使用者還沒決定時記 0（不提早觸發登入判斷）。
         unset( $GLOBALS['did_actions']['set_current_user'] );
         set_static( Storage::class, 'sapi', 'cli' );
@@ -876,24 +1093,89 @@ namespace {
         Guard::notePurge( 'site', 'settings' );
         expect_same( [ [ '/', '-', '-', '0', '0' ], [ 'site', 'cpfence_a', '-', '0', '0' ], [ 'site', 'cpfence_b', '-', '0', '0' ],
             [ 'site', 'settings', '-', '0', '0' ] ], guard_purges( $purges ), 'Nested purges collapse; separate purges do not; a path purge leaves the option to the site purge' );
+        // 記過的範圍最多留 256 個，留下最近的（長時間的命令列工作清除成千上萬個路徑時，記憶體不會一直增加）。
+        unlink( $purges );
+        Guard::setTrigger( '' );
+        for ( $index = 0; $index < 300; $index++ ) {
+            Guard::notePurge( '/p' . $index . '/' );
+        }
+        $noted = get_static( Guard::class, 'noted' );
+        Guard::notePurge( '/p299/' );
+        expect_same( [ true, true, false, 300 ], [ count( $noted ) <= 256, isset( $noted['/p299/'] ), isset( $noted['/p0/'] ), count( guard_purges( $purges ) ) ],
+            'The request remembers at most 256 scopes, the most recent ones' );
+        // 再記一次（超過 1 秒）的範圍排到最後：之後擠掉舊範圍時留下它。
+        $fresh = microtime( true );
+        $full = [ '/first/' => $fresh - 1.5 ];
+        foreach ( range( 1, 255 ) as $index ) {
+            $full[ '/q' . $index . '/' ] = $fresh;
+        }
+        set_static( Guard::class, 'noted', $full );
+        Guard::notePurge( '/first/' );
+        Guard::notePurge( '/last/' );
+        $noted = get_static( Guard::class, 'noted' );
+        expect_same( [ true, true, false ], [ isset( $noted['/first/'] ), isset( $noted['/last/'] ), isset( $noted['/q1/'] ) ],
+            'A scope noted again moves to the end and outlives older ones' );
         // 達到 1 MB 時改名成 .1。
         file_put_contents( $purges, str_repeat( "x\n", 524288 ) );
         Guard::setTrigger( '' );
         Guard::notePurge( 'site', 'settings' );
         expect_same( [ 1048576, [ [ 'site', 'settings', '-', '0', '0' ] ] ], [ filesize( $purges . '.1' ), guard_purges( $purges ) ], 'The log rotates at 1 MB' );
+        // 兩個程序同時輪替：量大小、改名與寫入都在 purges.lock 的鎖裡，拿到鎖之後重新量大小。另一個程序剛輪替完時不再輪替，
+        // 不會把它剛寫的新檔改名、蓋掉 1 MB 的 .1。
+        file_put_contents( $purges, str_repeat( "x\n", 524288 ) );
+        unlink( $purges . '.1' );
+        $child = proc_open( [ PHP_BINARY, __FILE__, '--rotate', $guardDir ], [ 1 => [ 'pipe', 'w' ] ], $childPipes, __DIR__ );
+        expect_same( "locked\n", fgets( $childPipes[1] ), 'Another process holds the log lock while it rotates' );
+        Guard::setTrigger( '' );
+        Guard::notePurge( 'site', 'settings' );
+        stream_get_contents( $childPipes[1] );
+        fclose( $childPipes[1] );
+        expect_same( 0, proc_close( $child ), 'The other process finished' );
+        expect_same( [ 1048576, [ [ 'site', 'other-process', '-', '0', '0' ], [ 'site', 'settings', '-', '0', '0' ] ] ], [ filesize( $purges . '.1' ), guard_purges( $purges ) ],
+            'The rotation waits for the lock and measures the log again: the full log stays in .1 and both lines are kept' );
         // 不在防護資料夾以外寫入：purges.tsv 是 symlink、資料夾不在（不建立）、觀察關閉，都不寫。
         $GLOBALS['fake_links'][ key_of( $purges ) ] = true;
         Guard::setTrigger( '' );
         Guard::notePurge( 'site', 'settings' );
         unset( $GLOBALS['fake_links'] );
-        expect_same( 1, count( guard_purges( $purges ) ), 'A symlinked log is not written' );
+        expect_same( 2, count( guard_purges( $purges ) ), 'A symlinked log is not written' );
+        // 這個程序建立的檔案不屬於資料夾的擁有者時（沒有 posix 擴充、以 root 執行的命令列）：新建的 purges.tsv 刪掉，不留給網頁使用者
+        // 寫不進去的檔案；鎖檔也一樣，這一行不記。
+        unlink( $purges );
+        $GLOBALS['fake_owner'][ key_of( $purges ) ] = posix_geteuid() + 1;
+        Guard::setTrigger( '' );
+        Guard::notePurge( 'site', 'settings' );
+        unset( $GLOBALS['fake_owner'] );
+        expect_same( false, file_exists( $purges ), 'A log created by another user is removed' );
+        $GLOBALS['fake_owner'][ key_of( $guardDir . '/purges.lock' ) ] = posix_geteuid() + 1;
+        Guard::setTrigger( '' );
+        Guard::notePurge( 'site', 'settings' );
+        unset( $GLOBALS['fake_owner'] );
+        expect_same( [ false, false ], [ file_exists( $purges ), file_exists( $guardDir . '/purges.lock' ) ], 'So is a lock file of another user, and the line is skipped' );
+        Guard::setTrigger( '' );
+        Guard::notePurge( 'site', 'settings' );
+        expect_same( 1, count( guard_purges( $purges ) ), 'The web user writes the log again' );
         remove_tree( $guardDir );
         $storage = scandir( YS_CACHE_STORAGE_ROOT );
         Guard::setTrigger( '' );
         Guard::notePurge( 'site', 'settings' );
         expect_same( [ false, $storage ], [ file_exists( $guardDir ), scandir( YS_CACHE_STORAGE_ROOT ) ], 'Without the folder nothing is written anywhere' );
-        Guard::ensure();
+        guard_request();
         expect_same( true, is_file( $config ), 'The next web request rebuilds the folder and config.json' );
+        // 設定不在自動載入的清單時（被刪除、資料庫還原、其他工具關掉自動載入）等於關閉：下一個網頁請求刪除 config.json。管理員再存一次
+        // （值與資料庫相同，update_option() 不改自動載入旗標）時改回自動載入並寫入；選項不在時存「關閉」也刪除 config.json。
+        $stored = $GLOBALS['options'][ Guard::OPTION ];
+        unset( $GLOBALS['alloptions'][ Guard::OPTION ] );
+        expect_same( 'off', Guard::settings()['mode'], 'Settings that are not autoloaded read as off' );
+        guard_request();
+        expect_same( false, is_file( $config ), 'and the next web request deletes config.json' );
+        expect_same( true, Guard::saveSettings( $stored, 'admin' ), 'Save the same settings again' );
+        expect_same( [ true, true, true ], [ $GLOBALS['autoload'][ Guard::OPTION ], array_key_exists( Guard::OPTION, $GLOBALS['alloptions'] ), is_file( $config ) ],
+            'Saving puts the settings back into autoload and writes config.json' );
+        delete_option( Guard::OPTION );
+        expect_same( [ true, false ], [ Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), is_file( $config ) ],
+            'Saving off after the settings were deleted still deletes config.json' );
+        expect_same( true, Guard::saveSettings( $stored, 'admin' ), 'Turn observation back on' );
         expect_same( true, Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), 'Turn observation off' );
         Guard::setTrigger( '' );
         Guard::notePurge( 'site', 'settings' );
@@ -947,15 +1229,29 @@ namespace {
         unset( $GLOBALS['filters'] );
         guard_store( 'active_plugins', [ 'ys-cache/ys-cache.php' ], true );
         Guard::collect();
-        expect_same( [ '', '', [] ], [ Guard::configPayload()['woo_cookie'], Guard::configPayload()['woo_handler'], Guard::configPayload()['paths'] ],
-            'Without WooCommerce or YS CART there are no session cookie and no shop paths' );
+        expect_same( [ '', '', [], [] ], [ Guard::configPayload()['woo_cookie'], Guard::configPayload()['woo_handler'], Guard::configPayload()['paths'],
+            Guard::configPayload()['lang_prefixes'] ], 'Without WooCommerce, YS CART or TranslatePress there are no session cookie, no shop paths and no language prefixes' );
         guard_store( 'active_plugins', [ 'woocommerce/woocommerce.php' ], true );
         guard_store( 'woocommerce_permalinks', [ 'product_base' => '/%E5%95%86%E5%93%81', 'category_base' => '', 'tag_base' => 'tag/%product_tag%' ], true );
         guard_store( 'woocommerce_checkout_pay_endpoint', 'pay/now' );
+        // WooCommerce 以 sanitize_title() 存端點名稱：中文存成小寫的百分比編碼。
+        guard_store( 'woocommerce_checkout_order_received_endpoint', '%e8%a8%82%e5%96%ae%e5%ae%8c%e6%88%90', true );
         Guard::collect();
-        expect_same( [ [ 'category', 'product-category/' ], [ 'checkout', 'store/結帳/' ], [ 'account', 'my-account/' ], [ 'product', '商品/' ], [ 'cart', 'cart/' ],
-            [ 'shop', 'shop/' ], [ 'tag', 'tag/' ] ], Guard::configPayload()['paths'], 'Decoded bases, defaults for empty ones, no YS CART pages without YS CART' );
-        expect_same( 'order-pay', Guard::configPayload()['endpoints']['order_pay'], 'An endpoint with a slash falls back to the default' );
+        expect_same( [ [ 'category', 'product-category/', 0 ], [ 'checkout', 'store/結帳/', 0 ], [ 'account', 'my-account/', 0 ], [ 'product', '商品/', 0 ],
+            [ 'cart', 'cart/', 0 ], [ 'shop', 'shop/', 1 ], [ 'tag', 'tag/', 0 ] ], Guard::configPayload()['paths'],
+            'Decoded bases, defaults for empty ones, no YS CART pages without YS CART' );
+        expect_same( [ 'order_received' => '訂單完成', 'order_pay' => 'order-pay' ], Guard::configPayload()['endpoints'],
+            'A percent-encoded endpoint is decoded; an endpoint with a slash falls back to the default' );
+        // 預設語言也加子目錄時，每個語言的前綴都算；不合格的略過，排序後最多 12 個。
+        guard_store( 'active_plugins', [ 'woocommerce/woocommerce.php', 'translatepress-multilingual/index.php' ], true );
+        $slugs = [ 'xx' => str_repeat( 'x', 33 ) ];
+        foreach ( range( 14, 1 ) as $index ) {
+            $slugs[ 'l' . $index ] = sprintf( 'L%02d', $index );
+        }
+        guard_store( 'trp_settings', [ 'default-language' => 'l1', 'add-subdirectory-to-default-language' => 'yes', 'url-slugs' => $slugs ], true );
+        Guard::collect();
+        expect_same( [ 'l01', 'l02', 'l03', 'l04', 'l05', 'l06', 'l07', 'l08', 'l09', 'l10', 'l11', 'l12' ], Guard::configPayload()['lang_prefixes'],
+            'With the default language in a subdirectory every slug counts, at most 12, sorted' );
 
         // 十二、上限：清單截在上限，無效的項目丟掉；設定都填滿時 config.json 也不超過 8 KB。
         $routes = [];
@@ -970,11 +1266,15 @@ namespace {
         $actions[] = str_repeat( 'c', 65 );
         $sources = [ 'fe80:ffff:ffff:ffff:ffff:ffff:ffff:fff1', 'fe80:ffff:ffff:ffff:ffff:ffff:ffff:fff2', 'fe80:ffff:ffff:ffff:ffff:ffff:ffff:fff3',
             'fe80:ffff:ffff:ffff:ffff:ffff:ffff:fff4', 'fe80:ffff:ffff:ffff:ffff:ffff:ffff:fff5' ];
-        expect_same( true, Guard::saveSettings( [ 'workers' => 256, 'cron_sources' => $sources, 'cf_ranges' => $ranges, 'tele_routes' => $routes, 'tele_actions' => $actions ], 'admin' ),
-            'Save the longest settings' );
+        $excluded = [];
+        for ( $index = 0; $index < 20; $index++ ) {
+            $excluded[] = sprintf( 'fe80:dddd:dddd:dddd:dddd:dddd:dddd:dd%02x', $index );
+        }
+        expect_same( true, Guard::saveSettings( [ 'workers' => 256, 'cron_sources' => $sources, 'cron_exclude' => $excluded, 'cf_ranges' => $ranges, 'tele_routes' => $routes,
+            'tele_actions' => $actions ], 'admin' ), 'Save the longest settings' );
         $settings = Guard::settings();
-        expect_same( [ 4, 16, 16, 16 ], [ count( $settings['cron_sources'] ), count( $settings['cf_ranges'] ), count( $settings['tele_routes'] ), count( $settings['tele_actions'] ) ],
-            'Each list is capped' );
+        expect_same( [ 4, 16, 16, 16, 16 ], [ count( $settings['cron_sources'] ), count( $settings['cron_exclude'] ), count( $settings['cf_ranges'] ), count( $settings['tele_routes'] ),
+            count( $settings['tele_actions'] ) ], 'Each list is capped' );
         expect_same( [ false, false ], [ in_array( 'n99/' . str_repeat( 'r', 93 ), $settings['tele_routes'], true ), in_array( str_repeat( 'c', 65 ), $settings['tele_actions'], true ) ],
             'Names over the length limit are dropped' );
         expect_same( [ 0, 0 ], [ Guard::saveSettings( [ 'workers' => 1 ], 'admin' ) ? Guard::settings()['workers'] : -1,
@@ -998,59 +1298,109 @@ namespace {
         }
         $paths[] = [ 'cart', str_repeat( 'é', 32 ) . '/' ];
         $paths[] = [ 'bogus', 'x/' ];
+        $languages = [];
+        foreach ( range( 1, 13 ) as $index ) {
+            $languages[] = sprintf( '%02d', $index ) . str_repeat( 'g', 30 );
+        }
         guard_store( Guard::RUNTIME_OPTION, [ 'woo_cookie' => str_repeat( 'w', 128 ), 'woo_handler' => str_repeat( 'H', 100 ), 'login_cookie' => str_repeat( 'l', 128 ),
-            'salt_fp' => str_repeat( 'f', 64 ), 'locale' => str_repeat( 'z', 20 ), 'paths' => $paths,
+            'salt_fp' => str_repeat( 'f', 64 ), 'locale' => str_repeat( 'z', 20 ), 'lang_prefixes' => $languages, 'paths' => $paths,
             'endpoints' => [ 'order_received' => str_repeat( 'é', 10 ), 'order_pay' => str_repeat( 'p', 64 ) ], 'w_fpm' => 0, 'fpm_start' => 0, 'w_seen' => 0 ] );
         expect_same( true, Guard::writeConfig( 'admin' ), 'Write the largest config.json' );
         $largest = (string) file_get_contents( $config );
         $payload = Guard::configPayload();
-        expect_same( [ true, 12, 8, 20, 128, 100 ], [ strlen( $largest ) <= 8192, count( $payload['paths'] ), count( $payload['cron_sources'] ), strlen( $payload['locale'] ),
-            strlen( $payload['woo_cookie'] ), strlen( $payload['woo_handler'] ) ], 'The largest config.json stays within 8 KB (12 paths, 8 cron sources)' );
-        expect_same( [ 'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee3', 'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee4', 'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee5',
-            'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee6' ], array_slice( $payload['cron_sources'], 0, 4 ), 'The four most recently seen learned sources' );
-        expect_same( false, in_array( [ 'cart', str_repeat( 'é', 32 ) . '/' ], $payload['paths'], true ), 'A path over the length limit is dropped' );
+        expect_same( [ true, 12, 4, 12, 20, 128, 100 ], [ strlen( $largest ) <= 8192, count( $payload['paths'] ), count( $payload['cron_sources'] ), count( $payload['lang_prefixes'] ),
+            strlen( $payload['locale'] ), strlen( $payload['woo_cookie'] ), strlen( $payload['woo_handler'] ) ],
+            'The largest config.json stays within 8 KB (12 paths, 4 cron sources, 12 language prefixes)' );
+        expect_same( $settings['cron_sources'], $payload['cron_sources'], 'Four manual cron sources leave no room for learned ones' );
+        expect_same( false, in_array( [ 'cart', str_repeat( 'é', 32 ) . '/', 0 ], $payload['paths'], true ), 'A path over the length limit is dropped' );
         expect_same( str_repeat( 'é', 10 ), $payload['endpoints']['order_received'], 'Non-ASCII endpoints are kept (escaped in the file)' );
+        // 手動的來源少於 4 個時，其餘依序取學到的、最近看到的來源（3.8 節，共 4 個）；管理員排除的不算。
+        expect_same( true, Guard::saveSettings( [ 'cron_sources' => [ '10.169.0.69' ], 'cron_exclude' => [ 'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee6' ] ], 'admin' ),
+            'One manual cron source, and one learned source removed' );
+        expect_same( [ '10.169.0.69', 'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee3', 'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee4', 'fe80:eeee:eeee:eeee:eeee:eeee:eeee:eee5' ],
+            Guard::configPayload()['cron_sources'], 'The rest are the most recently seen learned sources that were not removed, four in all' );
         guard_store( Guard::LEARNED_OPTION, [] );
 
-        // 十三、讀取器失敗標記：drop-in 載入讀取器失敗時照常交給 WordPress，並在儲存區（不是防護資料夾）留下標記，每 60 秒最多寫一次，不建立資料夾。
+        // 十三、讀取器失敗標記：drop-in 在網頁請求載入讀取器失敗時照常交給 WordPress，並在儲存區（不是防護資料夾）留下標記（記下這份
+        // drop-in 的編號），每 60 秒最多寫一次，不建立資料夾。命令列（WP-CLI、系統排程，PHP 版本與使用者可能與網站不同）不寫。
+        // 網頁請求以 php -S（PHP_SAPI 是 cli-server）執行，這支測試當路由器。
         $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
         $code = (string) file_get_contents( $dropin );
         expect_same( true, str_contains( $code, 'dirname( ' . var_export( $early, true ) . " ) . '/early-reader-error.json'" ),
             'The marker sits next to the early storage directory that the drop-in already carries' );
+        $dropinId = Early::dropinId( $code );
+        expect_same( [ 1, true ], [ preg_match( '~\A[0-9a-f]{32}\z~', $dropinId ), str_contains( $code, "'dropin' => '" . $dropinId . "'" ) ],
+            'The drop-in carries its own id (the md5 of everything up to its catch line)' );
         [ $lintCode, $lintOutput ] = run_php( [ $repository . 'tools/php80-lint.php', $dropin ] );
         expect_same( 0, $lintCode, "The generated drop-in keeps PHP 8.0 syntax:\n" . $lintOutput );
         @unlink( $marker );
-        expect_same( [ 0, 'wordpress' ], run_php( [ __FILE__, '--dropin', $dropin, ABSPATH ] ), 'A failing reader hands the request to WordPress without output' );
-        $record = json_decode( (string) file_get_contents( $marker ), true );
-        expect_same( [ 't', 'class', 'message', 'file', 'line', 'php' ], array_keys( (array) $record ), 'The marker fields' );
-        expect_same( [ 'RuntimeException', 'Reader exploded for the guard test', 'early-cache.php', 3, PHP_VERSION, true ],
-            [ $record['class'], $record['message'], $record['file'], $record['line'], $record['php'], abs( $record['t'] - time() ) < 60 ], 'The marker names the failure' );
-        file_put_contents( YS_CACHE_DIR . 'templates/early-cache.php', $readerBroken );
-        expect_same( [ 0, 'wordpress' ], run_php( [ __FILE__, '--dropin', $dropin, ABSPATH ] ), 'A reader that does not parse also hands the request to WordPress' );
-        expect_same( 'RuntimeException', json_decode( (string) file_get_contents( $marker ), true )['class'], 'Within 60 seconds the marker is not rewritten' );
-        touch( $marker, time() - 61 );
-        run_php( [ __FILE__, '--dropin', $dropin, ABSPATH ] );
-        $record = json_decode( (string) file_get_contents( $marker ), true );
-        expect_same( [ 'ParseError', 'early-cache.php', 2 ], [ $record['class'], $record['file'], $record['line'] ], 'After 60 seconds the marker is rewritten' );
-        $storageArea = dirname( $early );
-        rename( $storageArea, $storageArea . '-moved' );
+        expect_same( [ 0, 'wordpress' ], run_php( [ __FILE__, '--dropin', $dropin, ABSPATH ] ), 'On the command line a failing reader hands the request to WordPress' );
+        expect_same( false, file_exists( $marker ), 'but leaves no marker' );
+        $web = start_web( $dropin, $root . '/web.log' );
         try {
-            expect_same( [ 0, 'wordpress' ], run_php( [ __FILE__, '--dropin', $dropin, ABSPATH ] ), 'Without the storage area the request still goes to WordPress' );
-            expect_same( false, file_exists( $storageArea ), 'and no directory is created' );
+            expect_same( 'wordpress', web_get( $web ), 'A failing reader hands the web request to WordPress without output' );
+            $thrown = (string) @file_get_contents( $marker );
+            $record = json_decode( $thrown, true );
+            expect_same( [ 't', 'dropin', 'class', 'message', 'file', 'line', 'php' ], array_keys( (array) $record ), 'The marker fields' );
+            expect_same( [ $dropinId, 'RuntimeException', 'Reader exploded for the guard test', 'early-cache.php', 3, PHP_VERSION, true ],
+                [ $record['dropin'], $record['class'], $record['message'], $record['file'], $record['line'], $record['php'], abs( $record['t'] - time() ) < 60 ],
+                'The marker names the failure and the drop-in' );
+            file_put_contents( YS_CACHE_DIR . 'templates/early-cache.php', $readerBroken );
+            expect_same( 'wordpress', web_get( $web ), 'A reader that does not parse also hands the request to WordPress' );
+            expect_same( $thrown, (string) file_get_contents( $marker ), 'Within 60 seconds the marker is not rewritten' );
+            // 剛好 60 秒還不改寫：從新的一秒開始，整個請求在同一秒內完成才算數（跨秒時重來）。
+            for ( $attempt = 0; $attempt < 5; $attempt++ ) {
+                $tick = time();
+                while ( time() === $tick ) {
+                    usleep( 2000 );
+                }
+                file_put_contents( $marker, $thrown );
+                touch( $marker, $tick + 1 - 60 );
+                web_get( $web );
+                if ( time() === $tick + 1 ) {
+                    break;
+                }
+            }
+            expect_same( $thrown, (string) file_get_contents( $marker ), 'Exactly 60 seconds old: the marker is still not rewritten' );
+            // 訊息超過 300 bytes、開頭是無效的 UTF-8、第 300 個 byte 切在中文字中間：標記仍是合法的 JSON，訊息截到 300 bytes，壞掉的位元組換成替代字元。
+            file_put_contents( YS_CACHE_DIR . 'templates/early-cache.php', $readerLong );
+            touch( $marker, time() - 61 );
+            web_get( $web );
+            expect_same( "\u{FFFD}" . str_repeat( 'a', 298 ) . "\u{FFFD}", json_decode( (string) file_get_contents( $marker ), true )['message'] ?? null,
+                'A long message with invalid UTF-8 is cut at 300 bytes and stays valid JSON' );
+            file_put_contents( YS_CACHE_DIR . 'templates/early-cache.php', $readerBroken );
+            touch( $marker, time() - 61 );
+            web_get( $web );
+            $record = json_decode( (string) file_get_contents( $marker ), true );
+            expect_same( [ 'ParseError', 'early-cache.php', 2 ], [ $record['class'] ?? null, $record['file'] ?? null, $record['line'] ?? null ],
+                'After 60 seconds the marker is rewritten' );
+            $storageArea = dirname( $early );
+            rename( $storageArea, $storageArea . '-moved' );
+            try {
+                expect_same( 'wordpress', web_get( $web ), 'Without the storage area the request still goes to WordPress' );
+                expect_same( false, file_exists( $storageArea ), 'and no directory is created' );
+            } finally {
+                rename( $storageArea . '-moved', $storageArea );
+            }
         } finally {
-            rename( $storageArea . '-moved', $storageArea );
+            stop_web( $web );
         }
-        // 提示：24 小時內、比目前的 drop-in 新的標記；所有網站都有（觀察關閉也一樣），只給管理員看。
+        // 提示：24 小時內、目前這份 drop-in 留下的標記；所有網站都有（觀察關閉也一樣），只給管理員看。
         expect_same( true, Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), 'Turn observation off' );
         $error = Guard::readerError();
         expect_same( [ 'ParseError', 'early-cache.php', 2, PHP_VERSION ], [ $error['class'] ?? null, $error['file'] ?? null, $error['line'] ?? null, $error['php'] ?? null ],
             'readerError() returns the marker' );
-        // 另一個外掛的 drop-in（修改時間不變）：YS CACHE 的讀取器根本不會載入，留下的標記不算。
+        // 另一個外掛的 drop-in（修改時間不變）：YS CACHE 的讀取器根本不會載入，留下的標記不算；沒有編號（讀不懂）、比 drop-in 新的標記也一樣。
         $ownCode = (string) file_get_contents( $dropin );
         $ownTime = (int) filemtime( $dropin );
+        $ownMarker = (string) file_get_contents( $marker );
         file_put_contents( $dropin, "<?php\n// Another cache plugin.\n" );
         touch( $dropin, $ownTime );
         expect_same( null, Guard::readerError(), 'With another plugin\'s drop-in the marker is not reported' );
+        file_put_contents( $marker, 'not json' );
+        touch( $marker, $ownTime + 1 );
+        expect_same( null, Guard::readerError(), 'nor is a newer marker without an id' );
+        file_put_contents( $marker, $ownMarker );
         file_put_contents( $dropin, $ownCode );
         touch( $dropin, $ownTime );
         $GLOBALS['screen'] = 'dashboard';
@@ -1065,13 +1415,35 @@ namespace {
         $GLOBALS['can'] = false;
         expect_same( '', guard_notices(), 'Only administrators see it' );
         $GLOBALS['can'] = true;
+        // 標記的內容來自例外訊息：提示裡的每個欄位都經過跳脫，設定頁的連結（篩選器可能改過網址）也一樣。
+        file_put_contents( $marker, json_encode( [ 't' => time(), 'dropin' => $dropinId, 'class' => '<script>alert(1)</script>', 'message' => 'Tom & "Jerry" <b>',
+            'file' => 'a&b<i>.php', 'line' => 9, 'php' => '8.0"<x>' ] ) );
+        $GLOBALS['screen'] = 'dashboard';
+        $GLOBALS['admin_url_tail'] = '&x="<y>';
+        $html = guard_notices();
+        unset( $GLOBALS['admin_url_tail'] );
+        expect_same( [ true, true, true, false, false, false ], [
+            str_contains( $html, 'Error: &lt;script&gt;alert(1)&lt;/script&gt;: Tom &amp; &quot;Jerry&quot; &lt;b&gt; (a&amp;b&lt;i&gt;.php line 9, PHP 8.0&quot;&lt;x&gt;).' ),
+            str_contains( $html, '<a href="https://store.example.test/wp-admin/admin.php?page=ys-cache&amp;x=&quot;&lt;y&gt;">Open YS CACHE settings</a>' ),
+            str_contains( $html, 'The early cache reader failed to load' ), str_contains( $html, '<script>' ), str_contains( $html, '<b>' ), str_contains( $html, '"<y>' ) ],
+            'Every field of the notice is escaped, and so is the link' );
         file_put_contents( $marker, 'not json' );
         expect_same( [ true, false ], [ str_contains( guard_notices(), 'The early cache reader failed to load' ), str_contains( guard_notices(), 'line' ) ],
             'An unreadable marker still means the reader failed' );
+        // 失敗與 drop-in 改寫落在同一秒（外掛更新後舊的 drop-in 載入新讀取器失敗，同一個請求就改寫了 drop-in）：標記的編號不是目前這份
+        // drop-in 的就算過去了，是目前這份的就算數。沒有編號（讀不懂）的標記以修改時間判斷，同一秒算過去了。
         $dropinTime = (int) filemtime( $dropin );
-        file_put_contents( $marker, json_encode( [ 't' => $dropinTime - 1, 'class' => 'ParseError', 'message' => '', 'file' => 'early-cache.php', 'line' => 2, 'php' => PHP_VERSION ] ) );
+        $failure = [ 'class' => 'ParseError', 'message' => '', 'file' => 'early-cache.php', 'line' => 2, 'php' => PHP_VERSION ];
+        file_put_contents( $marker, json_encode( [ 't' => $dropinTime, 'dropin' => md5( 'the previous drop-in' ) ] + $failure ) );
+        expect_same( null, Guard::readerError(), 'A failure the previous drop-in left in the second the drop-in was rewritten is over' );
+        file_put_contents( $marker, json_encode( [ 't' => $dropinTime, 'dropin' => $dropinId ] + $failure ) );
+        expect_same( 'ParseError', Guard::readerError()['class'] ?? null, 'A failure of this drop-in in the second it was written counts' );
+        file_put_contents( $marker, json_encode( [ 't' => $dropinTime - 1, 'dropin' => $dropinId ] + $failure ) );
         expect_same( null, Guard::readerError(), 'A failure before the drop-in was last rewritten is over' );
-        file_put_contents( $marker, json_encode( [ 't' => time() - 86401, 'class' => 'ParseError', 'message' => '', 'file' => 'early-cache.php', 'line' => 2, 'php' => PHP_VERSION ] ) );
+        file_put_contents( $marker, 'not json' );
+        touch( $marker, $dropinTime );
+        expect_same( null, Guard::readerError(), 'A marker without an id from the second the drop-in was rewritten is over' );
+        file_put_contents( $marker, json_encode( [ 't' => time() - 86401, 'dropin' => $dropinId ] + $failure ) );
         touch( $dropin, time() - 90000 );
         expect_same( [ null, '' ], [ Guard::readerError(), guard_notices() ], 'A failure older than 24 hours is over' );
         unlink( $marker );
