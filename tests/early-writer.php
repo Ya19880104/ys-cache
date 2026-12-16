@@ -2218,14 +2218,15 @@ namespace {
         expect_same( 200, $upper['status'], 'Mixed-case aliases still render' );
         expect_same( null, $stored( '/Clean-Upper/' ), 'Mixed-case aliases are not stored as separate copies' );
 
-        // 範圍清除：本機頁面同步清除並通知預載，預載佇列立即寫入（checkpoint()：之後 YSCacheInvalidation 查上一篇／下一篇時遇到
-        // 攔不到的致命錯誤，已清除的頁面照樣預載），CDN 照舊排入佇列。
+        // 範圍清除：本機頁面同步清除並通知預載，CDN 照舊排入佇列，接著立即寫入預載佇列（checkpoint()：之後 YSCacheInvalidation 查
+        // 上一篇／下一篇時遇到攔不到的致命錯誤，已清除的頁面照樣預載）。CDN 的佇列排在前面：寫入預載佇列要讀寫整份佇列檔，是這段
+        // 最耗記憶體的一步，在這裡用盡記憶體時，CDN 與主機層的清除已經排入。
         $fetch( '/stock-item/' );
         expect_same( 'HIT', $header( $fetch( '/stock-item/' ), 'x-ys-cache' ), 'Warm the stock fixture' );
         @unlink( $root . '/events.log' );
         expect_same( 'ok', $fetch( '/__stock/' )['body'], 'Run a scoped purge' );
-        expect_same( "purged /stock-item/\npreload-checkpoint\nstock https://" . FIXTURE_HOST . "/stock-item/\n", (string) @file_get_contents( $root . '/events.log' ),
-            'Clear the page now, notify the preloader and write its queue, then queue CDN work' );
+        expect_same( "purged /stock-item/\nstock https://" . FIXTURE_HOST . "/stock-item/\npreload-checkpoint\n", (string) @file_get_contents( $root . '/events.log' ),
+            'Clear the page now and notify the preloader, queue CDN work, then write the preload queue' );
         expect_same( null, $stored( '/stock-item/' ), 'The scoped purge removed the early entry immediately' );
         $nextSecond();
         expect_same( 'MISS', $header( $fetch( '/stock-item/' ), 'x-ys-cache' ), 'The next visitor renders fresh content' );
@@ -2356,11 +2357,11 @@ namespace {
 
         // Weglot、ConveyThis 的翻譯頁網址換算不出來：內容變更改清全站；只有庫存變更時只清相關頁面。沒有這類外掛時兩者都逐頁清除。
         foreach ( [ 'weglot' => "purged all\ncontent\n", 'conveythis' => "purged all\ncontent\n",
-            'none' => "purged /stock-item/\npreload-checkpoint\nstock https://" . FIXTURE_HOST . "/stock-item/\n" ] as $plugin => $expected ) {
+            'none' => "purged /stock-item/\nstock https://" . FIXTURE_HOST . "/stock-item/\npreload-checkpoint\n" ] as $plugin => $expected ) {
             @unlink( $root . '/events.log' );
             expect_same( json_encode( [ $plugin === 'none', true ] ), $fetch( '/__translation-service-change/?plugin=' . $plugin )['body'],
                 'Change content and stock with ' . $plugin . ' (whether each change was purged page by page)' );
-            expect_same( $expected . "purged /stock-item/\npreload-checkpoint\nstock https://" . FIXTURE_HOST . "/stock-item/\n", (string) @file_get_contents( $root . '/events.log' ),
+            expect_same( $expected . "purged /stock-item/\nstock https://" . FIXTURE_HOST . "/stock-item/\npreload-checkpoint\n", (string) @file_get_contents( $root . '/events.log' ),
                 'What a content change and a stock change clear with ' . $plugin );
         }
 
