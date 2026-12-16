@@ -86,6 +86,8 @@ final class YSCacheGuard {
     private const BLOCKED_REFRESH = 300;
     /** ensure() 寫入失敗之後，這段時間（秒）內的請求不再收集、不再嘗試。 */
     private const FAILURE_BACKOFF = 60;
+    /** stale()：rev 的時間比這台主機的現在晚不超過這麼多秒（多台主機共用資料庫，遞增 rev 的主機時鐘較快）時仍算可能讀到舊選項。 */
+    private const CLOCK_SKEW = 60;
     /** 測試用：取代 DIRECTORY_SEPARATOR（'/' 時檢查權限位元；'\\' 是 Windows，rename 失敗時退避重試）。 */
     private static ?string $separator = null;
     /** 測試用：取代 fpm_get_status()。 */
@@ -141,7 +143,7 @@ final class YSCacheGuard {
                 return true;
             }
             if ( $changed ) {
-                self::collect();
+                self::collect( true );
                 self::writeConfig( $source );
             }
             return true;
@@ -242,8 +244,8 @@ final class YSCacheGuard {
      * 讀取端的比對：REMOTE_ADDR 先以 inet_pton()、inet_ntop() 寫成標準寫法（::ffff: 開頭的寫成 IPv4），與 cron_sources 完全相等、與
      * cf_ranges 以遮罩比對。路徑先去掉網站路徑（drop-in 的 $config 的 home_path），整段 rawurldecode 後轉 ASCII 小寫，第一段是
      * lang_prefixes 的值或 $config 的 language_slugs 的鍵時去掉，再依序比對 paths；種類是 checkout、而且接著是 endpoints 的名稱時是
-     * 付款完成或付款頁，種類是 thankyou 時也是付款完成。REST 路由取 /wp-json/ 之後的部分或 rest_route 參數的值，rawurldecode、
-     * 轉 ASCII 小寫、去掉頭尾的 / 之後與 tele_routes 完全相等。
+     * 付款完成或付款頁，種類是 thankyou 時也是付款完成。REST 路由取路徑（不含查詢字串）裡 /wp-json/ 之後的部分或 rest_route 參數的值，
+     * rawurldecode、轉 ASCII 小寫、去掉頭尾的 / 之後與 tele_routes 完全相等。
      * 所有欄位都填到上限時約 7.9 KB，不超過 MAX_CONFIG_BYTES（8192）。
      */
     public static function configPayload(): array {
@@ -330,9 +332,10 @@ final class YSCacheGuard {
      * init 優先序 1，只在網頁請求：觀察開啟時確認 config.json 是目前這一版，不一致才重寫。rev 改變時先重新收集執行期的值：由管理員或
      * 命令列的動作遞增的（rev 的 admin）是 admin，其他是 auto；rev 沒變、檔案缺少、內容不符、不屬於資料夾的擁有者或 POSIX 上群組與
      * 其他人有權限（3.9 節）是 repair。只有修改時間不同、內容正確時不寫任何東西（多台主機共用資料庫時各自的檔案修改時間不同）。
-     * 觀察關閉（或設定不在自動載入的清單：被刪除、資料庫還原、其他工具關掉了自動載入）時刪除 config.json，不再寫回；從沒儲存過
-     * 防護設定的網站只多一次 stat。rev 在這個請求開始之後才遞增時（stale()），這個請求的 alloptions 可能是舊的：不改寫也不刪除，
-     * 交給下一個請求。寫入失敗後 60 秒內的請求不再收集、不再嘗試。永遠不碰 guard.off。
+     * 觀察關閉（或設定不在自動載入的清單：被刪除、資料庫還原、其他工具關掉了自動載入）時刪除 config.json，不再寫回；沒有 config.json
+     * 時只看它在不在（removeConfig()），不查選項、不建立任何目錄，drop-in 不是 YS CACHE 的網站也不為此建立快取儲存區。rev 在這個請求
+     * 開始之後才遞增時（stale()），這個請求的 alloptions 可能是舊的：不改寫也不刪除，交給下一個請求。寫入失敗後 60 秒內的請求不再收集、
+     * 不再嘗試。永遠不碰 guard.off。
      */
     public static function ensure(): void {
         if ( self::disabled() || YSCacheStorage::commandLine() ) {
@@ -369,7 +372,7 @@ final class YSCacheGuard {
                 return;
             }
             if ( $source !== 'repair' ) {
-                self::collect();
+                self::collect( $source === 'admin' );
             }
             self::secret();
             $payload = self::configPayload();
@@ -477,10 +480,12 @@ final class YSCacheGuard {
      * 執行期的值（觀察開啟時；啟用、儲存設定與 rev 改變後的改寫前各收集一次）：WooCommerce 的 session cookie 名稱與 handler、
      * 登入 cookie 名稱、鹽指紋、網站語言、TranslatePress 的網址語言前綴、商店頁的路徑前綴、付款完成與付款頁的端點名稱，以及 FPM 回報的
      * 工作程序上限 W_fpm。只取已存的資料（未經篩選的外掛清單、頁面 ID 與 post_name 鏈、固定網址與端點的原值、trp_settings）；
-     * WooCommerce 的 cookie 與 handler 取它自己也用的篩選器結果。值有變才寫入 ys_cache_guard_runtime 並遞增 rev（沿用目前 rev 的
-     * admin：管理員的動作之後收集到的改變一起算管理員的寫入，其他的算自動來源，受上限限制）。
+     * WooCommerce 的 cookie 與 handler 取它自己也用的篩選器結果。值有變才寫入 ys_cache_guard_runtime 並遞增 rev；$admin 由呼叫端
+     * 指定，是 rev 的 admin（下一次改寫算不算管理員的寫入）：saveSettings() 是 true；ensure() 在改寫前收集時，rev 的 admin 是 true
+     * （管理員或命令列的動作遞增的）才是 true，這次儲存之後收集到的改變一起算管理員的寫入；之後批次的每小時彙總（設計 3.10 節）是
+     * false：自動來源，計入改寫上限，不會因為上一次遞增來自管理員就繞過上限。
      */
-    public static function collect(): array {
+    public static function collect( bool $admin ): array {
         $current = self::runtime();
         if ( self::disabled() || ! self::observing() ) {
             return $current;
@@ -503,7 +508,7 @@ final class YSCacheGuard {
         ] + self::workers( $current, self::fpmStatus(), self::settings()['workers'] ) );
         if ( $next !== $current ) {
             update_option( self::RUNTIME_OPTION, $next, false );
-            self::bumpRev( self::rev()['admin'] );
+            self::bumpRev( $admin );
         }
         return $next;
     }
@@ -629,22 +634,28 @@ final class YSCacheGuard {
 
     /**
      * 讀取器失敗標記（drop-in 寫在快取儲存區的 early-reader-error.json）：24 小時內、drop-in 是 YS CACHE 的，而且是目前這份 drop-in
-     * 留下的才算數（外掛更新改寫 drop-in 之後，舊的失敗就過去了）。標記記下 drop-in 的編號（YSCacheEarly::dropinId()）時，編號要是
-     * 目前這份的、時間不早於 drop-in 的修改時間：舊的 drop-in 失敗、同一個請求就改寫了 drop-in 時兩者常落在同一秒，只比整秒的時間分不出
-     * 先後。沒有編號（內容讀不懂）時只比時間，與 drop-in 的修改時間同一秒算過去了（目前這份仍失敗時 60 秒內會再寫一次）。
-     * 內容讀不懂時仍算失敗，只是沒有細節。沒有時回傳 null。
+     * 留下的才算數（外掛更新改寫 drop-in 之後，舊的失敗就過去了）。drop-in 不是 YS CACHE 的時候讀取器根本不會載入，最先看這一點：
+     * 那些網站的後台不計算快取儲存區（不建立儲存區、不寫選項）；是的話 maybeUpgrade() 已經在 init 算好了。標記記下 drop-in 的編號
+     * （YSCacheEarly::dropinId()）時，編號要是目前這份的、時間不早於 drop-in 的修改時間：舊的 drop-in 失敗、同一個請求就改寫了 drop-in
+     * 時兩者常落在同一秒，只比整秒的時間分不出先後。沒有編號（內容讀不懂）時只比時間，與 drop-in 的修改時間同一秒算過去了（目前這份
+     * 仍失敗時 60 秒內會再寫一次）。標記記下的 PHP 版本與這個請求的不同時也算過去了：主機升級 PHP 修好了失敗（例如讀取器用了舊版
+     * 不支援的語法）時 drop-in 不會改寫；仍失敗的話，下一個網頁請求在標記滿 60 秒後以新的版本重寫。後台與前台用不同 PHP 版本的網站
+     * 因此看不到提示。內容讀不懂時仍算失敗，只是沒有細節。沒有時回傳 null。
      *
      * @return array{t:int,class:string,message:string,file:string,line:int,php:string}|null
      */
     public static function readerError(): ?array {
         try {
+            if ( ! YSCacheEarly::owned() ) {
+                return null;
+            }
             $early = YSCacheEarly::directory();
             if ( $early === '' ) {
                 return null;
             }
             $file = dirname( $early ) . '/' . self::READER_ERROR_FILE;
             clearstatcache( true, $file );
-            if ( is_link( $file ) || ! is_file( $file ) || ! YSCacheEarly::owned() ) {
+            if ( is_link( $file ) || ! is_file( $file ) ) {
                 return null;
             }
             $raw = @file_get_contents( $file, false, null, 0, 4096 );
@@ -666,13 +677,17 @@ final class YSCacheGuard {
                 return null;
             }
             $text = static fn ( $value ): string => is_string( $value ) && strlen( $value ) <= 1200 ? $value : '';
+            $php = $text( $record['php'] ?? '' );
+            if ( $php !== '' && $php !== PHP_VERSION ) {
+                return null;
+            }
             return [
                 't'       => $time,
                 'class'   => $text( $record['class'] ?? '' ),
                 'message' => $text( $record['message'] ?? '' ),
                 'file'    => $text( $record['file'] ?? '' ),
                 'line'    => is_int( $record['line'] ?? null ) ? $record['line'] : 0,
-                'php'     => $text( $record['php'] ?? '' ),
+                'php'     => $php,
             ];
         } catch ( \Throwable $error ) {
             return null;
@@ -719,7 +734,7 @@ final class YSCacheGuard {
 
     /**
      * 停用外掛（4.2 節）：取消每小時排程、刪除防護資料夾、刪除 ys_cache_guard_runtime 與 ys_cache_guard_stats；保留管理員設定與金鑰。
-     * 命令列不是資料夾擁有者時刪不到資料夾（drop-in 也已卸下，不會再讀它）。
+     * 找資料夾不建立快取儲存區（path()）。命令列不是資料夾擁有者時刪不到資料夾（drop-in 也已卸下，不會再讀它）。
      */
     public static function deactivate(): void {
         try {
@@ -738,10 +753,16 @@ final class YSCacheGuard {
         }
     }
 
-    /** 防護資料夾的路徑（不檢查、不建立）；快取儲存區不能用時是空字串。 */
+    /**
+     * 防護資料夾的路徑（不檢查、不建立）：快取儲存區的位置加上 -guard，儲存根目錄不能用時是空字串。這個請求已經算過早期儲存區時
+     * 沿用它（drop-in 是 YS CACHE 的網站由 maybeUpgrade() 先算好，只多字串運算）；否則取 YSCacheStorage::location()：不建立儲存區、
+     * 不寫 ys_cache_web_store，drop-in 不是 YS CACHE 的網站（快取關閉、HTML 交給其他快取）不必為了防護建立儲存區。兩者是同一個位置，
+     * 與儲存區本身能不能用無關（資料夾另有自己的檢查，見 directory()）。
+     */
     private static function path(): string {
-        $early = YSCacheEarly::directory();
-        return $early === '' ? '' : dirname( $early, 2 ) . '/' . basename( dirname( $early ) ) . '-guard';
+        $early = YSCacheEarly::knownDirectory();
+        $store = $early !== null && $early !== '' ? dirname( $early ) : YSCacheStorage::location();
+        return $store === '' ? '' : dirname( $store ) . '/' . basename( $store ) . '-guard';
     }
 
     private static function usable( string $path ): bool {
@@ -803,13 +824,15 @@ final class YSCacheGuard {
     }
 
     /**
-     * 觀察關閉：刪除 config.json（只在資料夾通過檢查時，不建立資料夾）。先看檔案在不在：從沒開過觀察的網站只多一次 stat，不查選項。
-     * $request 為 true 時是 ensure()：可能讀到舊選項的請求（stale()）不刪，交給下一個請求。
+     * 觀察關閉：刪除 config.json（只在資料夾通過檢查時，不建立資料夾）。先看檔案在不在：沒有 config.json 的網站只多 is_file、is_link
+     * （drop-in 不是 YS CACHE 的網站另有 path() 算位置的幾次 realpath、is_writable），不查選項、不寫入。$request 為 true 時是
+     * ensure()：可能讀到舊選項的請求（stale()）不刪，交給下一個請求。先檢查資料夾再讀 rev（不自動載入，沒有持久物件快取時是一次
+     * 查詢）：config.json 留在不能用的資料夾（權限、擁有者被改）時刪不掉，每個請求只多幾次 stat，不會每次都查詢。
      */
     private static function removeConfig( bool $request = false ): void {
         $path = self::path();
         $file = $path === '' ? '' : $path . '/' . self::CONFIG_FILE;
-        if ( $file === '' || ! ( is_file( $file ) || is_link( $file ) ) || ( $request && self::stale( self::rev(), time() ) ) || self::directory() === '' ) {
+        if ( $file === '' || ! ( is_file( $file ) || is_link( $file ) ) || self::directory() === '' || ( $request && self::stale( self::rev(), time() ) ) ) {
             return;
         }
         @unlink( $file );
@@ -818,11 +841,14 @@ final class YSCacheGuard {
     /**
      * 這個請求可能讀到舊選項：rev 在請求開始（REQUEST_TIME）之後才遞增（同一秒也算）。請求開始時載入的 alloptions（沒有持久物件快取時
      * 是這個請求自己的快取，有的話也只在開始時取一次）可能還沒有那次儲存的值，以它寫出的檔案會把舊設定蓋上新的 rev，之後的請求都以為
-     * 檔案是最新的。rev 的時間在未來時（多台主機的時鐘不同）不算，否則一直不寫。
+     * 檔案是最新的。rev 的時間比這台主機的現在晚 60 秒（CLOCK_SKEW）以內也算：多台主機共用資料庫、遞增 rev 的主機時鐘較快時，這台主機
+     * 跨過那次儲存的請求仍要等，最多延後 60 秒寫入。晚更多（時鐘被往回調、rev 的時間錯了）時不算，否則一直不寫。遞增 rev 的主機時鐘
+     * 較慢時分不出來（rev 的時間早於請求開始），只能靠其他主機的下一個請求（各自的 config.json 修改時間不同，會重新比對內容）。
+     * 沒有 REQUEST_TIME 時不算。
      */
     private static function stale( array $revision, int $now ): bool {
         $started = (int) ( $_SERVER['REQUEST_TIME'] ?? 0 );
-        return $started > 0 && $revision['time'] >= $started && $revision['time'] <= $now;
+        return $started > 0 && $revision['time'] >= $started && $revision['time'] <= $now + self::CLOCK_SKEW;
     }
 
     /** 檔案屬於資料夾的擁有者（沒有 posix 擴充時 usable() 無從比對使用者，以這個確認這個程序建立的檔案）。 */
@@ -888,13 +914,16 @@ final class YSCacheGuard {
     }
 
     /**
-     * 遙測 REST 路由的標準寫法，與讀取端處理請求的步驟相同：?rest_route=… 取參數的值，rawurldecode、轉 ASCII 小寫、去掉頭尾的 /，
+     * 遙測 REST 路由的標準寫法，與讀取端處理請求的步驟相同：?rest_route=… 取參數的值；沒有這個參數時，查詢字串與片段（第一個 ? 或 #
+     * 之後）不算（從瀏覽器開發者工具複製的網址常帶參數，讀取端也只比對路徑）。之後 rawurldecode、轉 ASCII 小寫、去掉頭尾的 /，
      * 含 wp-json 這一段時（貼上 /wp-json/…、/en/wp-json/… 或完整網址）只取它之後的部分。不合格（只有一段、含其他字元、超過 96 字元）
      * 時是空字串。
      */
     private static function route( string $value ): string {
         if ( preg_match( '~(?:\A|[?&])rest_route=([^&#]*)~i', $value, $match ) === 1 ) {
             $value = $match[1];
+        } else {
+            $value = (string) preg_replace( '~[?#].*\z~s', '', $value );
         }
         $route = trim( self::lower( rawurldecode( $value ) ), '/' );
         $at = strpos( '/' . $route . '/', '/wp-json/' );

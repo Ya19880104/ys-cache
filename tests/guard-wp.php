@@ -1,19 +1,23 @@
 <?php
 // DoS 防護的 WordPress 端（YSCacheGuard，設計 9.6 第 4、8、9 步）。這裡確認：
-// - 防護資料夾：路徑規則、只在網頁請求建立（命令列不建立）、symlink、權限與擁有者檢查（3.4 節）。
+// - 防護資料夾：路徑規則、只在網頁請求建立（命令列不建立）、symlink、權限與擁有者檢查（3.4 節）；沒有觀察、也還沒算過快取儲存區的
+//   請求（ensure()、後台提示、停用外掛）不建立儲存區、不碰任何選項。
 // - config.json：結構與鍵的順序（configPayload() 的說明）、hash、同樣的設定寫兩次逐位元組相同、ensure() 只在不一致時重寫、
-//   模式關閉（或設定不在自動載入的清單）時刪除 config.json、永遠不碰 guard.off；改寫上限只算成功的 auto 與 repair，管理員（包括主設定的
-//   儲存）與命令列不受限；Windows 上 rename 退避重試；寫入失敗後 60 秒內不再嘗試；可能讀到舊選項的請求（rev 在它開始之後才遞增）
-//   不改寫也不刪除；不屬於資料夾擁有者、權限過寬的檔案重寫，這個程序建立的檔案不屬於資料夾擁有者時不用。
+//   模式關閉（或設定不在自動載入的清單）時刪除 config.json（資料夾不能用時連 rev 都不讀）、永遠不碰 guard.off；改寫上限只算成功的
+//   auto 與 repair，管理員（包括主設定的儲存）與命令列不受限，每小時彙總收集到的改變算自動的；被擋下的提示紀錄最多每 5 分鐘寫一次；
+//   Windows 上 rename 退避重試；寫入失敗後 60 秒內不再嘗試；可能讀到舊選項的請求（rev 在它開始之後才遞增，容許遞增 rev 的主機時鐘
+//   快 60 秒）不改寫也不刪除；symlink、不屬於資料夾擁有者、群組或其他人有權限的檔案重寫，這個程序建立的檔案不屬於資料夾擁有者時不用。
 // - 救援：rescueOff()、rescueOn()；只有管理員與命令列能開啟觀察模式。
 // - 儲存防護設定不會清除快取：YSCacheEarly::observeChanges() 與 YSCacheInvalidation::optionChanged() 都不認 ys_cache_guard*。
-// - 清除紀錄：每個呼叫位置各寫一行（巢狀的清除只算一次）、觸發來源、掛勾、使用者、命令列旗標、達到 1 MB 輪替（在鎖裡重新量大小）、
-//   不在防護資料夾以外寫入、記過的範圍有上限。
+// - 清除紀錄：每個呼叫位置各寫一行（巢狀的清除只算一次）、觸發來源、掛勾、使用者、命令列旗標、達到 1 MB 輪替（在獨佔鎖裡重新量大小）、
+//   新的鎖檔與紀錄檔是 0600、不在防護資料夾以外寫入（鎖檔或紀錄檔是 symlink 時不寫）、記過的範圍有上限。
 // - 讀取器失敗標記：產生的 drop-in 在網頁子程序（php -S）裡載入會丟出例外的讀取器，標記出現（記下 drop-in 的編號）、60 秒內不重寫、
-//   不建立資料夾，頁面照常交給 WordPress；命令列不寫標記；設定頁與全站後台的提示（每個欄位都經過跳脫）。
+//   不建立資料夾，頁面照常交給 WordPress；儲存區是 symlink 或 junction、標記是 symlink、儲存區屬於別的使用者或 POSIX 上群組與其他人
+//   有權限時不寫；錯誤處理器把 @ 壓下的警告變成例外也照常交給 WordPress；命令列不寫標記；設定頁與全站後台的提示（每個欄位都經過
+//   跳脫；別的 PHP 版本留下的標記不算）。
 // - 停用外掛的清理；YS_CACHE_GUARD 為 false 時（子程序）完全不動作，讀取器失敗提示照常顯示。
-// Windows 沒有 posix 擴充：以 posix_geteuid() 替身，以及 YangSheep\Cache 命名空間裡的 is_link()、fileperms()、fileowner()、rename()
-// 替身模擬 symlink、權限、擁有者與 rename 失敗。
+// Windows 沒有 posix 擴充：以 posix_geteuid() 替身，以及 YangSheep\Cache 命名空間裡的 is_link()、fileperms()、fileowner()、rename()、
+// chmod() 替身模擬 symlink、權限、擁有者與 rename 失敗，並記下設定的權限。真的連結在 Windows 以 mklink 建立（PHP 的 symlink() 要權限）。
 
 namespace YangSheep\Cache {
     /** 測試替身：主設定（$GLOBALS['ys_settings']），沒有其他頁面快取。 */
@@ -81,6 +85,12 @@ namespace YangSheep\Cache {
         }
         return \rename( $from, $to );
     }
+
+    /** 測試替身：記下 chmod() 設定的權限（$GLOBALS['chmods']，以路徑為鍵），再照常執行。 */
+    function chmod( string $path, int $mode ): bool {
+        $GLOBALS['chmods'][ guard_test_key( $path ) ] = $mode;
+        return \chmod( $path, $mode );
+    }
 }
 
 namespace YangSheep\Cache\Admin {
@@ -100,8 +110,19 @@ namespace {
     use YangSheep\Cache\YSCacheStorage as Storage;
 
     // 網頁子程序（php -S 以這支測試當路由器，PHP_SAPI 是 cli-server）：與 --dropin 相同，在 WordPress 載入前的位置執行產生的 drop-in，
-    // 之後印出 wordpress。
+    // 之後印出 wordpress。YS_GUARD_THROWING：裝上不看 error_reporting() 的錯誤處理器（有些 wp-config.php 或 auto_prepend_file 會裝），
+    // @ 壓下的警告也變成例外。YS_GUARD_EUID：沒有 posix 擴充時定義 posix_geteuid()，模擬這個程序的使用者。
     if ( PHP_SAPI === 'cli-server' && getenv( 'YS_GUARD_DROPIN' ) ) {
+        if ( getenv( 'YS_GUARD_THROWING' ) ) {
+            set_error_handler( static function ( int $severity, string $message ): bool {
+                throw new ErrorException( $message, 0, $severity );
+            } );
+        }
+        if ( getenv( 'YS_GUARD_EUID' ) !== false && ! function_exists( 'posix_geteuid' ) ) {
+            function posix_geteuid(): int {
+                return (int) getenv( 'YS_GUARD_EUID' );
+            }
+        }
         define( 'ABSPATH', (string) getenv( 'YS_GUARD_ABSPATH' ) );
         include (string) getenv( 'YS_GUARD_DROPIN' );
         echo 'wordpress';
@@ -122,10 +143,11 @@ namespace {
     }
 
     // 子程序：另一個正在輪替清除紀錄的程序。拿著 purges.lock 的鎖，告訴父程序之後把 purges.tsv 改名成 .1、寫一行新的紀錄，再放開鎖。
+    // 它只拿共用鎖（LOCK_SH）：父程序要拿獨佔鎖才會等它放開；父程序也拿共用鎖的話兩者同時進入，測試就分得出來。
     if ( ( $argv[1] ?? '' ) === '--rotate' ) {
         $folder = (string) ( $argv[2] ?? '' );
         $lock = fopen( $folder . '/purges.lock', 'c' );
-        flock( $lock, LOCK_EX );
+        flock( $lock, LOCK_SH );
         fwrite( STDOUT, "locked\n" );
         fflush( STDOUT );
         usleep( 500000 );
@@ -452,16 +474,16 @@ namespace {
 
     /**
      * 網頁子程序：php -S 以這支測試當路由器，每個請求執行一次產生的 drop-in（PHP_SAPI 是 cli-server，代表網頁請求）。
-     * 回傳 [ 程序, 位址, 管線 ]，用完以 stop_web() 結束。
+     * $extra 是另外的環境變數（YS_GUARD_THROWING、YS_GUARD_EUID，見路由器）。回傳 [ 程序, 位址, 管線 ]，用完以 stop_web() 結束。
      */
-    function start_web( string $dropin, string $log ): array {
+    function start_web( string $dropin, string $log, array $extra = [] ): array {
         $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
         if ( ! $probe ) {
             throw new RuntimeException( 'Could not reserve a local port.' );
         }
         $address = stream_socket_get_name( $probe, false );
         fclose( $probe );
-        $environment = array_merge( getenv(), [ 'YS_GUARD_DROPIN' => $dropin, 'YS_GUARD_ABSPATH' => ABSPATH ] );
+        $environment = array_merge( getenv(), [ 'YS_GUARD_DROPIN' => $dropin, 'YS_GUARD_ABSPATH' => ABSPATH ], $extra );
         // 內建伺服器不受 opcache.enable_cli 限制：關掉 OPcache，否則請求之間換掉的讀取器在 revalidate_freq 秒內仍是舊的編譯結果。
         $process = proc_open( [ PHP_BINARY, '-d', 'opcache.enable=0', '-S', $address, __FILE__ ], [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $log, 'a' ], 2 => [ 'file', $log, 'a' ] ],
             $pipes, __DIR__, $environment );
@@ -507,17 +529,49 @@ namespace {
         return [ proc_close( $process ), $output ];
     }
 
+    /** 只走進真的資料夾：symlink 與 Windows 的 junction（lstat 的類型是 0）只刪掉連結本身（資料夾的連結在 Windows 以 rmdir 刪除）。 */
     function remove_tree( string $path ): void {
-        if ( is_dir( $path ) && ! \is_link( $path ) ) {
+        clearstatcache();
+        $stat = @lstat( $path );
+        if ( $stat === false ) {
+            return;
+        }
+        if ( ( $stat['mode'] & 0170000 ) === 0040000 ) {
             foreach ( scandir( $path ) ?: [] as $name ) {
                 if ( $name !== '.' && $name !== '..' ) {
                     remove_tree( $path . '/' . $name );
                 }
             }
             @rmdir( $path );
-        } elseif ( file_exists( $path ) || \is_link( $path ) ) {
-            @unlink( $path );
+        } else {
+            guard_unlink( $path );
         }
+    }
+
+    /**
+     * 建立連結 $link → $target：$kind 是 file、dir（symlink）或 junction（只有 Windows）。PHP 的 symlink() 在 Windows 要權限，
+     * 改以 mklink 建立（/D 是資料夾的 symlink，/J 是 junction，不要權限）。建立不了時回傳 false，呼叫端略過那一項檢查。
+     */
+    function guard_link( string $target, string $link, string $kind ): bool {
+        if ( $kind !== 'junction' && @symlink( $target, $link ) ) {
+            return true;
+        }
+        if ( DIRECTORY_SEPARATOR !== '\\' ) {
+            return false;
+        }
+        $flag = [ 'file' => '', 'dir' => '/D ', 'junction' => '/J ' ][ $kind ];
+        exec( 'mklink ' . $flag . escapeshellarg( str_replace( '/', '\\', $link ) ) . ' ' . escapeshellarg( str_replace( '/', '\\', $target ) ) . ' 2>NUL',
+            $output, $code );
+        clearstatcache();
+        return $code === 0 && is_array( @lstat( $link ) );
+    }
+
+    /** 刪掉檔案或連結（Windows 上資料夾的 symlink 與 junction 要用 rmdir）。 */
+    function guard_unlink( string $path ): void {
+        if ( ! @unlink( $path ) ) {
+            @rmdir( $path );
+        }
+        clearstatcache();
     }
 
     function key_of( string $path ): string {
@@ -623,7 +677,7 @@ namespace {
                 'Nothing can turn the guard on' );
             expect_same( [ false, [] ], [ file_exists( $guardDir ), $GLOBALS['option_writes'] ], 'No folder and no option write' );
             file_put_contents( $marker, json_encode( [ 't' => time(), 'dropin' => Early::dropinId( (string) file_get_contents( WP_CONTENT_DIR . '/advanced-cache.php' ) ),
-                'class' => 'ParseError', 'message' => 'syntax error', 'file' => 'early-cache.php', 'line' => 12, 'php' => '8.0.30' ] ) );
+                'class' => 'ParseError', 'message' => 'syntax error', 'file' => 'early-cache.php', 'line' => 12, 'php' => PHP_VERSION ] ) );
             expect_same( true, str_contains( guard_notices(), 'The early cache reader failed to load' ), 'The reader-failure notice does not depend on the guard' );
             echo "YS_CACHE_GUARD false keeps the guard inert.\n";
             // return（不是 exit）：finally 照樣刪掉這個子程序的暫存目錄。
@@ -652,6 +706,22 @@ namespace {
         Guard::touch();
         expect_same( [ false, [], [], [] ], [ file_exists( $guardDir ), $GLOBALS['option_reads'], $GLOBALS['option_writes'], $GLOBALS['primed'] ],
             'A site without observation pays nothing: no folder, no option query and no write' );
+        // drop-in 不是 YS CACHE 的網站（快取關閉、HTML 交給其他快取）：maybeUpgrade() 不算早期儲存區，儲存區也可能根本不存在（tmpfs 的
+        // /tmp 重開機後）。ensure()、後台提示與停用外掛找資料夾都只算位置（YSCacheStorage::location()），不建立儲存區、不寫
+        // ys_cache_web_store，也不查詢任何選項。
+        remove_tree( dirname( $early ) );
+        set_static( Early::class, 'directory', null );
+        set_static( Storage::class, 'webChecked', false );
+        unset( $GLOBALS['options'][ Storage::WEB_OPTION ], $GLOBALS['alloptions'][ Storage::WEB_OPTION ] );
+        $storage = scandir( YS_CACHE_STORAGE_ROOT );
+        $GLOBALS['option_reads'] = [];
+        Guard::ensure();
+        $html = guard_notices();
+        Guard::deactivate();
+        expect_same( [ $storage, '', [], [], [] ], [ scandir( YS_CACHE_STORAGE_ROOT ), $html, $GLOBALS['option_reads'], $GLOBALS['option_writes'], $GLOBALS['primed'] ],
+            'Without the storage area computed, the guard and its notices create no storage area and touch no option' );
+        // 儲存區由快取本身照常建立，位置相同。早期儲存區留到第十節接上 drop-in 時才算：之前的防護資料夾都由 location() 推導。
+        expect_same( dirname( $early ), Storage::directory(), 'The cache creates its storage area where it was' );
 
         // 二、防護資料夾：命令列不建立；網頁請求建立；symlink、權限過寬、擁有者不同、路徑上是檔案都不可用。
         set_static( Storage::class, 'sapi', 'cli' );
@@ -719,12 +789,12 @@ namespace {
         $GLOBALS['fpm_status'] = [ 'pool' => 'www', 'process manager' => 'dynamic', 'start time' => 1765000000, 'total processes' => 5,
             'max active processes' => 6, 'max children reached' => 0, 'procs' => [] ];
         // Cloudflare 範圍：IPv4 對應的 IPv6 範圍寫成 IPv4（前綴減 96），主機位元歸零，重複的只留一個。遙測路由：貼上 /wp-json/…、?rest_route=…
-        // 或完整網址都存成 wp-json/ 之後、解碼後的小寫路由。
+        // 或完整網址都存成 wp-json/ 之後、解碼後的小寫路由；從開發者工具複製的網址帶的查詢字串與片段不算。
         expect_same( true, Guard::saveSettings( [ 'mode' => 'observe', 'workers' => '8', 'cron_sources' => "10.169.0.69\n127.0.0.1 bogus, ::ffff:10.0.0.5\n10.169.0.69",
             'cron_exclude' => '10.9.9.9 bogus', 'cf_ranges' => [ '2400:cb00::/32', '173.245.48.0/20', '10.0.0.0/33', '0.0.0.0/7', '2000::/15', 'x',
             '::ffff:173.245.48.0/116', '103.21.244.9/22', '2400:cb00::1/32', '::ffff:10.0.0.0/100', '::ffff:198.41.128.0/113' ],
             'tele_routes' => [ 'PYS/v1/Events', 'pys-facebook/v1/event', 'bad route', 'single', '/wp-json/pys/v1/collect', '?rest_route=%2FPYS%2Fv1%2Ftrack%2F', '/wp-json/',
-            'https://store.example.test/en/wp-json/pys/v1/lead/' ],
+            'https://store.example.test/en/wp-json/pys/v1/lead/', 'https://store.example.test/zh/wp-json/pys/v1/query/?x=1&y=%2F', '/wp-json/pys/v1/frag#top' ],
             'tele_actions' => [ 'pys_api_event', 'bad action!' ] ], 'admin' ), 'An administrator turns observation on' );
         expect_same( [ '10.9.9.9' ], Guard::settings()['cron_exclude'], 'Learned cron sources the administrator removed' );
         expect_same( true, is_file( $config ), 'Turning it on writes config.json' );
@@ -759,8 +829,8 @@ namespace {
         expect_same( [ '10.0.0.5', '10.169.0.69', '127.0.0.1' ], $decoded['cron_sources'], 'Valid internal cron sources, canonical and sorted' );
         expect_same( [ '103.21.244.0/22', '173.245.48.0/20', '198.41.128.0/17', '2400:cb00::/32' ], $decoded['cf_ranges'],
             'Valid extra Cloudflare ranges (wider than /8 or /16 means trusting everyone), as the network address, IPv4-mapped ranges as IPv4, without duplicates' );
-        expect_same( [ [ 'pys-facebook/v1/event', 'pys/v1/collect', 'pys/v1/events', 'pys/v1/lead', 'pys/v1/track' ], [ 'pys_api_event' ] ],
-            [ $decoded['tele_routes'], $decoded['tele_actions'] ], 'Valid telemetry routes (the part after wp-json/) and actions' );
+        expect_same( [ [ 'pys-facebook/v1/event', 'pys/v1/collect', 'pys/v1/events', 'pys/v1/frag', 'pys/v1/lead', 'pys/v1/query', 'pys/v1/track' ], [ 'pys_api_event' ] ],
+            [ $decoded['tele_routes'], $decoded['tele_actions'] ], 'Valid telemetry routes (the part after wp-json/, without a query string or fragment) and actions' );
 
         // 四、同樣的設定寫兩次逐位元組相同：written 是 rev 的時間，不是寫入的時間。ensure() 只在 rev、mtime 或內容不一致時重寫。
         $rev = $GLOBALS['options'][ Guard::REV_OPTION ];
@@ -832,6 +902,12 @@ namespace {
         guard_request();
         $fourth = json_decode( (string) file_get_contents( $config ), true );
         expect_same( [ 'ja', $rev['rev'] + 4 ], [ $fourth['locale'], $fourth['rev'] ], 'The rewrite collects the runtime values first' );
+        // rev 由自動的來源遞增（touch()）時，改寫前收集到的改變也是自動的：ensure() 依 rev 的 admin 收集。
+        Guard::touch();
+        guard_store( 'WPLANG', 'en_GB', true );
+        guard_request();
+        expect_same( [ 'en_GB', false ], [ json_decode( (string) file_get_contents( $config ), true )['locale'] ?? null, $GLOBALS['options'][ Guard::REV_OPTION ]['admin'] ?? null ],
+            'A change collected before an automatic rewrite stays automatic' );
         // config.json 不屬於資料夾的擁有者（沒有 posix 擴充時以 root 執行的命令列寫的），或 POSIX 上群組、其他人讀得到（主機的「修正權限」
         // 工具，chmod 不改修改時間）：rev 與修改時間都對也重寫（3.9 節），內容相同也一樣。
         guard_set_auto( [] );
@@ -841,22 +917,31 @@ namespace {
         unset( $GLOBALS['fake_owner'] );
         $written = (string) file_get_contents( $config );
         expect_same( 1, $GLOBALS['config_renames'], 'A config.json that belongs to another user is written again by the web user' );
+        // symlink 的 config.json 換成真的檔案（drop-in 端不讀 symlink）。
+        $GLOBALS['fake_links'][ key_of( $config ) ] = true;
+        guard_request();
+        unset( $GLOBALS['fake_links'] );
+        expect_same( 2, $GLOBALS['config_renames'], 'A symlinked config.json is replaced by a file' );
+        // 群組或其他人有任何一種權限都重寫：0644、只有群組能讀、只有其他人能讀、群組能寫、其他人能寫（五次修復，上限先清空）。
+        guard_set_auto( [] );
         set_static( Guard::class, 'separator', '/' );
         $GLOBALS['fake_perms'][ key_of( $guardDir ) ] = 040700;
-        $GLOBALS['fake_perms'][ key_of( $config ) ] = 0100644;
-        guard_request();
+        foreach ( [ 0100644, 0100640, 0100604, 0100620, 0100602 ] as $mode ) {
+            $GLOBALS['fake_perms'][ key_of( $config ) ] = $mode;
+            guard_request();
+        }
         // Windows 的檔案一律回報 0666，這裡以 0600 代替。
         $GLOBALS['fake_perms'][ key_of( $config ) ] = 0100600;
         guard_request();
         unset( $GLOBALS['fake_perms'] );
         set_static( Guard::class, 'separator', null );
-        expect_same( [ 2, $written ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ) ],
-            'So is a config.json that others may read on POSIX hosts; a private one is left alone' );
+        expect_same( [ 7, $written ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ) ],
+            'So is a config.json that the group or others may read or write on POSIX hosts; a private one is left alone' );
         // 這個程序建立的暫存檔不屬於資料夾的擁有者（沒有 posix 擴充，usable() 無從比對）：不用它，刪掉，寫入失敗。
         $GLOBALS['fake_owner_inside'][ key_of( $guardDir ) ] = posix_geteuid() + 1;
         expect_same( false, Guard::writeConfig( 'admin' ), 'A temporary file that belongs to another user is not used' );
         unset( $GLOBALS['fake_owner_inside'] );
-        expect_same( [ 2, [ 'config.json' ] ], [ $GLOBALS['config_renames'], array_values( array_diff( scandir( $guardDir ) ?: [], [ '.', '..' ] ) ) ],
+        expect_same( [ 7, [ 'config.json' ] ], [ $GLOBALS['config_renames'], array_values( array_diff( scandir( $guardDir ) ?: [], [ '.', '..' ] ) ) ],
             'and it is removed' );
 
         // 五、改寫上限：一小時內最多 6 次成功的 auto 與 repair；失敗、管理員（包括主設定的儲存）與命令列的寫入都不算，也不受限。
@@ -870,25 +955,44 @@ namespace {
         expect_same( [ false, false ], [ Guard::writeConfig( 'auto' ), Guard::writeConfig( 'repair' ) ], 'The seventh is refused' );
         expect_same( $limited, (string) file_get_contents( $config ), 'and the last file stays' );
         expect_same( true, guard_state()['blocked'] > time() - 5, 'The refusal is recorded for the notice' );
+        // 提示的紀錄最多每 5 分鐘寫一次（被擋下的請求不是每個都寫選項）；紀錄的時間在未來（時鐘被往回調）時照樣更新。
+        $blockedAt = time() - 10;
+        $state = guard_state();
+        $state['blocked'] = $blockedAt;
+        guard_store( Guard::STATE_OPTION, $state );
+        $GLOBALS['option_writes'] = [];
+        expect_same( [ false, [], $blockedAt ], [ Guard::writeConfig( 'auto' ), $GLOBALS['option_writes'], guard_state()['blocked'] ],
+            'Another refusal within 5 minutes writes no option' );
+        $state['blocked'] = time() + 3600;
+        guard_store( Guard::STATE_OPTION, $state );
+        expect_same( [ false, true ], [ Guard::writeConfig( 'repair' ), guard_state()['blocked'] <= time() ], 'A refusal time in the future is replaced' );
         $GLOBALS['screen'] = 'dashboard';
         expect_same( true, str_contains( guard_notices(), 'more than 6 times in an hour' ), 'The administrator sees why config.json stopped changing' );
         expect_same( [ true, true, 6 ], [ Guard::writeConfig( 'admin' ), Guard::writeConfig( 'cli' ), count( guard_state()['auto'] ) ],
             'Administrator and command-line writes are never limited and never counted' );
+        // ensure() 被上限擋下時也記下提示（上一筆紀錄超過 5 分鐘）：缺少的檔案（repair）與 rev 改變（auto）都一樣。
         unlink( $config );
+        $state = guard_state();
+        $state['blocked'] = time() - 400;
+        guard_store( Guard::STATE_OPTION, $state );
         guard_request();
-        expect_same( false, is_file( $config ), 'ensure() respects the limit' );
+        expect_same( [ false, true ], [ is_file( $config ), guard_state()['blocked'] > time() - 5 ], 'ensure() respects the limit and records it for the notice' );
         Guard::touch();
         guard_store( 'WPLANG', 'fr_FR', true );
         $runtime = $GLOBALS['options'][ Guard::RUNTIME_OPTION ];
+        $state = guard_state();
+        $state['blocked'] = time() - 400;
+        guard_store( Guard::STATE_OPTION, $state );
         guard_request();
-        expect_same( [ false, $runtime ], [ is_file( $config ), $GLOBALS['options'][ Guard::RUNTIME_OPTION ] ],
-            'An automatic rewrite after touch() respects the limit too, without collecting the runtime values' );
+        expect_same( [ false, $runtime, true ], [ is_file( $config ), $GLOBALS['options'][ Guard::RUNTIME_OPTION ], guard_state()['blocked'] > time() - 5 ],
+            'An automatic rewrite after touch() respects the limit too, without collecting the runtime values, and records it' );
         // 主設定的儲存是管理員的動作（YSCacheSettingsRepo::save() 以 touch( true ) 遞增 rev）：下一個請求的改寫不受上限限制、也不計入。
         expect_same( true, Repo::save( Repo::defaults() ), 'Save the main settings while the limit is reached' );
         guard_request();
         expect_same( [ true, 6, 'fr_FR' ], [ is_file( $config ), count( guard_state()['auto'] ), json_decode( (string) file_get_contents( $config ), true )['locale'] ?? null ],
             'The rewrite after a main settings save is not blocked and not counted, and it collects first' );
-        // 管理員的動作之後收集到的改變也算管理員的寫入（collect() 沿用 rev 的 admin）：這次寫入失敗，60 秒後的請求再寫時仍不受上限限制。
+        // 管理員的動作之後、ensure() 改寫前收集到的改變也算管理員的寫入（ensure() 依 rev 的 admin 收集）：這次寫入失敗，60 秒後的請求
+        // 再寫時仍不受上限限制。
         guard_store( 'WPLANG', 'de_DE', true );
         expect_same( true, Repo::save( Repo::defaults() ), 'Save the main settings again while the limit is reached' );
         $GLOBALS['rename_failures'] = 4;
@@ -901,6 +1005,32 @@ namespace {
         expect_same( [ 'de_DE', 6 ], [ json_decode( (string) file_get_contents( $config ), true )['locale'] ?? null, count( guard_state()['auto'] ) ],
             'A change collected after an administrator action is still the administrator\'s write after a failed attempt' );
         guard_store( 'WPLANG', 'zh_TW', true );
+        // 每小時彙總（之後的批次）收集到的改變是自動的（collect( false )）：剛好接在管理員的動作之後，也不能借它的 admin 繞過上限。
+        $limited = (string) file_get_contents( $config );
+        Guard::collect( false );
+        $state = guard_state();
+        $state['blocked'] = 0;
+        guard_store( Guard::STATE_OPTION, $state );
+        guard_request();
+        expect_same( [ false, $limited, true, 6 ], [ $GLOBALS['options'][ Guard::REV_OPTION ]['admin'] ?? null, (string) file_get_contents( $config ),
+            guard_state()['blocked'] > time() - 5, count( guard_state()['auto'] ) ],
+            'A change the hourly aggregation collects is automatic, so its rewrite respects the limit even right after an administrator action' );
+        // 管理員或命令列儲存設定時收集到的改變也是它們的（collect( true )）：命令列不是資料夾的擁有者、寫不進去時，下一個網頁請求照樣
+        // 不受上限限制。
+        guard_store( 'WPLANG', 'it_IT', true );
+        set_static( Storage::class, 'sapi', 'cli' );
+        $GLOBALS['fake_owner'][ key_of( $guardDir ) ] = posix_geteuid() + 1;
+        expect_same( true, Guard::saveSettings( [ 'tele_actions' => [ 'pys_api_event', 'cli_action' ] ], 'cli' ), 'Another user on the command line saves the settings' );
+        unset( $GLOBALS['fake_owner'] );
+        set_static( Storage::class, 'sapi', 'fpm-fcgi' );
+        expect_same( [ $limited, true ], [ (string) file_get_contents( $config ), $GLOBALS['options'][ Guard::REV_OPTION ]['admin'] ?? null ],
+            'It cannot write config.json, and the change it collected stays an administrator change' );
+        guard_request();
+        $saved = json_decode( (string) file_get_contents( $config ), true );
+        expect_same( [ 'it_IT', [ 'cli_action', 'pys_api_event' ], 6 ], [ $saved['locale'] ?? null, $saved['tele_actions'] ?? null, count( guard_state()['auto'] ) ],
+            'so the next web request writes it despite the limit, without counting it' );
+        guard_store( 'WPLANG', 'zh_TW', true );
+        expect_same( true, Guard::saveSettings( [ 'tele_actions' => [ 'pys_api_event' ] ], 'admin' ), 'Back to the earlier telemetry actions' );
         $now = time();
         guard_set_auto( [ $now - 3600, $now + 600, $now - 10, $now - 10, $now - 10, $now - 10, $now - 10 ] );
         expect_same( [ true, false ], [ Guard::writeConfig( 'auto' ), Guard::writeConfig( 'auto' ) ],
@@ -944,6 +1074,11 @@ namespace {
         guard_request();
         expect_same( [ false, 4 ], [ is_file( $config ), $GLOBALS['config_renames'] ], 'For 60 seconds after a failure no request tries again' );
         $state = guard_state();
+        $state['failed'] = time() - 55;
+        guard_store( Guard::STATE_OPTION, $state );
+        guard_request();
+        expect_same( [ false, 4 ], [ is_file( $config ), $GLOBALS['config_renames'] ], 'not even 55 seconds after it' );
+        $state = guard_state();
         $state['failed'] = time() - 60;
         guard_store( Guard::STATE_OPTION, $state );
         guard_request();
@@ -951,6 +1086,30 @@ namespace {
             'After 60 seconds the next request writes the file and clears the failure' );
         $GLOBALS['rename_failures'] = 0;
         expect_same( [ 'config.json' ], array_values( array_diff( scandir( $guardDir ) ?: [], [ '.', '..' ] ) ), 'No temporary file is left behind' );
+        // 失敗的時間在未來（時鐘被往回調）時不算：照樣寫入。
+        unlink( $config );
+        $state = guard_state();
+        $state['failed'] = time() + 3600;
+        guard_store( Guard::STATE_OPTION, $state );
+        guard_request();
+        expect_same( [ true, 0 ], [ is_file( $config ), guard_state()['failed'] ], 'A failure time in the future does not hold writes back' );
+        // 多台主機共用資料庫：遞增 rev 的主機時鐘快 30 秒，rev 的時間比這台主機的現在晚，這個請求仍可能讀到舊選項，不寫（最多延後
+        // 60 秒）。晚一小時（時鐘被往回調、rev 的時間錯了）時不算，否則一直不寫；沒有 REQUEST_TIME 時也不算。
+        $revision = $GLOBALS['options'][ Guard::REV_OPTION ];
+        unlink( $config );
+        guard_store( Guard::REV_OPTION, array_replace( $revision, [ 'time' => time() + 30 ] ) );
+        $_SERVER['REQUEST_TIME'] = time();
+        Guard::ensure();
+        expect_same( false, is_file( $config ), 'A revision from a host whose clock runs ahead still holds the request back' );
+        guard_store( Guard::REV_OPTION, array_replace( $revision, [ 'time' => time() + 3600 ] ) );
+        $_SERVER['REQUEST_TIME'] = time();
+        Guard::ensure();
+        expect_same( true, is_file( $config ), 'A revision an hour ahead does not hold writes back forever' );
+        guard_store( Guard::REV_OPTION, $revision );
+        unlink( $config );
+        unset( $_SERVER['REQUEST_TIME'] );
+        Guard::ensure();
+        expect_same( true, is_file( $config ), 'Without REQUEST_TIME the request is not held back' );
 
         // 七、guard.off：ensure() 永遠不刪。模式關閉（另一個程序改了選項）時 ensure() 刪除 config.json，不再寫回；可能讀到舊選項的請求
         // （rev 在它開始之後才遞增）不刪。
@@ -961,6 +1120,15 @@ namespace {
         $_SERVER['REQUEST_TIME'] = $GLOBALS['options'][ Guard::REV_OPTION ]['time'];
         Guard::ensure();
         expect_same( true, is_file( $config ), 'A request that may hold old options does not delete config.json' );
+        // 資料夾不能用（權限、擁有者被改）時刪不掉 config.json：先檢查資料夾，不讀 rev（不自動載入，沒有持久物件快取時是一次查詢），
+        // 每個請求只多幾次 stat。
+        set_static( Guard::class, 'separator', '/' );
+        $GLOBALS['fake_perms'][ key_of( $guardDir ) ] = 040750;
+        $GLOBALS['primed'] = [];
+        guard_request();
+        unset( $GLOBALS['fake_perms'] );
+        set_static( Guard::class, 'separator', null );
+        expect_same( [ true, [] ], [ is_file( $config ), $GLOBALS['primed'] ], 'A config.json in a folder that cannot be used stays, and the revision is not read' );
         guard_request();
         expect_same( [ false, true ], [ is_file( $config ), is_file( $off ) ], 'With observation off, ensure() deletes config.json and keeps guard.off' );
         guard_request();
@@ -1120,8 +1288,8 @@ namespace {
         Guard::setTrigger( '' );
         Guard::notePurge( 'site', 'settings' );
         expect_same( [ 1048576, [ [ 'site', 'settings', '-', '0', '0' ] ] ], [ filesize( $purges . '.1' ), guard_purges( $purges ) ], 'The log rotates at 1 MB' );
-        // 兩個程序同時輪替：量大小、改名與寫入都在 purges.lock 的鎖裡，拿到鎖之後重新量大小。另一個程序剛輪替完時不再輪替，
-        // 不會把它剛寫的新檔改名、蓋掉 1 MB 的 .1。
+        // 兩個程序同時輪替：量大小、改名與寫入都在 purges.lock 的獨佔鎖裡，拿到鎖之後重新量大小。另一個程序剛輪替完時不再輪替，
+        // 不會把它剛寫的新檔改名、蓋掉 1 MB 的 .1（子程序只拿共用鎖，見 --rotate）。
         file_put_contents( $purges, str_repeat( "x\n", 524288 ) );
         unlink( $purges . '.1' );
         $child = proc_open( [ PHP_BINARY, __FILE__, '--rotate', $guardDir ], [ 1 => [ 'pipe', 'w' ] ], $childPipes, __DIR__ );
@@ -1139,6 +1307,11 @@ namespace {
         Guard::notePurge( 'site', 'settings' );
         unset( $GLOBALS['fake_links'] );
         expect_same( 2, count( guard_purges( $purges ) ), 'A symlinked log is not written' );
+        $GLOBALS['fake_links'][ key_of( $guardDir . '/purges.lock' ) ] = true;
+        Guard::setTrigger( '' );
+        Guard::notePurge( 'site', 'settings' );
+        unset( $GLOBALS['fake_links'] );
+        expect_same( 2, count( guard_purges( $purges ) ), 'nor is the log when the lock file is a symlink' );
         // 這個程序建立的檔案不屬於資料夾的擁有者時（沒有 posix 擴充、以 root 執行的命令列）：新建的 purges.tsv 刪掉，不留給網頁使用者
         // 寫不進去的檔案；鎖檔也一樣，這一行不記。
         unlink( $purges );
@@ -1152,9 +1325,12 @@ namespace {
         Guard::notePurge( 'site', 'settings' );
         unset( $GLOBALS['fake_owner'] );
         expect_same( [ false, false ], [ file_exists( $purges ), file_exists( $guardDir . '/purges.lock' ) ], 'So is a lock file of another user, and the line is skipped' );
+        $GLOBALS['chmods'] = [];
         Guard::setTrigger( '' );
         Guard::notePurge( 'site', 'settings' );
         expect_same( 1, count( guard_purges( $purges ) ), 'The web user writes the log again' );
+        expect_same( [ 0600, 0600 ], [ $GLOBALS['chmods'][ key_of( $guardDir . '/purges.lock' ) ] ?? null, $GLOBALS['chmods'][ key_of( $purges ) ] ?? null ],
+            'The new lock file and the new log are private' );
         remove_tree( $guardDir );
         $storage = scandir( YS_CACHE_STORAGE_ROOT );
         Guard::setTrigger( '' );
@@ -1182,53 +1358,53 @@ namespace {
         expect_same( [ false, false ], [ is_file( $purges ), is_file( $config ) ], 'With observation off nothing is recorded and config.json is gone' );
 
         // 十一、collect()：W 依 3.5 節偵測（static 取 total；碰過上限取 max active；FPM 重新啟動時 W_fpm 與 W_seen 歸零；W 已知時 total 比它大也取），
-        // 值有變才遞增 rev。W 未知時池大小 32。
+        // 值有變才遞增 rev。W 未知時池大小 32。這裡以每小時彙總的方式呼叫（collect( false )，自動來源）。
         expect_same( true, Guard::saveSettings( [ 'mode' => 'observe', 'workers' => 0 ], 'admin' ), 'Turn observation on without a manual W' );
         $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 100, 'total-processes' => 5, 'max-active-processes' => 5, 'max-children-reached' => 0 ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ 0, '', 32 ], [ Guard::configPayload()['workers'], Guard::configPayload()['workers_src'], Guard::configPayload()['slots'] ],
             'A dynamic pool that never hit its limit tells nothing: W stays unknown' );
         $GLOBALS['fpm_status'] = [ 'process manager' => 'static', 'start time' => 100, 'total processes' => 12, 'max active processes' => 3, 'max children reached' => 0 ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ 12, 'fpm', 16 ], [ Guard::configPayload()['workers'], Guard::configPayload()['workers_src'], Guard::configPayload()['slots'] ],
             'A static pool gives its size (status keys with spaces are accepted)' );
         $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 100, 'total-processes' => 9, 'max-active-processes' => 14, 'max-children-reached' => 2 ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( 14, Guard::configPayload()['workers'], 'After the limit was hit, max active processes is the limit' );
         $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 100, 'total-processes' => 20, 'max-active-processes' => 20, 'max-children-reached' => 0 ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( 20, Guard::configPayload()['workers'], 'More processes than the known W raise it' );
         $rev = $GLOBALS['options'][ Guard::REV_OPTION ]['rev'];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( $rev, $GLOBALS['options'][ Guard::REV_OPTION ]['rev'], 'Nothing changed: the revision stays' );
         $runtime = $GLOBALS['options'][ Guard::RUNTIME_OPTION ];
         guard_store( Guard::RUNTIME_OPTION, array_replace( $runtime, [ 'w_seen' => 30 ] ) );
         expect_same( [ 30, 'seen', 34 ], [ Guard::configPayload()['workers'], Guard::configPayload()['workers_src'], Guard::configPayload()['slots'] ], 'W seen by the drop-in' );
         $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 200, 'total-processes' => 3, 'max-active-processes' => 3, 'max-children-reached' => 0 ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ 0, 0, 200, $rev + 1 ], [ $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'], $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_seen'],
             $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['fpm_start'], $GLOBALS['options'][ Guard::REV_OPTION ]['rev'] ], 'An FPM restart starts the detection over' );
         expect_same( true, Guard::saveSettings( [ 'workers' => 8 ], 'admin' ), 'Set a manual W' );
         $GLOBALS['fpm_status'] = [ 'process-manager' => 'static', 'start-time' => 200, 'total-processes' => 8 ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ 8, 8, 'manual' ], [ $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'], Guard::configPayload()['workers'], Guard::configPayload()['workers_src'] ],
             'The manual W wins a tie' );
         $GLOBALS['fpm_status'] = [ 'process-manager' => 'static', 'start-time' => 200, 'total-processes' => 999 ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ 256, 260 ], [ Guard::configPayload()['workers'], Guard::configPayload()['slots'] ], 'W is capped at 256' );
         $GLOBALS['fpm_status'] = false;
         $runtime = $GLOBALS['options'][ Guard::RUNTIME_OPTION ];
-        Guard::collect();
+        Guard::collect( false );
         expect_same( $runtime, $GLOBALS['options'][ Guard::RUNTIME_OPTION ], 'Without FPM status nothing changes' );
         // WooCommerce 的 session 篩選器（WooCommerce 自己也用它）；沒有 WooCommerce 時這些值是空的、也沒有商店頁與固定網址前綴。
         $GLOBALS['filters']['woocommerce_cookie'] = 'custom_session';
         $GLOBALS['filters']['woocommerce_session_handler'] = 'Custom_Session_Handler';
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ 'custom_session', 'Custom_Session_Handler' ], [ Guard::configPayload()['woo_cookie'], Guard::configPayload()['woo_handler'] ],
             'The session cookie and handler WooCommerce really uses' );
         unset( $GLOBALS['filters'] );
         guard_store( 'active_plugins', [ 'ys-cache/ys-cache.php' ], true );
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ '', '', [], [] ], [ Guard::configPayload()['woo_cookie'], Guard::configPayload()['woo_handler'], Guard::configPayload()['paths'],
             Guard::configPayload()['lang_prefixes'] ], 'Without WooCommerce, YS CART or TranslatePress there are no session cookie, no shop paths and no language prefixes' );
         guard_store( 'active_plugins', [ 'woocommerce/woocommerce.php' ], true );
@@ -1236,7 +1412,7 @@ namespace {
         guard_store( 'woocommerce_checkout_pay_endpoint', 'pay/now' );
         // WooCommerce 以 sanitize_title() 存端點名稱：中文存成小寫的百分比編碼。
         guard_store( 'woocommerce_checkout_order_received_endpoint', '%e8%a8%82%e5%96%ae%e5%ae%8c%e6%88%90', true );
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ [ 'category', 'product-category/', 0 ], [ 'checkout', 'store/結帳/', 0 ], [ 'account', 'my-account/', 0 ], [ 'product', '商品/', 0 ],
             [ 'cart', 'cart/', 0 ], [ 'shop', 'shop/', 1 ], [ 'tag', 'tag/', 0 ] ], Guard::configPayload()['paths'],
             'Decoded bases, defaults for empty ones, no YS CART pages without YS CART' );
@@ -1249,7 +1425,7 @@ namespace {
             $slugs[ 'l' . $index ] = sprintf( 'L%02d', $index );
         }
         guard_store( 'trp_settings', [ 'default-language' => 'l1', 'add-subdirectory-to-default-language' => 'yes', 'url-slugs' => $slugs ], true );
-        Guard::collect();
+        Guard::collect( false );
         expect_same( [ 'l01', 'l02', 'l03', 'l04', 'l05', 'l06', 'l07', 'l08', 'l09', 'l10', 'l11', 'l12' ], Guard::configPayload()['lang_prefixes'],
             'With the default language in a subdirectory every slug counts, at most 12, sorted' );
 
@@ -1415,15 +1591,16 @@ namespace {
         $GLOBALS['can'] = false;
         expect_same( '', guard_notices(), 'Only administrators see it' );
         $GLOBALS['can'] = true;
-        // 標記的內容來自例外訊息：提示裡的每個欄位都經過跳脫，設定頁的連結（篩選器可能改過網址）也一樣。
+        // 標記的內容來自例外訊息：提示裡的每個欄位都經過跳脫，設定頁的連結（篩選器可能改過網址）也一樣。PHP 版本只會是這個請求的
+        // 版本（別的版本留下的標記不算，見下面）。
         file_put_contents( $marker, json_encode( [ 't' => time(), 'dropin' => $dropinId, 'class' => '<script>alert(1)</script>', 'message' => 'Tom & "Jerry" <b>',
-            'file' => 'a&b<i>.php', 'line' => 9, 'php' => '8.0"<x>' ] ) );
+            'file' => 'a&b<i>.php', 'line' => 9, 'php' => PHP_VERSION ] ) );
         $GLOBALS['screen'] = 'dashboard';
         $GLOBALS['admin_url_tail'] = '&x="<y>';
         $html = guard_notices();
         unset( $GLOBALS['admin_url_tail'] );
         expect_same( [ true, true, true, false, false, false ], [
-            str_contains( $html, 'Error: &lt;script&gt;alert(1)&lt;/script&gt;: Tom &amp; &quot;Jerry&quot; &lt;b&gt; (a&amp;b&lt;i&gt;.php line 9, PHP 8.0&quot;&lt;x&gt;).' ),
+            str_contains( $html, 'Error: &lt;script&gt;alert(1)&lt;/script&gt;: Tom &amp; &quot;Jerry&quot; &lt;b&gt; (a&amp;b&lt;i&gt;.php line 9, PHP ' . esc_html( PHP_VERSION ) . ').' ),
             str_contains( $html, '<a href="https://store.example.test/wp-admin/admin.php?page=ys-cache&amp;x=&quot;&lt;y&gt;">Open YS CACHE settings</a>' ),
             str_contains( $html, 'The early cache reader failed to load' ), str_contains( $html, '<script>' ), str_contains( $html, '<b>' ), str_contains( $html, '"<y>' ) ],
             'Every field of the notice is escaped, and so is the link' );
@@ -1438,6 +1615,10 @@ namespace {
         expect_same( null, Guard::readerError(), 'A failure the previous drop-in left in the second the drop-in was rewritten is over' );
         file_put_contents( $marker, json_encode( [ 't' => $dropinTime, 'dropin' => $dropinId ] + $failure ) );
         expect_same( 'ParseError', Guard::readerError()['class'] ?? null, 'A failure of this drop-in in the second it was written counts' );
+        // 標記記下的 PHP 版本與這個請求的不同：主機升級 PHP 修好了失敗時 drop-in 不會改寫，舊版本留下的失敗就過去了（仍失敗的話，
+        // 新版本在標記滿 60 秒後重寫）。
+        file_put_contents( $marker, json_encode( [ 't' => $dropinTime, 'dropin' => $dropinId ] + array_replace( $failure, [ 'php' => '7.4.33' ] ) ) );
+        expect_same( null, Guard::readerError(), 'A failure under another PHP version is over' );
         file_put_contents( $marker, json_encode( [ 't' => $dropinTime - 1, 'dropin' => $dropinId ] + $failure ) );
         expect_same( null, Guard::readerError(), 'A failure before the drop-in was last rewritten is over' );
         file_put_contents( $marker, 'not json' );
@@ -1448,6 +1629,92 @@ namespace {
         expect_same( [ null, '' ], [ Guard::readerError(), guard_notices() ], 'A failure older than 24 hours is over' );
         unlink( $marker );
         expect_same( null, Guard::readerError(), 'No marker, no failure' );
+        // 標記不寫到儲存區以外（共用的 /tmp 在 tmpfs 重開機後，別的使用者可能先建立同名的 symlink 或資料夾）：標記是 symlink、儲存區是
+        // 連到別處的 symlink 或 Windows 的 junction 時都不寫，請求照常交給 WordPress。
+        $outside = $root . '/outside';
+        mkdir( $outside, 0700 );
+        $victim = $outside . '/victim.json';
+        file_put_contents( $victim, 'keep' );
+        touch( $victim, time() - 120 );
+        $storageArea = dirname( $early );
+        $web = start_web( $dropin, $root . '/web.log' );
+        try {
+            expect_same( [ 'wordpress', true ], [ web_get( $web ), is_file( $marker ) ], 'A sound storage area gets the marker' );
+            unlink( $marker );
+            if ( guard_link( $victim, $marker, 'file' ) ) {
+                try {
+                    expect_same( [ 'wordpress', 'keep' ], [ web_get( $web ), (string) file_get_contents( $victim ) ], 'A symlinked marker is not written through' );
+                } finally {
+                    guard_unlink( $marker );
+                }
+            } else {
+                echo "Skipped the symlinked marker: this system cannot create symlinks.\n";
+            }
+            foreach ( [ 'dir', 'junction' ] as $kind ) {
+                rename( $storageArea, $storageArea . '-moved' );
+                try {
+                    if ( ! guard_link( $outside, $storageArea, $kind ) ) {
+                        if ( $kind === 'dir' ) {
+                            echo "Skipped the symlinked storage area: this system cannot create symlinks.\n";
+                        }
+                        continue;
+                    }
+                    try {
+                        expect_same( [ 'wordpress', [ 'victim.json' ] ], [ web_get( $web ), array_values( array_diff( scandir( $outside ) ?: [], [ '.', '..' ] ) ) ],
+                            'A storage area that is a ' . $kind . ' link to another folder gets no marker there' );
+                    } finally {
+                        guard_unlink( $storageArea );
+                    }
+                } finally {
+                    rename( $storageArea . '-moved', $storageArea );
+                }
+            }
+        } finally {
+            stop_web( $web );
+        }
+        // 錯誤處理器不看 error_reporting()（有些 wp-config.php 或 auto_prepend_file 會裝）：標記的位置是資料夾、寫不進去的警告變成例外，
+        // 也照常交給 WordPress，不是致命錯誤。
+        mkdir( $marker );
+        $web = start_web( $dropin, $root . '/web-throwing.log', [ 'YS_GUARD_THROWING' => '1' ] );
+        try {
+            expect_same( [ 'wordpress', true ], [ web_get( $web ), is_dir( $marker ) ], 'A throwing error handler does not turn a failed marker write into a fatal error' );
+        } finally {
+            stop_web( $web );
+            rmdir( $marker );
+        }
+        // 儲存區屬於別的使用者時不寫。沒有 posix 擴充時，子程序以 YS_GUARD_EUID 定義 posix_geteuid()：先是儲存區的擁有者，再換成別人。
+        if ( ! extension_loaded( 'posix' ) ) {
+            $owner = (int) lstat( $storageArea )['uid'];
+            foreach ( [ $owner => true, $owner + 1 => false ] as $euid => $allowed ) {
+                $web = start_web( $dropin, $root . '/web-owner.log', [ 'YS_GUARD_EUID' => (string) $euid ] );
+                try {
+                    expect_same( [ 'wordpress', $allowed ], [ web_get( $web ), is_file( $marker ) ],
+                        $allowed ? 'The owner of the storage area writes the marker' : 'A storage area of another user gets no marker' );
+                } finally {
+                    stop_web( $web );
+                    @unlink( $marker );
+                }
+            }
+        }
+        // POSIX 上群組或其他人有權限的儲存區不寫。Windows 的資料夾一律回報 0777：以 DIRECTORY_SEPARATOR 換成 '/' 的 drop-in 複本模擬
+        // POSIX 主機；POSIX 主機上另外把儲存區改成 0750。
+        $posixDropin = $root . '/posix-dropin.php';
+        $posixCode = str_replace( "DIRECTORY_SEPARATOR !== '/'", "'/' !== '/'", (string) file_get_contents( $dropin ) );
+        expect_same( true, $posixCode !== (string) file_get_contents( $dropin ), 'The drop-in checks the permission bits on POSIX hosts' );
+        file_put_contents( $posixDropin, $posixCode );
+        if ( DIRECTORY_SEPARATOR === '/' ) {
+            chmod( $storageArea, 0750 );
+        }
+        $web = start_web( $posixDropin, $root . '/web-posix.log' );
+        try {
+            expect_same( [ 'wordpress', false ], [ web_get( $web ), file_exists( $marker ) ], 'A storage area that the group or others may use gets no marker on POSIX hosts' );
+        } finally {
+            stop_web( $web );
+            if ( DIRECTORY_SEPARATOR === '/' ) {
+                chmod( $storageArea, 0700 );
+            }
+        }
+        expect_same( [ 'victim.json' ], array_values( array_diff( scandir( $outside ) ?: [], [ '.', '..' ] ) ), 'Nothing was written outside the storage area' );
 
         // 十四、YS_CACHE_GUARD 為 false（子程序）。
         [ $disabledCode, $disabledOutput ] = run_php( [ __FILE__, '--disabled' ] );
