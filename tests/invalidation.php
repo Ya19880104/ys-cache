@@ -246,7 +246,12 @@ function get_permalink( int|WP_Post $post ): string|false {
     if ( ! $post ) {
         return false;
     }
-    if ( in_array( $post->post_status, [ 'draft', 'pending', 'auto-draft', 'future' ], true ) ) {
+    // permalink_fails：算固定網址時會丟出例外的文章 ID（網站的固定網址篩選器出錯）。
+    if ( ( $GLOBALS['permalink_fails'] ?? 0 ) === $post->ID ) {
+        throw new RuntimeException( 'Permalink failure' );
+    }
+    // 不能公開瀏覽的狀態（包括回收桶）是 ?p=（wp_force_plain_post_permalink()，link-template.php:103-142）。
+    if ( in_array( $post->post_status, [ 'draft', 'pending', 'auto-draft', 'future', 'trash' ], true ) ) {
         return home_url( '/?p=' . $post->ID );
     }
     $language = language_prefix( $GLOBALS['pll_posts'][ $post->ID ] ?? '' );
@@ -596,6 +601,9 @@ $availabilityUrls = [
 $productUrls = $availabilityUrls;
 $pageUrls = urls( '/about/', '/' );
 $newsUrls = urls( '/blog/news/', '/', '/blog/', '/author/3/', '/2026/', '/2026/11/', '/2026/11/20/', '/category/5/', '/category/4/', '/post_tag/6/' );
+// 把 news 移到回收桶：pre_post_update 時網址已改成 news__trashed（記下它與所屬分類），原本的網址由 wp_after_insert_post 的變更前文章補上，
+// 回收桶的固定網址是 ?p=。
+$trashedNewsUrls = [ home_url( '/blog/news__trashed/' ), ...array_slice( $newsUrls, 1 ), home_url( '/blog/news/' ), home_url( '/?p=12' ) ];
 
 // 版面共用內容、分類 term、外觀設定、外掛與折扣規則：清除全站。
 expect_global( 'wp_after_insert_post', $template->ID, $template, true, $template );
@@ -1216,15 +1224,23 @@ foreach ( [ 'pre_post_update', 'wp_after_insert_post' ] as $hook ) {
     $GLOBALS['posts'] = $fixturePosts;
 }
 
-// 下架或移到回收桶：寫入前就記下目前網址與所屬分類（之後網址會變成 ?p= 或 __trashed）。
+// 移到回收桶（wp_trash_post() 經 wp_update_post()）：核心先把網址改成 news__trashed、清除文章快取（post.php:4902-4904、8613-8626），
+// 才觸發 pre_post_update（4993），那時讀到的是仍已發佈、網址已改的文章；原本的網址由 wp_after_insert_post 帶的變更前文章（4644）補上。
+// 所屬分類在寫入前就記下（這裡模擬之後分類被移除）；回收桶的固定網址是 ?p=。
 request();
+$suffixedNews = clone $news;
+$suffixedNews->post_name = 'news__trashed';
+$GLOBALS['posts'][12] = $suffixedNews;
 fire( 'pre_post_update', $news->ID, [ 'post_name' => 'news__trashed', 'post_parent' => 0, 'post_status' => 'trash' ] );
 $GLOBALS['object_terms'][12] = [];
-$GLOBALS['posts'][12] = new WP_Post( 12, 'post', 'trash', 0, 'news__trashed', 3, '2026-11-20 08:00:00' );
-fire( 'transition_post_status', 'trash', 'publish', $GLOBALS['posts'][12] );
+$trashedNews = clone $suffixedNews;
+$trashedNews->post_status = 'trash';
+$GLOBALS['posts'][12] = $trashedNews;
+fire( 'transition_post_status', 'trash', 'publish', $trashedNews );
+fire( 'wp_after_insert_post', $news->ID, $trashedNews, true, $news );
 fire( 'shutdown' );
 assert_count( 0, 'trashing a post' );
-assert_scoped( [ [ ...$newsUrls, home_url( '/blog/news__trashed/' ) ] ], 'trashing captures the published address and categories' );
+assert_scoped( [ $trashedNewsUrls ], 'trashing captures the published address and categories' );
 $GLOBALS['posts'] = $fixturePosts;
 $GLOBALS['object_terms'] = [ 12 => [ 5, 6 ], 21 => [ 9, 12 ] ];
 
@@ -1841,11 +1857,20 @@ $retitle = static function ( WP_Post $before, WP_Post $after ): void {
     $GLOBALS['posts'][ $after->ID ] = $after;
     fire( 'wp_after_insert_post', $after->ID, $after, true, $before );
 };
-$trashNews = static function (): void {
+// 依核心的順序把 news 移到回收桶（見前面的回收桶測試）：先改網址，再觸發 pre_post_update，最後 wp_after_insert_post 帶著變更前的文章。
+// wp_trash_post() 不移除分類關係（post.php:4084-4156）。回傳 pre_post_update 時讀到的文章（物件快取裡的那一份）。
+$trashNews = static function (): WP_Post {
+    $before = $GLOBALS['posts'][12];
+    $suffixed = clone $before;
+    $suffixed->post_name = 'news__trashed';
+    $GLOBALS['posts'][12] = $suffixed;
     fire( 'pre_post_update', 12, [ 'post_name' => 'news__trashed', 'post_parent' => 0, 'post_status' => 'trash' ] );
-    // wp_trash_post() 不移除分類關係（post.php:4084-4156）。
-    $GLOBALS['posts'][12] = new WP_Post( 12, 'post', 'trash', 0, 'news__trashed', 3, '2026-11-20 08:00:00' );
-    fire( 'transition_post_status', 'trash', 'publish', $GLOBALS['posts'][12] );
+    $trashed = clone $suffixed;
+    $trashed->post_status = 'trash';
+    $GLOBALS['posts'][12] = $trashed;
+    fire( 'transition_post_status', 'trash', 'publish', $trashed );
+    fire( 'wp_after_insert_post', 12, $trashed, true, $before );
+    return $suffixed;
 };
 // 同一組步驟跑兩次：沒有候選時的網址（基準），以及有候選時另送的前後篇（第二批）。
 $scenario = static function ( callable $steps, array $neighbours, string $label ) use ( $adjacentReset ): void {
@@ -1907,7 +1932,7 @@ $adjacentReset();
 request();
 $trashNews();
 fire( 'shutdown' );
-assert_scoped( [ [ ...$newsUrls, home_url( '/blog/news__trashed/' ) ], $newsNeighbours ], 'trashing clears the neighbours of the published position' );
+assert_scoped( [ $trashedNewsUrls, $newsNeighbours ], 'trashing clears the neighbours of the published position' );
 assert_lookups( 4, 'trashing' );
 
 // A4 排程文章上線（WP-Cron，沒有 pre_post_update）：變更後的前後篇。
@@ -2269,10 +2294,10 @@ $GLOBALS['filter_overrides']['get_previous_post_where'] = static function ( stri
     $bodies[] = [ $args[3]->post_content, $args[3]->post_excerpt ];
     return $where;
 };
-$trashNews();
+$cachedNews = $trashNews();
 fire( 'shutdown' );
-if ( $bodies !== [ [ '', '' ], [ '', '' ] ] || $withBody->post_content !== 'Body' || $withBody->post_excerpt !== 'Summary' ) {
-    throw new RuntimeException( 'The snapshot drops the content of a copy only: ' . json_encode( [ $bodies, $withBody->post_content, $withBody->post_excerpt ] ) );
+if ( $bodies !== [ [ '', '' ], [ '', '' ] ] || $cachedNews->post_content !== 'Body' || $cachedNews->post_excerpt !== 'Summary' ) {
+    throw new RuntimeException( 'The snapshot drops the content of a copy only: ' . json_encode( [ $bodies, $cachedNews->post_content, $cachedNews->post_excerpt ] ) );
 }
 
 // A29 改日期並同時換分類（5 → 2），同一次儲存：變更前用舊分類 5，變更後用新分類 2。
@@ -2382,6 +2407,198 @@ $scenario( static function () use ( $news, $save ): void {
     fire( 'transition_post_status', 'publish', 'publish', $news );
     fire( 'wp_after_insert_post', 12, $news, true, $tome );
 }, $newsNeighbours, 'post type change from a type without neighbours' );
+
+// A42 前後篇的網址超過 2048 個字元：略過（與本身網址的上限相同）。
+$adjacentReset();
+$GLOBALS['posts'][507] = new WP_Post( 507, 'post', 'publish', 0, str_repeat( 'h', 2100 ), 3, '2026-11-10 09:00:00' );
+request();
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+assert_scoped( [ $newsUrls, urls( '/blog/india/', '/blog/bravo/', '/blog/echo/' ) ], 'a neighbour address over 2048 characters is skipped' );
+
+// A43 前後篇的網址已在第一批（同一次請求裡 soap-b 的庫存也改了）：不再送一次。
+$adjacentReset();
+request();
+fire( 'woocommerce_product_set_stock', new WC_Product( 602 ) );
+$retitle( $soaps[603], $soapTitled );
+fire( 'shutdown' );
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || ! in_array( home_url( '/product/soap-b/' ), $GLOBALS['scoped_purges'][0], true )
+    || $GLOBALS['scoped_purges'][1] !== urls( '/product/soap-d/', '/product/soap-a/', '/product/soap-e/' ) ) {
+    throw new RuntimeException( 'A neighbour already in the first batch is sent again: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
+
+// A44 一篇前後篇算固定網址時出錯：只略過那一篇，其他照常，例外不會跑出 shutdown。
+$adjacentReset();
+request();
+$GLOBALS['permalink_fails'] = 507;
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+unset( $GLOBALS['permalink_fails'] );
+assert_scoped( [ $newsUrls, urls( '/blog/india/', '/blog/bravo/', '/blog/echo/' ) ], 'a failing neighbour permalink skips only that neighbour' );
+
+// A45 查詢上限落在一組的中間：只做剩下的次數。改 29 篇連續文章的標題用掉 58 次，news 的 4 次只做不限分類的 2 次。
+$adjacentReset();
+$kRun = $chain( 'k', 5001, 31 );
+$GLOBALS['posts'] += $kRun;
+$GLOBALS['adjacent_pool'] = [ ...$GLOBALS['adjacent_pool'], ...array_keys( $kRun ) ];
+request();
+foreach ( range( 5002, 5030 ) as $id ) {
+    $retitle( $kRun[ $id ], new WP_Post( $id, 'post', 'publish', 0, 'k-' . $id, 0, $kRun[ $id ]->post_date, 'Retitled' ) );
+}
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+assert_lookups( 60, 'the lookup budget cuts the last group' );
+if ( array_slice( $GLOBALS['adjacent_calls'], -2 ) !== [ [ 12, 'previous', null, [] ], [ 12, 'next', null, [] ] ]
+    || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/k-5001/', '/blog/k-5031/', '/blog/hotel/', '/blog/india/' ) ) {
+    throw new RuntimeException( 'The lookup budget cuts the last group: ' . json_encode( [ array_slice( $GLOBALS['adjacent_calls'], -4 ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
+}
+
+// A46 訪客條件包住整個 WHERE（加括號）：別的篩選器在 WHERE 裡加的 OR 也受 publish 限制。
+$adjacentReset();
+request();
+$GLOBALS['logged_in'] = true;
+$wheres = [];
+$GLOBALS['filter_overrides']['get_previous_post_where'] = static function ( string $where ) use ( &$wheres ): string {
+    $wheres[] = $where;
+    return $where;
+};
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+$expectedWhere = "WHERE ( (p.post_date < '2026-11-20 08:00:00' OR (p.post_date = '2026-11-20 08:00:00' AND p.ID < 12)) AND p.post_type = 'post'"
+    . " AND ( p.post_status = 'publish' OR p.post_status = 'private' ) ) AND p.post_status = 'publish'";
+if ( ( $wheres[0] ?? null ) !== $expectedWhere ) {
+    throw new RuntimeException( 'The visitor condition wraps the whole WHERE: ' . json_encode( $wheres[0] ?? null ) );
+}
+
+// A47 別的篩選器讓 WHERE 以換行結尾：照樣包住（規則式的 s 修飾字）。
+$adjacentReset();
+request();
+$GLOBALS['logged_in'] = true;
+$multiline = static fn ( string $where ): string => $where . "\n";
+add_filter( 'get_next_post_where', $multiline, 10, 1 );
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+remove_filter( 'get_next_post_where', $multiline, 10 );
+assert_scoped( [ $newsUrls, $newsNeighbours ], 'a WHERE that spans lines is still limited to published posts' );
+
+// A48 訪客條件排在所有篩選器之後（PHP_INT_MAX）：優先序 20 的篩選器把狀態放寬也蓋不過。
+$adjacentReset();
+request();
+$widen = static fn ( string $where ): string => str_replace( " AND p.post_status = 'publish'", " AND ( p.post_status = 'publish' OR p.post_status = 'private' )", $where );
+add_filter( 'get_next_post_where', $widen, 20, 1 );
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+remove_filter( 'get_next_post_where', $widen, 20 );
+assert_scoped( [ $newsUrls, $newsNeighbours ], 'a later filter cannot widen the visitor condition' );
+
+// A49 逐一詞彙的替換排在所有篩選器之後：優先序 20 的 get_object_terms 篩選器（例如只留主要分類）蓋不過。
+$adjacentReset();
+$GLOBALS['object_terms'][12] = [ 2, 5, 6 ];
+request();
+$primary = static fn ( $terms, $ids = [], $taxonomies = [] ) => $taxonomies === [ 'category' ] ? [ 5 ] : $terms;
+add_filter( 'get_object_terms', $primary, 20, 3 );
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+remove_filter( 'get_object_terms', $primary, 20 );
+// 不限分類的 2 次，接著每個分類各 2 次。
+$perTerm = static fn ( array $terms ): array => array_merge( [ [ 12, 'previous', null, [] ], [ 12, 'next', null, [] ] ],
+    ...array_map( static fn ( int $term ): array => [ [ 12, 'previous', 'category', [ $term ] ], [ 12, 'next', 'category', [ $term ] ] ], $terms ) );
+if ( $GLOBALS['adjacent_calls'] !== $perTerm( [ 2, 5 ] ) ) {
+    throw new RuntimeException( 'A later get_object_terms filter changes the term of a lookup: ' . json_encode( $GLOBALS['adjacent_calls'] ) );
+}
+
+// A50 查詢期間別的程式碼以同一篇文章、別的分類法或別的 fields 呼叫 get_object_terms：結果不變。
+$adjacentReset();
+request();
+$termProbe = [];
+$GLOBALS['filter_overrides']['get_previous_post_where'] = static function ( string $where, $inSameTerm = false ) use ( &$termProbe ): string {
+    if ( $inSameTerm && $termProbe === [] ) {
+        $termProbe[] = apply_filters( 'get_object_terms', [ 6 ], [ 12 ], [ 'post_tag' ], [ 'fields' => 'ids' ] );
+        $termProbe[] = apply_filters( 'get_object_terms', [ 'all' ], [ 12 ], [ 'category' ], [ 'fields' => 'all' ] );
+    }
+    return $where;
+};
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+if ( $termProbe !== [ [ 6 ], [ 'all' ] ] ) {
+    throw new RuntimeException( 'The single-term filter leaks into other calls for the same post: ' . json_encode( $termProbe ) );
+}
+
+// A51 詞彙依 ID 由小到大查（get_the_terms() 的順序不一定）。
+$adjacentReset();
+$GLOBALS['object_terms'][12] = [ 5, 2, 6 ];
+request();
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+if ( $GLOBALS['adjacent_calls'] !== $perTerm( [ 2, 5 ] ) ) {
+    throw new RuntimeException( 'Terms are looked up in ID order: ' . json_encode( $GLOBALS['adjacent_calls'] ) );
+}
+
+// A52 分類法依篩選器的順序查（這裡標籤在前）。
+$adjacentReset();
+request();
+$GLOBALS['filter_overrides']['ys_cache_adjacent_taxonomies'] = static fn ( array $taxonomies, string $type ): array => $type === 'post' ? [ 'post_tag', 'category' ] : $taxonomies;
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+if ( $GLOBALS['adjacent_calls'] !== [ [ 12, 'previous', null, [] ], [ 12, 'next', null, [] ], [ 12, 'previous', 'post_tag', [ 6 ] ], [ 12, 'next', 'post_tag', [ 6 ] ],
+    [ 12, 'previous', 'category', [ 5 ] ], [ 12, 'next', 'category', [ 5 ] ] ] ) {
+    throw new RuntimeException( 'Taxonomies are looked up in the order of the filter: ' . json_encode( $GLOBALS['adjacent_calls'] ) );
+}
+
+// A53 篩選器加入不公開、也不能瀏覽的分類法（這裡是 Polylang 的 language）：丟掉，即使文章有它的詞彙。
+$adjacentReset();
+$GLOBALS['terms'][77] = new WP_Term( 'language', 77 );
+$GLOBALS['object_terms'][12] = [ 5, 6, 77 ];
+request();
+$GLOBALS['filter_overrides']['ys_cache_adjacent_taxonomies'] = static fn ( array $taxonomies, string $type ): array => $type === 'post' ? [ 'category', 'language' ] : $taxonomies;
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+unset( $GLOBALS['terms'][77] );
+assert_lookups( 4, 'a taxonomy that is neither public nor viewable is dropped' );
+
+// A54 只有其中一個排除詞彙的篩選器時也算（兩個都看，A27）。
+foreach ( [ 'get_previous_post_excluded_terms', 'get_next_post_excluded_terms' ] as $only ) {
+    $adjacentReset();
+    $GLOBALS['terms'][7] = new WP_Term( 'category', 7 );
+    request();
+    $GLOBALS['filter_overrides'][ $only ] = static fn ( $terms ): array => [ 7 ];
+    fire( 'add_term_relationship', $news->ID, 7, 'category' );
+    $GLOBALS['object_terms'][12] = [ 7, 6 ];
+    fire( 'added_term_relationship', $news->ID, 7, 'category' );
+    fire( 'delete_term_relationships', $news->ID, [ 5 ], 'category' );
+    fire( 'deleted_term_relationships', $news->ID, [ 5 ], 'category' );
+    fire( 'shutdown' );
+    unset( $GLOBALS['terms'][7] );
+    assert_lookups( 8, 'excluded terms through ' . $only . ' only' );
+}
+
+// A55 同一次請求裡改內文、又替換精選圖片的檔案：已記下變更前的位置時，精選圖片仍算顯示的內容改了。
+$adjacentReset();
+$GLOBALS['db'] = [ 'thumbnails' => [ 18 => [ 12 ] ] ];
+request();
+fire( 'pre_post_update', $news->ID, [ 'post_content' => 'Updated copy' ] + $newsData );
+fire( 'wp_after_insert_post', $news->ID, $news, true, $news );
+fire( 'updated_post_meta', 1, $media->ID, '_wp_attached_file', '2026/12/new.jpg' );
+fire( 'shutdown' );
+$GLOBALS['db'] = [];
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== $newsNeighbours ) {
+    throw new RuntimeException( 'A featured image file change after a captured position: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
+
+// A56 查不到前後篇（0）不算進 30 篇：第一篇沒有上一篇，仍補滿 30 個網址。
+$adjacentReset();
+$zRun = $chain( 'z', 7001, 60 );
+$GLOBALS['posts'] += $zRun;
+$GLOBALS['adjacent_pool'] = array_keys( $zRun );
+request();
+foreach ( range( 7001, 7058, 3 ) as $id ) {
+    $retitle( $zRun[ $id ], new WP_Post( $id, 'post', 'publish', 0, 'z-' . $id, 0, $zRun[ $id ]->post_date, 'Retitled' ) );
+}
+fire( 'shutdown' );
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || count( $GLOBALS['scoped_purges'][1] ) !== 30 || $GLOBALS['scoped_purges'][1][0] !== home_url( '/blog/z-7002/' ) ) {
+    throw new RuntimeException( 'A missing neighbour takes a slot: ' . json_encode( array_map( 'count', $GLOBALS['scoped_purges'] ) ) );
+}
+assert_lookups( 32, 'a missing neighbour does not count toward the 30 neighbours' );
 
 // A 段結束：還原 fixture。
 $GLOBALS['posts'] = $fixturePosts;
@@ -2670,7 +2887,8 @@ if ( ( PLL()->curlang->slug ?? null ) !== 'zh' ) {
 }
 PLL()->curlang = null;
 
-// A20 改語言（41：中文改英文）：舊語言與新語言各自的前後篇；新語言查詢出錯時只略過那一組。
+// A20 改語言（41：中文改英文）：舊語言與新語言各自的前後篇；新語言查詢出錯時只略過那一組。替身依目前語言加條件（自己開啟，不靠 A19）。
+$GLOBALS['pll_adjacent'] = true;
 $GLOBALS['posts'] += [
     711 => new WP_Post( 711, 'post', 'publish', 0, 'zh-before', 3, '2026-11-19 10:00:00' ),
     712 => new WP_Post( 712, 'post', 'publish', 0, 'en-before', 3, '2026-11-18 10:00:00' ),
@@ -2699,5 +2917,37 @@ foreach ( [
     }
 }
 unset( $GLOBALS['pll_broken_language'], $GLOBALS['adjacent_pool'], $GLOBALS['pll_adjacent'], $GLOBALS['pll_posts'][41] );
+
+// A57 Polylang：查詢出錯時也還原目前語言（withLanguage() 的 finally）。
+$GLOBALS['pll_adjacent'] = true;
+$GLOBALS['adjacent_pool'] = array_keys( $tales );
+PLL()->curlang = PLL()->model->get_language( 'zh' );
+request();
+$GLOBALS['filter_overrides']['ys_cache_purge_adjacent'] = static fn ( bool $purge, WP_Post $post ): bool => $purge || $post->post_type === 'novel';
+$GLOBALS['adjacent_fails'] = 804;
+$taleBefore = $GLOBALS['posts'][804];
+fire( 'pre_post_update', 804, [ 'post_title' => 'Tale 2', 'post_name' => 'tale-en-2', 'post_parent' => 0, 'post_status' => 'publish', 'post_type' => 'novel', 'post_date' => '2026-06-04 10:00:00' ] );
+$GLOBALS['posts'][804] = new WP_Post( 804, 'novel', 'publish', 0, 'tale-en-2', 0, '2026-06-04 10:00:00', 'Tale 2' );
+fire( 'wp_after_insert_post', 804, $GLOBALS['posts'][804], true, $taleBefore );
+fire( 'shutdown' );
+unset( $GLOBALS['adjacent_fails'] );
+assert_lookups( 0, 'a failing lookup in a pinned language' );
+if ( ( PLL()->curlang->slug ?? null ) !== 'zh' ) {
+    throw new RuntimeException( 'A failing lookup still restores the current Polylang language' );
+}
+
+// A58 Polylang 查語言出錯：當成沒有語言（不固定語言照樣查），不略過這篇。
+PLL()->curlang = null;
+request();
+$GLOBALS['filter_overrides']['ys_cache_purge_adjacent'] = static fn ( bool $purge, WP_Post $post ): bool => $purge || $post->post_type === 'novel';
+$GLOBALS['pll_language_fails'] = true;
+$taleBefore = $GLOBALS['posts'][804];
+fire( 'pre_post_update', 804, [ 'post_title' => 'Tale 3', 'post_name' => 'tale-en-2', 'post_parent' => 0, 'post_status' => 'publish', 'post_type' => 'novel', 'post_date' => '2026-06-04 10:00:00' ] );
+$GLOBALS['posts'][804] = new WP_Post( 804, 'novel', 'publish', 0, 'tale-en-2', 0, '2026-06-04 10:00:00', 'Tale 3' );
+fire( 'wp_after_insert_post', 804, $GLOBALS['posts'][804], true, $taleBefore );
+fire( 'shutdown' );
+unset( $GLOBALS['pll_language_fails'] );
+assert_lookups( 2, 'a failing language lookup still looks up the neighbours without a language' );
+unset( $GLOBALS['pll_adjacent'], $GLOBALS['adjacent_pool'] );
 
 echo "Content invalidation checks passed.\n";
