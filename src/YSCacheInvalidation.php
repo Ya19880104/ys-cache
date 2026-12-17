@@ -123,8 +123,8 @@ final class YSCacheInvalidation {
     private const ADJACENT_POST_TYPES = [ 'post', 'product' ];
     /**
      * 一次請求最多呼叫幾次 get_adjacent_post()（每次一個鄰居查詢；找到的文章另以 get_post() 讀取，同分類查詢每篇參考文章、每個
-     * 分類法另有一次詞彙查詢，link-template.php:1889；合計仍有上限）。先查每一條線的兩端（adjacentOrder()），用完時其餘的前後文章
-     * 不清除，也不改為清除全站。
+     * 分類法另有一次詞彙查詢，link-template.php:1889；合計仍有上限）。依 adjacentOrder() 的順序查（不限分類的兩端最先），用完時其餘
+     * 的前後文章不清除，也不改為清除全站。
      */
     private const MAX_ADJACENT_LOOKUPS = 60;
     /** 一次請求最多補清幾個前後文章的網址（不含本身已在清除範圍的文章）；滿了就停止查詢，不改為清除全站。 */
@@ -521,7 +521,7 @@ final class YSCacheInvalidation {
      * 變更前與變更後的前後文章（adjacentGroups()）都要清除。回傳 $known（本身已送出的網址）以外的前後文章網址，最多 MAX_ADJACENT_URLS 個；
      * 本身已在清除範圍的文章（$this->posts）不再算。只加入前後文章本身的網址，不展開它們的彙整（不放進 $this->posts，不算進
      * globalPending() 的門檻）。下架、移到回收桶與刪除的文章排在前面：它們的前後文章連到已經不存在的網址。這兩類各自依 adjacentOrder()
-     * 的順序查詢（先查兩端）。出錯時略過那一篇。
+     * 的順序查詢（先查兩端）。計算一篇的位置，或一個前後文章的網址出錯時，只略過那一篇；查詢出錯時見 adjacentLookups()。
      */
     private function adjacentUrls( array $known ): array {
         if ( ! $this->adjacent || ! function_exists( 'get_adjacent_post' ) || ! function_exists( 'add_filter' ) || ! function_exists( 'remove_filter' ) ) {
@@ -581,12 +581,16 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * 一類組（移除的，或其他的）的查詢順序，每一項是 [ 組的索引, 分類法或 null, 詞彙 ID, 是否為上一篇 ]：
-     * - 先查每一條線的兩端。一條線是同一種查詢：同一個文章類型與語言，不限分類，或同一個分類法的同一個詞彙。線上的組依參考文章的
-     *   日期、同一個時間再依 ID 排序（核心的排序，link-template.php:2012），查最早一組的上一篇與最晚一組的下一篇。批次裡相鄰的文章
-     *   本身都已清除，彼此之間大多只查到批次裡的文章；兩端才一定查到批次外的鄰居（例如一次移到回收桶的 20 篇前後各一篇）。
-     *   不限分類的線在前（佈景預設的上一篇／下一篇），其他依第一次出現的順序。一條線只有一組時，就是它的上一篇與下一篇。
-     * - 再照原來的順序（各組依序，每組依 adjacentJobs()）查其餘的。
+     * 一類組（移除的，或其他的）的查詢順序，每一項是 [ 組的索引, 分類法或 null, 詞彙 ID, 是否為上一篇 ]。一條線是同一種查詢：同一個
+     * 文章類型與語言，不限分類，或同一個分類法的同一個詞彙。線上的組依參考文章的日期、同一個時間再依 ID 排序（核心 6.9 起的排序，
+     * link-template.php:2012）；線的兩端是最早一組的上一篇與最晚一組的下一篇，一條線只有一組時就是它的上一篇與下一篇。
+     * - 先查不限分類的線的兩端（佈景預設的上一篇／下一篇），線依第一次出現的順序。
+     * - 再輪流查其餘的不限分類查詢（各組依序）與分類線的兩端（線依第一次出現的順序），一次一個。
+     * - 最後照原來的順序（各組依序，每組依 adjacentJobs()）查其餘的分類查詢。
+     * 照標記的順序查時，最早與最晚的文章可能排在最後，預算用完就漏掉批次前後的鄰居，而它們只有線的兩端查得到：批次連續時，中間的
+     * 查詢只查到批次裡還在的文章，或一再查到同樣的鄰居（移除的文章不算前後篇）。批次分散時，中間的不限分類查詢每次都查到批次外、
+     * 連結改了的頁面；輪流查，分類線很多時兩端也不會用完 MAX_ADJACENT_URLS 的名額、擠掉佈景預設的前後篇。最晚一篇剛發佈或改成
+     * 現在的日期時，它的下一篇通常是空的，落空的查詢也算一次。
      *
      * @param array<int,array> $groups 組的索引 => 組（adjacentGroup()）。
      * @return list<array{0:int,1:?string,2:int,3:bool}>
@@ -610,24 +614,44 @@ final class YSCacheInvalidation {
                 $lines[ $key ] = $line;
             }
         }
+        $plainEnds = [];
+        $termEnds = [];
         $ends = [];
-        foreach ( [ true, false ] as $plain ) {
-            foreach ( $lines as $line ) {
-                if ( ( $line['taxonomy'] === null ) === $plain ) {
-                    $ends[ self::adjacentJobKey( $line['first'], $line['taxonomy'], $line['term'], true ) ] = [ $line['first'], $line['taxonomy'], $line['term'], true ];
-                    $ends[ self::adjacentJobKey( $line['last'], $line['taxonomy'], $line['term'], false ) ] = [ $line['last'], $line['taxonomy'], $line['term'], false ];
+        foreach ( $lines as $line ) {
+            $pair = [ [ $line['first'], $line['taxonomy'], $line['term'], true ], [ $line['last'], $line['taxonomy'], $line['term'], false ] ];
+            foreach ( $pair as $job ) {
+                $ends[ self::adjacentJobKey( ...$job ) ] = true;
+                if ( $line['taxonomy'] === null ) {
+                    $plainEnds[] = $job;
+                } else {
+                    $termEnds[] = $job;
                 }
             }
         }
-        $jobs = array_values( $ends );
+        $plainRest = [];
+        $termRest = [];
         foreach ( $groups as $index => $group ) {
             foreach ( self::adjacentJobs( $group ) as [ $taxonomy, $term, $previous ] ) {
-                if ( ! isset( $ends[ self::adjacentJobKey( $index, $taxonomy, $term, $previous ) ] ) ) {
-                    $jobs[] = [ $index, $taxonomy, $term, $previous ];
+                if ( isset( $ends[ self::adjacentJobKey( $index, $taxonomy, $term, $previous ) ] ) ) {
+                    continue;
+                }
+                if ( $taxonomy === null ) {
+                    $plainRest[] = [ $index, $taxonomy, $term, $previous ];
+                } else {
+                    $termRest[] = [ $index, $taxonomy, $term, $previous ];
                 }
             }
         }
-        return $jobs;
+        $jobs = $plainEnds;
+        for ( $i = 0, $count = max( count( $plainRest ), count( $termEnds ) ); $i < $count; ++$i ) {
+            if ( isset( $plainRest[ $i ] ) ) {
+                $jobs[] = $plainRest[ $i ];
+            }
+            if ( isset( $termEnds[ $i ] ) ) {
+                $jobs[] = $termEnds[ $i ];
+            }
+        }
+        return [ ...$jobs, ...$termRest ];
     }
 
     /** 參考文章 $a 是否排在 $b 之前：先比日期，同一個時間再比 ID（get_adjacent_post() 6.9 起的排序）。 */
@@ -646,8 +670,8 @@ final class YSCacheInvalidation {
      *   快取的卻是訪客頁面；只收窄、不放寬。
      * - get_object_terms：把參考文章的詞彙換成這一次查的詞彙。同分類是「至少共有一個詞彙」（1889-1903），逐一詞彙查詢才找得到
      *   只和它共有其中一個詞彙的頁面。
-     * 累計到 MAX_ADJACENT_LOOKUPS 次，或找到的新文章（不在 $seen 裡）已有 MAX_ADJACENT_URLS 篇時停止。某一組的查詢出錯時，那一組
-     * 其餘的查詢都略過（不算次數）。
+     * 累計到 MAX_ADJACENT_LOOKUPS 次，或找到的新文章（不在 $seen 裡）已有 MAX_ADJACENT_URLS 篇時停止。某一組的查詢出錯時，出錯的那一次
+     * 也算一次，那一組其餘的查詢都略過（不算次數），之前找到的前後文章照樣清除。
      *
      * @param array<int,array> $groups 組的索引 => 組（adjacentGroup()）。
      * @param list<array{0:int,1:?string,2:int,3:bool}> $jobs
