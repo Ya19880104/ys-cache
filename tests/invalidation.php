@@ -2615,7 +2615,7 @@ if ( array_slice( $GLOBALS['adjacent_calls'], 0, 6 ) !== [ [ 5002, 'previous', n
         [ 5003, 'previous', null, [] ], [ 12, 'next', 'category', [ 5 ] ] ]
     || array_slice( $GLOBALS['adjacent_calls'], -2 ) !== [ [ 5029, 'next', null, [] ], [ 5030, 'previous', null, [] ] ]
     || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/k-5001/', '/blog/india/', '/blog/bravo/', '/blog/echo/' ) ) {
-    throw new RuntimeException( 'The lookup budget cuts the remaining lookups: ' . json_encode( [ array_slice( $GLOBALS['adjacent_calls'], 0, 4 ), array_slice( $GLOBALS['adjacent_calls'], -4 ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
+    throw new RuntimeException( 'The lookup budget cuts the remaining lookups: ' . json_encode( [ array_slice( $GLOBALS['adjacent_calls'], 0, 6 ), array_slice( $GLOBALS['adjacent_calls'], -4 ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
 }
 
 // A46 訪客條件包住整個 WHERE（加括號）：別的篩選器在 WHERE 裡加的 OR 也受 publish 限制。
@@ -2902,7 +2902,7 @@ unset( $GLOBALS['adjacent_fails'] );
 assert_lookups( 59, 'a failing lookup counts toward the 60 lookups' );
 if ( count( $GLOBALS['adjacent_attempts'] ) !== 60 || array_slice( $GLOBALS['adjacent_attempts'], 0, 2 ) !== [ 5002, 12 ]
     || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/k-5001/' ) ) {
-    throw new RuntimeException( 'A failing lookup counts toward the 60 lookups: ' . json_encode( [ count( $GLOBALS['adjacent_attempts'] ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
+    throw new RuntimeException( 'A failing lookup counts toward the 60 lookups: ' . json_encode( [ count( $GLOBALS['adjacent_attempts'] ), array_slice( $GLOBALS['adjacent_attempts'], 0, 2 ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
 }
 
 // A67 查詢的順序：依序改 news、delta、charlie、bravo 的標題。先查不限分類那條線的兩端（最早的 bravo 的上一篇、最晚的 delta 的
@@ -2927,7 +2927,8 @@ if ( $GLOBALS['adjacent_calls'] !== [
 
 // A68 分散的批次：一次移到回收桶 15 篇（m-9717 起每三篇一篇，依列表由新到舊），每篇在自己的分類 400～414，那個分類另外只有前面
 // 一篇（m-9701～m-9715）與後面一篇（m-9761～m-9775）。分類線的兩端（30 次）與其餘的不限分類查詢輪流查：30 個網址裡，不限分類的
-// 前後篇有 16 個（兩端 m-9716、m-9760，加上從最晚一篇往前 7 篇的前後篇），不會被分類線的兩端擠掉；分類的有 14 個。
+// 前後篇有 16 個（兩端 m-9716、m-9760，最晚 7 篇 m-9759～m-9741 其餘的 13 個前後篇，以及 m-9738 的上一篇 m-9737），不會被分類線的
+// 兩端擠掉；分類的有 14 個。
 $adjacentReset();
 $mRun = $chain( 'm', 9701, 75 );
 $GLOBALS['posts'] += $mRun;
@@ -2991,6 +2992,43 @@ if ( $GLOBALS['adjacent_calls'] !== [
     [ 12, 'next', 'category', [ 5 ] ], [ 604, 'previous', 'product_cat', [ 11 ] ], [ 506, 'previous', 'category', [ 5 ] ], [ 602, 'next', 'product_cat', [ 11 ] ],
 ] || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/hotel/', '/product/soap-a/', '/product/soap-e/', '/blog/india/', '/blog/bravo/', '/product/soap-c/', '/blog/delta/' ) ) {
     throw new RuntimeException( 'Posts and products, a post in two categories: ' . json_encode( [ $GLOBALS['adjacent_calls'], $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
+}
+
+// A72 移除的有兩篇（bravo 與 echo，都在分類 5），同一次請求又改了 20 篇其他文章的標題：移除那一類其餘的查詢（bravo 的下一篇
+// charlie、echo 的上一篇 delta，以及兩篇在分類 5 裡夾著的 news）全部排在其他文章之前。其他文章接著先查兩端（q-4001、q-4059），
+// 再依序查到 30 個網址為止，共 35 次。
+$adjacentReset();
+$GLOBALS['posts'] += $spread;
+$GLOBALS['adjacent_pool'] = [ ...$GLOBALS['adjacent_pool'], ...array_keys( $spread ) ];
+request();
+$retitleSpread();
+$trashPost( 502 );
+$trashPost( 506 );
+fire( 'shutdown' );
+if ( count( $GLOBALS['scoped_purges'] ) !== 2
+    || $GLOBALS['scoped_purges'][1] !== [ ...urls( '/blog/alpha/', '/blog/charlie/', '/blog/delta/', '/blog/news/' ), $spreadSequence[0], home_url( '/blog/q-4059/' ), ...array_slice( $spreadSequence, 1, 24 ) ] ) {
+    throw new RuntimeException( 'Removed items keep their remaining lookups first: ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
+}
+assert_lookups( 35, 'removed items keep their remaining lookups first' );
+
+// A73 一組其餘的分類查詢依 adjacentJobs() 的順序：news 在分類 2、5 與標籤 6（篩選器加入 post_tag），在三條線上都不是兩端。它的六次
+// 查詢依分類法（篩選器的順序）、詞彙 ID 由小到大、先上一篇再下一篇。
+$adjacentReset();
+$GLOBALS['object_terms'][12] = [ 2, 5, 6 ];
+request();
+$GLOBALS['filter_overrides']['ys_cache_adjacent_taxonomies'] = static fn ( array $taxonomies, string $type ): array => $type === 'post' ? [ 'category', 'post_tag' ] : $taxonomies;
+foreach ( [ 501 => 'alpha', 502 => 'bravo', 503 => 'charlie' ] as $id => $name ) {
+    $retitle( $adjacentPosts[ $id ], new WP_Post( $id, 'post', 'publish', 0, $name, 3, $adjacentPosts[ $id ]->post_date, ucfirst( $name ) . '!' ) );
+}
+$retitle( $news, $newsTitled );
+foreach ( [ 504 => 'delta', 506 => 'echo' ] as $id => $name ) {
+    $retitle( $adjacentPosts[ $id ], new WP_Post( $id, 'post', 'publish', 0, $name, 3, $adjacentPosts[ $id ]->post_date, ucfirst( $name ) . '!' ) );
+}
+fire( 'shutdown' );
+$newsTermCalls = array_values( array_filter( $GLOBALS['adjacent_calls'], static fn ( array $call ): bool => $call[0] === 12 && $call[2] !== null ) );
+if ( $newsTermCalls !== [ [ 12, 'previous', 'category', [ 2 ] ], [ 12, 'next', 'category', [ 2 ] ], [ 12, 'previous', 'category', [ 5 ] ], [ 12, 'next', 'category', [ 5 ] ],
+    [ 12, 'previous', 'post_tag', [ 6 ] ], [ 12, 'next', 'post_tag', [ 6 ] ] ] ) {
+    throw new RuntimeException( 'Remaining term lookups of a group follow adjacentJobs(): ' . json_encode( [ $newsTermCalls, $GLOBALS['adjacent_calls'] ] ) );
 }
 
 // A 段結束：還原 fixture。
