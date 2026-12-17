@@ -397,13 +397,15 @@ function apply_filters( string $hook, $value, ...$args ) {
  * （filters.php:230-231）。WHERE 經過 get_{previous|next}_post_where 篩選器之後，以最後的 AND p.post_status = 'publish' 判斷是否只取
  * 已發佈、以 pll_tr 條件判斷語言；依（日期、ID）比較（6.9 起的排序，2012）。排除的詞彙經過 get_{previous|next}_post_excluded_terms
  * （1879）：同分類時從參考文章的詞彙移除（1895-1899），候選有任一排除的詞彙就不算（1906-1908，不限分類時也套用）。每次呼叫記在
- * adjacent_calls：[ 參考文章 ID, 'previous'|'next', 分類法或 null, 篩選後的詞彙 ID ]。adjacent_fails 是會丟出例外的參考文章 ID。
+ * adjacent_calls：[ 參考文章 ID, 'previous'|'next', 分類法或 null, 篩選後的詞彙 ID ]。adjacent_fails 是會丟出例外的參考文章 ID；
+ * adjacent_attempts 記下每次呼叫的參考文章 ID，包括丟出例外的。
  */
 function get_adjacent_post( bool $in_same_term = false, $excluded_terms = '', bool $previous = true, string $taxonomy = 'category' ) {
     $post = $GLOBALS['post'] ?? null;
     if ( ! $post instanceof WP_Post ) {
         return null;
     }
+    $GLOBALS['adjacent_attempts'][] = $post->ID;
     if ( ( $GLOBALS['adjacent_fails'] ?? 0 ) === $post->ID ) {
         throw new RuntimeException( 'Adjacent post lookup failure' );
     }
@@ -479,7 +481,7 @@ function request( bool $scoped = true ): void {
     $GLOBALS['purges'] = 0;
     $GLOBALS['scoped_purges'] = $GLOBALS['scoped_content'] = $GLOBALS['catalog_term_queries'] = $GLOBALS['queries'] = [];
     $GLOBALS['filter_overrides'] = [];
-    $GLOBALS['adjacent_calls'] = [];
+    $GLOBALS['adjacent_calls'] = $GLOBALS['adjacent_attempts'] = [];
     $GLOBALS['logged_in'] = false;
     $GLOBALS['can_manage'] = false;
     $GLOBALS['can_translate'] = false;
@@ -2007,7 +2009,8 @@ assert_scoped( [ $foxtrotUrls, urls( '/blog/delta/', '/blog/echo/' ) ], 'a sched
 assert_lookups( 4, 'scheduled publish' );
 assert_clean( 'scheduled publish' );
 
-// A5 改日期（完整流程）：新舊位置的前後篇都清，加上舊日期的彙整。
+// A5 改日期（完整流程）：新舊位置的前後篇都清，加上舊日期的彙整。新位置（09-05）與舊位置（11-20）在同一條線上：先查兩端，也就是
+// 新位置的上一篇 alpha、舊位置的下一篇 india，分類 5 的新位置之前沒有、舊位置之後是 echo；再查其餘的 hotel 與 bravo。
 $adjacentReset();
 request();
 fire( 'pre_post_update', $news->ID, [ 'post_date' => '2026-09-05 09:00:00' ] + $newsData );
@@ -2015,7 +2018,7 @@ $GLOBALS['posts'][12] = $redated;
 fire( 'transition_post_status', 'publish', 'publish', $redated );
 fire( 'wp_after_insert_post', $redated->ID, $redated, true, $news );
 fire( 'shutdown' );
-assert_scoped( [ [ ...$newsUrls, ...urls( '/2026/09/', '/2026/09/05/' ) ], urls( '/blog/hotel/', '/blog/india/', '/blog/bravo/', '/blog/echo/', '/blog/alpha/' ) ],
+assert_scoped( [ [ ...$newsUrls, ...urls( '/2026/09/', '/2026/09/05/' ) ], urls( '/blog/alpha/', '/blog/india/', '/blog/echo/', '/blog/hotel/', '/blog/bravo/' ) ],
     're-dating clears the old and new neighbours and the old date archives' );
 assert_lookups( 8, 're-dating' );
 
@@ -2131,7 +2134,8 @@ fire( 'wp_after_insert_post', 509, $foxtrot, true, $foxtrotDraft );
 fire( 'shutdown' );
 assert_scoped( [ $foxtrotUrls, urls( '/blog/delta/', '/blog/echo/' ) ], 'a draft published through REST clears every new neighbour' );
 
-// A14 查詢上限：連續 31 篇改標題（每篇 2 次），查到 60 次就停；彼此是前後篇的不必再清，只多出第一篇之前的 c-3001。
+// A14 查詢上限：連續 31 篇改標題（每篇 2 次），查到 60 次就停。先查兩端（最早一篇的上一篇、最晚一篇的下一篇），批次外的 c-3001 與
+// c-3033 都清；中間彼此是前後篇的本身已經清除，不必再清。
 $adjacentReset();
 $run = $chain( 'c', 3001, 33 );
 $GLOBALS['posts'] += $run;
@@ -2143,8 +2147,9 @@ foreach ( range( 3002, 3032 ) as $id ) {
 fire( 'shutdown' );
 assert_count( 0, 'retitling 31 posts' );
 assert_lookups( 60, 'retitling 31 posts stops at 60 adjacent lookups' );
-if ( count( $GLOBALS['scoped_purges'] ) !== 2 || count( $GLOBALS['scoped_purges'][0] ) !== 36 || $GLOBALS['scoped_purges'][1] !== urls( '/blog/c-3001/' ) ) {
-    throw new RuntimeException( '31 retitles: unexpected targeted URLs ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || count( $GLOBALS['scoped_purges'][0] ) !== 36 || $GLOBALS['scoped_purges'][1] !== urls( '/blog/c-3001/', '/blog/c-3033/' )
+    || array_slice( $GLOBALS['adjacent_calls'], 0, 2 ) !== [ [ 3002, 'previous', null, [] ], [ 3032, 'next', null, [] ] ] ) {
+    throw new RuntimeException( '31 retitles: unexpected targeted URLs ' . json_encode( [ $GLOBALS['scoped_purges'], array_slice( $GLOBALS['adjacent_calls'], 0, 2 ) ], JSON_UNESCAPED_SLASHES ) );
 }
 
 // A15 本身的網址名額：剛好 300 個時照樣逐頁清除，前後篇另送一批；301 個時改為清除全站，不查詢。
@@ -2198,6 +2203,10 @@ assert_scoped( [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/produc
 if ( ( $GLOBALS['post'] ?? null ) !== $page || ( $GLOBALS['filters'] ?? [] ) !== [] ) {
     throw new RuntimeException( 'A failing lookup restores the global post and removes the temporary filters' );
 }
+// news 第一次查詢就出錯：它其餘的查詢都略過，不再重試。
+if ( $GLOBALS['adjacent_attempts'] !== [ 12, 603, 603, 603, 603 ] ) {
+    throw new RuntimeException( 'A failing post is not looked up again: ' . json_encode( $GLOBALS['adjacent_attempts'] ) );
+}
 unset( $GLOBALS['post'] );
 // 計算位置時出錯（網站的篩選器對 news 一律丟出例外）：記下變更前與 shutdown 時都只略過 news，商品照常。
 $adjacentReset();
@@ -2227,8 +2236,9 @@ fire( 'delete_term_relationships', $news->ID, [ 5 ], 'category' );
 fire( 'deleted_term_relationships', $news->ID, [ 5 ], 'category' );
 fire( 'shutdown' );
 unset( $GLOBALS['category_permalinks'] );
+// 不限分類的線排在分類的線之前（adjacentOrder()）：先 hotel 與 india，再移出的分類 5 與加入的分類 2。
 assert_scoped( [ urls( '/blog/2/news/', '/', '/blog/', '/author/3/', '/2026/', '/2026/11/', '/2026/11/20/', '/category/2/', '/post_tag/6/', '/blog/5/news/', '/category/5/', '/category/4/' ),
-    urls( '/blog/5/bravo/', '/blog/5/echo/', '/blog/4/hotel/', '/blog/4/india/', '/blog/2/charlie/', '/blog/2/delta/' ) ],
+    urls( '/blog/4/hotel/', '/blog/4/india/', '/blog/5/bravo/', '/blog/5/echo/', '/blog/2/charlie/', '/blog/2/delta/' ) ],
     'a category change that changes the permalink clears every new neighbour' );
 assert_lookups( 6, 'category permalink change' );
 
@@ -2256,8 +2266,8 @@ assert_count( 0, 'deleting a featured image' );
 assert_scoped( [ $newsUrls, $newsNeighbours ], 'deleting a featured image clears the neighbours that showed it' );
 $GLOBALS['db'] = [];
 
-// A24 網址名額：改 20 篇的標題（q-4002、q-4004，之後每三篇一篇），新的前後篇滿 30 篇就停止查詢，只補 30 個網址。q-4004 只多出
-// q-4005（q-4003 已經算過），所以停在第 16 篇時找到 31 篇，第 31 篇不清。
+// A24 網址名額：改 20 篇的標題（q-4002、q-4004，之後每三篇一篇），新的前後篇滿 30 篇就停止查詢，只補 30 個網址。先查兩端
+// （q-4001 與最後一篇之後的 q-4059），再依序查其餘的：q-4004 只多出 q-4005（q-4003 已經算過），之後每篇 2 個，第 31 次查詢時剛好 30 篇。
 $spread = $chain( 'q', 4001, 60 );
 $spreadIds = [ 4002, 4004, ...range( 4007, 4058, 3 ) ];
 $spreadSequence = urls( '/blog/q-4001/', '/blog/q-4003/', '/blog/q-4005/' );
@@ -2276,12 +2286,13 @@ request();
 $retitleSpread();
 fire( 'shutdown' );
 assert_count( 0, 'retitling 20 spread posts' );
-if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== array_slice( $spreadSequence, 0, 30 ) ) {
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== [ $spreadSequence[0], home_url( '/blog/q-4059/' ), ...array_slice( $spreadSequence, 1, 28 ) ] ) {
     throw new RuntimeException( '20 spread retitles: unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
 }
-assert_lookups( 32, 'neighbour lookups stop once 30 new neighbours are found' );
+assert_lookups( 31, 'neighbour lookups stop once 30 new neighbours are found' );
 
 // A25 先查移除的文章：同一次請求先改 20 篇標題、最後把 news 移到回收桶，news 的前後篇（連到已經不存在的網址）排在最前面。
+// 移除的文章與其他文章各自先查兩端：news 自己一條線；改標題的 20 篇接著查 q-4001 與 q-4059，再依序查其餘的。
 $adjacentReset();
 $GLOBALS['posts'] += $spread;
 $GLOBALS['adjacent_pool'] = [ ...$GLOBALS['adjacent_pool'], ...array_keys( $spread ) ];
@@ -2289,10 +2300,11 @@ request();
 $retitleSpread();
 $trashNews();
 fire( 'shutdown' );
-if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== [ ...$newsNeighbours, ...array_slice( $spreadSequence, 0, 26 ) ] ) {
+if ( count( $GLOBALS['scoped_purges'] ) !== 2
+    || $GLOBALS['scoped_purges'][1] !== [ ...$newsNeighbours, $spreadSequence[0], home_url( '/blog/q-4059/' ), ...array_slice( $spreadSequence, 1, 24 ) ] ) {
     throw new RuntimeException( 'removed first: unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
 }
-assert_lookups( 32, 'removed first' );
+assert_lookups( 31, 'removed first' );
 
 // A26 逐頁清除的回呼回傳 false（關閉自動清除，或已改為清除全站）：不查前後篇。
 $adjacentReset();
@@ -2359,7 +2371,8 @@ if ( $bodies !== [ [ '', '' ], [ '', '' ] ] || $cachedNews->post_content !== 'Bo
     throw new RuntimeException( 'The snapshot drops the content of a copy only: ' . json_encode( [ $bodies, $cachedNews->post_content, $cachedNews->post_excerpt ] ) );
 }
 
-// A29 改日期並同時換分類（5 → 2），同一次儲存：變更前用舊分類 5，變更後用新分類 2。
+// A29 改日期並同時換分類（5 → 2），同一次儲存：變更前用舊分類 5，變更後用新分類 2。先查兩端：不限分類的新位置之前（alpha）與舊位置
+// 之後（india），各分類的線（5 只有變更前、2 只有變更後），最後是不限分類的其餘兩次（hotel；bravo 已經找到）。
 $scenario( static function () use ( $news, $save ): void {
     $moved = new WP_Post( 12, 'post', 'publish', 0, 'news', 3, '2026-09-05 09:00:00' );
     $save( $news, $moved, [ 'post_date' => '2026-09-05 09:00:00' ] );
@@ -2369,7 +2382,7 @@ $scenario( static function () use ( $news, $save ): void {
     fire( 'delete_term_relationships', 12, [ 5 ], 'category' );
     fire( 'deleted_term_relationships', 12, [ 5 ], 'category' );
     fire( 'wp_after_insert_post', 12, $moved, true, $news );
-}, urls( '/blog/hotel/', '/blog/india/', '/blog/bravo/', '/blog/echo/', '/blog/alpha/', '/blog/charlie/' ), 'date and category in one save' );
+}, urls( '/blog/alpha/', '/blog/india/', '/blog/bravo/', '/blog/echo/', '/blog/charlie/', '/blog/hotel/' ), 'date and category in one save' );
 
 // A30 只改 slug、A31 只改上層、A32 加上密碼（標題變成「Protected: …」）：連結顯示的內容換了，查變更後的全部。
 foreach ( [
@@ -2403,7 +2416,7 @@ $scenario( static function () use ( $news, $save ): void {
     fire( 'wp_after_insert_post', 12, $ordered, true, $news );
 }, $newsNeighbours, 'menu_order change' );
 
-// A35 同一次請求先下架、再以新日期重新發佈：以第一次轉換（publish → draft）為準，舊位置的前後篇照樣要清。
+// A35 同一次請求先下架、再以新日期重新發佈：以第一次轉換（publish → draft）為準，舊位置的前後篇照樣要清（順序同 A5）。
 $scenario( static function () use ( $news, $save, $redated ): void {
     $draft = new WP_Post( 12, 'post', 'draft', 0, 'news', 3, '2026-11-20 08:00:00' );
     $save( $news, $draft, [ 'post_status' => 'draft' ] );
@@ -2412,7 +2425,7 @@ $scenario( static function () use ( $news, $save, $redated ): void {
     $GLOBALS['posts'][12] = $redated;
     fire( 'transition_post_status', 'publish', 'draft', $redated );
     fire( 'wp_after_insert_post', 12, $redated, true, $draft );
-}, urls( '/blog/hotel/', '/blog/india/', '/blog/bravo/', '/blog/echo/', '/blog/alpha/' ), 'unpublish and republish in one request' );
+}, urls( '/blog/alpha/', '/blog/india/', '/blog/echo/', '/blog/hotel/', '/blog/bravo/' ), 'unpublish and republish in one request' );
 
 // A36 只改價格或 SEO 欄位：連結沒變，不查詢（只有 _thumbnail_id 會標記前後篇）。
 $adjacentReset();
@@ -2582,7 +2595,8 @@ fire( 'shutdown' );
 unset( $GLOBALS['permalink_fails'] );
 assert_scoped( [ $newsUrls, urls( '/blog/india/', '/blog/bravo/', '/blog/echo/' ) ], 'a failing neighbour permalink skips only that neighbour' );
 
-// A45 查詢上限落在一組的中間：只做剩下的次數。改 29 篇連續文章的標題用掉 58 次，news 的 4 次只做不限分類的 2 次。
+// A45 查詢上限：改 29 篇連續文章與 news 的標題，共 62 次。不限分類的線從 k-5002 到 news：先查兩端（k-5001、india）與 news 自己的
+// 分類 5（bravo、echo），再依序查其餘的；第 60 次是 k-5030 的上一篇，k-5030 的下一篇與 news 的上一篇不查。
 $adjacentReset();
 $kRun = $chain( 'k', 5001, 31 );
 $GLOBALS['posts'] += $kRun;
@@ -2593,10 +2607,11 @@ foreach ( range( 5002, 5030 ) as $id ) {
 }
 $retitle( $news, $newsTitled );
 fire( 'shutdown' );
-assert_lookups( 60, 'the lookup budget cuts the last group' );
-if ( array_slice( $GLOBALS['adjacent_calls'], -2 ) !== [ [ 12, 'previous', null, [] ], [ 12, 'next', null, [] ] ]
-    || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/k-5001/', '/blog/k-5031/', '/blog/hotel/', '/blog/india/' ) ) {
-    throw new RuntimeException( 'The lookup budget cuts the last group: ' . json_encode( [ array_slice( $GLOBALS['adjacent_calls'], -4 ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
+assert_lookups( 60, 'the lookup budget cuts the remaining lookups' );
+if ( array_slice( $GLOBALS['adjacent_calls'], 0, 4 ) !== [ [ 5002, 'previous', null, [] ], [ 12, 'next', null, [] ], [ 12, 'previous', 'category', [ 5 ] ], [ 12, 'next', 'category', [ 5 ] ] ]
+    || array_slice( $GLOBALS['adjacent_calls'], -2 ) !== [ [ 5029, 'next', null, [] ], [ 5030, 'previous', null, [] ] ]
+    || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/k-5001/', '/blog/india/', '/blog/bravo/', '/blog/echo/' ) ) {
+    throw new RuntimeException( 'The lookup budget cuts the remaining lookups: ' . json_encode( [ array_slice( $GLOBALS['adjacent_calls'], 0, 4 ), array_slice( $GLOBALS['adjacent_calls'], -4 ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
 }
 
 // A46 訪客條件包住整個 WHERE（加括號）：別的篩選器在 WHERE 裡加的 OR 也受 publish 限制。
@@ -2731,7 +2746,7 @@ if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !=
     throw new RuntimeException( 'A featured image file change after a captured position: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
 }
 
-// A56 查不到前後篇（0）不算進 30 篇：第一篇沒有上一篇，仍補滿 30 個網址。
+// A56 查不到前後篇（0）不算進 30 篇：第一篇沒有上一篇（兩端的第一次查詢），仍補滿 30 個網址，依序是最後一篇之後的 z-7059、z-7002……
 $adjacentReset();
 $zRun = $chain( 'z', 7001, 60 );
 $GLOBALS['posts'] += $zRun;
@@ -2741,10 +2756,150 @@ foreach ( range( 7001, 7058, 3 ) as $id ) {
     $retitle( $zRun[ $id ], new WP_Post( $id, 'post', 'publish', 0, 'z-' . $id, 0, $zRun[ $id ]->post_date, 'Retitled' ) );
 }
 fire( 'shutdown' );
-if ( count( $GLOBALS['scoped_purges'] ) !== 2 || count( $GLOBALS['scoped_purges'][1] ) !== 30 || $GLOBALS['scoped_purges'][1][0] !== home_url( '/blog/z-7002/' ) ) {
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || count( $GLOBALS['scoped_purges'][1] ) !== 30
+    || array_slice( $GLOBALS['scoped_purges'][1], 0, 2 ) !== urls( '/blog/z-7059/', '/blog/z-7002/' ) ) {
     throw new RuntimeException( 'A missing neighbour takes a slot: ' . json_encode( array_map( 'count', $GLOBALS['scoped_purges'] ) ) );
 }
-assert_lookups( 32, 'a missing neighbour does not count toward the 30 neighbours' );
+assert_lookups( 31, 'a missing neighbour does not count toward the 30 neighbours' );
+
+// A59 一次移到回收桶 22 篇（DEV 的 S15）：t-8002～t-8025 之間留下 t-8005 與 t-8023，每篇查不限分類與分類 5 各 2 次，共 88 次。
+// 不論標記的順序，先查兩端：最早一篇的上一篇 t-8001、最晚一篇的下一篇 t-8026；其餘照標記的順序，找到夾在中間的兩篇。
+$trashRun = $chain( 't', 8001, 26 );
+$trashIds = array_values( array_diff( range( 8002, 8025 ), [ 8005, 8023 ] ) );
+$trashPost = static function ( int $id ): void {
+    $before = $GLOBALS['posts'][ $id ];
+    $suffixed = clone $before;
+    $suffixed->post_name .= '__trashed';
+    $GLOBALS['posts'][ $id ] = $suffixed;
+    fire( 'pre_post_update', $id, [ 'post_name' => $suffixed->post_name, 'post_parent' => 0, 'post_status' => 'trash' ] );
+    $trashed = clone $suffixed;
+    $trashed->post_status = 'trash';
+    $GLOBALS['posts'][ $id ] = $trashed;
+    fire( 'transition_post_status', 'trash', 'publish', $trashed );
+    fire( 'wp_after_insert_post', $id, $trashed, true, $before );
+};
+foreach ( [
+    'ascending' => [ $trashIds, urls( '/blog/t-8001/', '/blog/t-8026/', '/blog/t-8005/', '/blog/t-8023/' ) ],
+    'descending' => [ array_reverse( $trashIds ), urls( '/blog/t-8001/', '/blog/t-8026/', '/blog/t-8023/', '/blog/t-8005/' ) ],
+] as $order => [ $ids, $expected ] ) {
+    $adjacentReset();
+    $GLOBALS['posts'] += $trashRun;
+    $GLOBALS['object_terms'] += array_fill_keys( array_keys( $trashRun ), [ 5 ] );
+    $GLOBALS['adjacent_pool'] = array_keys( $trashRun );
+    request();
+    foreach ( $ids as $id ) {
+        $trashPost( $id );
+    }
+    fire( 'shutdown' );
+    assert_count( 0, 'trashing 22 posts in ' . $order . ' order' );
+    assert_lookups( 60, 'trashing 22 posts in ' . $order . ' order stops at 60 adjacent lookups' );
+    if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== $expected ) {
+        throw new RuntimeException( 'Trashing 22 posts in ' . $order . ' order: unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
+    }
+}
+
+// A60 商品批次改名稱（DEV 的 S16、S17）：w-9001～w-9040 單數在商品分類 31、雙數在 32，改 w-9002～w-9035 共 34 個（每個 4 次）。
+// 每條線各查兩端：不限分類的 w-9001 與 w-9036；分類 32 最早的 w-9002 之前沒有同分類的商品，最晚的 w-9034 之後是 w-9036；
+// 分類 31 最晚的 w-9035 之後是 w-9037（只有同分類查得到）。其餘都落在批次裡。
+$adjacentReset();
+$GLOBALS['terms'][31] = new WP_Term( 'product_cat', 31 );
+$GLOBALS['terms'][32] = new WP_Term( 'product_cat', 32 );
+$wares = [];
+for ( $i = 0; $i < 40; $i++ ) {
+    $id = 9001 + $i;
+    $wares[ $id ] = new WP_Post( $id, 'product', 'publish', 0, 'w-' . $id, 0, sprintf( '2026-03-01 %02d:%02d:00', 8 + intdiv( $i, 10 ), $i % 10 ) );
+    $GLOBALS['object_terms'][ $id ] = [ $id % 2 === 1 ? 31 : 32 ];
+}
+$GLOBALS['posts'] += $wares;
+$GLOBALS['adjacent_pool'] = array_keys( $wares );
+request();
+foreach ( range( 9002, 9035 ) as $id ) {
+    $retitle( $wares[ $id ], new WP_Post( $id, 'product', 'publish', 0, 'w-' . $id, 0, $wares[ $id ]->post_date, 'Ware ' . $id ) );
+}
+fire( 'shutdown' );
+unset( $GLOBALS['terms'][31], $GLOBALS['terms'][32] );
+assert_count( 0, 'retitling 34 products' );
+assert_lookups( 60, 'retitling 34 products stops at 60 adjacent lookups' );
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== urls( '/product/w-9001/', '/product/w-9036/', '/product/w-9037/' ) ) {
+    throw new RuntimeException( 'Retitling 34 products: unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
+}
+
+// A61 兩端的順序：不限分類的線（依文章類型與語言分開）都排在分類的線之前；一條線只有一篇時就是它的上一篇與下一篇。
+$adjacentReset();
+request();
+$retitle( $news, $newsTitled );
+$retitle( $soaps[603], $soapTitled );
+fire( 'shutdown' );
+if ( $GLOBALS['adjacent_calls'] !== [ [ 12, 'previous', null, [] ], [ 12, 'next', null, [] ], [ 603, 'previous', null, [] ], [ 603, 'next', null, [] ],
+    [ 12, 'previous', 'category', [ 5 ] ], [ 12, 'next', 'category', [ 5 ] ], [ 603, 'previous', 'product_cat', [ 9 ] ], [ 603, 'next', 'product_cat', [ 9 ] ] ] ) {
+    throw new RuntimeException( 'Plain lines come before term lines: ' . json_encode( $GLOBALS['adjacent_calls'] ) );
+}
+assert_scoped( [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ],
+    urls( '/blog/hotel/', '/blog/india/', '/product/soap-b/', '/product/soap-d/', '/blog/bravo/', '/blog/echo/', '/product/soap-a/', '/product/soap-e/' ) ],
+    'a post and a product: plain neighbours first' );
+
+// A62 兩端依日期排序，同一個時間再依 ID（核心 6.9 起的排序）。s-9101～s-9133 都是同一個時間：由大到小改 s-9102～s-9132，兩端仍是
+// s-9101 與 s-9133。v-9201～v-9233 的 ID 越大日期越早：改 v-9202～v-9232，最早的是 v-9232（上一篇 v-9233），最晚的是 v-9202（下一篇 v-9201）。
+$sameTime = [];
+$reversed = [];
+for ( $i = 0; $i < 33; $i++ ) {
+    $sameTime[ 9101 + $i ] = new WP_Post( 9101 + $i, 'post', 'publish', 0, 's-' . ( 9101 + $i ), 0, '2026-02-01 09:00:00' );
+    $reversed[ 9201 + $i ] = new WP_Post( 9201 + $i, 'post', 'publish', 0, 'v-' . ( 9201 + $i ), 0, sprintf( '2026-02-02 %02d:%02d:00', intdiv( 720 - $i, 60 ), ( 720 - $i ) % 60 ) );
+}
+foreach ( [
+    'the same time' => [ $sameTime, range( 9132, 9102 ), urls( '/blog/s-9101/', '/blog/s-9133/' ) ],
+    'IDs against dates' => [ $reversed, range( 9202, 9232 ), urls( '/blog/v-9233/', '/blog/v-9201/' ) ],
+] as $label => [ $line, $ids, $expected ] ) {
+    $adjacentReset();
+    $GLOBALS['posts'] += $line;
+    $GLOBALS['adjacent_pool'] = array_keys( $line );
+    request();
+    foreach ( $ids as $id ) {
+        $retitle( $line[ $id ], new WP_Post( $id, 'post', 'publish', 0, $line[ $id ]->post_name, 0, $line[ $id ]->post_date, 'Retitled' ) );
+    }
+    fire( 'shutdown' );
+    assert_lookups( 60, 'ends by ' . $label );
+    if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== $expected ) {
+        throw new RuntimeException( 'Ends by ' . $label . ': unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
+    }
+}
+
+// A63 線依文章類型分開：同一次請求改 31 篇連續文章與一個頁面（頁面以 ys_cache_purge_adjacent 開啟），頁面自己一條線；文章那條線的
+// 兩端照樣是 c-3001 與 c-3033，頁面的是 alpha-page 與 gamma-page。
+$adjacentReset();
+$GLOBALS['posts'] += $run + $pagesFixture;
+$GLOBALS['adjacent_pool'] = [ ...array_keys( $run ), ...array_keys( $pagesFixture ) ];
+request();
+$GLOBALS['filter_overrides']['ys_cache_purge_adjacent'] = static fn ( bool $purge, WP_Post $post ): bool => $purge || $post->post_type === 'page';
+foreach ( range( 3002, 3032 ) as $id ) {
+    $retitle( $run[ $id ], new WP_Post( $id, 'post', 'publish', 0, 'c-' . $id, 0, $run[ $id ]->post_date, 'Retitled' ) );
+}
+$retitle( $pagesFixture[512], new WP_Post( 512, 'page', 'publish', 0, 'beta-page', 0, '2026-07-02 09:00:00', 'Beta' ) );
+fire( 'shutdown' );
+assert_lookups( 60, 'posts and a page' );
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== urls( '/blog/c-3001/', '/blog/c-3033/', '/alpha-page/', '/gamma-page/' ) ) {
+    throw new RuntimeException( 'Posts and a page: unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
+}
+
+// A64 出錯的查詢也算一次：改 30 篇連續文章（k-5002～k-5031）與 news 的標題，news 一查就出錯。兩端是 k-5001 與 news 的下一篇（出錯，
+// news 其餘的查詢都略過）；其餘依序查到第 60 次是 k-5031 的上一篇，k-5031 的下一篇（k-5032）不查。
+$adjacentReset();
+$kRun = $chain( 'k', 5001, 32 );
+$GLOBALS['posts'] += $kRun;
+$GLOBALS['adjacent_pool'] = [ ...$GLOBALS['adjacent_pool'], ...array_keys( $kRun ) ];
+request();
+$GLOBALS['adjacent_fails'] = 12;
+foreach ( range( 5002, 5031 ) as $id ) {
+    $retitle( $kRun[ $id ], new WP_Post( $id, 'post', 'publish', 0, 'k-' . $id, 0, $kRun[ $id ]->post_date, 'Retitled' ) );
+}
+$retitle( $news, $newsTitled );
+fire( 'shutdown' );
+unset( $GLOBALS['adjacent_fails'] );
+assert_lookups( 59, 'a failing lookup counts toward the 60 lookups' );
+if ( count( $GLOBALS['adjacent_attempts'] ) !== 60 || array_slice( $GLOBALS['adjacent_attempts'], 0, 2 ) !== [ 5002, 12 ]
+    || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/k-5001/' ) ) {
+    throw new RuntimeException( 'A failing lookup counts toward the 60 lookups: ' . json_encode( [ count( $GLOBALS['adjacent_attempts'] ), $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
+}
 
 // A 段結束：還原 fixture。
 $GLOBALS['posts'] = $fixturePosts;
@@ -3094,6 +3249,33 @@ fire( 'wp_after_insert_post', 804, $GLOBALS['posts'][804], true, $taleBefore );
 fire( 'shutdown' );
 unset( $GLOBALS['pll_language_fails'] );
 assert_lookups( 2, 'a failing language lookup still looks up the neighbours without a language' );
+unset( $GLOBALS['pll_adjacent'], $GLOBALS['adjacent_pool'] );
+
+// A65 線依語言分開：同一次請求改 31 本連續的英文小說（L-9302～L-9332）與一本較晚的中文小說（9340）。中文那本自己一條線（前後是 9341
+// 與 9342）；英文那條線的兩端照樣是 L-9301 與 L-9333。
+$GLOBALS['pll_adjacent'] = true;
+PLL()->curlang = null;
+$novels = [];
+for ( $i = 0; $i < 33; $i++ ) {
+    $novels[ 9301 + $i ] = new WP_Post( 9301 + $i, 'novel', 'publish', 0, 'l-' . ( 9301 + $i ), 0, sprintf( '2026-05-01 %02d:%02d:00', 8 + intdiv( $i, 10 ), $i % 10 ) );
+    $GLOBALS['pll_posts'][ 9301 + $i ] = 'en';
+}
+foreach ( [ 9340 => '2026-05-02 10:00:00', 9341 => '2026-04-30 10:00:00', 9342 => '2026-05-03 10:00:00' ] as $id => $date ) {
+    $novels[ $id ] = new WP_Post( $id, 'novel', 'publish', 0, 'zh-' . $id, 0, $date );
+    $GLOBALS['pll_posts'][ $id ] = 'zh';
+}
+$GLOBALS['posts'] += $novels;
+$GLOBALS['adjacent_pool'] = array_keys( $novels );
+request();
+$GLOBALS['filter_overrides']['ys_cache_purge_adjacent'] = static fn ( bool $purge, WP_Post $post ): bool => $purge || $post->post_type === 'novel';
+foreach ( [ ...range( 9302, 9332 ), 9340 ] as $id ) {
+    $retitle( $novels[ $id ], new WP_Post( $id, 'novel', 'publish', 0, $novels[ $id ]->post_name, 0, $novels[ $id ]->post_date, 'Retitled' ) );
+}
+fire( 'shutdown' );
+assert_lookups( 60, 'English and Chinese novels' );
+if ( ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/en/novels/l-9301/', '/en/novels/l-9333/', '/novels/zh-9341/', '/novels/zh-9342/' ) ) {
+    throw new RuntimeException( 'English and Chinese novels: unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
+}
 unset( $GLOBALS['pll_adjacent'], $GLOBALS['adjacent_pool'] );
 
 echo "Content invalidation checks passed.\n";

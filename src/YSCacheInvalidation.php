@@ -123,7 +123,8 @@ final class YSCacheInvalidation {
     private const ADJACENT_POST_TYPES = [ 'post', 'product' ];
     /**
      * 一次請求最多呼叫幾次 get_adjacent_post()（每次一個鄰居查詢；找到的文章另以 get_post() 讀取，同分類查詢每篇參考文章、每個
-     * 分類法另有一次詞彙查詢，link-template.php:1889；合計仍有上限）。用完時其餘的前後文章不清除，也不改為清除全站。
+     * 分類法另有一次詞彙查詢，link-template.php:1889；合計仍有上限）。先查每一條線的兩端（adjacentOrder()），用完時其餘的前後文章
+     * 不清除，也不改為清除全站。
      */
     private const MAX_ADJACENT_LOOKUPS = 60;
     /** 一次請求最多補清幾個前後文章的網址（不含本身已在清除範圍的文章）；滿了就停止查詢，不改為清除全站。 */
@@ -519,7 +520,8 @@ final class YSCacheInvalidation {
      * 上一篇／下一篇：佈景以 get_adjacent_post() 在前後文章的頁面上顯示這篇文章的標題、網址與精選圖片（link-template.php:2344-2396）。
      * 變更前與變更後的前後文章（adjacentGroups()）都要清除。回傳 $known（本身已送出的網址）以外的前後文章網址，最多 MAX_ADJACENT_URLS 個；
      * 本身已在清除範圍的文章（$this->posts）不再算。只加入前後文章本身的網址，不展開它們的彙整（不放進 $this->posts，不算進
-     * globalPending() 的門檻）。下架、移到回收桶與刪除的文章排在前面：它們的前後文章連到已經不存在的網址。出錯時略過那一篇。
+     * globalPending() 的門檻）。下架、移到回收桶與刪除的文章排在前面：它們的前後文章連到已經不存在的網址。這兩類各自依 adjacentOrder()
+     * 的順序查詢（先查兩端）。出錯時略過那一篇。
      */
     private function adjacentUrls( array $known ): array {
         if ( ! $this->adjacent || ! function_exists( 'get_adjacent_post' ) || ! function_exists( 'add_filter' ) || ! function_exists( 'remove_filter' ) ) {
@@ -544,7 +546,12 @@ final class YSCacheInvalidation {
             return [];
         }
         try {
-            $ids = $this->adjacentLookups( [ ...$removed, ...$rest ], array_fill_keys( array_map( 'intval', array_keys( $this->posts ) ), true ) );
+            $groups = [ ...$removed, ...$rest ];
+            $jobs = [
+                ...self::adjacentOrder( array_slice( $groups, 0, count( $removed ), true ) ),
+                ...self::adjacentOrder( array_slice( $groups, count( $removed ), null, true ) ),
+            ];
+            $ids = $this->adjacentLookups( $groups, $jobs, array_fill_keys( array_map( 'intval', array_keys( $this->posts ) ), true ) );
         } catch ( \Throwable $failure ) {
             return [];
         }
@@ -574,17 +581,80 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * 逐組查詢前後文章。查詢期間暫時掛上兩個篩選器（只在 adjacentNeighbour() 查詢時作用），結束時一定移除：
+     * 一類組（移除的，或其他的）的查詢順序，每一項是 [ 組的索引, 分類法或 null, 詞彙 ID, 是否為上一篇 ]：
+     * - 先查每一條線的兩端。一條線是同一種查詢：同一個文章類型與語言，不限分類，或同一個分類法的同一個詞彙。線上的組依參考文章的
+     *   日期、同一個時間再依 ID 排序（核心的排序，link-template.php:2012），查最早一組的上一篇與最晚一組的下一篇。批次裡相鄰的文章
+     *   本身都已清除，彼此之間大多只查到批次裡的文章；兩端才一定查到批次外的鄰居（例如一次移到回收桶的 20 篇前後各一篇）。
+     *   不限分類的線在前（佈景預設的上一篇／下一篇），其他依第一次出現的順序。一條線只有一組時，就是它的上一篇與下一篇。
+     * - 再照原來的順序（各組依序，每組依 adjacentJobs()）查其餘的。
+     *
+     * @param array<int,array> $groups 組的索引 => 組（adjacentGroup()）。
+     * @return list<array{0:int,1:?string,2:int,3:bool}>
+     */
+    private static function adjacentOrder( array $groups ): array {
+        $lines = [];
+        foreach ( $groups as $index => $group ) {
+            $post = $group['post'];
+            foreach ( self::adjacentJobs( $group ) as [ $taxonomy, $term, $previous ] ) {
+                if ( ! $previous ) {
+                    continue;
+                }
+                $key = implode( "\0", [ (string) $post->post_type, (string) $group['language'], (string) $taxonomy, (string) $term ] );
+                $line = $lines[ $key ] ?? [ 'taxonomy' => $taxonomy, 'term' => $term, 'first' => $index, 'last' => $index ];
+                if ( self::adjacentEarlier( $post, $groups[ $line['first'] ]['post'] ) ) {
+                    $line['first'] = $index;
+                }
+                if ( self::adjacentEarlier( $groups[ $line['last'] ]['post'], $post ) ) {
+                    $line['last'] = $index;
+                }
+                $lines[ $key ] = $line;
+            }
+        }
+        $ends = [];
+        foreach ( [ true, false ] as $plain ) {
+            foreach ( $lines as $line ) {
+                if ( ( $line['taxonomy'] === null ) === $plain ) {
+                    $ends[ self::adjacentJobKey( $line['first'], $line['taxonomy'], $line['term'], true ) ] = [ $line['first'], $line['taxonomy'], $line['term'], true ];
+                    $ends[ self::adjacentJobKey( $line['last'], $line['taxonomy'], $line['term'], false ) ] = [ $line['last'], $line['taxonomy'], $line['term'], false ];
+                }
+            }
+        }
+        $jobs = array_values( $ends );
+        foreach ( $groups as $index => $group ) {
+            foreach ( self::adjacentJobs( $group ) as [ $taxonomy, $term, $previous ] ) {
+                if ( ! isset( $ends[ self::adjacentJobKey( $index, $taxonomy, $term, $previous ) ] ) ) {
+                    $jobs[] = [ $index, $taxonomy, $term, $previous ];
+                }
+            }
+        }
+        return $jobs;
+    }
+
+    /** 參考文章 $a 是否排在 $b 之前：先比日期，同一個時間再比 ID（get_adjacent_post() 6.9 起的排序）。 */
+    private static function adjacentEarlier( \WP_Post $a, \WP_Post $b ): bool {
+        $order = strcmp( (string) $a->post_date, (string) $b->post_date );
+        return $order !== 0 ? $order < 0 : (int) $a->ID < (int) $b->ID;
+    }
+
+    private static function adjacentJobKey( int $index, ?string $taxonomy, int $term, bool $previous ): string {
+        return implode( "\0", [ $index, (string) $taxonomy, $term, $previous ? 'previous' : 'next' ] );
+    }
+
+    /**
+     * 依序查詢前後文章（$jobs 來自 adjacentOrder()）。查詢期間暫時掛上兩個篩選器（只在 adjacentNeighbour() 查詢時作用），結束時一定移除：
      * - get_{previous|next}_post_where：再 AND 上 p.post_status = 'publish'。登入者另含私密文章（link-template.php:1911-1938），
      *   快取的卻是訪客頁面；只收窄、不放寬。
      * - get_object_terms：把參考文章的詞彙換成這一次查的詞彙。同分類是「至少共有一個詞彙」（1889-1903），逐一詞彙查詢才找得到
      *   只和它共有其中一個詞彙的頁面。
-     * 累計到 MAX_ADJACENT_LOOKUPS 次，或找到的新文章（不在 $seen 裡）已有 MAX_ADJACENT_URLS 篇時停止。某一組出錯時略過那一組。
+     * 累計到 MAX_ADJACENT_LOOKUPS 次，或找到的新文章（不在 $seen 裡）已有 MAX_ADJACENT_URLS 篇時停止。某一組的查詢出錯時，那一組
+     * 其餘的查詢都略過（不算次數）。
      *
+     * @param array<int,array> $groups 組的索引 => 組（adjacentGroup()）。
+     * @param list<array{0:int,1:?string,2:int,3:bool}> $jobs
      * @param array<int,true> $seen 不必再清的文章 ID（本身已在清除範圍）。
      * @return int[] 新的前後文章 ID（依查詢順序，去除重複）。
      */
-    private function adjacentLookups( array $groups, array $seen ): array {
+    private function adjacentLookups( array $groups, array $jobs, array $seen ): array {
         $publishOnly = function ( $where, $inSameTerm = false, $excludedTerms = '', $taxonomy = '', $post = null ) {
             $query = $this->adjacentQuery;
             if ( $query === null || ! $post instanceof \WP_Post || (int) $post->ID !== $query[0] || ! is_string( $where )
@@ -611,27 +681,29 @@ final class YSCacheInvalidation {
         }
         $found = [];
         $lookups = 0;
+        $failed = [];
         try {
-            foreach ( $groups as $group ) {
+            foreach ( $jobs as [ $index, $taxonomy, $term, $previous ] ) {
                 if ( $lookups >= self::MAX_ADJACENT_LOOKUPS || count( $found ) >= self::MAX_ADJACENT_URLS ) {
                     break;
                 }
-                $jobs = array_slice( self::adjacentJobs( $group ), 0, self::MAX_ADJACENT_LOOKUPS - $lookups );
-                $lookups += count( $jobs );
-                try {
-                    // 參考文章當作全域 $post（核心以 get_post() 取得，link-template.php:1832），語言固定成這一組的語言。
-                    $ids = self::withLanguage( $group['language'], fn (): array => self::withPost( $group['post'], fn (): array => array_map(
-                        fn ( array $job ): int => $this->adjacentNeighbour( $group['post'], ...$job ),
-                        $jobs
-                    ) ) );
-                } catch ( \Throwable $failure ) {
+                if ( isset( $failed[ $index ] ) ) {
                     continue;
                 }
-                foreach ( $ids as $id ) {
-                    if ( $id > 0 && ! isset( $seen[ $id ] ) ) {
-                        $seen[ $id ] = true;
-                        $found[] = $id;
-                    }
+                $group = $groups[ $index ];
+                ++$lookups;
+                try {
+                    // 參考文章當作全域 $post（核心以 get_post() 取得，link-template.php:1832），語言固定成這一組的語言。
+                    [ $id ] = self::withLanguage( $group['language'], fn (): array => self::withPost( $group['post'], fn (): array => [
+                        $this->adjacentNeighbour( $group['post'], $taxonomy, $term, $previous ),
+                    ] ) );
+                } catch ( \Throwable $failure ) {
+                    $failed[ $index ] = true;
+                    continue;
+                }
+                if ( $id > 0 && ! isset( $seen[ $id ] ) ) {
+                    $seen[ $id ] = true;
+                    $found[] = $id;
                 }
             }
         } finally {
