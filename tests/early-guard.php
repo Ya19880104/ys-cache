@@ -571,6 +571,11 @@ namespace {
             [ 'GET /wc-api/aB3dE5gH7jK9mN1pQ3sT/', 'cb:s', '-', 'wc-api::t', '-', '/wc-api/:t/' ],
             [ 'POST /wp-admin/admin-ajax.php', 'anon', '-', 'ajax::e', '-', null, $ajax( 'ann.lee@example.com' ) ],
             [ 'GET /?wc-ajax=aB3dE5gH7jK9mN1pQ3sT', 'anon', '-', 'wc-ajax::t', 'wc-ajax', '/' ],
+            // 大小寫不同的同一個端點；只靠大小寫認得出來的權杖
+            [ 'GET /WP-JSON/Shop/V1/Items/7', 'anon', '-', 'rest:shop/v1/items', '-', null ],
+            [ 'GET /WC-API/Pay_Return/', 'cb:s', '-', 'wc-api:pay_return', '-', null ],
+            [ 'GET /wp-json/shop/v1/AbCdEfGhIj', 'anon', '-', 'rest:shop/v1/:t', '-', '/wp-json/shop/v1/:t' ],
+            [ 'GET /wc-api/AbCdEfGhIj/', 'cb:s', '-', 'wc-api::t', '-', '/wc-api/:t/' ],
 
             // 固定檔案與掃描
             [ 'GET /robots.txt', 'anon', '-', 'robots', '-', null ],
@@ -606,6 +611,7 @@ namespace {
             [ 'GET /old/index.php_old', 'anon', '-', 'scan', '-', null ],
             [ 'GET /index.php/.env', 'anon', '-', 'scan', '-', null ],
             [ 'GET /index.php/about/', 'anon', '-', 'other', '-', null ],
+            [ 'GET /old/index.php', 'anon', '-', 'other', '-', null ],
             [ 'GET /wp-content/plugins/pay/notify.php.bak', 'anon', '-', 'scan', '-', null, [ 'server' => [ 'SCRIPT_NAME' => '/wp-content/plugins/pay/notify.php' ] ] ],
             [ 'GET /wp-content/plugins/pay/notify.php/return', 'anon', '-', 'other', '-', null, [ 'server' => [ 'SCRIPT_NAME' => '/wp-content/plugins/pay/notify.php' ] ] ],
             [ 'GET /.well-known/assetlinks.json', 'anon', '-', 'other', '-', null ],
@@ -623,6 +629,7 @@ namespace {
             [ 'GET /?k=1&j=1&i=1&h=1&g=1&f=1&e=1&d=1&c=1&utm_source=x', 'anon', 'Q', 'home', '?c,?d,?e,?f,?g,?h,?i,?j', '/' ],
             [ 'GET /?abcdefghijklmnopqrstuvwxyz=1', 'anon', 'Q', 'home', '?abcdefgh~', '/' ],
             [ 'GET /?abcdefghijklmnopqrstuvwx=1', 'anon', 'Q', 'home', '?abcdefghijklmnopqrstuvwx', '/' ],
+            [ 'GET /?abcdefghijklmnopqrstuvwxy=1', 'anon', 'Q', 'home', '?abcdefgh~', '/' ],
             [ 'GET /?filter%5Bcolor%5D=1', 'anon', 'Q', 'home', '?filter[]', '/' ],
             [ 'GET /?a[b][c]=1&a[d]=2&s[]=x', 'anon', 'Q', 'search', '?a[],s[]', '/' ],
             [ 'GET /?&&utm_source=a&', 'anon', '-', 'home', 'utm_source', '/' ],
@@ -644,6 +651,7 @@ namespace {
 
             [ 'GET /?a%09b=1', 'anon', 'Q', 'home', '?a_b', '/' ],
             [ 'GET /?a+b=1', 'anon', 'Q', 'home', '?a_b', '/' ],
+            [ 'GET /?a%21b=1', 'anon', 'Q', 'home', '?a_b', '/' ],
             [ 'GET /?UTM_Source=a', 'anon', '-', 'home', 'UTM_Source', '/' ],
 
             // 路徑形狀：控制字元、不合格的 UTF-8、電子郵件、權杖、長度
@@ -664,6 +672,16 @@ namespace {
             [ 'GET /i/x7-aB3dE5gH.html', 'anon', '-', 'other', '-', '/i/:t' ],
             [ 'GET /verify/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', 'anon', '-', 'other', '-', '/verify/:t' ],
             [ 'GET /order/wc_order_AbCdEfGhIjKlM/', 'anon', '-', 'other', '-', '/order/:t/' ],
+            [ 'GET /order/wc_order_abcdefghijklm/', 'anon', '-', 'other', '-', '/order/:t/' ],
+            // 權杖與號碼的邊界：小寫、大寫加數字；16 個字元；5 段；7 個數字
+            [ 'GET /i/Abcdefg1/', 'anon', '-', 'other', '-', '/i/:t/' ],
+            [ 'GET /i/Abcdefgh/', 'anon', '-', 'other', '-', '/i/Abcdefgh/' ],
+            [ 'GET /i/abcdefghijklmn12/', 'anon', '-', 'other', '-', '/i/:t/' ],
+            [ 'GET /i/abcdefghijklm12/', 'anon', '-', 'other', '-', '/i/abcdefghijklm12/' ],
+            [ 'GET /i/ab12cd34ef/', 'anon', '-', 'other', '-', '/i/:t/' ],
+            [ 'GET /i/ab12cd34/', 'anon', '-', 'other', '-', '/i/ab12cd34/' ],
+            [ 'GET /i/12-34-567/', 'anon', '-', 'other', '-', '/i/:n/' ],
+            [ 'GET /i/12-34-56/', 'anon', '-', 'other', '-', '/i/12-34-56/' ],
             // 一般的代稱、檔名與尺寸照樣看得到
             [ 'GET /product/iphone15-pro-256gb/', 'anon', '-', 'product', '-', null ],
             [ 'GET /product/soap-100g-x-3-set-2-free-1/', 'anon', '-', 'product', '-', null ],
