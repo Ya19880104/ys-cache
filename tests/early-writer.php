@@ -858,6 +858,11 @@ namespace {
             if ( $escaped !== null ) {
                 header( 'Set-Cookie: ' . $escaped[0] . '=' . rawurlencode( $escaped[1] ) . '; path=/', false );
             }
+            // 片段裡的表單或外掛帶著有效期較短的 nonce（值是秒數）。
+            if ( isset( $_SERVER['HTTP_X_FIXTURE_FRAGMENT_NONCE'] ) ) {
+                $GLOBALS['fixture_nonce_lives']['fixture-fragment'] = (int) $_SERVER['HTTP_X_FIXTURE_FRAGMENT_NONCE'];
+                apply_filters( 'nonce_life', DAY_IN_SECONDS, 'fixture-fragment' );
+            }
             $empty = WC()->cart->is_empty();
             $fragmentsReply = [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content"><p>' . ( $empty ? 'No products in the cart.' : '2 items' ) . '</p></div>',
                 'span.count' => '<span class="count">' . ( $empty ? 0 : 2 ) . '</span>' ], 'cart_hash' => $empty ? '' : 'abc' ];
@@ -1696,6 +1701,20 @@ namespace {
             expect_same( [ 'fragments', true ], [ $header( $refused, 'x-fixture-rendered' ), str_contains( $refused['body'], 'cart_hash' ) ], $label . ' reaches WooCommerce and the visitor' );
             expect_same( null, $stored( '/', 'd', $fragmentsQuery ), $label . ' is not stored' );
         }
+        // 片段裡的 nonce 也讓片段提早到期：一半有效期是 40000 秒，存到半週期結束，或至少還剩 300 秒有效。
+        $before = time();
+        $post( $fragmentsUrl, [ 'X-Fixture-Fragment-Nonce: 80000' ] );
+        $left = (int) ( ceil( $before / 40000 ) * 40000 ) - $before;
+        $ttl = $stored( '/', 'd', $fragmentsQuery )['ttl'] ?? 0;
+        expect_same( true, abs( $ttl - min( 36000, max( $left - 2, min( 40000, $left + 40000 ) - 300 ) ) ) <= 5, 'A short-lived nonce in the fragments leaves room for the default lifetime' );
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the fragments before the short nonce' );
+        $nextSecond();
+        $before = time();
+        $post( $fragmentsUrl, [ 'X-Fixture-Fragment-Nonce: 7200' ] );
+        $ttl = $stored( '/', 'd', $fragmentsQuery )['ttl'] ?? 0;
+        expect_same( true, $ttl >= 3300 - 5 && $ttl <= 3600, 'A short-lived nonce in the fragments limits how long they are stored (' . $ttl . ')' );
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/' ] ) )['body'], 'Purge the fragments after the short nonce' );
+        $nextSecond();
         $logged = static fn (): int => (int) preg_match_all( '~YS CACHE: .+ TypeError: fixture: the ys_cache_allow_html callback failed~', (string) file_get_contents( $log ) );
         expect_same( [ "done\n", 1 ], [ (string) @file_get_contents( $root . '/shutdown.log' ), $logged() ], 'Later shutdown work runs after a failing callback in a fragments request, and the error is logged' );
         @unlink( $root . '/shutdown.log' );

@@ -4,6 +4,13 @@
 // wp-content 的擁有者推斷。同一個使用者的命令列照常建立。
 // Windows 沒有 posix 擴充，fileowner() 一律回傳 0：以 posix_geteuid() 替身（$GLOBALS['test_euid']）模擬不同使用者。
 
+namespace YangSheep\Cache {
+    /** 檔案系統不讓改修改時間時的替身。 */
+    function touch( string $file, ?int $time = null ): bool {
+        return empty( $GLOBALS['test_touch_fails'] ) && \touch( $file, $time ?? time() );
+    }
+}
+
 namespace {
     if ( PHP_SAPI !== 'cli' ) {
         exit;
@@ -117,6 +124,25 @@ namespace {
             'A web request creates the store and records its user and storage root' );
         $storage::directory();
         expect_same( [ $storage::WEB_OPTION ], $GLOBALS['writes'] ?? [], 'The record is written only when it changes' );
+
+        // 頁面裡的 nonce 較早失效：檔案的修改時間往前調，read() 提早視為過期。調不動時不寫入，否則會多存。
+        $key = hash( 'sha256', 'page' );
+        $storage::write( $directory, $key, '<html>page</html>', 100 );
+        expect_same( [ null, '<html>page</html>' ], [ $storage::read( $directory, $key, 99 ), $storage::read( $directory, $key, 160 ) ], 'A page stored 100 seconds shorter expires earlier' );
+        $GLOBALS['test_touch_fails'] = true;
+        $late = hash( 'sha256', 'late' );
+        $storage::write( $directory, $late, '<html>late</html>', 100 );
+        $storage::write( $directory, $key, '<html>newer</html>' );
+        $GLOBALS['test_touch_fails'] = false;
+        expect_same( [ null, '<html>newer</html>' ], [ $storage::read( $directory, $late, 3600 ), $storage::read( $directory, $key, 3600 ) ],
+            'A page that must expire earlier is not stored when its time cannot be set' );
+        foreach ( [ $key, $late ] as $name ) {
+            $bucket = $directory . DIRECTORY_SEPARATOR . $name[0];
+            $files = is_dir( $bucket ) ? array_values( array_diff( scandir( $bucket ), [ '.', '..' ] ) ) : [];
+            expect_same( $name === $key ? [ '.lock', $key . '.html' ] : [ '.lock' ], $files, 'No temporary files are left' );
+            array_map( static fn ( string $file ): bool => unlink( $bucket . DIRECTORY_SEPARATOR . $file ), $files );
+            rmdir( $bucket );
+        }
         $sapi->setValue( null, null );
 
         // 已存在的儲存區：其他使用者的命令列照舊拿到空字串（擁有者檢查），不會改動它。

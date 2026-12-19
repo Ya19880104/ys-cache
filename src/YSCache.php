@@ -1204,8 +1204,6 @@ final class YSCache {
         }
         $status = http_response_code();
         $headers = headers_list();
-        // LiteSpeed Cache 可能先算標頭（limitLiteSpeedTtl()）或先過頁面內容，兩邊都依這次渲染用到的 nonce 縮短。
-        $this->liteSpeedExpiry = self::renderedExpiry( $this->liteSpeedExpiry );
         try {
             $refused = ! $this->liteSpeedCandidate || headers_sent() || ( $status !== false && $status !== 200 ) ||
                 ! self::isCompleteHtml( $html ) || ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
@@ -1229,6 +1227,7 @@ final class YSCache {
         return $now + YSCacheIntegrations::renderedHtmlTtl( max( 0, $expiry - $now ) );
     }
 
+    /** LiteSpeed Cache 在頁面渲染完成後算標頭時呼叫，可能在 protectLiteSpeedBody() 之前或之後。 */
     public function limitLiteSpeedTtl(): void {
         $this->liteSpeedExpiry = self::renderedExpiry( $this->liteSpeedExpiry );
         if ( $this->liteSpeedCandidate && ! YSCacheLiteSpeed::limitTtl( $this->liteSpeedExpiry - time() ) ) {

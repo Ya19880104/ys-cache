@@ -111,6 +111,9 @@ namespace {
     wp_create_nonce( 'wp_rest' );
     expect_same( [ 28800, 42900 ], [ early( 28800, '<p>page</p>' ), early( 43200, '<p>page</p>' ) ], 'Keep the normal lifetime for pages with default nonces' );
     expect_same( 42900, early( 43200, null ), 'Keep the same cap when no page was rendered' );
+    // 預載估算壽命時沒有頁面可看：這次請求（排程）自己用到的 nonce 不算。
+    Integrations::sawNonce( 600, 'cron-task' );
+    expect_same( [ 28800, 198 ], [ early( 28800, null ), early( 28800, '' ) ], 'Nonces of the current request count only for the page it rendered' );
 
     // issue #1：只縮短 Fluent Forms 這個動作的有效期。表單頁跟著縮短，同一個網站沒有表單的頁面不受影響。
     request( $day + 100, [ SUBMIT => 7200 ] );
@@ -152,11 +155,17 @@ namespace {
     remove_filter( 'nonce_life', $short );
     wp_create_nonce( 'short-lived' );
     expect_same( 1500, early( 28800, '' ), 'Remember the shortest lifetime seen when the nonce was created' );
+    request( $day + 1000 );
+    Integrations::sawNonce( 7200, 'short-lived' );
+    Integrations::sawNonce( 3600, 'short-lived' );
+    expect_same( 1500, early( 28800, '' ), 'Remember the shortest lifetime in any order' );
     // 同一個動作混用不同的有效期：各自的半週期分開算，取最早結束的。800 秒的在 +2400 結束，720 秒的在 +2520 結束。
-    request( $day + 2390 );
-    Integrations::sawNonce( 800, 'mixed' );
-    Integrations::sawNonce( 720, 'mixed' );
-    expect_same( 8, Integrations::renderedHtmlTtl( 28800 ), 'Use the period that ends first when one action has two lifetimes' );
+    foreach ( [ [ 800, 720 ], [ 720, 800 ] ] as $lives ) {
+        request( $day + 2390 );
+        Integrations::sawNonce( $lives[0], 'mixed' );
+        Integrations::sawNonce( $lives[1], 'mixed' );
+        expect_same( 8, Integrations::renderedHtmlTtl( 28800 ), 'Use the period that ends first when one action has two lifetimes: ' . json_encode( $lives ) );
+    }
 
     // 有效期無法判斷：不共用。
     foreach ( [ 0, -5, 'soon', INF, NAN, null ] as $life ) {
@@ -185,6 +194,7 @@ namespace {
         add_filter( $hook, static fn ( $verify, $id = 0 ) => $id === 3, 10, 2 );
         $html = fluent_form( 4 );
         expect_same( 42900, early( 43200, $html ), $label . ' is asked for the form on the page' );
+        expect_same( 43200 - 3600 - 2, early( 43200, $html . fluent_form( 3 ) ), $label . ' is asked for every form on the page' );
     }
     request( $day + 43200 - 600 );
     add_filter( 'fluentform/nonce_verify', static fn (): bool => true );
