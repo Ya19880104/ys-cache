@@ -1196,14 +1196,14 @@ final class YSCacheInvalidation {
         $this->groupedChanged( $post, $what );
     }
 
-    /** 包含這個商品的組合商品：商品頁與列表上的價格區間都由子商品算出（變體改價時也是，經由上層商品）。 */
+    /** 包含這個商品的組合商品：商品頁與列表上的價格區間都由公開的子商品算出（變體改價時也是，經由上層商品），子商品上架或下架時也會變。 */
     private function groupedChanged( \WP_Post $post, int $what ): void {
         if ( $post->post_type !== 'product' || $this->globalPending() ) {
             return;
         }
         foreach ( $this->groupedParents( (int) $post->ID ) as $parentId ) {
             $this->posts[ $parentId ] = true;
-            $this->noteChange( $parentId, $what & self::PRICE );
+            $this->noteChange( $parentId, $what & ( self::PRICE | self::LISTED ) ? self::PRICE : 0 );
         }
     }
 

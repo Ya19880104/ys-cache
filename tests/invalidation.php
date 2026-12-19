@@ -3814,6 +3814,12 @@ $grouped = static function (): void {
 $set = [ 'price 50', 'cards /product/gift-set' ];
 $tagCase( 'a price inside a grouped product', [ ...$card, ...$set ], static fn () => fire( 'updated_post_meta', 1, 21, '_price', '5' ), $grouped );
 $tagCase( 'a name inside a grouped product', [ 'shows 21', 'links /product/linen-shirt' ], static fn () => $edit( 21, [ 'post_title' => 'Shirt' ] ), $grouped );
+$tagCase( 'unpublish a product of a grouped product', [ 'shows 21', 'links /product/linen-shirt', 'values', ...$set ], static fn () => $edit( 21, [ 'post_status' => 'draft' ] ), $grouped );
+$tagCase( 'publish a product of a grouped product', [ 'shows 24', 'links /product/coming-soon', 'lists 24', 'values', ...$set ], static fn () => $edit( 24, [ 'post_status' => 'publish' ] ),
+    static function () use ( $grouped ): void {
+        $grouped();
+        $GLOBALS['db']['grouped'] = [ 50 => [ 21, 24 ] ];
+    } );
 $tagCase( 'delete a product of a grouped product', [ 'shows 21', 'links /product/linen-shirt', ...$set, 'values' ], static fn () => fire( 'before_delete_post', 21, $product ), $grouped );
 
 // T5 庫存：數量只在商品自己的頁面；有貨狀態換了卡片上的按鈕。隱藏缺貨商品的商店，商品從清單消失或再出現；變體缺貨只改價格區間。

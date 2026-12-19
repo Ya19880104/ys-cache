@@ -322,6 +322,18 @@ namespace {
     $GLOBALS['on_sale'] = [];
     expect_same( '$product', page( static fn () => do_action( 'parse_query', new WP_Query( [ 'post_type' => 'product', 'post__in' => [ 0 ], 'posts_per_page' => -1 ] ) ) ), 'nothing is on sale' );
 
+    // WooCommerce 的商品小工具從物件快取取出整段 HTML 時沒有查詢：依小工具的設定記下它的清單，和它自己查詢時記的相同。
+    foreach ( [
+        [ '+product', 'woocommerce_products', [ 'number' => 5, 'show' => '', 'orderby' => 'date' ] ], [ '+product', 'woocommerce_products', [] ], [ '+product', 'woocommerce_products', [ 'show' => 'featured' ] ],
+        [ '$product +product', 'woocommerce_products', [ 'orderby' => 'price' ] ], [ '$product', 'woocommerce_products', [ 'show' => 'onsale', 'orderby' => 'date' ] ],
+        [ '$product +product', 'woocommerce_top_rated_products', [ 'number' => 5 ] ], [ '', 'recent-posts', [ 'number' => 5 ] ], [ '', 'woocommerce_products', false ], [ '', null, [] ],
+    ] as [ $expected, $type, $instance ] ) {
+        expect_same( $expected, page( static function () use ( $type, $instance ): void {
+            expect_same( $instance, apply_filters( 'widget_display_callback', $instance, $type === null ? null : (object) [ 'id_base' => $type ], [] ), 'widget settings unchanged' );
+        } ), 'widget: ' . json_encode( [ $type, $instance ] ) );
+    }
+    expect_same( '', page( static fn () => apply_filters( 'widget_display_callback', [], new stdClass() ) ), 'a widget without a type' );
+
     // 最後的 HTML：站內連結。每一項：HTML、連到的路徑（加 p 表示之後有價格）。
     $price = '<span class="woocommerce-Price-amount amount">$5</span>';
     $links = [

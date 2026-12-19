@@ -55,6 +55,7 @@ final class YSCacheTags {
         add_filter( 'render_block', [ self::class, 'sawBlock' ], PHP_INT_MAX, 2 );
         add_action( 'parse_query', [ self::class, 'sawQuery' ], PHP_INT_MAX, 1 );
         add_filter( 'woocommerce_shortcode_products_query_results', [ self::class, 'sawShortcode' ], PHP_INT_MAX, 2 );
+        add_filter( 'widget_display_callback', [ self::class, 'sawWidget' ], PHP_INT_MAX, 2 );
     }
 
     public static function recording(): bool {
@@ -129,6 +130,22 @@ final class YSCacheTags {
             }
         }
         return $results;
+    }
+
+    /**
+     * WooCommerce 的商品小工具把整段 HTML 存在物件快取，有 Redis 等持久物件快取時，之後的渲染不再查詢：依小工具的設定記下它的清單。
+     * 列出的商品由最後的 HTML 裡的連結找到。
+     */
+    public static function sawWidget( $instance, $widget = null ) {
+        $type = is_object( $widget ) ? $widget->id_base ?? '' : '';
+        if ( is_array( $instance ) && in_array( $type, [ 'woocommerce_products', 'woocommerce_top_rated_products' ], true ) ) {
+            if ( ( $instance['show'] ?? '' ) === 'onsale' ) {
+                self::noteTag( '$product' );
+            } else {
+                self::noteQuery( [ 'post_type' => 'product', 'orderby' => $type === 'woocommerce_products' ? $instance['orderby'] ?? '' : 'rating' ], [] );
+            }
+        }
+        return $instance;
     }
 
     private static function note( $id, int $part = 0 ): void {
