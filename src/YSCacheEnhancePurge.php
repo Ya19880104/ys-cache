@@ -37,6 +37,31 @@ final class YSCacheEnhancePurge {
         }
     }
 
+    /** 快取標籤找到的頁面（YSCacheTagIndex，本機已清除）：有 CDN、Nginx 或 LiteSpeed 時排進同一個佇列，只有本機快取時不必再做什麼。 */
+    public static function onTaggedPages( array $settings, array $urls ): void {
+        if ( self::pageTarget( $settings ) !== '' ) {
+            self::onStockChange( $settings, $urls );
+        }
+    }
+
+    /**
+     * 逐頁清除的佇列還放得下幾個網址，下一次執行就全部送得完：標籤找到的頁面不會排在內容變更本身的頁面前面拖慢它。只有本機快取時不限。
+     */
+    public static function room( array $settings ): int {
+        if ( self::pageTarget( $settings ) === '' ) {
+            return PHP_INT_MAX;
+        }
+        $providers = (array) ( $settings['providers'] ?? [] );
+        $limit = min( self::STOCK_BATCH, YSCacheProviders::targetBatchLimit( self::dispatchProviders( $providers, self::automaticCdnLayers( $providers ) ) ) );
+        return max( 0, $limit - count( (array) ( YSCacheSettingsRepo::readPurgeRecord( self::STOCK_PENDING )['urls'] ?? [] ) ) );
+    }
+
+    /** 本機快取以外、逐頁清除要送到的服務的身分（target()）；沒有時是空字串。 */
+    private static function pageTarget( array $settings ): string {
+        $providers = (array) ( $settings['providers'] ?? [] );
+        return self::target( $providers, self::automaticCdnLayers( $providers ), true, false );
+    }
+
     private static function enqueue( string $name, array $settings, array $urls ): void {
         if ( empty( $settings['auto_purge'] ) ) {
             return;

@@ -1,0 +1,412 @@
+<?php
+
+namespace YangSheep\Cache;
+
+use YangSheep\Cache\Database\YSCacheSettingsRepo;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * 快取標籤的索引與排程：頁面存進快取之後附加它的標籤（YSCacheTags），內容改變時只記下要找的標籤，由單次排程 ys_cache_tagged_pages
+ * 掃一次索引，清除在改變之前開始渲染、而且顯示了它的頁面。讓顧客等的請求只多一次檔案附加；一次最多清 PAGES_PER_RUN 頁，其餘一分鐘後
+ * 再清，永遠不因標籤清全站。
+ *
+ * 檔案在儲存區的根目錄（YSCacheStorage::directory()，網站目錄外）：
+ * - tags.tsv：每行「渲染開始 \t 到期 \t 變體 \t 路徑[?參數] \t 標籤 標籤 …」。同一個變體與網址只有渲染開始最晚的一行算數（相同時取後面的）；
+ *   沒有標籤的行表示那一次渲染的副本已經不在快取裡。
+ * - tags.events：每行「時間 \t 標籤 標籤 …」，還沒處理完的變更。
+ * - tags.lock：附加與改寫上面兩個檔時的排他鎖。tags-run.lock：同時只有一個排程在跑。
+ *
+ * 任何一步失敗都照常快取頁面，只是這些頁面要等到期，和沒有標籤時相同。
+ */
+final class YSCacheTagIndex {
+    public const HOOK = 'ys_cache_tagged_pages';
+    private const INDEX = '/tags.tsv';
+    private const EVENTS = '/tags.events';
+    private const LOCK = '/tags.lock';
+    private const RUN_LOCK = '/tags-run.lock';
+    /** 變更記下這麼多秒之後才查：那時還在渲染、讀到舊資料的頁面已經存好、記進索引。 */
+    private const SETTLE = 30;
+    private const INTERVAL = 60;
+    /** 每次最多清幾頁：符合再多頁，也不會讓很多頁同時要重新產生。 */
+    private const PAGES_PER_RUN = 20;
+    /** 清單標籤符合超過這麼多個頁面時是版面共用的清單（側欄、頁尾的最新文章）：不為了新內容重做整個網站。 */
+    private const LAYOUT_PAGES = 100;
+    /** 效期不超過這麼多秒的頁面不記：查到的時候也差不多到期了。 */
+    private const SHORT_LIFETIME = 300;
+    /** 一行的長度上限：標籤過長的頁面不記，避免索引被撐大。 */
+    private const MAX_LINE = 32768;
+    /** 索引超過 SMALL_INDEX、一半以上是沒用的行，或超過 COMPACT_SIZE 時壓縮，壓縮後最多 KEEP_SIZE。排程沒有在跑、超過 MAX_INDEX 時不再附加。 */
+    private const SMALL_INDEX = 1048576;
+    private const COMPACT_SIZE = 16777216;
+    private const KEEP_SIZE = 8388608;
+    private const MAX_INDEX = 33554432;
+    /** 變更檔的大小上限（只有排程沒有在跑時才會碰到）。 */
+    private const MAX_EVENTS = 1048576;
+    /** 頁面與內容變更的請求最多等鎖幾秒（平常只持有不到一毫秒，壓縮時較久）；排程自己等久一點。 */
+    private const WAIT_SECONDS = 0.1;
+    private const JOB_WAIT_SECONDS = 2.0;
+
+    public static function register(): void {
+        add_action( self::HOOK, [ self::class, 'run' ], 10, 0 );
+    }
+
+    /** 這個網站用不用標籤：YS_CACHE_TAGS 設為 false、關閉自動清除、YS CLOUD（只能清除全站）或沒有頁面快取時不用。 */
+    public static function wanted( array $settings ): bool {
+        return ( ! defined( 'YS_CACHE_TAGS' ) || YS_CACHE_TAGS ) && ! empty( $settings['auto_purge'] ) && ! YSCache::delegatesToCloud( $settings )
+            && ( YSCache::usesLocalHtml( $settings ) || YSCache::usesNginx( $settings ) || YSCache::usesLiteSpeed( $settings ) || YSCache::hasEdgeHtml( $settings ) );
+    }
+
+    /**
+     * 一份頁面剛交給快取：附加它的標籤。這次渲染沒有在記錄、效期很短、拿不到鎖或寫入失敗時什麼都不做。
+     *
+     * @param string $page    訪客的路徑，有另外快取的參數時加上 ?參數。
+     * @param string $variant 同一個網址的不同副本（裝置、語言）。提前快取以外的快取以 s 開頭表示 HTTPS（見 purgePages()）。
+     * @param int    $expires 這份副本的到期時間。
+     */
+    public static function remember( string $page, string $variant, int $expires, string $html ): void {
+        if ( ! YSCacheTags::recording() || $expires - time() <= self::SHORT_LIFETIME || preg_match( '/[^\x21-\x7e]/', $page . $variant ) === 1 ) {
+            return;
+        }
+        try {
+            $tags = YSCacheTags::tags( $html );
+            $directory = $tags === '' ? '' : YSCacheStorage::directory();
+            $line = self::line( (float) ( $_SERVER['REQUEST_TIME_FLOAT'] ?? 0 ), $expires, $variant, $page, $tags );
+            if ( $directory !== '' && strlen( $line ) <= self::MAX_LINE
+                && self::append( $directory, self::INDEX, $line, self::MAX_INDEX ) > self::COMPACT_SIZE ) {
+                self::schedule( 0 );
+            }
+        } catch ( \Throwable $failure ) {
+            return;
+        }
+    }
+
+    /** 內容改變：記下要找的標籤，交給排程。拿不到鎖時照樣附加，變更不可以默默遺失。 */
+    public static function changed( array $tags ): void {
+        $directory = $tags === [] || ! self::wanted( YSCache::settings() ) ? '' : YSCacheStorage::directory();
+        if ( $directory !== '' ) {
+            self::append( $directory, self::EVENTS, self::event( microtime( true ), implode( ' ', $tags ) ), self::MAX_EVENTS, true );
+            self::schedule( self::SETTLE + 1 );
+        }
+    }
+
+    /** 清除全站：索引裡的頁面都不在了，還沒處理的變更也不必再查。清不掉時不影響結果，只會多查一次。 */
+    public static function clear(): void {
+        // 不建立儲存區，也不記下命令列的環境：只有索引已經存在時才有事情要做。
+        $directory = YSCacheStorage::location();
+        if ( $directory !== '' && is_file( $directory . self::INDEX ) ) {
+            self::locked( $directory, self::LOCK, static function () use ( $directory ): void {
+                @unlink( $directory . self::INDEX );
+                @unlink( $directory . self::EVENTS );
+            } );
+        }
+    }
+
+    /** 停用外掛：取消排程。 */
+    public static function cancel(): void {
+        wp_clear_scheduled_hook( self::HOOK );
+    }
+
+    private static function schedule( int $delay ): void {
+        if ( ! wp_next_scheduled( self::HOOK ) ) {
+            wp_schedule_single_event( time() + $delay, self::HOOK );
+        }
+    }
+
+    private static function line( float $start, int $expires, string $variant, string $page, string $tags ): string {
+        return sprintf( "%.3F\t%d\t%s\t%s\t%s\n", $start, $expires, $variant, $page, $tags );
+    }
+
+    private static function event( float $time, string $tags ): string {
+        return sprintf( "%.3F\t%s\n", $time, $tags );
+    }
+
+    /**
+     * 排程的工作（WP-Cron 或 WP-CLI）。這個命令列用不了網頁的儲存區時什麼都不做，變更留到下一次排程。另一個排程還在跑時晚一點再來：
+     * 它開始之後才記下的變更才不會沒有人處理。
+     */
+    public static function run(): void {
+        $settings = YSCache::settings();
+        $directory = self::wanted( $settings ) ? YSCacheStorage::directory() : '';
+        if ( $directory !== '' && self::locked( $directory, self::RUN_LOCK, static fn (): bool => self::purge( $directory, $settings ), 0.0 ) !== false ) {
+            self::schedule( self::INTERVAL );
+        }
+    }
+
+    /**
+     * 讀出 SETTLE 秒以前的變更，掃一次索引，清除最多 PAGES_PER_RUN 頁，再把還沒完的變更寫回去。中途失敗時變更都還在，已經清掉的頁面下一次
+     * 會略過。回傳還有沒有要處理的變更。
+     */
+    private static function purge( string $directory, array $settings ): bool {
+        $settled = microtime( true ) - self::SETTLE;
+        [ $changes, $recent ] = self::changes( $directory, $settled );
+        clearstatcache( true, $directory . self::INDEX );
+        $size = is_file( $directory . self::INDEX ) ? (int) filesize( $directory . self::INDEX ) : 0;
+        if ( $changes === [] && $size <= self::COMPACT_SIZE ) {
+            return $recent !== '';
+        }
+        $latest = self::latest( $directory, $changes );
+        $useful = array_sum( array_column( $latest, 6 ) );
+        [ $left, $gone ] = self::purgePages( self::ordered( $latest ), $settings );
+        unset( $latest );
+        if ( $gone !== '' ) {
+            self::append( $directory, self::INDEX, $gone, self::MAX_INDEX );
+        }
+        $more = self::locked( $directory, self::LOCK, static function () use ( $directory, $settled, $changes, $left ): bool {
+            // 掃描期間又附加的變更都比 $settled 晚。
+            $lines = self::changes( $directory, $settled )[1];
+            foreach ( array_intersect_key( $changes, $left ) as $tag => $time ) {
+                $lines .= self::event( $time, (string) $tag );
+            }
+            return ! self::replace( $directory . self::EVENTS, [ $lines ] ) || $lines !== '';
+        }, self::JOB_WAIT_SECONDS ) ?? true;
+        if ( $size > self::COMPACT_SIZE || ( $size > self::SMALL_INDEX && $useful * 2 < $size ) ) {
+            self::locked( $directory, self::LOCK, static fn () => self::compact( $directory ), self::JOB_WAIT_SECONDS );
+        }
+        return $more;
+    }
+
+    /**
+     * 依序清除還在快取裡的頁面，滿了就停（有 CDN 或主機快取時，也不超過清除佇列還放得下的數量）。清除一個路徑會讓它的其他裝置、參數與
+     * 分頁一起失效。已經清掉、被擠掉或過期的副本不必再清，也不佔這一次的名額：提前快取直接問儲存區；其他快取問不到，看這個路徑最後一次
+     * 清除的時間（頁面世代的開頭）。
+     *
+     * 回傳兩項：
+     * - 下一次還要再查的標籤：還沒輪到的頁面的，以及剛清掉的頁面的。剛清掉的一分鐘後再看一次，變更當下開始、渲染超過 SETTLE 秒的頁面才
+     *   找得到。
+     * - 副本已經不在的註記（與那一行的渲染開始相同、沒有標籤）：附加到索引之後，下一次不必再問同一頁。
+     *
+     * @param list<array{0:float,1:int,2:string,3:string,4:string[]}> $pages
+     * @return array{0:array<int|string,true>,1:string}
+     */
+    private static function purgePages( array $pages, array $settings ): array {
+        $early = YSCacheEarly::activeOnSite( $settings ) || YSCacheEarly::possible( $settings );
+        $store = $early ? YSCacheEarly::directory() : '';
+        $host = YSCacheEarly::storeHost();
+        $limit = $pages === [] ? 0 : min( self::PAGES_PER_RUN, YSCacheEnhancePurge::room( $settings ) );
+        $left = [];
+        $gone = '';
+        $urls = [];
+        foreach ( $pages as [ $start, $expires, $variant, $page, $tags ] ) {
+            if ( $limit > 0 ) {
+                [ $path, $query ] = explode( '?', $page, 2 ) + [ '', '' ];
+                $cached = $early ? YSCacheEarlyStore::cached( $store, $host, $path, $variant, null, $query )
+                    : $start >= (float) YSCacheSettingsRepo::pageGenerations( $path )[1];
+                if ( $cached ) {
+                    --$limit;
+                    // 分頁與主頁同一個群組；通知預載的是主頁。清不掉（資料庫或儲存區寫不進去）時留到下一次。
+                    $main = (string) preg_replace( '~/(?:page/[0-9]+|comment-page-[0-9]+)(?=/?\z)~', '', $path );
+                    if ( YSCacheSettingsRepo::invalidatePage( $main === '' ? '/' : $main ) ) {
+                        $gone .= self::line( $start, $expires, $variant, $page, '' );
+                        $urls[] = ( $early || $variant[0] === 's' ? 'https://' : 'http://' ) . $host . $path;
+                    }
+                } else {
+                    $gone .= self::line( $start, $expires, $variant, $page, '' );
+                    continue;
+                }
+            }
+            $left += array_fill_keys( $tags, true );
+        }
+        YSCacheEnhancePurge::onTaggedPages( $settings, $urls );
+        return [ $left, $gone ];
+    }
+
+    /**
+     * 要更新的頁面，依清除的順序：顯示或連到它的在前，只是列出這一類內容的在後；同一類先清最早產生的。清單標籤符合超過 LAYOUT_PAGES 個
+     * 頁面時是版面共用的清單，不算。
+     *
+     * @return list<array{0:float,1:int,2:string,3:string,4:string[]}>
+     */
+    private static function ordered( array $latest ): array {
+        $lists = static fn ( string $tag ): bool => $tag[0] === '+' || $tag[0] === '$';
+        $groups = [];
+        foreach ( $latest as [ , , , $page, $tags ] ) {
+            foreach ( array_filter( $tags, $lists ) as $tag ) {
+                $groups[ $tag ][ YSCacheEarlyStore::groupPath( explode( '?', $page, 2 )[0] ) ] = true;
+            }
+        }
+        $layout = array_keys( array_filter( $groups, static fn ( array $found ): bool => count( $found ) > self::LAYOUT_PAGES ) );
+        $direct = [];
+        $listed = [];
+        foreach ( $latest as [ $start, $expires, $variant, $page, $tags ] ) {
+            $tags = array_diff( $tags, $layout );
+            if ( $tags !== [] && array_filter( $tags, $lists ) === $tags ) {
+                $listed[] = [ $start, $expires, $variant, $page, $tags ];
+            } elseif ( $tags !== [] ) {
+                $direct[] = [ $start, $expires, $variant, $page, $tags ];
+            }
+        }
+        $oldest = static fn ( array $a, array $b ): int => $a[0] <=> $b[0];
+        usort( $direct, $oldest );
+        usort( $listed, $oldest );
+        return [ ...$direct, ...$listed ];
+    }
+
+    /**
+     * 還沒處理完的變更：[ 標籤 => 最晚一次的時間（$settled 以前的）, 較晚的行 ]。
+     *
+     * @return array{0:array<int|string,float>,1:string}
+     */
+    private static function changes( string $directory, float $settled ): array {
+        $file = $directory . self::EVENTS;
+        $lines = explode( "\n", is_file( $file ) && ! is_link( $file ) ? (string) @file_get_contents( $file ) : '' );
+        // 最後一個換行之後：空字串，或寫到一半就中斷的行。
+        array_pop( $lines );
+        $changes = [];
+        $recent = '';
+        foreach ( $lines as $line ) {
+            [ $time, $tags ] = explode( "\t", $line, 2 ) + [ '', '' ];
+            if ( (float) $time > $settled ) {
+                $recent .= $line . "\n";
+                continue;
+            }
+            foreach ( $tags === '' ? [] : explode( ' ', $tags ) as $tag ) {
+                $changes[ $tag ] = max( $changes[ $tag ] ?? 0.0, (float) $time );
+            }
+        }
+        return [ $changes, $recent ];
+    }
+
+    /**
+     * 每個變體與網址最後一次渲染的行，去掉已經到期的：[ 渲染開始, 到期, 變體, 頁面, 在那之後改變的標籤, 在檔案裡的位置, 長度 ]。
+     * 副本已經不在的（沒有標籤的行）長度是 0。
+     *
+     * @param array<int|string,float> $changes 標籤 => 改變的時間。
+     * @return array<string,array{0:float,1:int,2:string,3:string,4:string[],5:int,6:int}>
+     */
+    private static function latest( string $directory, array $changes = [] ): array {
+        $latest = [];
+        $now = time();
+        $offset = 0;
+        foreach ( self::lines( $directory ) as $line ) {
+            $parts = explode( "\t", $line );
+            // 寫到一半就中斷的行沒有換行結尾；接在它後面的行欄位數不對。
+            if ( count( $parts ) === 5 && str_ends_with( $line, "\n" ) && (int) $parts[1] > $now ) {
+                $start = (float) $parts[0];
+                $key = $parts[2] . "\t" . $parts[3];
+                if ( $start >= ( $latest[ $key ][0] ?? 0.0 ) ) {
+                    $tags = rtrim( $parts[4], "\n" );
+                    $found = [];
+                    foreach ( $changes === [] ? [] : array_intersect_key( array_flip( explode( ' ', $tags ) ), $changes ) as $tag => $position ) {
+                        if ( $changes[ $tag ] >= $start ) {
+                            $found[] = (string) $tag;
+                        }
+                    }
+                    $latest[ $key ] = [ $start, (int) $parts[1], $parts[2], $parts[3], $found, $offset, $tags === '' ? 0 : strlen( $line ) ];
+                }
+            }
+            $offset += strlen( $line );
+        }
+        return $latest;
+    }
+
+    /** 索引裡的每一行（含換行）。 */
+    private static function lines( string $directory ): \Generator {
+        $file = $directory . self::INDEX;
+        $handle = is_file( $file ) && ! is_link( $file ) ? @fopen( $file, 'rb' ) : false;
+        if ( $handle === false ) {
+            return;
+        }
+        try {
+            while ( ( $line = fgets( $handle ) ) !== false ) {
+                yield $line;
+            }
+        } finally {
+            fclose( $handle );
+        }
+    }
+
+    /** 壓縮索引（持有鎖時呼叫）：每個變體與網址只留最後一行，去掉已到期與不在快取裡的；超過 KEEP_SIZE 時留最近產生的頁面。 */
+    private static function compact( string $directory ): void {
+        $latest = self::latest( $directory );
+        usort( $latest, static fn ( array $a, array $b ): int => $b[0] <=> $a[0] );
+        $size = 0;
+        $kept = [];
+        foreach ( $latest as [ , , , , , $offset, $length ] ) {
+            $size += $length;
+            if ( $length > 0 && $size <= self::KEEP_SIZE ) {
+                $kept[ $offset ] = true;
+            }
+        }
+        unset( $latest );
+        $lines = static function () use ( $directory, $kept ): \Generator {
+            $offset = 0;
+            foreach ( self::lines( $directory ) as $line ) {
+                if ( isset( $kept[ $offset ] ) ) {
+                    yield $line;
+                }
+                $offset += strlen( $line );
+            }
+        };
+        self::replace( $directory . self::INDEX, $lines() );
+    }
+
+    /** 換掉一個檔案的內容（持有鎖時呼叫）：先寫到暫存檔再改名，磁碟滿或中途被中止時，舊的內容完整留著。 */
+    private static function replace( string $file, iterable $lines ): bool {
+        $temporary = $file . '.new';
+        $handle = is_link( $temporary ) ? false : @fopen( $temporary, 'wb' );
+        if ( $handle === false ) {
+            return false;
+        }
+        @chmod( $temporary, 0600 );
+        $written = true;
+        foreach ( $lines as $line ) {
+            $written = $written && @fwrite( $handle, $line ) === strlen( $line );
+        }
+        $written = fclose( $handle ) && $written;
+        if ( $written && @rename( $temporary, $file ) ) {
+            return true;
+        }
+        @unlink( $temporary );
+        return false;
+    }
+
+    /**
+     * 在鎖裡附加到檔案最後，回傳附加後的大小；檔案已經超過 $limit、拿不到鎖（$always 為 true 時不管鎖）或打不開時不附加，回傳 0。
+     */
+    private static function append( string $directory, string $name, string $line, int $limit, bool $always = false ): int {
+        $write = static function () use ( $directory, $name, $line, $limit ): int {
+            $file = $directory . $name;
+            $handle = is_link( $file ) ? false : @fopen( $file, 'a+b' );
+            if ( $handle === false ) {
+                return 0;
+            }
+            try {
+                $size = (int) ( fstat( $handle )['size'] ?? 0 );
+                if ( $size > $limit ) {
+                    return 0;
+                }
+                if ( $size === 0 ) {
+                    @chmod( $file, 0600 );
+                } elseif ( fseek( $handle, -1, SEEK_END ) === 0 && fgetc( $handle ) !== "\n" ) {
+                    // 上一次寫到一半就中斷（磁碟滿、程序被中止）：補上換行，這一行才不會接在它後面。
+                    $line = "\n" . $line;
+                }
+                return $size + (int) @fwrite( $handle, $line );
+            } finally {
+                fclose( $handle );
+            }
+        };
+        return self::locked( $directory, self::LOCK, $write ) ?? ( $always ? $write() : 0 );
+    }
+
+    /** 在排他鎖裡執行 $action；$wait 秒內拿不到鎖時不執行，回傳 null。 */
+    private static function locked( string $directory, string $name, callable $action, float $wait = self::WAIT_SECONDS ): mixed {
+        $handle = is_link( $directory . $name ) ? false : @fopen( $directory . $name, 'cb' );
+        if ( $handle === false ) {
+            return null;
+        }
+        try {
+            $deadline = microtime( true ) + $wait;
+            while ( ! flock( $handle, LOCK_EX | LOCK_NB ) ) {
+                if ( microtime( true ) >= $deadline ) {
+                    return null;
+                }
+                usleep( 2000 );
+            }
+            return $action();
+        } finally {
+            fclose( $handle );
+        }
+    }
+}

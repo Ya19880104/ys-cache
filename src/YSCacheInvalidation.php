@@ -19,9 +19,49 @@ defined( 'ABSPATH' ) || exit;
  *   （adjacentUrls()）：本身的網址送出之後另送一批，以核心 get_adjacent_post() 依訪客視角計算，最多查 60 次、補 30 個網址，
  *   不會因此改為清除全站。只是補產生缺少的圖片尺寸（前台依需求產生，或 WooCommerce 在背景重新產生，generatingSizes()）時
  *   不清前後篇。
+ * - 其他顯示這些內容的頁面（短碼或頁面產生器列出商品的活動頁、相關商品、側欄的近期文章）推算不出來：把變更換成快取標籤（changedTags()），
+ *   交給 YSCacheTagIndex 在排程裡查找、分批清除。
  * - 請求期間只收集，shutdown 時送出；同時有全站清除時以全站為準，本身的網址超過 300 個也改為全站清除。
  */
 final class YSCacheInvalidation {
+    /**
+     * 改變的種類，決定其他頁面以哪些快取標籤查找（changedTags()）：
+     * - LINK：標題、網址、公開與否。顯示它或連到它的頁面。
+     * - SHOWN：圖片、日期、作者、分類等，或不知道改了什麼。顯示它的頁面。
+     * - CONTENT：內文或摘要。顯示它內文的頁面。
+     * - PRICE：價格、有貨狀態、評價。顯示它價格的頁面，以及依價格決定的清單。
+     * - LISTED：可能新出現在清單裡，或換了位置。列出這一類內容的頁面。
+     */
+    private const LINK = 1;
+    private const SHOWN = 2;
+    private const CONTENT = 4;
+    private const PRICE = 8;
+    private const LISTED = 16;
+    /** 文章欄位改變的種類。沒有列出的（修改時間、留言數、開放留言與否）其他頁面不會顯示。 */
+    private const POST_CHANGES = [
+        'post_title' => self::LINK, 'post_name' => self::LINK, 'post_password' => self::LINK,
+        'post_parent' => self::LINK | self::LISTED, 'post_type' => self::LINK | self::LISTED,
+        'post_date' => self::SHOWN | self::LISTED, 'post_author' => self::SHOWN, 'menu_order' => self::LISTED,
+        'post_content' => self::CONTENT, 'post_excerpt' => self::CONTENT,
+    ];
+    /**
+     * WooCommerce 商品欄位改變的種類；0 是只出現在商品自己的頁面，沒有列出的當成 SHOWN。後台每次儲存有屬性的商品都會把 attributes 算成
+     * 改變，當成內文：卡片上的屬性是分類法的詞彙，改變時另有分類關係（termChange()）。
+     */
+    private const PRODUCT_CHANGES = [
+        'name' => self::LINK, 'slug' => self::LINK, 'status' => self::LINK, 'parent_id' => self::LINK, 'post_password' => self::LINK,
+        'featured' => self::SHOWN | self::LISTED, 'catalog_visibility' => self::SHOWN | self::LISTED, 'date_created' => self::SHOWN | self::LISTED,
+        'category_ids' => self::SHOWN | self::LISTED, 'tag_ids' => self::SHOWN | self::LISTED, 'brand_ids' => self::SHOWN | self::LISTED,
+        'menu_order' => self::LISTED,
+        'description' => self::CONTENT, 'short_description' => self::CONTENT, 'attributes' => self::CONTENT, 'default_attributes' => self::CONTENT,
+        'price' => self::PRICE, 'regular_price' => self::PRICE, 'sale_price' => self::PRICE, 'date_on_sale_from' => self::PRICE,
+        'date_on_sale_to' => self::PRICE, 'tax_status' => self::PRICE, 'tax_class' => self::PRICE, 'manage_stock' => self::PRICE,
+        'stock_status' => self::PRICE, 'backorders' => self::PRICE, 'average_rating' => self::PRICE, 'rating_counts' => self::PRICE,
+        'review_count' => self::PRICE,
+        'stock_quantity' => 0, 'low_stock_amount' => 0, 'total_sales' => 0, 'date_modified' => 0, 'upsell_ids' => 0, 'cross_sell_ids' => 0,
+        'purchase_note' => 0, 'reviews_allowed' => 0, 'sold_individually' => 0, 'weight' => 0, 'length' => 0, 'width' => 0, 'height' => 0,
+        'shipping_class_id' => 0, 'virtual' => 0, 'downloadable' => 0, 'downloads' => 0, 'download_limit' => 0, 'download_expiry' => 0,
+    ];
     /** 版面共用的文章類型：內容會出現在任何頁面，變更時清除全站。可用 ys_cache_global_post_types 增減。 */
     private const GLOBAL_POST_TYPES = [
         'custom_css', 'nav_menu_item', 'wp_block', 'wp_global_styles', 'wp_navigation', 'wp_template', 'wp_template_part',
@@ -145,11 +185,21 @@ final class YSCacheInvalidation {
 
     private \Closure $invalidate;
     private ?\Closure $invalidatePages;
+    private ?\Closure $tagged;
     private ?array $globalTypes = null;
     /** 立即算出的網址（變更前網址、已刪除文章、分類縮圖）。 */
     private array $urls = [];
     /** shutdown 時再計算網址的文章 ID（取得最終的網址與分類）。 */
     private array $posts = [];
+    /** 文章 ID => 改變的種類（LINK、SHOWN 等的位元和）。 */
+    private array $changes = [];
+    /** 改變之前的固定網址與它的各語言網址：文章 ID => 網址 => true。 */
+    private array $oldAddresses = [];
+    /** 這次請求儲存過的文章或商品 ID => true，以及改了自訂欄位（名稱不以底線開頭）的文章 ID => true（見 changedTags()）。 */
+    private array $edited = [];
+    private array $customFields = [];
+    /** 有貨狀態改變的商品 ID => 是不是商品自己的狀態（false 是只有它的變體）。 */
+    private array $availability = [];
     /** 關係有變動的 term_taxonomy_id => taxonomy。 */
     private array $terms = [];
     /**
@@ -203,10 +253,12 @@ final class YSCacheInvalidation {
      * @param callable|null $invalidatePages 立即清除這些網址：( array $urls, bool $content )。$urls 為本站的絕對網址；
      *                                       $content 為 false 表示只有庫存變更，true 表示包含內容變更。回傳 false 表示沒有逐頁清除
      *                                       （關閉自動清除，或已改為清除全站），這時不再計算上一篇／下一篇；其他回傳值（含 void）照常計算。
+     * @param callable|null $tagged          記下要找的快取標籤：( string[] $tags )。只在逐頁清除之後呼叫。
      */
-    public function __construct( callable $invalidate, ?callable $invalidatePages = null ) {
+    public function __construct( callable $invalidate, ?callable $invalidatePages = null, ?callable $tagged = null ) {
         $this->invalidate = \Closure::fromCallable( $invalidate );
         $this->invalidatePages = $invalidatePages === null ? null : \Closure::fromCallable( $invalidatePages );
+        $this->tagged = $tagged === null ? null : \Closure::fromCallable( $tagged );
     }
 
     public function register(): void {
@@ -346,6 +398,15 @@ final class YSCacheInvalidation {
         if ( ( $this->invalidatePages )( $urls, $content ) === false ) {
             return;
         }
+        // 其他顯示這些內容的頁面交給排程查找。出錯時不影響已經送出的清除與前後篇。
+        try {
+            $tags = $this->tagged === null ? [] : $this->changedTags();
+            if ( $tags !== [] ) {
+                ( $this->tagged )( $tags );
+            }
+        } catch ( \Throwable $failure ) {
+            // 這些頁面等自己的快取到期。
+        }
         // 上一篇／下一篇另送一批：不佔本身網址的 MAX_URLS 名額，排在本身的網址之後，也不會因此改為清除全站。
         $neighbours = $this->adjacentUrls( $urls );
         if ( $neighbours !== [] ) {
@@ -366,6 +427,7 @@ final class YSCacheInvalidation {
         // 庫存寫入期間的價格變更若沒有 Woo 衍生價格同步訊號，視為實際改價。
         foreach ( array_keys( $this->deferredPriceWrites ) as $productId ) {
             $this->posts[ $productId ] = true;
+            $this->noteChange( $productId, self::PRICE );
         }
         $urls = array_keys( $this->urls );
         foreach ( array_keys( $this->posts ) as $postId ) {
@@ -379,7 +441,10 @@ final class YSCacheInvalidation {
         // 換分類前的固定網址與它當時的各語言網址：與現在的不同（固定網址含分類段）才清除；相同時已在上面的網址裡。
         foreach ( $this->termPermalinks as $postId => $before ) {
             if ( is_string( $before ) && get_permalink( (int) $postId ) !== $before ) {
-                array_push( $urls, $before, ...( $this->termTranslations[ $postId ] ?? [] ) );
+                $addresses = [ $before, ...( $this->termTranslations[ $postId ] ?? [] ) ];
+                array_push( $urls, ...$addresses );
+                $this->noteChange( (int) $postId, self::LINK );
+                $this->oldAddresses[ (int) $postId ] = ( $this->oldAddresses[ (int) $postId ] ?? [] ) + array_fill_keys( $addresses, true );
                 // 前後文章連到它的網址也換了（見 adjacentGroups()）。
                 $this->adjacentShown[ (int) $postId ] = true;
                 $this->adjacent[ (int) $postId ] ??= true;
@@ -403,6 +468,95 @@ final class YSCacheInvalidation {
             }
         }
         return self::unique( $urls );
+    }
+
+    private function noteChange( int $id, int $what ): void {
+        $this->changes[ $id ] = ( $this->changes[ $id ] ?? 0 ) | $what;
+    }
+
+    /** 網址即將改變或消失：記下目前的網址，其他頁面的連結指向的是它。 */
+    private function noteAddress( \WP_Post $post ): void {
+        if ( $this->tagged !== null && ! $this->globalPending() ) {
+            foreach ( self::addresses( [ $post ] ) as $addresses ) {
+                $this->oldAddresses[ (int) $post->ID ] = ( $this->oldAddresses[ (int) $post->ID ] ?? [] ) + array_fill_keys( $addresses, true );
+            }
+        }
+    }
+
+    /**
+     * 這些內容的網址，加上 TranslatePress 各語言的網址：文章 ID => 網址。
+     *
+     * @param \WP_Post[] $posts
+     * @return array<int,string[]>
+     */
+    private static function addresses( array $posts ): array {
+        $links = [];
+        foreach ( $posts as $post ) {
+            $link = get_permalink( $post );
+            if ( is_string( $link ) && $link !== '' ) {
+                $links[ (int) $post->ID ] = $link;
+            }
+        }
+        $translated = class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::translatedUrls( array_values( $links ) ) : [];
+        return array_map( static fn ( string $link ): array => [ $link, ...( $translated[ $link ] ?? [] ) ], $links );
+    }
+
+    /**
+     * 這次請求的變更換成快取標籤（YSCacheTags）：其他頁面顯示了哪些內容、連到哪裡、列出哪一類清單時要更新。
+     *
+     * @return string[]
+     */
+    private function changedTags(): array {
+        // 有貨狀態：換了按鈕與庫存文字。商店設定隱藏缺貨商品時，商品從清單消失或再出現；變體缺貨只讓價格區間改變（不含缺貨的變體）。
+        // 庫存數量只出現在商品自己的頁面。
+        $hidden = get_option( 'woocommerce_hide_out_of_stock_items' ) === 'yes';
+        foreach ( $this->availability as $productId => $own ) {
+            $what = $own ? self::PRICE | ( $hidden ? self::SHOWN | self::LISTED : 0 ) : ( $hidden ? self::PRICE : 0 );
+            // Polylang for WooCommerce：翻譯的商品共用庫存。
+            $translations = class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::polylangTranslations( $productId ) : [];
+            foreach ( [ $productId, ...$translations ] as $id ) {
+                $this->noteChange( $id, $what );
+            }
+        }
+        // 佈景可能把自訂欄位印在卡片上。只算同一次請求也儲存了那篇內容的：瀏覽計數等外掛在訪客瀏覽時寫入的不算。
+        foreach ( array_keys( array_intersect_key( $this->customFields, $this->edited ) ) as $id ) {
+            $this->noteChange( $id, self::SHOWN );
+        }
+        $posts = [];
+        foreach ( array_keys( array_filter( $this->changes ) ) as $id ) {
+            $post = get_post( $id );
+            if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
+                $posts[ $id ] = $post;
+            }
+        }
+        $isProduct = static fn ( int $id ): bool => isset( $posts[ $id ] ) && $posts[ $id ]->post_type === 'product';
+        // 只有兩種改變要從連結找：標題、網址或公開與否，以及商品卡片的價格與圖片（WooCommerce 的小工具把 HTML 存進物件快取，產生頁面時
+        // 看不出顯示了哪些商品，只有連結與價格看得出來）。
+        $addresses = self::addresses( array_filter( $posts, fn ( \WP_Post $post ): bool => (bool) ( $this->changes[ (int) $post->ID ]
+            & ( $post->post_type === 'product' ? self::LINK | self::SHOWN | self::PRICE : self::LINK ) ) ) );
+        $tags = [];
+        foreach ( array_filter( $this->changes ) as $id => $what ) {
+            if ( $what & ( self::LINK | self::SHOWN ) ) {
+                array_push( $tags, ...YSCacheTags::shownTags( $id ) );
+            }
+            if ( $what & self::CONTENT ) {
+                array_push( $tags, ...YSCacheTags::shownTags( $id, 'c' ) );
+            }
+            if ( $what & self::PRICE ) {
+                array_push( $tags, ...YSCacheTags::shownTags( $id, 'p' ) );
+            }
+            $old = $what & self::LINK ? array_map( 'strval', array_keys( $this->oldAddresses[ $id ] ?? [] ) ) : [];
+            foreach ( [ ...( $addresses[ $id ] ?? [] ), ...$old ] as $url ) {
+                array_push( $tags, ...YSCacheTags::linkTags( $url, ! ( $what & self::LINK ) ) );
+            }
+            if ( $what & self::LISTED && isset( $posts[ $id ] ) ) {
+                array_push( $tags, ...YSCacheTags::listTags( $posts[ $id ] ) );
+            }
+            if ( $what & ( self::PRICE | self::LISTED ) && $isProduct( $id ) ) {
+                $tags[] = '$product';
+            }
+        }
+        return array_values( array_unique( $tags ) );
     }
 
     private static function unique( array $urls ): array {
@@ -1018,8 +1172,11 @@ final class YSCacheInvalidation {
         return $type && is_post_type_viewable( $type );
     }
 
-    /** 依類型轉成清除範圍：版面共用清全站；圖片與變體清所屬的公開文章；其他在 shutdown 計算本身的相關網址。 */
-    private function postChanged( \WP_Post $post, int $depth = 0 ): void {
+    /**
+     * 依類型轉成清除範圍：版面共用清全站；圖片與變體清所屬的公開文章；其他在 shutdown 計算本身的相關網址。$what 是改變的種類（LINK 等），
+     * 0 是其他頁面不會顯示的改變。
+     */
+    private function postChanged( \WP_Post $post, int $what, int $depth = 0 ): void {
         if ( $this->isGlobalType( $post->post_type ) ) {
             $this->mark();
             return;
@@ -1027,21 +1184,26 @@ final class YSCacheInvalidation {
         if ( in_array( $post->post_type, self::CHILD_POST_TYPES, true ) ) {
             $parent = $post->post_parent > 0 && $depth < 2 ? get_post( (int) $post->post_parent ) : null;
             if ( $parent instanceof \WP_Post && $parent->post_type !== $post->post_type && $this->publicPost( $parent ) ) {
-                $this->postChanged( $parent, $depth + 1 );
+                // 變體的價格就是所屬商品的價格區間。變體的其他欄位與附加的圖片只出現在顯示內文的頁面；剛上傳的圖片還沒有地方用到。
+                $price = $post->post_type === 'product_variation' ? $what & self::PRICE : 0;
+                $other = $what & ~( $post->post_type === 'product_variation' ? self::PRICE : self::LISTED );
+                $this->postChanged( $parent, $price | ( $other ? self::CONTENT : 0 ), $depth + 1 );
             }
             return;
         }
         $this->posts[ (int) $post->ID ] = true;
-        $this->groupedChanged( $post );
+        $this->noteChange( (int) $post->ID, $what );
+        $this->groupedChanged( $post, $what );
     }
 
     /** 包含這個商品的組合商品：商品頁與列表上的價格區間都由子商品算出（變體改價時也是，經由上層商品）。 */
-    private function groupedChanged( \WP_Post $post ): void {
+    private function groupedChanged( \WP_Post $post, int $what ): void {
         if ( $post->post_type !== 'product' || $this->globalPending() ) {
             return;
         }
         foreach ( $this->groupedParents( (int) $post->ID ) as $parentId ) {
             $this->posts[ $parentId ] = true;
+            $this->noteChange( $parentId, $what & self::PRICE );
         }
     }
 
@@ -1124,6 +1286,7 @@ final class YSCacheInvalidation {
         $reauthored = $author !== (int) $before->post_author;
         if ( $moved || $redated || $reauthored ) {
             $this->addUrls( self::postUrls( $before ) );
+            $this->noteAddress( $before );
         }
         // 被全站引用的文章：選單與麵包屑顯示標題與網址，不顯示日期與作者；改日期或作者只有在網址跟著換時才清除全站。
         if ( $moved || (string) ( $data['post_title'] ?? $before->post_title ) !== (string) $before->post_title
@@ -1159,6 +1322,7 @@ final class YSCacheInvalidation {
         // 後備：沒有經過 pre_post_update 的更新也要清除舊網址（改日期或作者時是舊的日期與作者彙整）。
         if ( $wasPublic && $this->ownAddress( $before ) && ( ! $public || $moved || $redated || $reauthored ) ) {
             $this->addUrls( self::postUrls( $before ) );
+            $this->noteAddress( $before );
         }
         // 新文章不會已被引用；更新時標題、網址或公開狀態改變才查詢（例如草稿發佈、排程文章上線）。改日期或作者只有固定網址跟著換時才算。
         if ( $before instanceof \WP_Post && $this->ownAddress( $post )
@@ -1166,7 +1330,20 @@ final class YSCacheInvalidation {
                 || ( ( $redated || $reauthored ) && get_permalink( $before ) !== get_permalink( $post ) ) ) ) {
             $this->markIfReferenced( $post );
         }
-        $this->postChanged( $post );
+        $what = self::publicChange( $public, $wasPublic, ! $before instanceof \WP_Post );
+        if ( $before instanceof \WP_Post ) {
+            $this->edited[ (int) $post->ID ] = true;
+            foreach ( self::POST_CHANGES as $field => $change ) {
+                if ( (string) ( $before->$field ?? '' ) !== (string) ( $post->$field ?? '' ) ) {
+                    $what |= $change;
+                }
+            }
+            // 固定網址含日期或作者（%year%、%author%）時，網址跟著換了。
+            if ( ( $redated || $reauthored ) && $public && get_permalink( $before ) !== get_permalink( $post ) ) {
+                $what |= self::LINK;
+            }
+        }
+        $this->postChanged( $post, $what );
     }
 
     public function postStatusChanged( $new, $old, $post ): void {
@@ -1179,9 +1356,16 @@ final class YSCacheInvalidation {
             $this->adjacentStatus[ (int) $post->ID ] ??= (string) $old;
             $this->adjacent[ (int) $post->ID ] ??= true;
         }
-        if ( $this->publicPost( $post, (string) $new ) || $this->publicPost( $post, (string) $old ) ) {
-            $this->postChanged( $post );
+        $public = $this->publicPost( $post, (string) $new );
+        $wasPublic = $this->publicPost( $post, (string) $old );
+        if ( $public || $wasPublic ) {
+            $this->postChanged( $post, self::publicChange( $public, $wasPublic, $old === 'new' ) );
         }
+    }
+
+    /** 內容上線或下架時，其他頁面會變的是什麼。剛建立的內容只可能新出現在清單裡，還沒有頁面顯示它或連到它。 */
+    private static function publicChange( bool $public, bool $wasPublic, bool $created ): int {
+        return $public === $wasPublic ? 0 : ( $created ? self::LISTED : self::LINK | self::LISTED );
     }
 
     /** 刪除前（分類關係仍在）立即計算；刪除後文章已查不到。 */
@@ -1194,10 +1378,12 @@ final class YSCacheInvalidation {
             // before_delete_post 先觸發（分類關係還在）；deleted_post 時已記過，不再覆寫。
             $this->adjacentCapture( $post );
             $this->addUrls( self::postUrls( $post ) );
-            $this->groupedChanged( $post );
+            $this->noteAddress( $post );
+            $this->noteChange( (int) $post->ID, self::LINK );
+            $this->groupedChanged( $post, self::PRICE );
             return;
         }
-        $this->postChanged( $post );
+        $this->postChanged( $post, self::CONTENT );
     }
 
     /** 刪除圖片：核心在 delete_attachment 之後才移除 meta，先查出引用它的頁面，再沿用上層文章的規則。 */
@@ -1219,7 +1405,7 @@ final class YSCacheInvalidation {
         }
         foreach ( [ 'post_title', 'post_excerpt', 'post_content' ] as $field ) {
             if ( (string) $after->$field !== (string) $before->$field ) {
-                $this->postChanged( $after );
+                $this->postChanged( $after, self::CONTENT );
                 $this->attachmentReferencesChanged( $after );
                 return;
             }
@@ -1267,7 +1453,7 @@ final class YSCacheInvalidation {
             if ( ! $post instanceof \WP_Post || ! $this->publicPost( $post ) ) {
                 continue;
             }
-            $this->postChanged( $post );
+            $this->postChanged( $post, $resizing ? 0 : self::SHOWN );
             if ( $resizing ) {
                 continue;
             }
@@ -1317,7 +1503,7 @@ final class YSCacheInvalidation {
     public function postMetaAdded( $metaId, $postId, $key, $value = null ): void {
         $empty = $value === '' || $value === [] || ( is_numeric( $value ) && (float) $value === 0.0 && ! in_array( $key, self::PRODUCT_PRICES, true ) );
         if ( ! $empty || ! ( in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( (string) $key ) ) ) {
-            $this->postMetaChanged( $metaId, $postId, $key, $value );
+            $this->postMetaChanged( $metaId, $postId, $key, $value, true );
         }
     }
 
@@ -1326,7 +1512,22 @@ final class YSCacheInvalidation {
         return in_array( $key, self::SEO_META, true ) || preg_match( self::SEO_META_PREFIXES, $key ) === 1;
     }
 
-    public function postMetaChanged( $metaId, $postId, $key, $value = null ): void {
+    /** 這個 meta 改變時，其他頁面會變的是什麼。SEO 欄位與頁面範本只影響自己的頁面。 */
+    private static function metaChange( string $key, bool $added ): int {
+        if ( in_array( $key, [ ...self::PRODUCT_PRICES, '_wc_average_rating', '_wc_review_count' ], true ) ) {
+            return self::PRICE;
+        }
+        if ( $key === '_wp_page_template' || self::seoMeta( $key ) ) {
+            return 0;
+        }
+        if ( in_array( $key, self::ATTACHMENT_FILE_META, true ) ) {
+            // 第一次寫入檔案與尺寸的是剛上傳的圖片，還沒有地方用到；只是補產生缺少的尺寸時，舊尺寸照常顯示。
+            return ( $added && $key !== '_wp_attachment_image_alt' ) || self::generatingSizes() ? 0 : self::CONTENT;
+        }
+        return self::SHOWN;
+    }
+
+    public function postMetaChanged( $metaId, $postId, $key, $value = null, bool $added = false ): void {
         $postId = (int) $postId;
         $key = (string) $key;
         if ( $postId <= 0 ) {
@@ -1356,8 +1557,11 @@ final class YSCacheInvalidation {
         if ( $key === '_wp_attachment_metadata' && $post->post_type === 'attachment' && doing_filter( 'wp_get_attachment_image_src' ) && is_customize_preview() ) {
             return;
         }
+        if ( $key !== '' && $key[0] !== '_' && ! str_starts_with( $key, 'rank_math_' ) ) {
+            $this->customFields[ $postId ] = true;
+        }
         if ( apply_filters( 'ys_cache_rendered_post_meta', in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ), $key, $post ) ) {
-            $this->postChanged( $post );
+            $this->postChanged( $post, self::metaChange( $key, $added ) );
             // 精選圖片也顯示在前後文章的上一篇／下一篇（Blocksy、Storefront 商品、OceanWP 商品）。
             if ( $key === '_thumbnail_id' && $this->ownAddress( $post ) && ! $this->globalPending() ) {
                 $this->adjacentShown[ $postId ] = true;
@@ -1406,7 +1610,12 @@ final class YSCacheInvalidation {
         }
         $post = get_post( $productId );
         if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
-            $this->postChanged( $post );
+            $what = $changes === null ? self::SHOWN : 0;
+            foreach ( $changes ?? [] as $field ) {
+                $what |= self::PRODUCT_CHANGES[ $field ] ?? self::SHOWN;
+            }
+            $this->edited[ $productId ] = true;
+            $this->postChanged( $post, $what );
         }
     }
 
@@ -1414,15 +1623,22 @@ final class YSCacheInvalidation {
         if ( ! $this->invalidatePages || ! $post || ! $this->publicPost( $post ) ) {
             return;
         }
+        $own = $post->post_type === 'product';
         if ( $post->post_type === 'product_variation' ) {
             $post = $post->post_parent > 0 ? get_post( $post->post_parent ) : null;
         }
         if ( $post && $post->post_type === 'product' && $this->publicPost( $post ) ) {
             $this->stockProducts[ $post->ID ] = $availability || ( $this->stockProducts[ $post->ID ] ?? false );
+            if ( $availability ) {
+                $this->availability[ $post->ID ] = $own || ( $this->availability[ $post->ID ] ?? false );
+            }
             // 組合商品頁列出子商品的庫存與購買欄位；有貨狀態改變時也清組合商品出現的列表（設定「隱藏缺貨商品」時，列表上的價格區間
             // 只算有貨的子商品）。
             foreach ( $this->globalPending() ? [] : $this->groupedParents( (int) $post->ID ) as $parentId ) {
                 $this->stockProducts[ $parentId ] = $availability || ( $this->stockProducts[ $parentId ] ?? false );
+                if ( $availability ) {
+                    $this->availability[ $parentId ] ??= false;
+                }
             }
         }
     }
@@ -1587,6 +1803,7 @@ final class YSCacheInvalidation {
             return;
         }
         if ( is_string( $language ) && $language !== '' ) {
+            $this->noteAddress( $post );
             $this->addUrls( self::postUrls( $post ) );
             $this->markIfReferenced( $post );
         }
@@ -1620,13 +1837,33 @@ final class YSCacheInvalidation {
                 }
             }
         }
-        $this->postChanged( $post );
+        $this->postChanged( $post, self::termChange( $taxonomy, $ids ) );
         if ( is_taxonomy_viewable( $taxonomy ) ) {
             foreach ( $ids as $termTaxonomyId ) {
                 $this->terms[ $termTaxonomyId ] = $taxonomy;
                 $this->termPosts[ $termTaxonomyId ][ $post->post_type ] = $post;
             }
         }
+    }
+
+    /** 內容加入或移出這些詞彙時，其他頁面會變的是什麼。$ids 是 term_taxonomy_id。 */
+    private static function termChange( string $taxonomy, array $ids ): int {
+        switch ( $taxonomy ) {
+            case 'product_shipping_class':
+            case 'post_translations':
+                return 0;
+            case 'product_type':
+                // 卡片上的按鈕（加入購物車、選擇規格）與價格。
+                return self::PRICE;
+            case 'language':
+                return self::LINK | self::LISTED;
+            case 'product_visibility':
+                // 星等（rated-1 到 rated-5）；其他是目錄可見性與精選。
+                $terms = function_exists( 'wc_get_product_visibility_term_ids' ) ? wc_get_product_visibility_term_ids() : [];
+                $rated = array_filter( $terms, static fn ( $name ): bool => str_starts_with( (string) $name, 'rated-' ), ARRAY_FILTER_USE_KEY );
+                return array_diff( $ids, array_map( 'intval', $rated ) ) === [] ? self::PRICE : self::SHOWN | self::LISTED;
+        }
+        return self::SHOWN | self::LISTED;
     }
 
     /**
@@ -1685,7 +1922,7 @@ final class YSCacheInvalidation {
     private function publicCommentChanged( \WP_Comment $comment ): void {
         $post = get_post( (int) $comment->comment_post_ID );
         if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
-            $this->postChanged( $post );
+            $this->postChanged( $post, 0 );
         }
     }
 

@@ -26,6 +26,7 @@ namespace YangSheep\Cache {
 
     final class YSCacheProviders {
         public static function targetBatchLimit( array $providers ): int {
+            $GLOBALS['batch_providers'] = $providers;
             return $GLOBALS['stock_batch_limit'];
         }
 
@@ -562,6 +563,42 @@ namespace {
     run_worker( pending()['next_run'] );
     verify( count( $dispatched ) === 2 && ! pending(), 'A job from another listener is still dropped after the upgrade' );
     unset( $nginx_fingerprint, $nginx_legacy );
+
+    // 快取標籤找到的頁面：只有本機快取時已經清完，不必排隊，也不限數量。
+    $tagged_pages = static fn ( array $urls ) => YSCacheEnhancePurge::onTaggedPages( \YangSheep\Cache\YSCache::settings(), $urls );
+    $room = static fn (): int => YSCacheEnhancePurge::room( \YangSheep\Cache\YSCache::settings() );
+    prepare_fixture( [ 'enabled' => false ] );
+    $local_cache = true;
+    $tagged_pages( [ $stock_urls[0] ] );
+    verify( ! pending( true ) && ! $scheduled && $room() === PHP_INT_MAX, 'tagged pages need no queue when only the local cache stores pages' );
+    // 這個 CDN 不自動清除：同樣沒有要送的地方。
+    $provider_settings['cdn'] = [ [ 'provider' => 'bunny', 'enabled' => true, 'zone_id' => '7', 'auto_purge' => 'off' ] ];
+    $tagged_pages( [ $stock_urls[0] ] );
+    verify( ! pending( true ) && $room() === PHP_INT_MAX, 'a CDN without automatic purging receives no tagged pages' );
+    // 有 CDN 時排進庫存變更用的佇列；還放得下的數量讓下一次執行就全部送完，以實際要清除的服務計算。
+    $provider_settings['cdn'][] = [ 'provider' => 'cloudflare', 'enabled' => true, 'zone_id' => 'cf-zone' ];
+    verify( $room() === 20, 'a run of the queue takes at most 20 pages' );
+    verify( $batch_providers === [ 'enhance' => $provider_settings['enhance'], 'cdn' => [ $provider_settings['cdn'][1] ] ], 'the batch limit counts only the layers that are purged automatically' );
+    $stock_batch_limit = 5;
+    verify( $room() === 5, 'a provider with a smaller batch leaves less room' );
+    $tagged_pages( [] );
+    verify( ! pending( true ) && ! $scheduled, 'no page, no job' );
+    $tagged_pages( array_slice( $stock_urls, 0, 3 ) );
+    verify( array_keys( pending( true )['urls'] ) === array_slice( $stock_urls, 0, 3 ) && ! pending() && $room() === 2, 'tagged pages wait in the page queue' );
+    stock_change( array_slice( $stock_urls, 2, 5 ) );
+    verify( count( pending( true )['urls'] ) === 7 && $room() === 0, 'no room is left while more pages wait than one run takes' );
+    $responses = [ $cloudflare_ok, $cloudflare_ok ];
+    run_worker( pending( true )['next_run'] );
+    verify( $stock_dispatched[0][0] === array_slice( $stock_urls, 0, 5 ) && $room() === 3, 'the worker purges the tagged pages at the CDN' );
+    run_worker( pending( true )['next_run'] );
+    verify( ! pending( true ) && $room() === 5 && ! $dispatched, 'tagged pages never purge the whole site' );
+    // 只有 Nginx 或 LiteSpeed 時也一樣。
+    foreach ( [ 'nginx', 'litespeed' ] as $layer ) {
+        prepare_fixture( [ 'enabled' => false ] );
+        $provider_settings[ $layer ] = [ 'enabled' => true ];
+        $tagged_pages( [ $stock_urls[0] ] );
+        verify( array_keys( pending( true )['urls'] ?? [] ) === [ $stock_urls[0] ] && $room() === 19, 'tagged pages reach ' . $layer );
+    }
 
     echo "Automatic origin and CDN purge checks passed.\n";
 }

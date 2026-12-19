@@ -124,6 +124,10 @@ final class YSCacheSettingsRepo {
         if ( class_exists( '\YangSheep\Cache\YSCacheEarly' ) && ! \YangSheep\Cache\YSCacheEarly::invalidate() ) {
             return false;
         }
+        // 快取標籤的索引：頁面都不在了。
+        if ( class_exists( '\YangSheep\Cache\YSCacheTagIndex' ) ) {
+            \YangSheep\Cache\YSCacheTagIndex::clear();
+        }
         $saved = false !== $wpdb->replace( self::table(), [
             'setting_name'  => 'generation',
             'setting_value' => wp_generate_uuid4(),

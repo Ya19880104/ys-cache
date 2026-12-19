@@ -40,6 +40,8 @@ final class YSCache {
     private ?string $liteSpeedNonce = null;
     private int $liteSpeedExpiry = 0;
     private ?array $pendingSharedHtml = null;
+    /** 這次渲染的快取標籤已經記下（rememberTags()）。 */
+    private bool $tagsRemembered = false;
     /** 早期快取寫入候選：YSCacheEarlyRequest::writerPath() 回傳的路徑與變體。 */
     private ?array $earlyRequest = null;
     private ?array $earlySnapshot = null;
@@ -98,8 +100,9 @@ final class YSCache {
         add_filter( 'litespeed_buffer_finalize', [ $this, 'protectLiteSpeedBody' ], PHP_INT_MAX );
         add_action( 'litespeed_control_finalize', [ $this, 'limitLiteSpeedTtl' ], PHP_INT_MAX, 0 );
 
-        ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ] ) )->register();
+        ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ] ) )->register();
         YSCacheEnhancePurge::register();
+        YSCacheTagIndex::register();
     }
 
     /** wp_redirect 篩選器：轉到本站的網址補回讀取器拿掉的追蹤參數（wp_redirect() 之後仍會以 wp_sanitize_redirect() 清理）。 */
@@ -580,7 +583,8 @@ final class YSCache {
 
     public function captureGeneration(): void {
         $settings = self::settings();
-        if ( YSCacheEarly::active( $settings ) ) {
+        $early = YSCacheEarly::active( $settings );
+        if ( $early ) {
             // 只有乾淨請求（無 session 或狀態 cookie；查詢字串只剩另外快取的參數）的渲染可以寫入早期快取。
             // 這時 WordPress 已替 $_SERVER、$_GET 與 $_COOKIE 加上魔術引號：去掉後才是瀏覽器送來的值，參數值含 \ ' " 時鍵才正確。
             // 外掛在 init 才寫進 $_COOKIE 的 cookie（例如 Simple Membership 替新訪客產生的 swpm_session）不是訪客帶來的，不算（sentCookies()）。
@@ -643,6 +647,11 @@ final class YSCache {
                 $this->requestGeneration = YSCacheSettingsRepo::generation();
             } elseif ( self::usesLocalHtml( $settings ) || self::usesLiteSpeed( $settings ) || self::usesNginx( $settings ) || self::hasEdgeHtml( $settings ) ) {
                 $this->requestPageGenerations = YSCacheSettingsRepo::pageGenerations( self::requestPath() );
+                // 這次渲染可能存進共用快取：記下它顯示了哪些內容。提前快取運作時只有它的寫入候選，其他請求不會寫入。
+                if ( $_SERVER['REQUEST_METHOD'] === 'GET' && ( ! $early || $this->earlyRequest !== null ) && ! is_user_logged_in() &&
+                    YSCacheTagIndex::wanted( $settings ) ) {
+                    YSCacheTags::start();
+                }
             }
         }
     }
@@ -1217,8 +1226,28 @@ final class YSCache {
         }
         if ( $refused ) {
             $this->excludeLiteSpeedResponse();
+        } else {
+            $this->rememberTags( $this->liteSpeedExpiry, $html );
         }
         return $html;
+    }
+
+    /**
+     * 這次渲染剛交給提前快取以外的快取：記下它的快取標籤，同一次渲染只記一次。變體是這份副本的協定、語言與裝置。本機快取命中時轉交給 CDN
+     * 的頁面沒有經過渲染，不在這裡記：它的內容就是原本那一行的。
+     */
+    private function rememberTags( int $expiry, string $html ): void {
+        if ( $this->tagsRemembered || ! YSCacheTags::recording() ) {
+            return;
+        }
+        $this->tagsRemembered = true;
+        try {
+            $copy = implode( "\n", [ home_url(), determine_locale(), (string) YSCacheIntegrations::languageVariant(), wp_is_mobile() ? 'm' : 'd' ] );
+        } catch ( \Throwable $failure ) {
+            // 其他外掛掛在這些函式上的篩選器出錯：頁面照常送出與快取，只是不記。
+            return;
+        }
+        YSCacheTagIndex::remember( self::requestPath(), ( is_ssl() ? 's' : 'h' ) . substr( md5( $copy ), 0, 8 ), $expiry, $html );
     }
 
     /** 共用回應的到期時間，再依這次渲染用到的其他 nonce 提前（YSCacheIntegrations::renderedHtmlTtl()）。 */
@@ -1849,7 +1878,9 @@ final class YSCache {
                 isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, $query, $language );
             // 回應本身讓它永遠不能存（例如內嵌腳本帶 nonce、同一個標頭有兩個不同的值、壓縮後仍太大）：標成 BYPASS 並恢復 no-store，
             // 不要一直顯示 MISS。鎖被占住、渲染期間被清除是暫時的，維持 MISS，下一次請求再寫入。
-            if ( ! $written && ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language ) ) {
+            if ( $written ) {
+                YSCacheTagIndex::remember( $path . ( $query === '' ? '' : '?' . $query ), $variant, time() + $ttl, $html );
+            } elseif ( ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language ) ) {
                 $this->abandonEarly();
             }
         }
@@ -1907,6 +1938,7 @@ final class YSCache {
             if ( $directory !== null ) {
                 YSCacheStorage::write( $directory, $key, $record, $settings['ttl_seconds'] - $ttl );
             }
+            $this->rememberTags( time() + $ttl, $html );
             if ( $shared !== null ) {
                 $this->releaseSharedHtml( $html, $shared );
             }

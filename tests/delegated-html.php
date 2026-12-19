@@ -21,6 +21,13 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     function is_trackback() { return false; }
     function is_embed() { return false; }
     function is_customize_preview() { return false; }
+    function wp_is_mobile() {
+        // 外掛掛在 wp_is_mobile 篩選器上的回呼出錯。
+        if ( str_ends_with( (string) $_SERVER['REQUEST_URI'], 'tagged-device-error/' ) ) {
+            throw new TypeError( 'fixture: the wp_is_mobile callback failed' );
+        }
+        return isset( $_SERVER['HTTP_X_FIXTURE_PHONE'] );
+    }
     function is_singular() { return false; }
     function add_action( ...$args ) {
         if ( $args[0] === 'wp' && is_array( $args[1] ) && $args[1][1] === 'protectCartHeaders' ) {
@@ -72,7 +79,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     function wp_normalize_path( $path ) { return str_replace( '\\', '/', $path ); }
     function wp_salt( $scope ) { return 'local-test'; }
     function get_current_blog_id() { return 1; }
-    function determine_locale() { return 'en_US'; }
+    function determine_locale() { return $_SERVER['HTTP_X_FIXTURE_LOCALE'] ?? 'en_US'; }
     function get_queried_object() { return null; }
     function wp_nonce_tick( $action = -1 ) { return 1234; }
     function home_url() { return 'http://' . $_SERVER['SERVER_NAME'] . ':' . $_SERVER['SERVER_PORT']; }
@@ -128,7 +135,9 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             $nginx = str_starts_with( $this->path, '/nginx-' );
             $edge = str_starts_with( $this->path, '/edge' ) || $this->path === '/native-edge/';
             $local = $edge || str_starts_with( $this->path, '/local' ) || str_ends_with( $this->path, '-purge/' );
-            return json_encode( [ 'enabled' => true, 'ttl' => 3, 'auto_purge' => $this->path !== '/auto-off-purge/', 'exclude_paths' => '/protected/',
+            // 路徑含 tagged 的頁面存半小時：效期三分鐘的頁面不記快取標籤。
+            return json_encode( [ 'enabled' => true, 'ttl' => str_contains( $this->path, 'tagged' ) ? 30 : 3,
+                'auto_purge' => $this->path !== '/auto-off-purge/' && ! str_ends_with( $this->path, 'tagged-auto-off/' ), 'exclude_paths' => '/protected/',
                 'ttl_paths' => "/edge-short/* 9\n/edge-short 6\n/local-short 1\n/local-short 0", 'providers' => [
                 'enhance' => [ 'enabled' => ! $local && ! $native && ! $nginx, 'delegate_html' => ! $local && ! $native && ! $nginx, 'rules_verified' => ! str_starts_with( $this->path, '/unverified' ) ],
                 'litespeed' => [ 'enabled' => $native, 'rules_verified' => ! str_starts_with( $this->path, '/native-unverified' ) ],
@@ -158,7 +167,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         public function query( string $query ): int { return 0; }
     };
 
-    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheGuard', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage' ] as $class ) {
+    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheGuard', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage', 'YSCacheTagIndex', 'YSCacheTags' ] as $class ) {
         require ABSPATH . 'src/' . $class . '.php';
     }
     $cache = YangSheep\Cache\YSCache::instance();
@@ -361,7 +370,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     }
     $lateHeader = [ '/local-late-private/' => 'Cache-Control: private', '/local-late-vary/' => 'Vary: Cookie', '/local-late-pragma/' => 'Pragma: no-cache', '/local-late-type/' => 'Content-Type: application/xhtml+xml',
         '/local-late-policy/' => "Content-Security-Policy: script-src 'nonce-5f4dcc3b5aa765d6'", '/local-late-validator/' => 'ETag: "plugin"', '/local-late-accel/' => 'X-Accel-Expires: off', '/local-late-expires/' => 'Expires: 0',
-        '/edge-late-vary/' => 'Vary: Cookie', '/late-private/' => 'Cache-Control: private' ][ $path ] ?? null;
+        '/edge-late-vary/' => 'Vary: Cookie', '/late-private/' => 'Cache-Control: private', '/local-tagged-private/' => 'Cache-Control: private',
+        '/native-tagged-private/' => 'Cache-Control: private' ][ $path ] ?? null;
     if ( $lateHeader !== null ) {
         header( $lateHeader );
     }
@@ -389,6 +399,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         echo '<!doctype html><html><p>fixture</p><script async defer crossorigin="anonymous" src="https://connect.facebook.net/zh_TW/sdk.js#xfbml=1&version=v18.0" nonce="AbCdEf12"></script></html>';
     } elseif ( $noticed && ! Cookie_Notice()->bot_detect->is_crawler() ) {
         echo '<!doctype html><html><p>fixture</p><div id="cookie-notice">Cookies</div></html>';
+    } elseif ( str_contains( $path, 'tagged' ) ) {
+        echo '<!doctype html><html><p>fixture</p><a href="/product/soap/">Soap</a></html>';
     } else {
         echo '<!doctype html><html><p>fixture</p></html>';
     }
@@ -514,6 +526,8 @@ try {
         check( $headers['x-accel-expires'] ?? '', '0', 'Do not seed FastCGI cache for ' . $path );
         check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'Do not seed CDN for ' . $path );
     }
+    [ , $headers ] = request( $address, '/tagged/' );
+    check( $headers['x-ys-cache'] ?? '', 'DELEGATED', 'YS CLOUD receives a page that lives longer' );
     check( glob( $root . '/ys-cache-*' ), [], 'Delegated mode did not even create a local cache directory' );
     [ , $headers ] = request( $address, '/local/' );
     foreach ( [ '/local-late-woo-cart/', '/local-late-ys-cart/' ] as $path ) {
@@ -569,6 +583,49 @@ try {
         [ , $headers ] = request( $address, $path );
         check( $headers['x-ys-cache'] ?? '', 'MISS', 'Whole-site purge invalidates ' . $path );
     }
+
+    // 快取標籤：交給本機快取、Nginx、CDN 或 LiteSpeed 的每一次渲染各附加一行，從本機快取送出的頁面不必再記。
+    $tagFile = glob( $root . '/ys-cache-*', GLOB_ONLYDIR )[0] . '/tags.tsv';
+    $tagLines = static fn (): array => is_file( $tagFile ) ? file( $tagFile, FILE_IGNORE_NEW_LINES ) : [];
+    check( $tagLines(), [], 'Pages that live three minutes are not tagged' );
+    $soap = '~' . substr( strtr( base64_encode( md5( '/product/soap', true ) ), '+/', '-_' ), 0, 6 );
+    $tagged = static function ( string $path, string $expected, array $sent = [], string $method = 'GET' ) use ( $address, $tagLines, $soap ): ?string {
+        $before = $tagLines();
+        $from = time();
+        [ $body, $headers ] = request( $address, $path, $sent, $method );
+        check( str_starts_with( $path, '/native-' ) ? $headers['x-litespeed-cache-control'] ?? '' : $headers['x-ys-cache'] ?? '', $expected, 'The response of ' . $method . ' ' . $path );
+        $added = array_slice( $tagLines(), count( $before ) );
+        if ( $added === [] ) {
+            return null;
+        }
+        [ $start, $expires, $variant, $page, $tags ] = explode( "\t", $added[0] );
+        check( [ count( $added ), $page, $tags ], [ 1, $path, $soap ], 'One line with the links of ' . $path );
+        check( [ (float) $start >= $from - 1 && (float) $start <= time() + 1, (int) $expires >= $from + 1795 && (int) $expires <= time() + 1800 ], [ true, true ],
+            'The line of ' . $path . ' carries the start of the request and the lifetime of the copy' );
+        check( preg_match( '/\Ah[0-9a-f]{8}\z/', $variant ), 1, 'The line of ' . $path . ' names the plain HTTP copy' );
+        return $variant;
+    };
+    $variant = $tagged( '/local-tagged/', 'MISS' );
+    check( is_string( $variant ), true, 'A page stored in the local cache is tagged' );
+    check( $tagged( '/local-tagged/', 'HIT' ), null, 'A page served from the local cache is not tagged again' );
+    check( [ $tagged( '/edge-tagged/', 'MISS' ), $tagged( '/edge-tagged/', 'HIT' ) ], [ $variant, null ], 'A page for the CDN is tagged once, when it is rendered' );
+    check( $tagged( '/nginx-tagged/', 'DELEGATED' ), $variant, 'A page for Nginx is tagged' );
+    check( $tagged( '/native-tagged/', 'public,max-age=300,esi=on' ), $variant, 'A page for LiteSpeed is tagged' );
+    // 同一個網址的手機版與另一個語言是不同的副本。
+    $copies = [ $variant, $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Phone: 1' ] ), $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Locale: de_DE' ] ) ];
+    check( count( array_unique( array_filter( $copies ) ) ), 3, 'Each device and language has its own line' );
+    foreach ( [
+        [ '/local-tagged-private/', 'BYPASS' ], [ '/native-tagged-private/', 'no-cache,esi=on' ], [ '/local-tagged-auto-off/', 'MISS' ], [ '/nginx-tagged-auto-off/', 'DELEGATED' ],
+        [ '/nginx-tagged/', 'BYPASS', [ 'Cookie: wordpress_logged_in_mock=fixture' ] ], [ '/nginx-tagged/', 'BYPASS', [], 'HEAD' ],
+    ] as $case ) {
+        check( $tagged( ...$case ), null, 'No line for a response that is not stored, or while automatic purging is off: ' . $case[0] );
+    }
+    foreach ( [ [ '/local-tagged-device-error/', 'MISS' ], [ '/local-tagged-device-error/', 'HIT' ], [ '/native-tagged-device-error/', 'public,max-age=300,esi=on' ] ] as $case ) {
+        check( $tagged( ...$case ), null, 'A failing filter of another plugin only keeps the page out of the tag index: ' . $case[0] );
+    }
+    check( count( $tagLines() ), 6, 'All lines of this fixture' );
+    request( $address, '/site-purge/', [], 'POST' );
+    check( is_file( $tagFile ), false, 'Clearing the whole site clears the tag index' );
 
     foreach ( [ 'MISS', 'HIT' ] as $expected ) {
         [ , $headers ] = request( $address, '/edge/' );
@@ -782,6 +839,7 @@ try {
         rmdir( $bucket );
     }
     foreach ( glob( $root . '/ys-cache-*', GLOB_ONLYDIR ) as $directory ) {
+        array_map( 'unlink', glob( $directory . '/tags*' ) );
         rmdir( $directory );
     }
     rmdir( $root );

@@ -155,6 +155,7 @@ namespace {
             }
         }
         function is_user_logged_in() { return $GLOBALS['path'] === '/logged-in/'; }
+        function wp_is_mobile() { return false; }
         function is_404() { return $GLOBALS['path'] === '/missing/'; }
         function is_search() { return false; }
         function is_feed() { return false; }
@@ -273,6 +274,8 @@ namespace {
             public static function register(): void {}
             public static function onContentChange( array $settings ): void { fixture_log( 'content' ); }
             public static function onStockChange( array $settings, array $urls ): void { fixture_log( 'stock ' . implode( ' ', $urls ) ); }
+            public static function onTaggedPages( array $settings, array $urls ): void { fixture_log( 'tagged ' . implode( ' ', $urls ) ); }
+            public static function room( array $settings ): int { return PHP_INT_MAX; }
         }
         class_alias( FixtureEnhancePurge::class, 'YangSheep\Cache\YSCacheEnhancePurge' );
         spl_autoload_register( static function ( string $class ): void {
@@ -361,6 +364,21 @@ namespace {
             }
             header( 'Content-Type: application/json' );
             echo json_encode( [ 'cli' => defined( 'WP_CLI' ), 'result' => $result ] );
+            return;
+        }
+        if ( str_starts_with( $path, '/__tags-' ) ) {
+            // 快取標籤：/__tags-changed/ 記下內容變更，/__tags-run/ 執行排程的工作（主機排程以純 http 呼叫 wp-cron.php，網站位址是 http）。
+            function wp_next_scheduled( string $hook ) { return false; }
+            function wp_schedule_single_event( int $time, string $hook ) { fixture_log( 'schedule ' . $hook . ' ' . ( $time - time() ) ); }
+            if ( $path === '/__tags-changed/' ) {
+                YangSheep\Cache\YSCacheTagIndex::changed( explode( ' ', (string) $_GET['tags'] ) );
+            } else {
+                unset( $_SERVER['HTTPS'] );
+                $GLOBALS['fixture_options']['home'] = 'http://' . FIXTURE_HOST;
+                $GLOBALS['fixture_home_scheme'] = 'http';
+                YangSheep\Cache\YSCacheTagIndex::run();
+            }
+            echo 'ok';
             return;
         }
         if ( $path === '/__save/' ) {
@@ -1012,7 +1030,7 @@ namespace {
             WC()->session->minted = true;
             header( 'Set-Cookie: wp_woocommerce_session_fixture=t_4d5e6f%7C%7C1800000000%7C%7C1799990000%7C%7Cabc; path=/; HttpOnly', false );
         }
-        if ( $path === '/late-private/' ) {
+        if ( $path === '/late-private/' || $path === '/tagged-private/' ) {
             header( 'Cache-Control: private, no-store', true );
         }
         if ( $path === '/removed-cookie/' ) {
@@ -1041,7 +1059,7 @@ namespace {
             // 外掛在樣板輸出期間才讓每位未登入訪客有自己的 nonce 身分（template_include 時還沒登記）。
             $GLOBALS['wp_filter']['nonce_user_logged_out'] = (object) [ 'callbacks' => [ 10 => [ 'fixture_guest_nonce' => [ 'function' => 'fixture_guest_nonce', 'accepted_args' => 2 ] ] ] ];
         }
-        if ( $path === '/purged-during-render/' ) {
+        if ( $path === '/purged-during-render/' || $path === '/tagged-purged/' ) {
             YangSheep\Cache\Database\YSCacheSettingsRepo::invalidatePage( $path );
         }
         if ( in_array( $path, [ '/pixel-ajax/', '/pixel-bot-tracked/' ], true ) ) {
@@ -1058,6 +1076,8 @@ namespace {
         } elseif ( str_starts_with( strtolower( $path ), '/ad-landing' ) || $path === '/private-page/' ) {
             // WordPress 看到的網址與參數（讀取器拿掉追蹤參數之後）。
             echo fixture_page( '<p>原始內容 ' . htmlspecialchars( (string) $_SERVER['REQUEST_URI'] . ' ' . json_encode( $_GET ) ) . '</p>' );
+        } elseif ( str_starts_with( $path, '/tagged' ) || $path === '/en/tagged/' ) {
+            echo fixture_page( '<p>原始內容</p><a href="/product/' . ( $path === '/tagged-other/' ? 'oil' : ( $path === '/en/tagged/' ? '原始內容' : 'soap' ) ) . '/">商品</a>' );
         } elseif ( str_starts_with( $path, '/linguise-' ) ) {
             echo fixture_page( '<p lang="' . $GLOBALS['fixture_language'] . '">原始內容</p>' );
         } elseif ( str_starts_with( $path, '/pll-' ) ) {
@@ -2305,6 +2325,59 @@ namespace {
         expect_same( "purged /stock-item/\n", (string) @file_get_contents( $root . '/events.log' ), 'Without our drop-in the plain-http job purges the page' );
         @unlink( $root . '/events.log' );
 
+        // 快取標籤：每一次寫入附加一行（路徑與另外快取的參數、裝置變體、效期、頁面裡的連結）。命中、不寫入或被拒絕的渲染不附加。
+        $tagFile = static fn (): string => glob( $root . '/storage/ys-cache-*/tags.tsv' )[0] ?? '';
+        $tagLines = static fn (): array => $tagFile() === '' ? [] : array_map( static fn ( string $line ): array => explode( "\t", $line ), file( $tagFile(), FILE_IGNORE_NEW_LINES ) );
+        expect_same( [], $tagLines(), 'Pages that show no product and link to nothing are not tagged' );
+        [ $soap, $oil, $translatedLink ] = array_map( static fn ( string $link ): string => '~' . substr( strtr( base64_encode( md5( $link, true ) ), '+/', '-_' ), 0, 6 ),
+            [ '/product/soap', '/product/oil', '/product/translated content' ] );
+        $began = time();
+        foreach ( [ [ '/tagged/' ], [ '/tagged/?color=red' ], [ '/tagged/', [ 'User-Agent: ' . FIXTURE_PHONE ] ], [ '/tagged-other/' ] ] as $case ) {
+            expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( ...$case ), 'x-ys-cache' ), $header( $fetch( ...$case ), 'x-ys-cache' ) ], 'Store a page with links: ' . $case[0] );
+        }
+        expect_same( [ [ 'd', '/tagged/', $soap ], [ 'd', '/tagged/?color=red', $soap ], [ 'm', '/tagged/', $soap ], [ 'd', '/tagged-other/', $oil ] ],
+            array_map( static fn ( array $line ): array => array_slice( $line, 2 ), $tagLines() ), 'One line for each stored copy' );
+        foreach ( $tagLines() as [ $start, $expires ] ) {
+            expect_same( [ true, true ], [ (float) $start >= $began - 1 && (float) $start <= time() + 1, (int) $expires >= $began + 36000 && (int) $expires <= time() + 36000 ],
+                'A line carries the start of the render and the lifetime of the copy' );
+        }
+        $bypassed( $fetch( '/tagged-private/' ), 'A linked page that turns private while rendering' );
+        $bypassed( $fetch( '/tagged-consent/', [ 'Cookie: cookieyes-consent=consent:yes' ] ), 'A linked page for a visitor the writer refuses' );
+        $bypassed( $fetch( '/tagged-head/', [], true ), 'A HEAD request for a linked page' );
+        expect_same( 'MISS', $header( $fetch( '/tagged-purged/' ), 'x-ys-cache' ), 'A linked page that is purged while rendering' );
+        expect_same( 'MISS', $header( $fetch( '/tagged-auto-off/', [ 'X-Fixture-Settings: {"auto_purge":false}' ] ), 'x-ys-cache' ), 'A linked page while automatic purging is off' );
+        expect_same( [ 4, true ], [ count( $tagLines() ), is_array( $stored( '/tagged-auto-off/' ) ) ], 'Renders that were not stored, or that no change may clear, add no line' );
+        // TranslatePress 的翻譯頁：標籤取自存下來的內容，連結是翻譯後的網址。
+        expect_same( 'MISS', $header( $fetch( '/en/tagged/' ), 'x-ys-cache' ), 'Store a translated page with links' );
+        expect_same( [ true, [ 'd', '/en/tagged/', $translatedLink ] ],
+            [ str_contains( $stored( '/en/tagged/' )['html'] ?? '', 'href="/product/Translated content/"' ), array_slice( $tagLines()[4] ?? [], 2 ) ], 'The links of a translated page are the translated addresses' );
+
+        // 內容改變：請求只記下標籤並排程；工作清掉連到它的頁面（一個網址的各裝置與參數一次清完），其他頁面照常命中。
+        $tagEvents = static fn (): string => dirname( $tagFile() ) . '/tags.events';
+        $runTags = static function ( array $expected, string $label ) use ( $root, $fetch ): void {
+            @unlink( $root . '/events.log' );
+            expect_same( 'ok', $fetch( '/__tags-run/' )['body'], $label );
+            expect_same( $expected, array_filter( explode( "\n", (string) @file_get_contents( $root . '/events.log' ) ) ), $label );
+        };
+        @unlink( $root . '/events.log' );
+        expect_same( 'ok', $fetch( '/__tags-changed/?tags=' . rawurlencode( $soap . ' 42p' ) )['body'], 'Note a change' );
+        expect_same( [ "schedule ys_cache_tagged_pages 31\n", 1 ], [ (string) file_get_contents( $root . '/events.log' ),
+            preg_match( '~\A\d+\.\d{3}\t' . preg_quote( $soap, '~' ) . ' 42p\n\z~', (string) file_get_contents( $tagEvents() ) ) ], 'A change only leaves a note and schedules the job' );
+        $runTags( [ 'schedule ys_cache_tagged_pages 60' ], 'A change of a moment ago waits' );
+        expect_same( 'HIT', $header( $fetch( '/tagged/' ), 'x-ys-cache' ), 'The page is still served' );
+        // 把渲染與變更的時間都往前調，等於過了一會兒。
+        file_put_contents( $tagFile(), implode( '', array_map( static fn ( array $line ): string => implode( "\t", [ sprintf( '%.3F', $line[0] - 100 ), ...array_slice( $line, 1 ) ] ) . "\n", $tagLines() ) ) );
+        file_put_contents( $tagEvents(), sprintf( "%.3F\t%s\n", microtime( true ) - 60, $soap . ' 42p' ) );
+        $runTags( [ 'purged /tagged/', 'tagged https://' . FIXTURE_HOST . '/tagged/', 'schedule ys_cache_tagged_pages 60' ], 'Clear the page that links to the product once' );
+        expect_same( [ null, null, null, true, true ], [ $stored( '/tagged/' ), $stored( '/tagged/', 'd', 'color=red' ), $stored( '/tagged/', 'm' ), is_array( $stored( '/tagged-other/' ) ),
+            is_array( $stored( '/en/tagged/' ) ) ], 'Every copy of that page is gone, and nothing else' );
+        $nextSecond();
+        expect_same( [ 'MISS', 'HIT', 'HIT' ], [ $header( $fetch( '/tagged/' ), 'x-ys-cache' ), $header( $fetch( '/tagged/' ), 'x-ys-cache' ), $header( $fetch( '/tagged-other/' ), 'x-ys-cache' ) ],
+            'The page is rendered again by the next visitor' );
+        $runTags( [ 'tagged ' ], 'A page rendered after the change is current' );
+        expect_same( [ 'HIT', '' ], [ $header( $fetch( '/tagged/' ), 'x-ys-cache' ), (string) file_get_contents( $tagEvents() ) ], 'The change is done' );
+        @unlink( $root . '/events.log' );
+
         // 推測式預取的排除（購物車、結帳、帳戶頁等）由 YSCachePrefetch::excludeUncached() 負責，見 tests/prefetch.php。
         expect_same( [ 'guest' => [ 'mode' => 'prefetch', 'eagerness' => 'moderate' ], 'disabled' => null,
             'prerender' => [ 'mode' => 'prerender', 'eagerness' => 'moderate' ], 'conservative' => [ 'mode' => 'prefetch', 'eagerness' => 'conservative' ],
@@ -2338,6 +2411,7 @@ namespace {
             'early_paths' => '', 'early_pixel_shell' => false, 'guest_template' => false ], json_decode( $fetch( '/__save/' )['body'], true ), 'Sanitize and save the 0.2 settings' );
         $nextSecond();
         expect_same( 'MISS', $header( $fetch( '/clean/' ), 'x-ys-cache' ), 'Saving settings clears the early cache' );
+        expect_same( '', $tagFile(), 'Clearing the whole site clears the tag index' );
         expect_same( 'HIT', $header( $fetch( '/clean/?campaign_ref=spring' ), 'x-ys-cache' ), 'The reader honors the newly ignored parameter' );
         // 購物車訪客交給 WordPress（serve_cart_visitors 關閉）時，迷你購物車片段同樣不寫入、也不送給只帶 WooCommerce 工作階段 cookie 的請求。
         $offFragments = $post( $fragmentsUrl, [ $wooSessionCookie ] );

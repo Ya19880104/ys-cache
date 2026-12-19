@@ -67,7 +67,13 @@ final class WP_Comment {
 }
 
 final class WP_Term {
-    public function __construct( public string $taxonomy, public int $term_id = 0 ) {}
+    public string $slug;
+    public int $term_taxonomy_id;
+
+    public function __construct( public string $taxonomy, public int $term_id = 0 ) {
+        $this->slug = 'term-' . $term_id;
+        $this->term_taxonomy_id = $term_id;
+    }
 }
 
 final class WC_Product {
@@ -273,7 +279,7 @@ function get_term_by( string $field, int $value, string $taxonomy ): WP_Term|fal
 }
 
 function wc_get_product_visibility_term_ids(): array {
-    return [ 'outofstock' => 101, 'featured' => 102 ];
+    return [ 'outofstock' => 101, 'featured' => 102, 'rated-4' => 104, 'rated-5' => 105 ];
 }
 
 function wc_get_page_permalink( string $page ): string {
@@ -349,6 +355,10 @@ function get_day_link( int $year, int $month, int $day ): string {
 
 function home_url( string $path ): string {
     return 'https://store.example.test' . $path;
+}
+
+function wp_parse_url( string $url ): array|false {
+    return parse_url( $url );
 }
 
 /** catalog_term_ids：商品所屬的分類項目（預設是分類 9 與標籤 12）。沒有分類法時跟 WordPress 一樣直接回傳空陣列、不查詢。 */
@@ -511,7 +521,7 @@ function request( bool $scoped = true ): void {
     $GLOBALS['purges'] = 0;
     $GLOBALS['scoped_purges'] = $GLOBALS['scoped_content'] = $GLOBALS['catalog_term_queries'] = $GLOBALS['queries'] = [];
     $GLOBALS['filter_overrides'] = [];
-    $GLOBALS['adjacent_calls'] = $GLOBALS['adjacent_attempts'] = [];
+    $GLOBALS['adjacent_calls'] = $GLOBALS['adjacent_attempts'] = $GLOBALS['tagged'] = [];
     $GLOBALS['logged_in'] = false;
     $GLOBALS['can_manage'] = false;
     $GLOBALS['can_translate'] = false;
@@ -519,13 +529,20 @@ function request( bool $scoped = true ): void {
     $_POST = [];
     $_SERVER['REQUEST_METHOD'] = 'GET';
     // 逐頁清除的回呼：回傳 scoped_result（預設 null，等於舊版沒有回傳值的回呼；false 表示沒有逐頁清除）。
-    ( new YSCacheInvalidation( static function (): void {
+    // 快取標籤的回呼：記下標籤，鍵是當時已經送出幾批網址；tags_fail 時丟出例外。
+    $GLOBALS['invalidation'] = new YSCacheInvalidation( static function (): void {
         ++$GLOBALS['purges'];
     }, $scoped ? static function ( array $urls, bool $content ): ?bool {
         $GLOBALS['scoped_purges'][] = $urls;
         $GLOBALS['scoped_content'][] = $content;
         return $GLOBALS['scoped_result'] ?? null;
-    } : null ) )->register();
+    } : null, static function ( array $tags ): void {
+        $GLOBALS['tagged'][ count( $GLOBALS['scoped_purges'] ) ] = $tags;
+        if ( ! empty( $GLOBALS['tags_fail'] ) ) {
+            throw new RuntimeException( 'Tag failure' );
+        }
+    } );
+    $GLOBALS['invalidation']->register();
 }
 
 function expect_global( string $hook, ...$args ): void {
@@ -535,6 +552,9 @@ function expect_global( string $hook, ...$args ): void {
     fire( 'shutdown' );
     assert_count( 1, $hook . ' after shutdown' );
     assert_scoped( [], $hook );
+    if ( $GLOBALS['tagged'] !== [] ) {
+        throw new RuntimeException( $hook . ': no cache tags when the whole site is purged' );
+    }
 }
 
 function assert_scoped( array $expected, string $label ): void {
@@ -601,6 +621,7 @@ function urls( string ...$paths ): array {
 }
 
 require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
+require dirname( __DIR__ ) . '/src/YSCacheTags.php';
 
 $page = new WP_Post( 10, 'page', 'publish', 0, 'about' );
 $draft = new WP_Post( 10, 'page', 'draft', 0, 'about' );
@@ -3552,5 +3573,360 @@ if ( $GLOBALS['adjacent_calls'] !== [
     throw new RuntimeException( 'The remaining lookups by group, not by language: ' . json_encode( [ $GLOBALS['adjacent_calls'], $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
 }
 unset( $GLOBALS['pll_adjacent'], $GLOBALS['adjacent_pool'] );
+
+// T 快取標籤：一次請求的變更換成其他頁面要找的標籤（YSCacheTags；標籤的寫法見 tests/tags.php）。整理成好讀的寫法比對：
+// - shows 12：每一種顯示這篇內容的頁面；content 12：顯示它內文或摘要的；price 12：顯示它價格的。
+// - links /blog/news：連到這個網址的頁面；cards /product/x：連結之後有價格的。
+// - lists 12：列出它那一類內容的清單；values：依價格或評價決定的商品清單。
+$assertTags = static function ( array $expected, string $label ): void {
+    // 產生標籤時出錯會被略過（頁面等到期）：再算一次，讓錯誤丟出來。
+    $tags = ( new ReflectionMethod( YSCacheInvalidation::class, 'changedTags' ) )->invoke( $GLOBALS['invalidation'] );
+    if ( $GLOBALS['tagged'] !== ( $tags === [] ? [] : [ 1 => $tags ] ) ) {
+        throw new RuntimeException( $label . ': the tags follow the first batch of URLs, got ' . json_encode( $GLOBALS['tagged'] ) );
+    }
+    $rest = $tags;
+    $found = [];
+    $take = static function ( string $name, array $needed ) use ( $tags, &$rest, &$found ): bool {
+        if ( $needed === [] || array_diff( $needed, $tags ) !== [] ) {
+            return false;
+        }
+        $rest = array_diff( $rest, $needed );
+        $found[] = $name;
+        return true;
+    };
+    $tagged = YangSheep\Cache\YSCacheTags::class;
+    foreach ( array_keys( ( new ReflectionProperty( YSCacheInvalidation::class, 'changes' ) )->getValue( $GLOBALS['invalidation'] ) ) as $id ) {
+        if ( ! $take( 'shows ' . $id, $tagged::shownTags( $id ) ) ) {
+            $take( 'content ' . $id, $tagged::shownTags( $id, 'c' ) );
+            $take( 'price ' . $id, $tagged::shownTags( $id, 'p' ) );
+        }
+        if ( isset( $GLOBALS['posts'][ $id ] ) ) {
+            $take( 'lists ' . $id, $tagged::listTags( $GLOBALS['posts'][ $id ] ) );
+        }
+    }
+    foreach ( array_unique( (array) preg_replace( '/\A\w+ /', '', (array) preg_grep( '~\A(?:links|cards) ~', $expected ) ) ) as $path ) {
+        $take( 'links ' . $path, $tagged::linkTags( home_url( $path ) ) ) || $take( 'cards ' . $path, $tagged::linkTags( home_url( $path ), true ) );
+    }
+    $take( 'values', [ '$product' ] );
+    sort( $found );
+    sort( $expected );
+    if ( $found !== $expected || $rest !== [] ) {
+        throw new RuntimeException( $label . ': expected ' . json_encode( $expected, JSON_UNESCAPED_SLASHES ) . ', got ' . json_encode( $found, JSON_UNESCAPED_SLASHES )
+            . ' and ' . json_encode( array_values( $rest ), JSON_UNESCAPED_SLASHES ) );
+    }
+};
+$tagSite = static function () use ( $fixturePosts ): void {
+    $GLOBALS['posts'] = $fixturePosts;
+    $GLOBALS['object_terms'] = [ 12 => [ 5, 6 ], 21 => [ 9, 12 ] ];
+    $GLOBALS['options'] = [ 'home' => 'https://store.example.test', 'page_for_posts' => 30 ];
+    $GLOBALS['db'] = $GLOBALS['pll_posts'] = $GLOBALS['pll_groups'] = $GLOBALS['pll_terms'] = [];
+    unset( $GLOBALS['category_permalinks'], $GLOBALS['date_permalinks'], $GLOBALS['author_permalinks'] );
+};
+/** 一次請求：$prepare 改網站的設定（request() 之前），$steps 觸發掛鉤。 */
+$tagCase = static function ( string $label, array $expected, callable $steps, ?callable $prepare = null ) use ( $tagSite, $assertTags ): void {
+    $tagSite();
+    $prepare === null || $prepare();
+    request();
+    $steps();
+    fire( 'shutdown' );
+    assert_count( 0, $label );
+    $assertTags( $expected, $label );
+};
+/** 依核心的順序更新一篇文章。$announced 為 false 時沒有 pre_post_update（外掛自己觸發 wp_after_insert_post）。 */
+$edit = static function ( int $id, array $fields, bool $announced = true ): void {
+    $before = $GLOBALS['posts'][ $id ];
+    $after = clone $before;
+    foreach ( $fields as $field => $value ) {
+        $after->$field = $value;
+    }
+    if ( $announced ) {
+        fire( 'pre_post_update', $id, get_object_vars( $after ) );
+    }
+    $GLOBALS['posts'][ $id ] = $after;
+    if ( $after->post_status !== $before->post_status ) {
+        fire( 'transition_post_status', $after->post_status, $before->post_status, $after );
+    }
+    fire( 'wp_after_insert_post', $id, $after, true, $before );
+};
+$with = static fn ( string $name, $value = true ): callable => static function () use ( $name, $value ): void {
+    $GLOBALS[ $name ] = $value;
+};
+
+// T1 文章與頁面的欄位。只改留言、修改時間或沒有改變的儲存：其他頁面不變。
+foreach ( [ true, false ] as $announced ) {
+    $how = $announced ? '' : ' without pre_post_update';
+    $tagCase( 'title' . $how, [ 'shows 12', 'links /blog/news' ], static fn () => $edit( 12, [ 'post_title' => 'News!' ], $announced ) );
+    $tagCase( 'slug' . $how, [ 'shows 12', 'links /blog/news', 'links /blog/fresh-news' ], static fn () => $edit( 12, [ 'post_name' => 'fresh-news' ], $announced ) );
+    $tagCase( 'password' . $how, [ 'shows 12', 'links /blog/news' ], static fn () => $edit( 12, [ 'post_password' => 'x' ], $announced ) );
+    $tagCase( 'content' . $how, [ 'content 12' ], static fn () => $edit( 12, [ 'post_content' => 'More' ], $announced ) );
+    $tagCase( 'excerpt' . $how, [ 'content 12' ], static fn () => $edit( 12, [ 'post_excerpt' => 'More' ], $announced ) );
+    $tagCase( 'author' . $how, [ 'shows 12' ], static fn () => $edit( 12, [ 'post_author' => 4 ], $announced ) );
+    $tagCase( 'date' . $how, [ 'shows 12', 'lists 12' ], static fn () => $edit( 12, [ 'post_date' => '2026-09-01 08:00:00' ], $announced ) );
+    $tagCase( 'no change' . $how, [], static fn () => $edit( 12, [], $announced ) );
+    $tagCase( 'menu order' . $how, [ 'lists 10' ], static fn () => $edit( 10, [ 'menu_order' => 3 ], $announced ) );
+    $tagCase( 'parent page' . $how, [ 'shows 10', 'links /about', 'lists 10' ], static fn () => $edit( 10, [ 'post_parent' => 30 ], $announced ) );
+    $tagCase( 'post type' . $how, [ 'shows 12', 'links /blog/news', 'links /tomes/news', 'lists 12' ], static fn () => $edit( 12, [ 'post_type' => 'tome' ], $announced ) );
+    $tagCase( 'title and content' . $how, [ 'shows 12', 'links /blog/news' ], static fn () => $edit( 12, [ 'post_title' => 'News!', 'post_content' => 'More' ], $announced ) );
+    // 固定網址含日期或作者時，連到它的頁面也要更新（舊網址與新網址）。
+    $tagCase( 'date in the address' . $how, [ 'shows 12', 'lists 12', 'links /blog/2026/11/news', 'links /blog/2026/09/news' ],
+        static fn () => $edit( 12, [ 'post_date' => '2026-09-01 08:00:00' ], $announced ), $with( 'date_permalinks' ) );
+    $tagCase( 'author in the address' . $how, [ 'shows 12', 'links /blog/by-3/news', 'links /blog/by-4/news' ],
+        static fn () => $edit( 12, [ 'post_author' => 4 ], $announced ), $with( 'author_permalinks' ) );
+    // 下架：連到它的頁面要拿掉連結；清單上的它由「顯示」找到，不必找沒有它的清單。
+    $tagCase( 'unpublish' . $how, [ 'shows 12', 'links /blog/news' ], static fn () => $edit( 12, [ 'post_status' => 'draft' ], $announced ) );
+}
+$unpublished = static function ( string $status ) use ( $news ): callable {
+    return static function () use ( $news, $status ): void {
+        $GLOBALS['posts'][12] = clone $news;
+        $GLOBALS['posts'][12]->post_status = $status;
+    };
+};
+$tagCase( 'publish a draft', [ 'shows 12', 'links /blog/news', 'lists 12' ], static fn () => $edit( 12, [ 'post_status' => 'publish' ] ), $unpublished( 'draft' ) );
+$tagCase( 'a scheduled post goes online', [ 'shows 12', 'links /blog/news', 'lists 12' ], static function () use ( $news ): void {
+    $GLOBALS['posts'][12] = $news;
+    fire( 'transition_post_status', 'publish', 'future', $news );
+}, $unpublished( 'future' ) );
+// 剛建立的文章還沒有頁面顯示它或連到它：只有清單會多出它。
+$tagCase( 'a new post', [ 'lists 12' ], static function () use ( $news ): void {
+    fire( 'transition_post_status', 'publish', 'new', $news );
+    fire( 'wp_after_insert_post', 12, $news, false, null );
+} );
+$tagCase( 'move to trash', [ 'shows 12', 'links /blog/news', 'links /blog/news__trashed' ], static fn () => $trashNews() );
+$tagCase( 'delete for good', [ 'shows 12', 'links /blog/news' ], static function () use ( $news ): void {
+    fire( 'before_delete_post', 12, $news );
+    fire( 'deleted_term_relationships', 12, [ 5 ], 'category' );
+    unset( $GLOBALS['posts'][12] );
+    fire( 'deleted_post', 12, $news );
+} );
+$tagCase( 'a comment', [], static fn () => fire( 'wp_insert_comment', 1, $GLOBALS['comments'][1] ) );
+$tagCase( 'two posts', [ 'shows 12', 'links /blog/news', 'content 10' ], static function () use ( $edit ): void {
+    $edit( 12, [ 'post_title' => 'News!' ] );
+    $edit( 10, [ 'post_content' => 'More' ] );
+} );
+
+// T2 文章的 meta。SEO 欄位與頁面範本只影響自己的頁面；自訂欄位只有在同一次請求也儲存了那篇內容時才算（瀏覽計數由訪客的瀏覽寫入）。
+$tagCase( 'featured image', [ 'shows 12' ], static fn () => fire( 'updated_post_meta', 1, 12, '_thumbnail_id', 18 ) );
+$tagCase( 'SEO title', [], static fn () => fire( 'updated_post_meta', 1, 12, 'rank_math_title', 'x' ) );
+$tagCase( 'page template', [], static fn () => fire( 'updated_post_meta', 1, 10, '_wp_page_template', 'wide.php' ) );
+$tagCase( 'a field the site shows', [ 'shows 12' ], static function (): void {
+    $GLOBALS['filter_overrides']['ys_cache_rendered_post_meta'] = static fn ( bool $rendered, string $key ): bool => $rendered || $key === '_badge';
+    fire( 'updated_post_meta', 1, 12, '_badge', 'x' );
+} );
+foreach ( [ 'subtitle' => [ 'shows 12' ], '_internal' => [], 'rank_math_seo_score' => [] ] as $field => $expected ) {
+    $tagCase( 'save a post with ' . $field, $expected, static function () use ( $edit, $field ): void {
+        fire( 'updated_post_meta', 1, 12, $field, 'x' );
+        $edit( 12, [] );
+    } );
+}
+$tagCase( 'a view counter while another post is saved', [ 'content 10' ], static function () use ( $edit ): void {
+    fire( 'updated_post_meta', 1, 12, 'views', '9' );
+    $edit( 10, [ 'post_content' => 'More' ] );
+} );
+$tagCase( 'a custom field of a product saved through WooCommerce', [ 'shows 21', 'cards /product/linen-shirt' ], static function (): void {
+    fire( 'woocommerce_before_product_object_save', new WC_Product( 21, [ 'weight' => '1' ] ) );
+    fire( 'updated_post_meta', 1, 21, 'badge', 'x' );
+    fire( 'woocommerce_update_product', 21, new WC_Product( 21 ) );
+} );
+
+// T3 分類、語言與其他關係。
+$GLOBALS['terms'] += [ 17 => new WP_Term( 'product_cat', 17 ), 101 => new WP_Term( 'product_visibility', 101 ), 102 => new WP_Term( 'product_visibility', 102 ),
+    104 => new WP_Term( 'product_visibility', 104 ), 105 => new WP_Term( 'product_visibility', 105 ) ];
+$relate = static function ( int $id, array $add, array $remove, string $taxonomy ): void {
+    foreach ( $add as $term ) {
+        fire( 'add_term_relationship', $id, $term, $taxonomy );
+        $GLOBALS['object_terms'][ $id ][] = $term;
+        fire( 'added_term_relationship', $id, $term, $taxonomy );
+    }
+    if ( $remove !== [] ) {
+        fire( 'delete_term_relationships', $id, $remove, $taxonomy );
+        $GLOBALS['object_terms'][ $id ] = array_values( array_diff( $GLOBALS['object_terms'][ $id ], $remove ) );
+        fire( 'deleted_term_relationships', $id, $remove, $taxonomy );
+    }
+};
+$tagCase( 'a category', [ 'shows 12', 'lists 12' ], static fn () => $relate( 12, [ 2 ], [], 'category' ) );
+$tagCase( 'a category in the address', [ 'shows 12', 'lists 12', 'links /blog/5/news', 'links /blog/6/news' ], static fn () => $relate( 12, [ 2 ], [ 5 ], 'category' ),
+    $with( 'category_permalinks' ) );
+$tagCase( 'a product category', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], static fn () => $relate( 21, [ 11 ], [], 'product_cat' ) );
+$tagCase( 'a featured product', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], static fn () => $relate( 21, [ 102 ], [], 'product_visibility' ) );
+$tagCase( 'a new star rating', [ 'price 21', 'cards /product/linen-shirt', 'values' ], static fn () => $relate( 21, [ 105 ], [ 104 ], 'product_visibility' ) );
+$tagCase( 'in stock and no longer featured', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], static fn () => $relate( 21, [], [ 101, 102 ], 'product_visibility' ) );
+$tagCase( 'a shipping class', [], static fn () => fire( 'added_term_relationship', 21, 16, 'product_shipping_class' ) );
+$tagCase( 'a language', [ 'shows 41', 'links /blog/moving', 'links /en/blog/moving', 'lists 41' ], static function () use ( $moving ): void {
+    $GLOBALS['posts'][41] = $moving;
+    $GLOBALS['object_terms'][41] = [];
+    $GLOBALS['pll_posts'][41] = 'zh';
+    fire( 'add_term_relationship', 41, 201, 'language' );
+    $GLOBALS['pll_posts'][41] = 'en';
+    fire( 'added_term_relationship', 41, 201, 'language' );
+    fire( 'deleted_term_relationships', 41, [ 200 ], 'language' );
+} );
+
+// T4 商品：價格只影響顯示價格的頁面與依價格決定的清單；卡片的連結之後有價格，圖片或價格改變時也從連結找。
+$card = [ 'price 21', 'cards /product/linen-shirt', 'values' ];
+foreach ( [ '_price', '_regular_price', '_sale_price', '_wc_average_rating', '_wc_review_count' ] as $field ) {
+    $tagCase( $field, $card, static fn () => fire( 'updated_post_meta', 1, 21, $field, '5' ) );
+    $tagCase( $field . ' of a variation', $card, static fn () => fire( 'updated_post_meta', 1, 22, $field, '5' ) );
+}
+foreach ( [ '_thumbnail_id', '_product_image_gallery' ] as $field ) {
+    $tagCase( $field . ' of a product', [ 'shows 21', 'cards /product/linen-shirt' ], static fn () => fire( 'updated_post_meta', 1, 21, $field, '18' ) );
+    $tagCase( $field . ' of a variation', [ 'content 21' ], static fn () => fire( 'updated_post_meta', 1, 22, $field, '18' ) );
+}
+$crud = static function ( int $id, ?array $changes ): callable {
+    return static function () use ( $id, $changes ): void {
+        if ( $changes !== null ) {
+            fire( 'woocommerce_before_product_object_save', new WC_Product( $id, array_fill_keys( $changes, 'x' ) ) );
+        }
+        fire( $id === 22 ? 'woocommerce_update_product_variation' : 'woocommerce_update_product', $id, new WC_Product( $id ) );
+    };
+};
+foreach ( [
+    'name' => [ 'shows 21', 'links /product/linen-shirt' ], 'slug' => [ 'shows 21', 'links /product/linen-shirt' ],
+    'image_id' => [ 'shows 21', 'cards /product/linen-shirt' ], 'a field of another plugin' => [ 'shows 21', 'cards /product/linen-shirt' ],
+    'category_ids' => [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], 'featured' => [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ],
+    'menu_order' => [ 'lists 21', 'values' ], 'description' => [ 'content 21' ], 'attributes' => [ 'content 21' ],
+    'regular_price' => $card, 'date_on_sale_from' => $card, 'backorders' => $card, 'tax_class' => $card,
+    'weight' => [], 'upsell_ids' => [], 'purchase_note' => [],
+] as $field => $expected ) {
+    $tagCase( 'WooCommerce saves ' . $field, $expected, $crud( 21, [ $field, 'stock_quantity' ] ) );
+}
+$tagCase( 'WooCommerce saves unknown changes', [ 'shows 21', 'cards /product/linen-shirt' ], $crud( 21, null ) );
+$tagCase( 'WooCommerce saves a price and a description', [ ...$card, 'content 21' ], $crud( 21, [ 'sale_price', 'description' ] ) );
+$tagCase( 'WooCommerce saves a variation price', $card, $crud( 22, [ 'regular_price' ] ) );
+$tagCase( 'WooCommerce saves a variation description', [ 'content 21' ], $crud( 22, [ 'description' ] ) );
+$tagCase( 'WooCommerce saves a variation weight', [], $crud( 22, [ 'weight' ] ) );
+$tagCase( 'a variation is added', [ 'content 21' ], static fn () => fire( 'transition_post_status', 'publish', 'new', $variation ) );
+$tagCase( 'publish a product', [ 'shows 24', 'links /product/coming-soon', 'lists 24', 'values' ], static fn () => $edit( 24, [ 'post_status' => 'publish' ] ) );
+// 組合商品的價格區間由子商品算出。
+$grouped = static function (): void {
+    $GLOBALS['posts'][50] = new WP_Post( 50, 'product', 'publish', 0, 'gift-set' );
+    $GLOBALS['object_terms'][50] = [ 17 ];
+    $GLOBALS['db']['grouped'] = [ 50 => [ 21 ] ];
+};
+$set = [ 'price 50', 'cards /product/gift-set' ];
+$tagCase( 'a price inside a grouped product', [ ...$card, ...$set ], static fn () => fire( 'updated_post_meta', 1, 21, '_price', '5' ), $grouped );
+$tagCase( 'a name inside a grouped product', [ 'shows 21', 'links /product/linen-shirt' ], static fn () => $edit( 21, [ 'post_title' => 'Shirt' ] ), $grouped );
+$tagCase( 'delete a product of a grouped product', [ 'shows 21', 'links /product/linen-shirt', ...$set, 'values' ], static fn () => fire( 'before_delete_post', 21, $product ), $grouped );
+
+// T5 庫存：數量只在商品自己的頁面；有貨狀態換了卡片上的按鈕。隱藏缺貨商品的商店，商品從清單消失或再出現；變體缺貨只改價格區間。
+$hidden = static function (): void {
+    $GLOBALS['options']['woocommerce_hide_out_of_stock_items'] = 'yes';
+};
+$status = static fn ( int $id ): callable => static fn () => fire( $id === 22 ? 'woocommerce_variation_set_stock_status' : 'woocommerce_product_set_stock_status', $id, 'outofstock', new WC_Product( $id ) );
+$tagCase( 'a stock quantity', [], static fn () => fire( 'woocommerce_product_set_stock', new WC_Product( 21 ) ) );
+$tagCase( 'out of stock', $card, $status( 21 ) );
+$tagCase( 'out of stock in a shop that hides it', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], $status( 21 ), $hidden );
+$tagCase( 'a variation out of stock', [], $status( 22 ) );
+$tagCase( 'a variation out of stock in a shop that hides it', $card, $status( 22 ), $hidden );
+$tagCase( 'a variation and then the product', $card, static function () use ( $status ): void {
+    $status( 22 )();
+    $status( 21 )();
+    $status( 22 )();
+} );
+$tagCase( 'out of stock inside a grouped product', $card, $status( 21 ), $grouped );
+$tagCase( 'out of stock inside a grouped product in a shop that hides it', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values', ...$set ], $status( 21 ),
+    static function () use ( $grouped, $hidden ): void {
+        $grouped();
+        $hidden();
+    } );
+$tagCase( 'a translated product shares the stock', [ ...$card, 'price 121', 'cards /en/product/linen-shirt-en' ], $status( 21 ), static function () use ( $englishProduct ): void {
+    $GLOBALS['posts'][121] = $englishProduct;
+    $GLOBALS['pll_posts'] = [ 21 => 'zh', 121 => 'en' ];
+    $GLOBALS['pll_groups'] = [ [ 'zh' => 21, 'en' => 121 ] ];
+} );
+// 庫存寫入之後在 shutdown 改的價格，沒有 WooCommerce 的同步訊號：當成改價。
+$tagCase( 'a price written at shutdown', $card, static function (): void {
+    fire( 'woocommerce_product_set_stock', new WC_Product( 21 ) );
+    add_action( 'shutdown', static fn () => fire( 'updated_post_meta', 2, 21, '_price' ), 10, 0 );
+} );
+
+// T6 圖片：換檔案或替代文字時，用到它的頁面都要更新；剛上傳的與補產生缺少的尺寸不算。
+$used = static function (): void {
+    $GLOBALS['db'] = [ 'thumbnails' => [ 18 => [ 12 ] ], 'galleries' => [ 18 => [ 21 ] ] ];
+};
+$usedTags = [ 'shows 12', 'shows 21', 'cards /product/linen-shirt' ];
+foreach ( [ '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_image_alt' ] as $field ) {
+    $tagCase( $field . ' of an image in use', $usedTags, static fn () => fire( 'updated_post_meta', 1, 18, $field, 'x' ), $used );
+    $tagCase( $field . ' of an attached image', [ 'content 21' ], static fn () => fire( 'updated_post_meta', 1, 20, $field, 'x' ) );
+}
+$tagCase( 'delete an image in use', $usedTags, static fn () => fire( 'delete_attachment', 18, $media ), $used );
+$tagCase( 'delete an attached image', [ 'content 21' ], static fn () => fire( 'delete_attachment', 20, $productImage ) );
+$tagCase( 'the caption of an image in use', $usedTags, static function () use ( $media ): void {
+    $after = clone $media;
+    $after->post_excerpt = 'Caption';
+    fire( 'attachment_updated', 18, $after, $media );
+}, $used );
+$tagCase( 'a new upload', [], static function () use ( $productImage ): void {
+    fire( 'added_post_meta', 1, 20, '_wp_attached_file', '2026/12/new.jpg' );
+    fire( 'transition_post_status', 'inherit', 'new', $productImage );
+    fire( 'wp_after_insert_post', 20, $productImage, false, null );
+    fire( 'added_post_meta', 2, 20, '_wp_attachment_metadata', [ 'width' => 1 ] );
+} );
+$tagCase( 'the first alternative text of an attached image', [ 'content 21' ], static fn () => fire( 'added_post_meta', 1, 20, '_wp_attachment_image_alt', 'Soap' ) );
+$tagCase( 'a missing size made for a visitor', [], static function (): void {
+    $GLOBALS['action_stack'][] = 'wp_get_attachment_image_src';
+    fire( 'updated_post_meta', 1, 18, '_wp_attachment_metadata', [] );
+    fire( 'updated_post_meta', 1, 20, '_wp_attachment_metadata', [] );
+    array_pop( $GLOBALS['action_stack'] );
+}, $used );
+
+// T7 送出的時機：沒有逐頁清除（回呼回傳 false）或改為清除全站時不送標籤；標籤出錯時前後篇照樣清除。
+$tagSite();
+request();
+$GLOBALS['scoped_result'] = false;
+$edit( 12, [ 'post_title' => 'News!' ] );
+fire( 'shutdown' );
+if ( $GLOBALS['tagged'] !== [] ) {
+    throw new RuntimeException( 'No cache tags when nothing was purged page by page' );
+}
+foreach ( [ 'switch_theme', 'updated_option' ] as $hook ) {
+    $tagSite();
+    request();
+    $edit( 12, [ 'post_title' => 'News!' ] );
+    fire( $hook, 'blogname', 'a', 'b' );
+    fire( 'shutdown' );
+    assert_count( 1, 'a title and ' . $hook );
+    if ( $GLOBALS['tagged'] !== [] ) {
+        throw new RuntimeException( 'No cache tags when the whole site is purged by ' . $hook );
+    }
+}
+$adjacentReset();
+$GLOBALS['options'] = [ 'home' => 'https://store.example.test', 'page_for_posts' => 30 ];
+request();
+$GLOBALS['tags_fail'] = true;
+$edit( 12, [ 'post_title' => 'News!' ] );
+fire( 'shutdown' );
+unset( $GLOBALS['tags_fail'], $GLOBALS['adjacent_pool'] );
+if ( array_keys( $GLOBALS['tagged'] ) !== [ 1 ] || ( $GLOBALS['scoped_purges'][1] ?? null ) !== $newsNeighbours ) {
+    throw new RuntimeException( 'Failing cache tags keep the neighbours: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
+}
+
+// T8 TranslatePress：各語言的網址也算連到它的頁面。替身在最後才宣告，前面的測試等於沒有 TranslatePress。
+if ( ! class_exists( 'TRP_Translate_Press' ) ) {
+    final class TRP_Translate_Press {
+        public static function get_trp_instance(): self {
+            return new self();
+        }
+
+        public function get_component( string $name ): ?object {
+            return $name !== 'url_converter' ? null : new class {
+                public function get_url_for_language( string $language, string $url ): string {
+                    return $language === 'de_DE' ? str_replace( [ '.test/', '/news', '/linen-shirt' ], [ '.test/de/', '/neues', '/leinenhemd' ], $url ) : $url;
+                }
+            };
+        }
+    }
+}
+$german = static function (): void {
+    $GLOBALS['options']['trp_settings'] = [ 'publish-languages' => [ 'zh_TW', 'de_DE' ] ];
+};
+$tagCase( 'a title on a translated site', [ 'shows 12', 'links /blog/news', 'links /de/blog/neues' ], static fn () => $edit( 12, [ 'post_title' => 'News!' ] ), $german );
+$tagCase( 'a slug on a translated site', [ 'shows 12', 'links /blog/news', 'links /de/blog/neues', 'links /blog/fresh', 'links /de/blog/fresh' ],
+    static fn () => $edit( 12, [ 'post_name' => 'fresh' ] ), $german );
+$tagCase( 'a price on a translated site', [ ...$card, 'cards /de/product/leinenhemd' ], static fn () => fire( 'updated_post_meta', 1, 21, '_price', '5' ), $german );
+$tagCase( 'a category in the address on a translated site', [ 'shows 12', 'lists 12', 'links /blog/5/news', 'links /de/blog/5/neues', 'links /blog/6/news', 'links /de/blog/6/neues' ],
+    static fn () => $relate( 12, [ 2 ], [ 5 ], 'category' ), static function () use ( $german ): void {
+        $german();
+        $GLOBALS['category_permalinks'] = true;
+    } );
 
 echo "Content invalidation checks passed.\n";
