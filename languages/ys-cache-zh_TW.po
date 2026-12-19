@@ -1731,6 +1731,10 @@ msgid "The DoS protection settings file was rewritten automatically more than %d
 msgstr "DoS 防護的設定檔一小時內自動改寫超過 %d 次，已停止自動改寫，沿用最後一份。"
 
 #: src/Admin/YSCacheGuardAdmin.php
+msgid "The download could not start, because another plugin or the theme had already printed something. Run wp ys-cache guard export on the command line instead."
+msgstr "無法下載，因為其他外掛或佈景主題已經先輸出了內容。請改在命令列執行 wp ys-cache guard export。"
+
+#: src/Admin/YSCacheGuardAdmin.php
 msgid "You are not allowed to change these settings."
 msgstr "你的帳號沒有變更這些設定的權限。"
 
@@ -1884,20 +1888,30 @@ msgstr "PHP-FPM 回報 %1$d 個工作程序，比填入的 %2$d 個多，YS CACH
 msgid "You entered %1$d workers, but PHP-FPM reports a limit of %2$d. If that is right, YS CACHE does not notice when every worker is busy. Check pm.max_children with your host."
 msgstr "填入的工作程序是 %1$d 個，但 PHP-FPM 回報的上限是 %2$d。若 PHP-FPM 的數字正確，工作程序全部忙碌時 YS CACHE 會判斷不出來。請向主機商確認 pm.max_children。"
 
+#. translators: %s: version number of PHP.
+#: src/Admin/YSCacheGuardAdmin.php
+#, php-format
+msgid "On PHP %s, asking PHP-FPM for its status can crash a PHP process, so YS CACHE does not ask and only has its own count of running requests. PHP 8.4.28 and 8.5.13 fix this."
+msgstr "在 PHP %s 上，查詢 PHP-FPM 的狀態可能讓 PHP 程序當掉，所以 YS CACHE 不查詢，只有自己的請求計數可用。PHP 8.4.28 與 8.5.13 已修正這個問題。"
+
 #: src/Admin/YSCacheGuardAdmin.php
 msgid "PHP-FPM does not give its status here, so YS CACHE only has its own count of running requests."
 msgstr "這裡無法取得 PHP-FPM 的狀態，YS CACHE 只有自己的請求計數可用。"
 
-#. translators: %s: number of times.
+#. translators: 1: number of times, 2: date and time.
 #: src/Admin/YSCacheGuardAdmin.php
 #, php-format
-msgid "PHP-FPM ran out of workers %s time in the last 24 hours."
-msgid_plural "PHP-FPM ran out of workers %s times in the last 24 hours."
-msgstr[0] "最近 24 小時內，PHP-FPM 的工作程序全部用完 %s 次。"
+msgid "PHP-FPM ran out of workers %1$s time since %2$s."
+msgid_plural "PHP-FPM ran out of workers %1$s times since %2$s."
+msgstr[0] "從 %2$s 到現在，PHP-FPM 的工作程序全部用完 %1$s 次。"
 
 #: src/Admin/YSCacheGuardAdmin.php
 msgid "The diagnostics contain the records from those moments."
 msgstr "診斷包裡有當時的紀錄。"
+
+#: src/Admin/YSCacheGuardAdmin.php
+msgid "The hourly job has not run for more than a day, so daily totals may be missing. Check that WP-Cron runs on this site, as the same system user as the website."
+msgstr "每小時的彙總已經超過一天沒有執行，每日統計可能不完整。請確認這個網站的 WP-Cron 有在執行，而且執行它的系統使用者與網站相同。"
 
 #: src/Admin/YSCacheGuardAdmin.php
 msgid "For 1 request in 100, observation takes more than 1 ms. If that is too much for this site, turn it off."
@@ -2072,6 +2086,10 @@ msgid "Observation mode is off. This user cannot write to the guard folder, so i
 msgstr "觀察模式已關閉。這個使用者不能寫入防護資料夾，所以要到下一個網頁請求才會生效。"
 
 #: src/YSCacheGuardCli.php
+msgid "This user cannot see the guard folder of the website. If DoS protection was stopped, turn it on again on the DoS protection tab of the YS CACHE settings."
+msgstr "這個使用者看不到網站的防護資料夾。若 DoS 防護曾經停用，請到 YS CACHE 設定的「DoS 防護」分頁重新開啟。"
+
+#: src/YSCacheGuardCli.php
 msgid "Observation mode is on."
 msgstr "觀察模式已開啟。"
 
@@ -2084,6 +2102,10 @@ msgstr "觀察模式已開啟，從下一個網頁請求開始記錄。"
 #, php-format
 msgid "Could not write to %s."
 msgstr "無法寫入 %s。"
+
+#: src/YSCacheGuardCli.php
+msgid "This user cannot read the guard folder of the website, so the diagnostics have only the status and the daily totals. Download them from the YS CACHE settings instead."
+msgstr "這個使用者讀不到網站的防護資料夾，診斷包裡只有狀態與每日統計。請改從 YS CACHE 的設定頁下載。"
 
 #. translators: %s: path of a file.
 #: src/YSCacheGuardCli.php

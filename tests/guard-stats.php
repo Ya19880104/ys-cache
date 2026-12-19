@@ -2,11 +2,14 @@
 // DoS 防護的每日統計與診斷包（YSCacheGuardStats，設計 4.1、4.2 節，9.6 第 10、11 步）。這裡確認：
 // - 兩端的格式一致：drop-in 端（YSCacheEarlyGuard）真的寫出計數、紀錄與快照，再由這裡彙總。
 // - 計數檔：只併已經結束兩分鐘以上的小時、依網站時區分日、加總、直方圖、槽位分布；不合格的內容不算；組合太多時只留總耗時最多的。
-// - 統計存好之後才刪計數檔：存不了時留著，刪不掉時清空，都不會少算或算兩次。
-// - 對帳：FPM 碰到上限的次數在哪兩次讀數之間增加、連到 5 分鐘內最近的快照、FPM 重新啟動、先後顛倒的讀數。
+// - 統計存好之後才刪計數檔：存不了時留著，刪不掉時清空，存好之後、刪掉之前中斷時下一次認得出來，都不會少算或算兩次。
+// - 關閉觀察時的最後一次：還沒結束的這一小時也併。
+// - 對帳：FPM 碰到上限的次數在哪兩次讀數之間增加、連到 5 分鐘內最近的快照、FPM 重新啟動、先後顛倒的讀數；另一個 PHP-FPM（多台主機共用
+//   資料庫）的次數不互相比較。
 // - 請求紀錄：內部排程來源、反向代理的跡象，只看最近 24 小時。
 // - 時間上限：到時就停，沒併的計數檔留到下一次，不會少算或算兩次。
-// - 防護的成本（百分位數）、最近碰到上限的次數、狀態的文字、診斷包（由舊到新、欄位名稱、不含金鑰、資料夾不能用時不讀檔案）與檔名。
+// - 防護的成本（百分位數）、最近碰到上限的次數與從什麼時候算起、狀態的文字、診斷包（由舊到新、欄位名稱、不含金鑰、資料夾不能用時不讀檔案、
+//   下載途中輪替也完整）與檔名。
 // 預期值都是手算的。每小時彙總的排程、W 與來源的學習見 tests/guard-wp.php。
 
 namespace YangSheep\Cache {
@@ -68,13 +71,16 @@ namespace {
         return true;
     }
 
-    /** $GLOBALS['database_down'] 為真時寫不進去。 */
+    /** $GLOBALS['database_down'] 為真時寫不進去；$GLOBALS['interrupted'] 為真時寫進去之後中斷（別的外掛掛在 updated_option 上出錯）。 */
     function update_option( string $name, $value, $autoload = null ): bool {
         if ( ! empty( $GLOBALS['database_down'] ) ) {
             return false;
         }
         $GLOBALS['options'][ $name ] = $value;
         $GLOBALS['autoload'][ $name ] = $autoload;
+        if ( ! empty( $GLOBALS['interrupted'] ) ) {
+            throw new RuntimeException( 'Interrupted.' );
+        }
         return true;
     }
 
@@ -114,7 +120,7 @@ namespace {
     $root = str_replace( '\\', '/', sys_get_temp_dir() ) . '/ys-cache-guard-stats-' . bin2hex( random_bytes( 6 ) );
     $dir = $root . '/ys-cache-0-guard';
     mkdir( $dir . '/cnt', 0700, true );
-    $empty = [ 'v' => 1, 't' => 0, 'days' => [], 'fpm' => [ 0, 0 ], 'limits' => [], 'proxy' => [ 0, 0, 0 ] ];
+    $empty = [ 'v' => 1, 't' => 0, 'h' => 0, 'days' => [], 'fpm' => [ 0, 0, 0 ], 'limits' => [], 'proxy' => [ 0, 0, 0 ], 'done' => [] ];
     $blank = [ 'n' => [], 'd' => array_fill( 0, 18, 0 ), 'gu' => array_fill( 0, 11, 0 ), 'g' => [], 'over' => 0 ];
     $counter = static fn ( string $name, $content ) => file_put_contents( $dir . '/cnt/' . $name, is_string( $content ) ? $content : json_encode( $content ) );
     $clean = static function () use ( $dir ): void {
@@ -139,16 +145,16 @@ namespace {
             $GLOBALS['options'][ Guard::STATS_OPTION ] = $raw;
             expect_same( $empty, Stats::load(), 'Start over with ' . $case );
         }
-        $GLOBALS['options'][ Guard::STATS_OPTION ] = json_encode( [ 'v' => 1, 't' => '5', 'days' => [
+        $GLOBALS['options'][ Guard::STATS_OPTION ] = json_encode( [ 'v' => 1, 't' => '5', 'h' => '6', 'done' => [ 'a.json' => 7, 'b.json' => '8' ], 'days' => [
             '2026-12-18' => [ 'n' => [ 'anon|miss|2xx|admit' => [ 3, 300, 200, 150 ], 'anon|miss|2xx' => [ 1, 1, 1, 1 ], 'x|y|zxx|admit' => [ 1, 1, 1, 1 ], 'cust|miss|2xx|admit' => [ 1, 2, 3 ],
                 'bg|miss|2xx|admit' => [ 1, 2, 3, -4 ], 'cb:x|post|2xx|admit' => [ 1, 2, 3, '4' ], 'cb:s|post|2xx|admit' => 5, '*|*|*|admit' => [ 1, 2, 3, 4 ] ],
                 'd' => array_fill( 0, 17, 1 ), 'gu' => array_fill( 0, 11, 2 ), 'g' => [ 0 => 3, 5 => '1', 'x' => 2 ], 'over' => 1.5 ],
             '2026-12-17' => 'x',
-        ], 'fpm' => [ 100, -1 ], 'limits' => [ 'broken', [ 1, 2, 3, 4 ], [ 1, 2, 3, 4, 5 ], [ 1, 2, 3, '4', '' ], [ 1, 2, 3, 4, 'anon=1' ] ], 'proxy' => [ 1, 2, 3, 4 ] ] );
-        expect_same( [ 'v' => 1, 't' => 0, 'days' => [
+        ], 'fpm' => [ 100, 1, -1 ], 'limits' => [ 'broken', [ 1, 2, 3, 4 ], [ 1, 2, 3, 4, 5 ], [ 1, 2, 3, '4', '' ], [ 1, 2, 3, 4, 'anon=1' ] ], 'proxy' => [ 1, 2, 3, 4 ] ] );
+        expect_same( [ 'v' => 1, 't' => 0, 'h' => 0, 'days' => [
             '2026-12-18' => [ 'n' => [ 'anon|miss|2xx|admit' => [ 3, 300, 200, 150 ], '*|*|*|admit' => [ 1, 2, 3, 4 ] ], 'd' => array_fill( 0, 18, 0 ), 'gu' => array_fill( 0, 11, 2 ), 'g' => [ 0 => 3 ], 'over' => 0 ],
             '2026-12-17' => $blank,
-        ], 'fpm' => [ 0, 0 ], 'limits' => [ [ 1, 2, 3, 4, 'anon=1' ] ], 'proxy' => [ 0, 0, 0 ] ], Stats::load(), 'Keep only the valid parts' );
+        ], 'fpm' => [ 0, 0, 0 ], 'limits' => [ [ 1, 2, 3, 4, 'anon=1' ] ], 'proxy' => [ 0, 0, 0 ], 'done' => [ 'a.json' => 7 ] ], Stats::load(), 'Keep only the valid parts' );
         expect_same( [], $GLOBALS['cache_deletes'] ?? [], 'A page reads the option as usual' );
         Stats::load( true );
         expect_same( [ 'options:' . Guard::STATS_OPTION ], $GLOBALS['cache_deletes'], 'The rollup reads the option again' );
@@ -234,6 +240,54 @@ namespace {
         Stats::roll( $dir, null, $utc( 12, 0, 1 ) );
         expect_same( [ [], 1, false, $utc( 12, 0, 1 ) ], [ $names(), $saved()['days']['2026-12-19']['n']['anon|miss|2xx|admit'][0], $GLOBALS['autoload'][ Guard::STATS_OPTION ], $saved()['t'] ],
             'Count a file once even when it could not be deleted' );
+        // 存好之後、刪掉檔案之前中斷：下一次只刪，不再算一次；時間不夠、還沒輪到的檔案留著記號。內容變了的是新的檔案。
+        unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
+        $three = [ '2026121901-g0.json', '2026121901-g1.json', '2026121902-g0.json' ];
+        foreach ( $three as $name ) {
+            $counter( $name, $one );
+        }
+        $GLOBALS['interrupted'] = true;
+        try {
+            Stats::roll( $dir, null, $utc( 12 ) );
+            $end = 'returned';
+        } catch ( RuntimeException $error ) {
+            $end = $error->getMessage();
+        }
+        unset( $GLOBALS['interrupted'] );
+        $total = static fn (): int => $saved()['days']['2026-12-19']['n']['anon|miss|2xx|admit'][0];
+        expect_same( [ 'Interrupted.', 3, $three ], [ $end, $total(), $names() ], 'Interrupted after saving: the files are still there' );
+        $GLOBALS['micro'] = [ 1.0, 9.0 ];
+        Stats::roll( $dir, null, $utc( 12 ), 8.0 );
+        expect_same( [ 3, array_slice( $three, 1 ) ], [ $total(), $names() ], 'The next rollup deletes a counted file without counting it again' );
+        $counter( $three[1], [ 'n' => [ 'anon|miss|2xx|admit' => [ 5, 10, 5, 10 ] ] ] );
+        Stats::roll( $dir, null, $utc( 12 ) );
+        expect_same( [ 8, [] ], [ $total(), $names() ], 'A file that was not reached is still known as counted, and a changed file is new' );
+        $counter( $three[0], $one );
+        touch( $dir . '/cnt/' . $three[0], $utc( 12 ) );
+        Stats::roll( $dir, null, $utc( 12 ) );
+        expect_same( [ 9, [] ], [ $total(), $names() ], 'A new file with the same name counts' );
+        Stats::roll( $dir, null, $utc( 12 ) );
+        expect_same( [], $saved()['done'], 'Forget the files that are gone' );
+
+        // ---- 關閉觀察時的最後一次：還沒結束的這一小時也併（平常等到結束兩分鐘之後）
+        unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
+        foreach ( [ '2026121911-g0.json', '2026121912-g0.json', '2026121912-over.json', '2026121914-g0.json' ] as $name ) {
+            $counter( $name, $one );
+        }
+        Stats::roll( $dir, null, $utc( 12, 30 ), 99.0 * time() );
+        expect_same( [ 1, 3 ], [ $total(), count( $names() ) ], 'While observing, the current hour waits' );
+        Stats::roll( $dir, null, $utc( 12, 30 ), 99.0 * time(), true );
+        expect_same( [ 3, [ '2026121914-g0.json' ] ], [ $total(), $names() ], 'The last rollup takes the current hour, but nothing from the future' );
+        $clean();
+
+        // ---- 排程的彙總（沒有時間上限）另外記下時間；打開分頁時的彙總只更新 t
+        unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
+        Stats::roll( $dir, null, $utc( 12 ), 99.0 * time() );
+        expect_same( [ $utc( 12 ), 0 ], [ $saved()['t'], $saved()['h'] ], 'A rollup from the settings page is not the hourly job' );
+        Stats::roll( $dir, null, $utc( 13 ) );
+        Stats::roll( $dir, null, $utc( 14 ), 99.0 * time() );
+        expect_same( [ $utc( 14 ), $utc( 13 ) ], [ $saved()['t'], $saved()['h'] ], 'Remember when the hourly job last ran' );
+        unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
 
         // ---- 保留 30 天（12 月 20 日往前到 11 月 21 日），碰到上限的紀錄最多 200 筆
         $now = $utc( 18 );
@@ -257,14 +311,14 @@ namespace {
             0, 8, 8, $reached ?? '-', 8, 7, $number ? 8 : '-', $classes ] ) . "\n";
         // 一行紀錄有壞掉的位元組（寫到一半）：統計照樣存得了。
         file_put_contents( $dir . '/incidents.tsv', $incident( 5, 1, 11, "anon=\xe8\xa8" ) );
-        $GLOBALS['options'][ Guard::STATS_OPTION ] = json_encode( [ 'fpm' => [ $at, 10 ] ] + $empty );
+        $GLOBALS['options'][ Guard::STATS_OPTION ] = json_encode( [ 'fpm' => [ $at, 10, 0 ] ] + $empty );
         Stats::roll( $dir, [ 'max-children-reached' => 11 ], $at + 60 );
         expect_same( [ $at + 60, "anon=\u{fffd}" ], [ $saved()['t'], $saved()['limits'][0][4] ], 'Save the statistics in spite of a broken line' );
-        $reconcile = static function ( array $lines, int $reached, int $start = -5000, array $older = [], int $last = 0 ) use ( $dir, $empty, $at ): array {
+        $reconcile = static function ( array $lines, int $reached, int $start = -5000, array $older = [], int $last = 0, int $master = -5000 ) use ( $dir, $empty, $at ): array {
             file_put_contents( $dir . '/incidents.tsv', implode( '', $lines ) );
             file_put_contents( $dir . '/incidents.tsv.1', implode( '', $older ) );
-            $stats = Stats::reconcile( [ 'fpm' => [ $at + $last, 10 ] ] + $empty, $dir, [ 'max-children-reached' => $reached, 'start-time' => $at + $start ], $at + 3600 );
-            expect_same( [ $at + 3600, $reached ], $stats['fpm'], 'Remember this reading' );
+            $stats = Stats::reconcile( [ 'fpm' => [ $at + $last, 10, $at + $master ] ] + $empty, $dir, [ 'max-children-reached' => $reached, 'start-time' => $at + $start ], $at + 3600 );
+            expect_same( [ $at + 3600, $reached, $at + $start ], $stats['fpm'], 'Remember this reading' );
             return array_map( static fn ( array $row ): array => [ $row[0] - $at, $row[1] - $at, $row[2], $row[3], $row[4] ], $stats['limits'] );
         };
         expect_same( $empty, Stats::reconcile( $empty, $dir, null, $at ), 'Nothing to compare without a reading' );
@@ -288,13 +342,17 @@ namespace {
         expect_same( [ [ 2000, 2000, 12, 0, '' ] ], $reconcile( [ $incident( 2000, 0, 12 ) ], 12, 2000 ), 'A reading in the second of the restart' );
         expect_same( [ [ 2000, 3600, 12, 0, '' ] ], $reconcile( [], 12, 2000 ), 'Count everything since the restart' );
         expect_same( [], $reconcile( [], 0, 2000 ), 'A restart by itself is no event' );
+        // 另一個 PHP-FPM：啟動時間不同，又不晚於上次讀數（不是重新啟動）。次數是它自己的，不能和上次的比。
+        expect_same( [], $reconcile( [ $incident( 500, 1, 60 ) ], 77, -6000 ), 'The numbers of another PHP-FPM, started earlier' );
+        expect_same( [], $reconcile( [ $incident( 500, 1, 60 ) ], 77, -1 ), 'The numbers of another PHP-FPM, started later' );
+        expect_same( [ [ 0, 3600, 12, 0, '' ] ], $reconcile( [], 12, 0 ), 'A restart in the second of the last reading' );
         expect_same( [ [ 2000, 3600, 2, 0, '' ] ], $reconcile( [ $incident( 2500, 3, null ) ], 2, 2000 ), 'After a restart as well, a line without PHP-FPM status is no reading' );
         expect_same( [], $reconcile( [ $incident( 0, 0, 12 ), $incident( -5, 0, 13 ), $incident( 3601, 0, 14 ) ], 10 ), 'Only lines after the last reading, up to now' );
         expect_same( [ [ 90, 100, 1, 9, 'z=1' ] ], $reconcile( [ $incident( 200, 0, 11 ) ], 11, -5000, [ $incident( 90, 9, 10, 'z=1' ), $incident( 100, 0, 11 ) ] ), 'Read the rotated file first' );
         expect_same( [ [ 0, 4, 1, 8, 'earlier' ] ], $reconcile( [ $incident( -295, 8, 10, 'earlier' ), $incident( 4, 0, 11 ) ], 11 ), 'A snapshot from before the last reading' );
         expect_same( [ [ 0, 3600, 1, 0, '' ] ], $reconcile( [ "broken line\n", $incident( 3600, 0, 11 ) ], 11 ), 'Skip broken lines' );
         expect_same( 200, strlen( $reconcile( [ $incident( 5, 1, 11, str_repeat( 'c', 300 ) ) ], 11 )[0][4] ), 'Limit the length of the classes' );
-        expect_same( [ [ 1, 2, 3, 0, 'kept' ], [ $at, $at + 3600, 1, 0, '' ] ], Stats::reconcile( [ 'fpm' => [ $at, 10 ], 'limits' => [ [ 1, 2, 3, 0, 'kept' ] ] ] + $empty, $root, [ 'max-children-reached' => '11' ], $at + 3600 )['limits'],
+        expect_same( [ [ 1, 2, 3, 0, 'kept' ], [ $at, $at + 3600, 1, 0, '' ] ], Stats::reconcile( [ 'fpm' => [ $at, 10, 0 ], 'limits' => [ [ 1, 2, 3, 0, 'kept' ] ] ] + $empty, $root, [ 'max-children-reached' => '11' ], $at + 3600 )['limits'],
             'Add to the earlier events' );
         $clean();
 
@@ -308,7 +366,7 @@ namespace {
         $cron = [ 'r' => 'cron', 'st' => 'priv', 'ip' => '10.0.0.5', 'src' => 'cccccccc' ];
         $GLOBALS['suppressed'] = [];
         expect_same( [ [], [ 0, 0, 0 ] ], Stats::scanLogs( $dir, $now ), 'No log yet' );
-        Stats::reconcile( [ 'fpm' => [ $at, 10 ] ] + $empty, $dir, [ 'max-children-reached' => 10 ], $at + 60 );
+        Stats::reconcile( [ 'fpm' => [ $at, 10, 0 ] ] + $empty, $dir, [ 'max-children-reached' => 10 ], $at + 60 );
         Stats::mergeCounters( $empty, $root, $now );
         expect_same( [], $GLOBALS['suppressed'], 'Nothing to read is no warning, not even a suppressed one' );
         expect_same( [ [ '10.0.0.5' => [ 3, $now - 10 ], '127.0.0.1' => [ 1, $now - 60 ] ], [ 0, 0, 0 ] ],
@@ -352,32 +410,34 @@ namespace {
         expect_same( [ 0, 0 ], $cost( [ '2026-12-18' => [ 5 => 100 ], '2026-12-21' => [ 5 => 100 ] ] ), 'Other days do not count' );
         expect_same( [ 32, 1024 ], $cost( [ '2026-12-18' => [ 9 => 900 ], '2026-12-19' => [ 2 => 60, 4 => 30 ], '2026-12-20' => [ 3 => 8, 7 => 2 ] ] ), 'Add up today and yesterday' );
         expect_same( [ 4096, PHP_INT_MAX ], $cost( [ '2026-12-20' => [ 9 => 9, 10 => 1 ] ] ), 'The last bucket has no upper limit' );
-        // 碰到上限的次數：發現的時間在 $since 之後的才算。
+        // 碰到上限的次數：發現的時間在 $since 之後的才算；從最早的那一段開始算起；附近有沒有快照。
         $limits = [ 'limits' => [ [ 10, 100, 5, 0, '' ], [ 90, 101, 3, 7, 'anon=1' ], [ 101, 200, 1, 0, '' ] ] ] + $empty;
-        expect_same( [ 4, 1, 0, 9, 0 ], [ Stats::limitHits( $limits, 100 ), Stats::limitHits( $limits, 101 ), Stats::limitHits( $limits, 200 ), Stats::limitHits( $limits, 0 ), Stats::limitHits( $empty, 0 ) ],
-            'Count how often the limit was reached' );
+        expect_same( [ [ 4, 90, true ], [ 1, 101, false ], [ 0, 0, false ], [ 9, 10, true ], [ 0, 0, false ] ], [ Stats::limitHits( $limits, 100 ), Stats::limitHits( $limits, 101 ), Stats::limitHits( $limits, 200 ),
+            Stats::limitHits( $limits, 0 ), Stats::limitHits( $empty, 0 ) ], 'Count how often the limit was reached' );
 
         // ---- 狀態的文字：固定的英文，時間是網站時區
         $at = $utc( 10, 30 );
         $idle = [ 'mode' => 'off', 'stopped' => false, 'early' => false, 'recording' => false, 'directory' => '', 'problem' => 'location', 'free' => null, 'rev' => 0, 'written' => 0, 'workers' => 0,
-            'source' => '', 'manual' => 0, 'reported' => 0, 'seen' => 0, 'fpm' => null, 'cron' => [], 'stats' => $empty, 'error' => null, 'reader' => null ];
+            'source' => '', 'manual' => 0, 'reported' => 0, 'seen' => 0, 'fpm' => null, 'unsafe' => false, 'cron' => [], 'stats' => $empty, 'late' => false, 'error' => null, 'reader' => null ];
         expect_same( [ 'ys-cache: 0.0.0-guard-test', 'php: ' . PHP_VERSION . ' (cli)', 'time: 2026-12-19 18:30:00 +08:00', 'observation: off', 'early cache: not running, so nothing is recorded',
             'recording: no', 'folder: none (no writable storage outside the website folder)', 'config: none', 'workers: unknown, entered 0, reported by php-fpm 0, seen at once 0', 'php-fpm: no status',
-            'worker limit reached in the last 24 hours: 0', 'cost per request: no data', 'behind a proxy: no sign (0, 0, 0)', 'internal cron: none', 'last rollup: never', 'guard error: none',
+            'worker limit reached in the last 24 hours: no', 'cost per request: no data', 'behind a proxy: no sign (0, 0, 0)', 'internal cron: none', 'last rollup: never, by the hourly job: never', 'guard error: none',
             'reader error: none' ], Stats::statusLines( $idle, $at ), 'The status of a site without observation' );
         $error = [ 't' => $utc( 9 ), 'class' => 'TypeError', 'message' => "two\nlines\t here", 'file' => 'x.php', 'line' => 12, 'php' => '8.1.2', 'dropin' => '' ];
         $fpm = [ 'process-manager' => 'ondemand', 'active-processes' => 4, 'total-processes' => 5, 'listen-queue' => 1, 'listen-queue-len' => 511, 'max-children-reached' => 12, 'start-time' => $utc( 8 ) ];
         $active = [ 'mode' => 'observe', 'early' => true, 'recording' => true, 'directory' => '/store-guard', 'problem' => '', 'free' => 5 * 1048576 + 1048575, 'rev' => 3, 'written' => $utc( 7 ), 'workers' => 8,
             'source' => 'seen', 'manual' => 4, 'reported' => 5, 'seen' => 6, 'fpm' => $fpm, 'cron' => [ '10.0.0.1', '10.0.0.2' ], 'error' => $error, 'reader' => [ 'class' => '' ] + $error,
-            'stats' => [ 't' => $utc( 6 ), 'days' => [ '2026-12-19' => [ 'gu' => [ 4 => 98, 10 => 2 ] + array_fill( 0, 11, 0 ) ] + $blank ], 'limits' => [ [ 1, $at - 86400, 4, 0, '' ], [ 1, $at - 86399, 2, 0, '' ] ],
+            'stats' => [ 't' => $utc( 6 ), 'h' => $utc( 5 ), 'days' => [ '2026-12-19' => [ 'gu' => [ 4 => 98, 10 => 2 ] + array_fill( 0, 11, 0 ) ] + $blank ], 'limits' => [ [ 1, $at - 86400, 4, 0, '' ], [ $utc( 7 ), $at - 86399, 2, 0, '' ] ],
                 'proxy' => [ 100, 5, 3 ] ] + $empty ] + $idle;
         expect_same( [ 'observation: on', 'early cache: running', 'recording: yes', 'folder: /store-guard (ready, 5 MB free)', 'config: rev 3, written 2026-12-19 15:00:00 +08:00',
             'workers: 8 (seen), entered 4, reported by php-fpm 5, seen at once 6', 'php-fpm: ondemand, 4 of 5 busy, queue 1 of 511, worker limit reached 12 times since 2026-12-19 16:00:00 +08:00',
-            'worker limit reached in the last 24 hours: 2', 'cost per request: half up to 128 us, 99% over 4096 us', 'behind a proxy: probably (100, 5, 3)', 'internal cron: 10.0.0.1, 10.0.0.2',
-            'last rollup: 2026-12-19 14:00:00 +08:00', 'guard error: 2026-12-19 17:00:00 +08:00 TypeError: two lines here (x.php:12, PHP 8.1.2)', 'reader error: 2026-12-19 17:00:00 +08:00 (no details)' ],
+            'worker limit reached in the last 24 hours: 2 times since 2026-12-19 15:00:00 +08:00', 'cost per request: half up to 128 us, 99% over 4096 us', 'behind a proxy: probably (100, 5, 3)',
+            'internal cron: 10.0.0.1, 10.0.0.2', 'last rollup: 2026-12-19 14:00:00 +08:00, by the hourly job: 2026-12-19 13:00:00 +08:00', 'guard error: 2026-12-19 17:00:00 +08:00 TypeError: two lines here (x.php:12, PHP 8.1.2)', 'reader error: 2026-12-19 17:00:00 +08:00 (no details)' ],
             array_slice( Stats::statusLines( $active, $at ), 3 ), 'The status of a site with observation' );
         expect_same( [ 'observation: stopped (guard.off)', 'recording: unknown to this user' ], array_values( array_intersect_key( Stats::statusLines( [ 'stopped' => true, 'recording' => null ] + $active, $at ), [ 3 => 1, 5 => 1 ] ) ),
             'Stopped, and seen by another user' );
+        expect_same( 'php-fpm: not asked, because PHP ' . PHP_VERSION . ' can crash a worker when it is', Stats::statusLines( [ 'fpm' => null, 'unsafe' => true ] + $active, $at )[9], 'A PHP version that must not be asked' );
+        expect_same( 'last rollup: 2026-12-19 14:00:00 +08:00, by the hourly job: 2026-12-19 13:00:00 +08:00 (late)', Stats::statusLines( [ 'late' => true ] + $active, $at )[14], 'The hourly job is late' );
         foreach ( [ 'link' => 'a symbolic link', 'missing' => 'does not exist', 'file' => 'not a folder', 'owner' => 'belongs to another user', 'mode' => 'other users have permissions', 'write' => 'not writable' ] as $problem => $text ) {
             expect_same( 'folder: /store-guard (' . $text . ')', Stats::statusLines( [ 'problem' => $problem, 'free' => null ] + $active, $at )[6], 'The folder: ' . $problem );
         }
@@ -411,7 +471,7 @@ namespace {
         $reached = 5;
         $visit( 'miss' );
         set_static( 'held', [] );
-        $GLOBALS['options'][ Guard::STATS_OPTION ] = json_encode( [ 'fpm' => [ $utc( 10 ), 4 ] ] + $empty );
+        $GLOBALS['options'][ Guard::STATS_OPTION ] = json_encode( [ 'fpm' => [ $utc( 10 ), 4, $utc( 8 ) ] ] + $empty );
         $sources = Stats::roll( $dir, [ 'max-children-reached' => 5, 'start-time' => $utc( 8 ) ], $utc( 11, 5 ) );
         $day = $saved()['days']['2026-12-19'];
         expect_same( [ [ '10.169.0.69' => [ 3, $utc( 10, 30 ) ] ], [ 3, 2, 0 ], [ 'anon|miss|0xx|admit' => 3, 'cron:priv|cron|0xx|admit' => 3 ], [ 6 ], 6, 6, 0, [] ], [ $sources, $saved()['proxy'],
@@ -451,6 +511,18 @@ namespace {
         $refused = $export( [ 'problem' => 'owner' ] + $status );
         expect_same( [ false, false, false, false, true ], [ str_contains( $refused, 'oldest' ), str_contains( $refused, 'purge one' ), str_contains( $refused, 'earlier' ), str_contains( $refused, '{"n":51}' ),
             str_contains( $refused, '2026-12-19 {' ) ], 'A folder that cannot be used is not read; the statistics come from the database' );
+        // 下載途中有請求在輪替紀錄：下載的是開始時的內容，不多也不少（最舊的改名：Windows 上刪掉還開著的檔案，名稱要等關閉才空出來）。
+        $rotated = '';
+        foreach ( Stats::export( $status, $at ) as $index => $part ) {
+            $rotated .= $part;
+            if ( $index === 0 ) {
+                rename( $dir . '/log-2.tsv', $dir . '/log-3.tsv' );
+                rename( $dir . '/log-1.tsv', $dir . '/log-2.tsv' );
+                rename( $dir . '/log-0.tsv', $dir . '/log-1.tsv' );
+                file_put_contents( $dir . '/log-0.tsv', "newest\n" );
+            }
+        }
+        expect_same( $text, $rotated, 'The logs may rotate during the download' );
         remove_tree( $dir . '/incidents' );
         $GLOBALS['suppressed'] = [];
         expect_same( [ true, [] ], [ str_contains( $export( $status ), "\n== snapshots ==\n\n\n== incidents.tsv ==\n" ), $GLOBALS['suppressed'] ], 'No snapshots yet' );

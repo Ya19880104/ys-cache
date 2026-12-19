@@ -40,8 +40,7 @@ final class YSCacheGuardAdmin {
         self::authorize( self::SAVE );
         $posted = wp_unslash( $_POST );
         if ( ( $posted['reset'] ?? '' ) === '1' ) {
-            YSCacheGuard::resetSecret();
-            self::leave( 'reset' );
+            self::leave( YSCacheGuard::resetSecret() ? 'reset' : 'failed' );
         }
         self::leave( YSCacheGuard::saveSettings( array_intersect_key( $posted, [ 'mode' => true, 'workers' => true ] ), 'admin' ) ? 'saved' : 'failed' );
     }
@@ -52,13 +51,22 @@ final class YSCacheGuardAdmin {
         if ( wp_unslash( $_POST['on'] ?? '' ) === '1' ) {
             self::leave( YSCacheGuard::rescueOn() ? 'on' : 'on-failed' );
         }
-        self::leave( YSCacheGuard::rescueOff( 'admin' ) ? 'off' : 'off-failed' );
+        if ( YSCacheGuard::rescueOff( 'admin' ) ) {
+            self::leave( 'off' );
+        }
+        self::leave( YSCacheGuard::settings()['mode'] === 'off' ? 'off-failed' : 'failed' );
     }
 
-    /** 下載診斷包（YSCacheGuardStats::export()）：邊讀邊送，不整份放進記憶體。 */
+    /**
+     * 下載診斷包（YSCacheGuardStats::export()）：邊讀邊送，不整份放進記憶體。別的程式已經輸出過內容、標頭送不出去時不下載：沒有這些標頭，
+     * 瀏覽器會把檔案當成網頁，紀錄裡有訪客送來的文字。
+     */
     public static function handleExport(): void {
         self::authorize( self::EXPORT );
         YSCacheGuard::refresh();
+        if ( headers_sent() ) {
+            wp_die( esc_html__( 'The download could not start, because another plugin or the theme had already printed something. Run wp ys-cache guard export on the command line instead.', 'ys-cache' ), '', [ 'response' => 500 ] );
+        }
         $now = time();
         nocache_headers();
         header( 'Content-Type: text/plain; charset=UTF-8' );
@@ -239,15 +247,21 @@ final class YSCacheGuardAdmin {
             $alerts[] = [ 'warning', sprintf( __( 'You entered %1$d workers, but PHP-FPM reports a limit of %2$d. If that is right, YS CACHE does not notice when every worker is busy. Check pm.max_children with your host.', 'ys-cache' ), $status['manual'], $limit ) ];
         }
         if ( $status['fpm'] === null ) {
-            $alerts[] = [ 'info', __( 'PHP-FPM does not give its status here, so YS CACHE only has its own count of running requests.', 'ys-cache' ) ];
+            $alerts[] = [ 'info', $status['unsafe']
+                /* translators: %s: version number of PHP. */
+                ? sprintf( __( 'On PHP %s, asking PHP-FPM for its status can crash a PHP process, so YS CACHE does not ask and only has its own count of running requests. PHP 8.4.28 and 8.5.13 fix this.', 'ys-cache' ), PHP_VERSION )
+                : __( 'PHP-FPM does not give its status here, so YS CACHE only has its own count of running requests.', 'ys-cache' ) ];
         }
-        $hits = YSCacheGuardStats::limitHits( $status['stats'], $now - 86400 );
+        [ $hits, $from, $recorded ] = YSCacheGuardStats::limitHits( $status['stats'], $now - 86400 );
         if ( $hits > 0 ) {
-            $alerts[] = [ 'warning', YSCacheAdmin::sentences( [
-                /* translators: %s: number of times. */
-                sprintf( _n( 'PHP-FPM ran out of workers %s time in the last 24 hours.', 'PHP-FPM ran out of workers %s times in the last 24 hours.', $hits, 'ys-cache' ), number_format_i18n( $hits ) ),
-                __( 'The diagnostics contain the records from those moments.', 'ys-cache' ),
-            ] ) ];
+            $alerts[] = [ 'warning', YSCacheAdmin::sentences( array_filter( [
+                /* translators: 1: number of times, 2: date and time. */
+                sprintf( _n( 'PHP-FPM ran out of workers %1$s time since %2$s.', 'PHP-FPM ran out of workers %1$s times since %2$s.', $hits, 'ys-cache' ), number_format_i18n( $hits ), wp_date( 'Y-m-d H:i:s', $from ) ),
+                $recorded ? __( 'The diagnostics contain the records from those moments.', 'ys-cache' ) : '',
+            ] ) ) ];
+        }
+        if ( $status['late'] ) {
+            $alerts[] = [ 'warning', __( 'The hourly job has not run for more than a day, so daily totals may be missing. Check that WP-Cron runs on this site, as the same system user as the website.', 'ys-cache' ) ];
         }
         if ( YSCacheGuardStats::cost( $status['stats'], $now )[1] > self::COST_LIMIT ) {
             $alerts[] = [ 'warning', __( 'For 1 request in 100, observation takes more than 1 ms. If that is too much for this site, turn it off.', 'ys-cache' ) ];

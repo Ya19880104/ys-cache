@@ -16,11 +16,12 @@ defined( 'ABSPATH' ) || exit;
  *     $ wp ys-cache guard off
  *
  *     # Save the diagnostics to a file.
- *     $ wp ys-cache guard export --file=/tmp/guard.txt
+ *     $ wp ys-cache guard export --file="$HOME/guard.txt"
  */
 final class YSCacheGuardCli {
-    // 上面與各方法的說明是 wp help 顯示的文字，所以用英文。執行的使用者不是防護資料夾的擁有者時，off 與 on 只改選項，由下一個網頁請求
-    // 生效；status 與 export 看不到資料夾裡的東西（資料夾裡的檔案由網頁使用者寫入，不以別的身分去讀）。
+    // 上面與各方法的說明是 wp help 顯示的文字，所以用英文。執行的使用者用不了防護資料夾（不是擁有者，或看到另一個暫存目錄）時，off 與 on 只改
+    // 選項，由下一個網頁請求生效；on 看不出 guard.off 在不在，status 與 export 看不到資料夾裡的東西，都要說出來（資料夾裡的檔案由網頁使用者
+    // 寫入，不以別的身分去讀）。
 
     /**
      * Shows the status of DoS protection.
@@ -55,6 +56,9 @@ final class YSCacheGuardCli {
             \WP_CLI::error( __( 'Could not turn observation mode on again. Delete guard.off from the guard folder, then try again.', 'ys-cache' ) );
         }
         $status = YSCacheGuard::status();
+        if ( $status['problem'] !== '' ) {
+            \WP_CLI::warning( __( 'This user cannot see the guard folder of the website. If DoS protection was stopped, turn it on again on the DoS protection tab of the YS CACHE settings.', 'ys-cache' ) );
+        }
         if ( ! $status['early'] ) {
             \WP_CLI::warning( __( 'Nothing is recorded, because the early cache is not running on this site. See the HTML cache tab in the YS CACHE settings.', 'ys-cache' ) );
         }
@@ -71,9 +75,13 @@ final class YSCacheGuardCli {
      */
     public function export( array $arguments, array $options ): void {
         $file = (string) ( $options['file'] ?? '' );
+        // 新的檔案只有自己讀得到：裡面有網站的頁面與內部排程來源的位址。
+        $mask = umask( 0077 );
         $handle = @fopen( $file === '' ? 'php://output' : $file, 'wb' );
+        umask( $mask );
         $whole = $handle !== false;
-        foreach ( $whole ? YSCacheGuardStats::export( YSCacheGuard::status(), time() ) : [] as $part ) {
+        $status = YSCacheGuard::status();
+        foreach ( $whole ? YSCacheGuardStats::export( $status, time() ) : [] as $part ) {
             $whole = @fwrite( $handle, $part ) === strlen( $part ) && $whole;
         }
         if ( ! $whole ) {
@@ -81,6 +89,9 @@ final class YSCacheGuardCli {
             \WP_CLI::error( sprintf( __( 'Could not write to %s.', 'ys-cache' ), $file === '' ? 'php://output' : $file ) );
         }
         fclose( $handle );
+        if ( $status['problem'] !== '' ) {
+            \WP_CLI::warning( __( 'This user cannot read the guard folder of the website, so the diagnostics have only the status and the daily totals. Download them from the YS CACHE settings instead.', 'ys-cache' ) );
+        }
         if ( $file !== '' ) {
             /* translators: %s: path of a file. */
             \WP_CLI::success( sprintf( __( 'Diagnostics saved to %s.', 'ys-cache' ), $file ) );

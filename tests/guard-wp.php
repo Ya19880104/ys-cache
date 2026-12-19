@@ -15,10 +15,12 @@
 //   不建立資料夾，頁面照常交給 WordPress；儲存區是 symlink 或 junction、標記是 symlink、儲存區屬於別的使用者或 POSIX 上群組與其他人
 //   有權限時不寫；錯誤處理器把 @ 壓下的警告變成例外也照常交給 WordPress；命令列不寫標記；設定頁與全站後台的提示（每個欄位都經過
 //   跳脫；別的 PHP 版本留下的標記不算）。
-// - 每小時彙總：只在觀察開啟時排程、同一時間只有一個程序在做、drop-in 看到的忙碌數併入 W、學內部排程來源，config.json 的內容有變才遞增
-//   rev（統計本身見 tests/guard-stats.php）。
-// - 狀態：只讀、不含金鑰；資料夾不能用的原因、drop-in 現在會不會記錄、防護自己的錯誤標記。打開分頁時的彙總：間隔與時間上限
-//   （分頁、WP-CLI 見 tests/guard-admin.php）。
+// - 每小時彙總：只在觀察開啟時排程，排程不見了由下一個請求補回；命令列用不了資料夾時讓網頁請求的排程接手；同一時間只有一個程序在做、
+//   drop-in 看到的忙碌數併入 W、兩個 PHP-FPM 共用資料庫時 W 不來回、學內部排程來源，config.json 的內容有變才遞增 rev；關閉觀察時最後
+//   併一次（統計本身見 tests/guard-stats.php）。
+// - 資料庫拒絕寫入時不算成功；rev 從資料庫重新讀，不用長時間的程序留著的舊值。
+// - 狀態：只讀、不含金鑰；資料夾不能用的原因、drop-in 現在會不會記錄、每小時彙總是不是太久沒執行、防護自己的錯誤標記。打開分頁時的
+//   彙總：間隔與時間上限（分頁、WP-CLI 見 tests/guard-admin.php）。
 // - 停用外掛的清理；YS_CACHE_GUARD 為 false 時（子程序）完全不動作，讀取器失敗提示照常顯示。
 // Windows 沒有 posix 擴充：以 posix_geteuid() 替身，以及 YangSheep\Cache 命名空間裡的 is_link()、fileperms()、fileowner()、rename()、
 // chmod() 替身模擬 symlink、權限、擁有者與 rename 失敗，並記下設定的權限。真的連結在 Windows 以 mklink 建立（PHP 的 symlink() 要權限）。
@@ -300,8 +302,14 @@ namespace {
         $GLOBALS['primed'][] = $names;
     }
 
-    /** 選項快取：與 WordPress 相同存序列化過的原值，永遠與「資料庫」一致。 */
+    /**
+     * 選項快取：與 WordPress 相同存序列化過的原值，與「資料庫」一致；$GLOBALS['stale_cache'] 列出的是這個程序先前讀過、別的程序已經改掉的舊值
+     * （長時間執行的排程），刪掉快取之後才讀得到新的。
+     */
     function wp_cache_get( string $key, string $group = '' ) {
+        if ( $group === 'options' && isset( $GLOBALS['stale_cache'][ $key ] ) ) {
+            return maybe_serialize( $GLOBALS['stale_cache'][ $key ] );
+        }
         if ( $group !== 'options' || ! array_key_exists( $key, $GLOBALS['options'] ?? [] ) ) {
             return false;
         }
@@ -309,11 +317,21 @@ namespace {
     }
 
     function wp_cache_delete( string $key, string $group = '' ): bool {
+        if ( $group === 'options' ) {
+            unset( $GLOBALS['stale_cache'][ $key ] );
+        }
         return true;
     }
 
-    /** 與 WordPress 相同：值沒變不寫入；寫入後觸發 added_option 或 updated_option。自動載入旗標記在 autoload。 */
+    /**
+     * 與 WordPress 相同：值沒變不寫入；寫入後觸發 added_option 或 updated_option。自動載入旗標記在 autoload。$GLOBALS['database_down'] 為真時
+     * 資料庫拒絕寫入：只回傳 false，不丟例外。
+     */
     function update_option( string $name, $value, $autoload = null ): bool {
+        if ( ! empty( $GLOBALS['database_down'] ) ) {
+            return false;
+        }
+        unset( $GLOBALS['stale_cache'][ $name ] );
         $exists = array_key_exists( $name, $GLOBALS['options'] ?? [] );
         $old = $exists ? $GLOBALS['options'][ $name ] : false;
         if ( $exists && $old === $value ) {
@@ -1450,18 +1468,18 @@ namespace {
         // 十一、collect()：W 依 3.5 節偵測（static 取 total；碰過上限取 max active；FPM 重新啟動時 W_fpm 與 W_seen 歸零；W 已知時 total 比它大也取），
         // 值有變才遞增 rev。W 未知時池大小 32。這裡以每小時彙總的方式呼叫（collect( false )，自動來源）。
         expect_same( true, Guard::saveSettings( [ 'mode' => 'observe', 'workers' => 0 ], 'admin' ), 'Turn observation on without a manual W' );
-        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 100, 'total-processes' => 5, 'max-active-processes' => 5, 'max-children-reached' => 0 ];
+        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 1766000100, 'total-processes' => 5, 'max-active-processes' => 5, 'max-children-reached' => 0 ];
         Guard::collect( false );
         expect_same( [ 0, '', 32 ], [ Guard::configPayload()['workers'], Guard::configPayload()['workers_src'], Guard::configPayload()['slots'] ],
             'A dynamic pool that never hit its limit tells nothing: W stays unknown' );
-        $GLOBALS['fpm_status'] = [ 'process manager' => 'static', 'start time' => 100, 'total processes' => 12, 'max active processes' => 3, 'max children reached' => 0 ];
+        $GLOBALS['fpm_status'] = [ 'process manager' => 'static', 'start time' => 1766000100, 'total processes' => 12, 'max active processes' => 3, 'max children reached' => 0 ];
         Guard::collect( false );
         expect_same( [ 12, 'fpm', 16 ], [ Guard::configPayload()['workers'], Guard::configPayload()['workers_src'], Guard::configPayload()['slots'] ],
             'A static pool gives its size (status keys with spaces are accepted)' );
-        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 100, 'total-processes' => 9, 'max-active-processes' => 14, 'max-children-reached' => 2 ];
+        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 1766000100, 'total-processes' => 9, 'max-active-processes' => 14, 'max-children-reached' => 2 ];
         Guard::collect( false );
         expect_same( 14, Guard::configPayload()['workers'], 'After the limit was hit, max active processes is the limit' );
-        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 100, 'total-processes' => 20, 'max-active-processes' => 20, 'max-children-reached' => 0 ];
+        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 1766000100, 'total-processes' => 20, 'max-active-processes' => 20, 'max-children-reached' => 0 ];
         Guard::collect( false );
         expect_same( 20, Guard::configPayload()['workers'], 'More processes than the known W raise it' );
         $rev = $GLOBALS['options'][ Guard::REV_OPTION ]['rev'];
@@ -1470,16 +1488,16 @@ namespace {
         $runtime = $GLOBALS['options'][ Guard::RUNTIME_OPTION ];
         guard_store( Guard::RUNTIME_OPTION, array_replace( $runtime, [ 'w_seen' => 30 ] ) );
         expect_same( [ 30, 'seen', 34 ], [ Guard::configPayload()['workers'], Guard::configPayload()['workers_src'], Guard::configPayload()['slots'] ], 'W seen by the drop-in' );
-        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 200, 'total-processes' => 3, 'max-active-processes' => 3, 'max-children-reached' => 0 ];
+        $GLOBALS['fpm_status'] = [ 'process-manager' => 'dynamic', 'start-time' => 1766000200, 'total-processes' => 3, 'max-active-processes' => 3, 'max-children-reached' => 0 ];
         Guard::collect( false );
-        expect_same( [ 0, 0, 200, $rev + 1 ], [ $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'], $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_seen'],
+        expect_same( [ 0, 0, 1766000200, $rev + 1 ], [ $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'], $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_seen'],
             $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['fpm_start'], $GLOBALS['options'][ Guard::REV_OPTION ]['rev'] ], 'An FPM restart starts the detection over' );
         expect_same( true, Guard::saveSettings( [ 'workers' => 8 ], 'admin' ), 'Set a manual W' );
-        $GLOBALS['fpm_status'] = [ 'process-manager' => 'static', 'start-time' => 200, 'total-processes' => 8 ];
+        $GLOBALS['fpm_status'] = [ 'process-manager' => 'static', 'start-time' => 1766000200, 'total-processes' => 8 ];
         Guard::collect( false );
         expect_same( [ 8, 8, 'manual' ], [ $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'], Guard::configPayload()['workers'], Guard::configPayload()['workers_src'] ],
             'The manual W wins a tie' );
-        $GLOBALS['fpm_status'] = [ 'process-manager' => 'static', 'start-time' => 200, 'total-processes' => 999 ];
+        $GLOBALS['fpm_status'] = [ 'process-manager' => 'static', 'start-time' => 1766000200, 'total-processes' => 999 ];
         Guard::collect( false );
         expect_same( [ 256, 260 ], [ Guard::configPayload()['workers'], Guard::configPayload()['slots'] ], 'W is capped at 256' );
         $GLOBALS['fpm_status'] = false;
@@ -1806,7 +1824,7 @@ namespace {
         }
         expect_same( [ 'victim.json' ], array_values( array_diff( scandir( $outside ) ?: [], [ '.', '..' ] ) ), 'Nothing was written outside the storage area' );
 
-        // 十四、每小時彙總。排程：觀察開啟時才有，已經排定時不動；ensure() 只在要重寫時確認。
+        // 十四、每小時彙總。排程：觀察開啟時才有，已經排定時不動；不見了（另一個程序把它讀到的舊 cron 選項寫回去）由下一個請求補回。
         $GLOBALS['fpm_status'] = false;
         $GLOBALS['cron'] = [];
         $quiet = [ 'workers' => 8, 'cron_sources' => [], 'cron_exclude' => [ '10.0.0.7' ], 'cf_ranges' => [], 'tele_routes' => [], 'tele_actions' => [] ];
@@ -1825,16 +1843,21 @@ namespace {
         Guard::saveSettings( [ 'mode' => 'observe' ], 'admin' );
         expect_same( 123, $GLOBALS['cron'][ Guard::HOURLY_HOOK ][0], 'An event that is already scheduled stays' );
         guard_request();
+        expect_same( 123, $GLOBALS['cron'][ Guard::HOURLY_HOOK ][0], 'and a request leaves it alone' );
         $GLOBALS['cron'] = [];
-        $GLOBALS['cron_reads'] = 0;
+        $GLOBALS['option_writes'] = [];
         guard_request();
-        expect_same( [ [], 0 ], [ $GLOBALS['cron'], $GLOBALS['cron_reads'] ], 'A request with a current config.json does not look at the schedule' );
+        expect_same( [ [ Guard::HOURLY_HOOK ], [] ], [ array_keys( $GLOBALS['cron'] ), $GLOBALS['option_writes'] ], 'A request with a current config.json puts a lost event back' );
         Guard::touch( true );
+        $GLOBALS['cron'] = [];
         guard_request();
-        expect_same( [ Guard::HOURLY_HOOK ], array_keys( $GLOBALS['cron'] ), 'Rewriting config.json puts a lost event back' );
+        expect_same( [ Guard::HOURLY_HOOK ], array_keys( $GLOBALS['cron'] ), 'Rewriting config.json does so as well' );
         expect_same( [ true, [] ], [ Guard::rescueOff( 'admin' ), $GLOBALS['cron'] ], 'Turning the guard off at once removes the event' );
         expect_same( [ true, [ Guard::HOURLY_HOOK ] ], [ Guard::rescueOn(), array_keys( $GLOBALS['cron'] ) ], 'and turning it on again adds it' );
         expect_same( [ true, [] ], [ Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), $GLOBALS['cron'] ], 'Turning observation off removes the event' );
+        $GLOBALS['cron_reads'] = 0;
+        guard_request();
+        expect_same( [ [], 0 ], [ $GLOBALS['cron'], $GLOBALS['cron_reads'] ], 'Without observation, a request does not look at the schedule' );
         $GLOBALS['cron'][ Guard::HOURLY_HOOK ] = [ 123, 'hourly' ];
         Guard::hourly();
         expect_same( [], $GLOBALS['cron'], 'An event left behind removes itself' );
@@ -1859,6 +1882,21 @@ namespace {
         Guard::collect( false );
         unset( $GLOBALS['fake_owner'], $GLOBALS['fake_files'] );
         expect_same( [ true, false, [] ], [ is_file( $counts ), isset( $GLOBALS['options'][ Guard::STATS_OPTION ] ), $GLOBALS['root_files'] ], 'No rollup without a usable folder' );
+        // 系統排程以別的使用者從命令列跑：WordPress 已經把事件排到下一個小時，改成立即到期，下一個網頁請求觸發的 WP-Cron 才接得到。網頁請求
+        // 自己用不了資料夾時不改，否則每個請求都再觸發一次。
+        $GLOBALS['fake_now'] = time();
+        $next = [ $GLOBALS['fake_now'] + 3500, 'hourly' ];
+        foreach ( [ 'fpm-fcgi' => [ $next, 0 ], 'cli' => [ [ $GLOBALS['fake_now'], 'hourly' ], 1 ] ] as $sapi => $expected ) {
+            $GLOBALS['cron'][ Guard::HOURLY_HOOK ] = $next;
+            $GLOBALS['cleared_hooks'] = [];
+            $GLOBALS['fake_owner'] = [ key_of( $guardDir ) => 4242 ];
+            set_static( Storage::class, 'sapi', $sapi );
+            Guard::hourly();
+            set_static( Storage::class, 'sapi', 'fpm-fcgi' );
+            unset( $GLOBALS['fake_owner'] );
+            expect_same( $expected, [ $GLOBALS['cron'][ Guard::HOURLY_HOOK ], count( $GLOBALS['cleared_hooks'] ) ], 'No usable folder, from ' . $sapi );
+        }
+        unset( $GLOBALS['fake_now'] );
         unlink( $guardDir . '/hourly.lock' );
         Guard::hourly();
         $rolled = json_decode( (string) $GLOBALS['options'][ Guard::STATS_OPTION ], true );
@@ -1919,7 +1957,23 @@ namespace {
         $GLOBALS['fpm_status']['max-active-processes'] = 8;
         Guard::hourly();
         $rolled = json_decode( $GLOBALS['options'][ Guard::STATS_OPTION ], true );
-        expect_same( [ $rolled['t'], 3 ], $rolled['fpm'], 'The rollup keeps the reading of PHP-FPM' );
+        expect_same( [ [ $rolled['t'], 3, $started + 50 ], $rolled['t'] ], [ $rolled['fpm'], $rolled['h'] ], 'The rollup keeps the reading of PHP-FPM, and the time of the hourly job' );
+        // 兩個 PHP-FPM 共用資料庫（多台主機）：較早啟動的那個不是重新啟動，W 不會歸零，也不會每次都改寫 config.json。
+        [ $rev ] = $revision();
+        $first = $GLOBALS['fpm_status'];
+        $other = [ 'start-time' => $started + 20, 'max-children-reached' => 0, 'max-active-processes' => 1 ] + $first;
+        foreach ( [ $other, $first, $other ] as $GLOBALS['fpm_status'] ) {
+            Guard::hourly();
+            expect_same( [ 8, $started + 50, $rev ], [ $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'], $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['fpm_start'], $revision()[0] ], 'Another PHP-FPM is not a restart' );
+        }
+        // static 的程序數：同一個 PHP-FPM 正在換一個程序時少一個，不算變小；重新啟動之後才重新算。
+        foreach ( [ [ 12, 12, 0 ], [ 11, 12, 0 ], [ 10, 10, 10 ] ] as [ $total, $expected, $restart ] ) {
+            $GLOBALS['fpm_status'] = [ 'process-manager' => 'static', 'start-time' => $started + 50 + $restart, 'total-processes' => $total ] + $first;
+            Guard::hourly();
+            expect_same( $expected, $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'], 'A static pool with ' . $total . ' processes' );
+        }
+        guard_store( Guard::RUNTIME_OPTION, array_replace( $GLOBALS['options'][ Guard::RUNTIME_OPTION ], [ 'w_fpm' => 8, 'fpm_start' => $started + 50 ] ) );
+        $GLOBALS['fpm_status'] = $first;
 
         // 內部排程來源：24 小時內從內部網段呼叫 wp-cron.php 30 次以上；管理員排除的不記；30 天沒再出現的移除；最多 4 個。
         $now = time();
@@ -1955,6 +2009,50 @@ namespace {
         expect_same( [], $learned(), 'Replace a broken list' );
         $GLOBALS['fpm_status'] = false;
 
+        // rev：管理員在排程執行途中存檔（另一個程序），這個程序還留著舊的 rev。從資料庫重新讀，兩次改變不會拿到同一個號碼。
+        [ $rev ] = $revision();
+        $GLOBALS['stale_cache'][ Guard::REV_OPTION ] = [ 'rev' => $rev - 1, 'time' => 1, 'admin' => false ];
+        Guard::touch();
+        expect_same( $rev + 1, $revision()[0], 'Count on from the number in the database' );
+
+        // 資料庫拒絕寫入（update_option() 回傳 false）：不算成功，什麼都不改。
+        $GLOBALS['database_down'] = true;
+        $GLOBALS['option_writes'] = [];
+        $bytes = (string) file_get_contents( $config );
+        expect_same( [ false, false, false, $bytes, 'observe' ], [ Guard::saveSettings( [ 'workers' => 77 ], 'admin' ), Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), Guard::resetSecret(),
+            (string) file_get_contents( $config ), Guard::settings()['mode'] ], 'The database refuses the settings and the key' );
+        unset( $GLOBALS['database_down'] );
+        expect_same( [ true, true ], [ Guard::saveSettings( [], 'admin' ), Guard::resetSecret() ], 'Saving the same settings is fine, and so is a new key' );
+
+        // 關閉觀察：剩下的計數檔（包括這一小時的）併進每日總計，之後沒有排程會再併。已經關閉時不再做；命令列用不了資料夾時留著。
+        $late = static function () use ( $guardDir ): void {
+            file_put_contents( $guardDir . '/cnt/' . gmdate( 'YmdH' ) . '-g0.json', '{"n":{"anon|miss|2xx|admit":[1000,1,1,1]}}' );
+        };
+        $left = static fn (): array => [ count( glob( $guardDir . '/cnt/*' ) ), json_decode( (string) ( $GLOBALS['options'][ Guard::STATS_OPTION ] ?? '[]' ), true )['days'][ gmdate( 'Y-m-d' ) ]['n']['anon|miss|2xx|admit'][0] ?? 0 ];
+        foreach ( [ 'saveSettings' => static fn (): bool => Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), 'rescueOff' => static fn (): bool => Guard::rescueOff( 'admin' ) ] as $name => $stop ) {
+            Guard::rescueOn();
+            unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
+            $late();
+            Guard::hourly();
+            expect_same( [ 1, 0 ], $left(), 'The hourly job leaves the current hour alone' );
+            $job = json_decode( $GLOBALS['options'][ Guard::STATS_OPTION ], true )['h'];
+            expect_same( [ true, [ 0, 1000 ], $job ], [ $stop(), $left(), json_decode( $GLOBALS['options'][ Guard::STATS_OPTION ], true )['h'] ], $name . ' counts what is left' );
+            $late();
+            expect_same( [ true, [ 1, 1000 ] ], [ $stop(), $left() ], $name . ' when observation is already off' );
+        }
+        unlink( $guardDir . '/cnt/' . gmdate( 'YmdH' ) . '-g0.json' );
+        Guard::rescueOn();
+        $GLOBALS['hooks']['updated_option']['guard-test'] = [ static function ( string $name ): void {
+            if ( $name === Guard::STATS_OPTION ) {
+                throw new \RuntimeException( 'The database went away.' );
+            }
+        }, 1, 10 ];
+        $late();
+        expect_same( true, Guard::rescueOff( 'admin' ), 'An error in the last rollup does not matter' );
+        unset( $GLOBALS['hooks']['updated_option']['guard-test'] );
+        unlink( $guardDir . '/cnt/' . gmdate( 'YmdH' ) . '-g0.json' );
+        Guard::rescueOn();
+
         // 十五、狀態（設定頁的分頁、診斷包與 WP-CLI 共用）：只讀。drop-in 是 YS CACHE 的，觀察開啟。
         guard_set_auto( [] );
         expect_same( true, Guard::saveSettings( [ 'mode' => 'observe' ] + $quiet, 'admin' ), 'Turn observation on' );
@@ -1977,7 +2075,8 @@ namespace {
         expect_same( [ [], $listing, [ key_of( $guardDir ) ] ], [ $GLOBALS['option_writes'], scandir( $guardDir ), $GLOBALS['free_paths'] ], 'The status changes nothing' );
         expect_same( [ 'mode' => 'observe', 'stopped' => false, 'early' => true, 'recording' => true, 'directory' => $guardDir, 'problem' => '', 'free' => 1234, 'rev' => $revision()[0],
             'written' => filemtime( $config ), 'workers' => 11, 'source' => 'seen', 'manual' => 8, 'reported' => 5, 'seen' => 11 ], array_slice( $status, 0, 14, true ), 'The status' );
-        expect_same( [ 'fpm', 'cron', 'stats', 'error', 'reader' ], array_keys( array_slice( $status, 14, null, true ) ), 'The rest of the status' );
+        expect_same( [ 'fpm', 'unsafe', 'cron', 'stats', 'late', 'error', 'reader' ], array_keys( array_slice( $status, 14, null, true ) ), 'The rest of the status' );
+        expect_same( ! EarlyGuard::fpmStatusSafe( PHP_VERSION_ID ) && function_exists( 'fpm_get_status' ), $status['unsafe'], 'Whether PHP-FPM may be asked' );
         expect_same( [ 2, 1, false ], [ $status['fpm']['active-processes'], $status['fpm']['max-children-reached'], isset( $status['fpm']['procs'] ) ], 'PHP-FPM, without the list of requests' );
         expect_same( [ [ '10.0.0.5' ], 7, null, 'ParseError', 12 ], [ $status['cron'], $status['stats']['t'], $status['error'], $status['reader']['class'], $status['reader']['line'] ], 'Sources, statistics and errors' );
         $text = serialize( $status );
@@ -2026,12 +2125,16 @@ namespace {
         unset( $GLOBALS['fake_links'] );
         $GLOBALS['fake_owner'][ key_of( $guardDir ) ] = posix_geteuid() + 1;
         expect_same( array_merge( [ 'owner' ], $blind ), $reason(), 'The folder of another user' );
+        // 命令列用不了資料夾（別的使用者、另一個暫存目錄裡沒有）時看不出網站有沒有在記錄。
         set_static( Storage::class, 'sapi', 'cli' );
         expect_same( [ 'owner', null ], array_slice( $reason(), 0, 2 ), 'On the command line, another user cannot tell' );
         unset( $GLOBALS['fake_owner'] );
+        rename( $guardDir, $guardDir . '-away' );
+        expect_same( [ 'missing', null ], array_slice( $reason(), 0, 2 ), 'nor one with another temporary folder' );
+        rename( $guardDir . '-away', $guardDir );
+        set_static( Storage::class, 'sapi', 'fpm-fcgi' );
         $GLOBALS['fake_readonly'][ key_of( $guardDir ) ] = true;
         expect_same( array_merge( [ 'write' ], $blind ), $reason(), 'A read-only folder' );
-        set_static( Storage::class, 'sapi', 'fpm-fcgi' );
         unset( $GLOBALS['fake_readonly'] );
         set_static( Guard::class, 'separator', '/' );
         $GLOBALS['fake_perms'][ key_of( $guardDir ) ] = 040750;
@@ -2070,6 +2173,18 @@ namespace {
         expect_same( [ 'Error: TypeError: Broken (x.php line 3, PHP 8.1.2).', 'Error: TypeError (x.php line 3, PHP 8.1.2).', '' ], [ Guard::errorDetail( [ 'message' => 'Broken' ] + $record ),
             Guard::errorDetail( [ 'message' => '' ] + $record ), Guard::errorDetail( $blank ) ], 'The details of an error' );
 
+        // 每小時彙總超過一天沒執行（WP-Cron 沒有在跑，或用不了資料夾）：從上次執行，或上次改設定起算；打開分頁時的彙總不算，關閉時不看。
+        $late = static function ( int $job, int $saved, string $mode = 'observe' ): bool {
+            guard_store( Guard::STATS_OPTION, json_encode( [ 'v' => 1, 't' => $GLOBALS['fake_now'], 'h' => $job ] ) );
+            guard_store( Guard::REV_OPTION, array_replace( $GLOBALS['options'][ Guard::REV_OPTION ], [ 'time' => $saved ] ) );
+            $settings = maybe_unserialize( $GLOBALS['alloptions'][ Guard::OPTION ] );
+            guard_store( Guard::OPTION, [ 'mode' => $mode ] + $settings, true );
+            $late = Guard::status()['late'];
+            guard_store( Guard::OPTION, $settings, true );
+            return $late;
+        };
+        $day = $GLOBALS['fake_now'] - 86400;
+        expect_same( [ true, false, false, true, false ], [ $late( $day - 1, $day - 1 ), $late( $day, $day - 1 ), $late( 0, $day ), $late( 0, 0 ), $late( 0, 0, 'off' ) ], 'The hourly job has not run for a day' );
         // 打開分頁時先彙總一次：上次彙總是 10 分鐘以前（或時間在未來）時；併計數檔最多花 2 秒，沒併完的留給下一次。
         foreach ( [ [ 0, false ], [ -599, false ], [ -600, true ], [ 599, false ], [ 600, true ] ] as [ $offset, $expected ] ) {
             guard_store( Guard::STATS_OPTION, json_encode( [ 'v' => 1, 't' => $GLOBALS['fake_now'] + $offset ] ) );

@@ -1,11 +1,11 @@
 <?php
 // DoS 防護的設定頁分頁（YSCacheGuardAdmin）與 WP-CLI（YSCacheGuardCli）（設計 4.1、4.3 節，9.6 第 11 步）。這裡確認：
 // - 動作：先檢查權限與各自的 nonce；只把 mode 與 workers 交給 saveSettings()；立即停用、重新開啟、重設金鑰的結果與轉回的網址；
-//   下載診斷包的標頭與內容（子程序：它以 exit 結束），不含先前的輸出。
+//   下載診斷包的標頭與內容（子程序：它以 exit 結束），不含先前的輸出；標頭已經送不出去時不下載。
 // - 分頁：關閉、觀察中、立即停用之後各有哪些欄位與按鈕；每個表單用自己動作的 nonce、id 不重複；資料都經過跳脫；
 //   YS_CACHE_GUARD 為 false 時（子程序）只有說明，不註冊任何動作。
 // - 提示與狀態摘要：每一條的條件（含界線）與文字。
-// - 命令列：status、off、on、export；使用者不是防護資料夾的擁有者、設定存不了、檔案寫不完。
+// - 命令列：status、off、on、export；使用者不是防護資料夾的擁有者、看到另一個暫存目錄、設定存不了、檔案寫不完；匯出的檔案只有自己讀得到。
 // 防護本身用真的程式（見 tests/guard-wp.php），統計與診斷包的內容見 tests/guard-stats.php。
 
 namespace YangSheep\Cache {
@@ -39,6 +39,21 @@ namespace YangSheep\Cache {
         $GLOBALS['short_writes'] = max( 0, ( $GLOBALS['short_writes'] ?? 0 ) - 1 );
         return \fwrite( $handle, $short ? substr( $data, 0, intdiv( strlen( $data ), 2 ) ) : $data );
     }
+
+    /** 測試替身：$GLOBALS['umask'] 是目前的 umask（Windows 只認得擁有者的位元）。 */
+    function umask( int $mask ): int {
+        $before = $GLOBALS['umask'];
+        $GLOBALS['umask'] = $mask;
+        return $before;
+    }
+
+    /** 測試替身：記下以寫入方式打開檔案時的 umask。 */
+    function fopen( string $path, string $mode ) {
+        if ( $mode === 'wb' ) {
+            $GLOBALS['created'][] = $GLOBALS['umask'];
+        }
+        return \fopen( $path, $mode );
+    }
 }
 
 namespace YangSheep\Cache\Admin {
@@ -52,6 +67,11 @@ namespace YangSheep\Cache\Admin {
     /** 測試替身：標頭寫到 STDERR，由父程序核對。 */
     function header( string $line ): void {
         fwrite( STDERR, $line . "\n" );
+    }
+
+    /** 測試替身：$GLOBALS['headers_sent'] 為真時已經有內容送到瀏覽器。 */
+    function headers_sent(): bool {
+        return ! empty( $GLOBALS['headers_sent'] );
     }
 }
 
@@ -131,9 +151,10 @@ namespace {
         return $GLOBALS['options'][ $name ] ?? $default;
     }
 
+    /** 與 WordPress 相同：資料庫拒絕寫入時回傳 false，不丟例外。 */
     function update_option( string $name, $value, $autoload = null ): bool {
         if ( ! empty( $GLOBALS['database_down'] ) ) {
-            throw new RuntimeException( 'The database went away.' );
+            return false;
         }
         $GLOBALS['options'][ $name ] = $value;
         if ( $autoload === true ) {
@@ -488,6 +509,9 @@ namespace {
     $before = $secret();
     $post( 'handleSave', [ 'reset' => [ '1' ], 'mode' => 'observe' ] );
     expect_same( $before, $secret(), 'Only the reset button resets the key' );
+    $GLOBALS['database_down'] = true;
+    expect_same( [ sprintf( $home, 'failed' ), $before ], [ $post( 'handleSave', [ 'reset' => '1' ] ), $secret() ], 'The database refuses the new key' );
+    unset( $GLOBALS['database_down'] );
 
     // ---- 立即停用與重新開啟
     $off = $guardDir . '/guard.off';
@@ -499,8 +523,20 @@ namespace {
     unset( $GLOBALS['other_owner'] );
     expect_same( [ sprintf( $home, 'on' ), false, 'observe', true ], [ $post( 'handleOff', [ 'on' => '1' ] ), is_file( $off ), $mode(), is_file( $guardDir . '/config.json' ) ], 'Turn it on again' );
     $GLOBALS['other_owner'] = true;
+    $GLOBALS['database_down'] = true;
+    expect_same( [ sprintf( $home, 'failed' ), 'observe' ], [ $post( 'handleOff', [] ), $mode() ], 'Neither the folder nor the database can be written' );
+    unset( $GLOBALS['database_down'] );
     expect_same( [ sprintf( $home, 'off-failed' ), 'off' ], [ $post( 'handleOff', [] ), $mode() ], 'The folder cannot be written' );
     unset( $GLOBALS['other_owner'] );
+
+    // ---- 下載：別的程式已經輸出過內容時，檔案的標頭送不出去，瀏覽器會把紀錄當成網頁
+    $GLOBALS['headers_sent'] = true;
+    $end = '';
+    expect_same( [ '', 'die 500 The download could not start, because another plugin or the theme had already printed something. Run wp ys-cache guard export on the command line instead.' ],
+        [ printed( static function () use ( $post, &$end ): void {
+            $end = $post( 'handleExport', [] );
+        } ), $end ], 'No download without its headers' );
+    unset( $GLOBALS['headers_sent'] );
 
     // ---- 分頁的 HTML
     $render = static function ( string $result = '' ): string {
@@ -540,8 +576,10 @@ namespace {
     $stopQuestion = 'Stop DoS protection now? Recording ends with the next request, and stays off until you turn it on again.';
     $resetQuestion = 'Reset the guard key? New records can no longer be matched with the old ones.';
 
-    // 關閉（上面的停用寫不進資料夾，guard.off 不在）：不彙總、沒有提示、沒有「立即停用」。
+    // 關閉（上面的停用寫不進資料夾，guard.off 不在）：不彙總（停用時併過最後一次）、沒有提示、沒有「立即停用」。
     $GLOBALS['cron'] = [];
+    expect_same( true, isset( $GLOBALS['options'][ Guard::STATS_OPTION ] ), 'Stopping rolled up what was left' );
+    unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
     $html = $render();
     expect_same( 1, preg_match( '~\A\s*<section class="ys-cache-form" role="tabpanel" data-tab-panel="guard" id="ys-cache-panel-guard" aria-labelledby="ys-cache-tab-guard" hidden>~', $html ), 'The panel of the tab' );
     expect_same( [ [ 'ys_cache_guard_save', [ 'mode' => 'off' ], '' ], [ 'ys_cache_guard_off', [], $stopQuestion ], [ 'ys_cache_guard_export', [], '' ], [ 'ys_cache_guard_save', [ 'reset' => '1' ], $resetQuestion ] ],
@@ -598,16 +636,17 @@ namespace {
 
     // ---- 提示：每一條的條件
     $now = gmmktime( 12, 0, 0, 12, 19, 2026 );
-    $empty = [ 'v' => 1, 't' => 0, 'days' => [], 'fpm' => [ 0, 0 ], 'limits' => [], 'proxy' => [ 0, 0, 0 ] ];
+    $empty = [ 'v' => 1, 't' => 0, 'h' => 0, 'days' => [], 'fpm' => [ 0, 0, 0 ], 'limits' => [], 'proxy' => [ 0, 0, 0 ], 'done' => [] ];
     $fpm = [ 'process-manager' => 'ondemand', 'active-processes' => 2, 'total-processes' => 5, 'max-active-processes' => 5, 'max-children-reached' => 3, 'listen-queue' => 0, 'listen-queue-len' => 511,
         'start-time' => $now - 60 ];
     $good = [ 'mode' => 'observe', 'stopped' => false, 'early' => true, 'recording' => true, 'directory' => '/store-guard', 'problem' => '', 'free' => 67108864, 'rev' => 3, 'written' => $now - 3600, 'workers' => 5,
-        'source' => 'fpm', 'manual' => 0, 'reported' => 5, 'seen' => 0, 'fpm' => $fpm, 'cron' => [], 'stats' => $empty, 'error' => null, 'reader' => null ];
+        'source' => 'fpm', 'manual' => 0, 'reported' => 5, 'seen' => 0, 'fpm' => $fpm, 'unsafe' => false, 'cron' => [], 'stats' => $empty, 'late' => false, 'error' => null, 'reader' => null ];
     $alerts = static fn ( array $change ): array => admin_call( 'alerts', $change + $good, $now );
     $stats = static fn ( array $change ): array => [ 'stats' => $change + $empty ];
     /** 一半以上的請求在第 2 格（32 微秒），最慢的在 $bucket 格。 */
     $cost = static fn ( int $bucket ): array => $stats( [ 'days' => [ '2026-12-19' => [ 'gu' => [ 2 => 90, $bucket => 10 ] + array_fill( 0, 11, 0 ) ] ] ] );
-    $hits = static fn ( int $age, int $times ): array => $stats( [ 'limits' => [ [ 1, $now - $age, $times, 0, '' ] ] ] );
+    /** 從 $from 秒前到 $to 秒前之間碰到上限 $times 次，附近的快照是第 $snapshot 號。 */
+    $hits = static fn ( int $from, int $to, int $times, int $snapshot = 0 ): array => $stats( [ 'limits' => [ [ $now - $from, $now - $to, $times, $snapshot, '' ] ] ] );
     $error = [ 't' => $now - 60, 'class' => 'TypeError', 'message' => 'Broken', 'file' => 'x.php', 'line' => 12, 'php' => '8.1.2' ];
     $early = 'Nothing is recorded, because the early cache is not running on this site. See the HTML cache tab in the YS CACHE settings.';
     $folder = 'Nothing is recorded, because the guard folder cannot be used. ';
@@ -638,9 +677,14 @@ namespace {
         'W higher, but the limit was never reached' => [ [ 'workers' => 6, 'source' => 'manual', 'manual' => 6, 'fpm' => [ 'max-children-reached' => 0 ] + $fpm ], [] ],
         'no PHP-FPM status' => [ [ 'workers' => 6, 'source' => 'manual', 'manual' => 6, 'fpm' => null ],
             [ [ 'info', 'PHP-FPM does not give its status here, so YS CACHE only has its own count of running requests.' ] ] ],
-        'one limit' => [ $hits( 86399, 1 ), [ [ 'warning', 'PHP-FPM ran out of workers 1 time in the last 24 hours. The diagnostics contain the records from those moments.' ] ] ],
-        'many limits' => [ $hits( 60, 1200 ), [ [ 'warning', 'PHP-FPM ran out of workers 1,200 times in the last 24 hours. The diagnostics contain the records from those moments.' ] ] ],
-        'an old limit' => [ $hits( 86400, 3 ), [] ],
+        'a PHP version that must not ask' => [ [ 'workers' => 6, 'source' => 'manual', 'manual' => 6, 'fpm' => null, 'unsafe' => true ],
+            [ [ 'info', 'On PHP ' . PHP_VERSION . ', asking PHP-FPM for its status can crash a PHP process, so YS CACHE does not ask and only has its own count of running requests. PHP 8.4.28 and 8.5.13 fix this.' ] ] ],
+        'one limit' => [ $hits( 90000, 86399, 1, 7 ), [ [ 'warning', 'PHP-FPM ran out of workers 1 time since 2026-12-18 11:00:00. The diagnostics contain the records from those moments.' ] ] ],
+        'many limits' => [ $hits( 3600, 60, 1200, 7 ), [ [ 'warning', 'PHP-FPM ran out of workers 1,200 times since 2026-12-19 11:00:00. The diagnostics contain the records from those moments.' ] ] ],
+        'limits without a snapshot' => [ $hits( 3600, 60, 2 ), [ [ 'warning', 'PHP-FPM ran out of workers 2 times since 2026-12-19 11:00:00.' ] ] ],
+        'an old limit' => [ $hits( 90000, 86400, 3, 7 ), [] ],
+        'no hourly job' => [ [ 'late' => true ],
+            [ [ 'warning', 'The hourly job has not run for more than a day, so daily totals may be missing. Check that WP-Cron runs on this site, as the same system user as the website.' ] ] ],
         'a low cost' => [ $cost( 7 ), [] ],
         'a high cost' => [ $cost( 8 ), [ [ 'warning', 'For 1 request in 100, observation takes more than 1 ms. If that is too much for this site, turn it off.' ] ] ],
         'a full disk' => [ [ 'free' => 67108863 ], [ [ 'warning', 'Less than 64 MB is free on the disk of the guard folder, so snapshots and logs have stopped.' ] ] ],
@@ -704,15 +748,28 @@ namespace {
     $GLOBALS['other_owner'] = true;
     expect_same( [ [ 'Success: Observation mode is off. This user cannot write to the guard folder, so it takes effect with the next page request.' ], 'off', true ],
         [ $run( [ $command, 'off' ] ), $mode(), is_file( $guardDir . '/config.json' ) ], 'off by another user' );
-    expect_same( [ [ 'Success: Observation mode is on. Recording starts with the next page request.' ], 'observe' ], [ $run( [ $command, 'on' ] ), $mode() ], 'on by another user' );
+    $blind = 'Warning: This user cannot see the guard folder of the website. If DoS protection was stopped, turn it on again on the DoS protection tab of the YS CACHE settings.';
+    $partial = 'Warning: This user cannot read the guard folder of the website, so the diagnostics have only the status and the daily totals. Download them from the YS CACHE settings instead.';
+    expect_same( [ [ $blind, 'Success: Observation mode is on. Recording starts with the next page request.' ], 'observe' ], [ $run( [ $command, 'on' ] ), $mode() ], 'on by another user' );
     expect_same( 'recording: unknown to this user', $run( [ $command, 'status' ] )[5], 'Another user cannot tell' );
     file_put_contents( $off, '' );
     expect_same( [ 'Error: Could not turn observation mode on again. Delete guard.off from the guard folder, then try again.', 'cli' ], $run( [ $command, 'on' ] ), 'guard.off belongs to someone else' );
     unset( $GLOBALS['other_owner'] );
     unlink( $off );
+    // 看到另一個暫存目錄的使用者（系統服務各有自己的 /tmp）：資料夾不存在，網站的其實在別處。
+    rename( $guardDir, $guardDir . '-away' );
+    expect_same( [ [ $blind, 'Success: Observation mode is on. Recording starts with the next page request.' ], 'recording: unknown to this user' ], [ $run( [ $command, 'on' ] ), $run( [ $command, 'status' ] )[5] ],
+        'on with another temporary folder' );
+    rename( $guardDir . '-away', $guardDir );
+    // 資料庫拒絕寫入：資料夾寫得進去時 guard.off 照樣停用；兩邊都不行時才是失敗。
     $GLOBALS['database_down'] = true;
-    expect_same( [ 'Error: Could not save the DoS protection settings.', 'cli' ], $run( [ $command, 'off' ] ), 'off with the database down' );
+    $GLOBALS['other_owner'] = true;
+    expect_same( [ 'Error: Could not save the DoS protection settings.', 'cli' ], $run( [ $command, 'off' ] ), 'off with the database down, by another user' );
+    unset( $GLOBALS['other_owner'] );
+    expect_same( [ [ 'Success: DoS protection is stopped.' ], true ], [ $run( [ $command, 'off' ] ), is_file( $off ) ], 'off with the database down' );
     unset( $GLOBALS['database_down'] );
+    // 設定沒有變過（一直是觀察），config.json 由下一個網頁請求寫回來。
+    expect_same( [ [ 'Success: Observation mode is on. Recording starts with the next page request.' ], false ], [ $run( [ $command, 'on' ] ), is_file( $off ) ], 'on again' );
     file_put_contents( $dropin, '<?php // another plugin' );
     expect_same( [ 'Warning: ' . $early, 'Success: Observation mode is on. Recording starts with the next page request.' ], $run( [ $command, 'on' ] ), 'on without the early cache' );
     file_put_contents( $dropin, $mark );
@@ -720,6 +777,8 @@ namespace {
     file_put_contents( $guardDir . '/log-0.tsv', "a request\n" );
     $file = $root . '/export.txt';
     $quiet = null;
+    $GLOBALS['umask'] = 022;
+    $GLOBALS['created'] = [];
     $output = printed( static function () use ( $command, $run, &$quiet ): void {
         $quiet = $run( static fn () => $command->export( [], [] ) );
     } );
@@ -731,6 +790,11 @@ namespace {
     expect_same( $stable( $output ), $stable( (string) file_get_contents( $file ) ), 'The file and the standard output are the same' );
     $missing = $root . '/no/such/folder.txt';
     expect_same( [ 'Error: Could not write to ' . $missing . '.', 'cli' ], $run( static fn () => $command->export( [], [ 'file' => $missing ] ) ), 'The file cannot be created' );
+    expect_same( [ [ 0077, 0077, 0077, 0077 ], 022 ], [ $GLOBALS['created'], $GLOBALS['umask'] ], 'Only its owner can read a new file, and the umask of the command is put back' );
+    $GLOBALS['other_owner'] = true;
+    expect_same( [ [ $partial, 'Success: Diagnostics saved to ' . $file . '.' ], false ], [ $run( static fn () => $command->export( [], [ 'file' => $file ] ) ), str_contains( (string) file_get_contents( $file ), 'a request' ) ],
+        'Another user gets only the status and the totals' );
+    unset( $GLOBALS['other_owner'] );
     $GLOBALS['short_writes'] = 1;
     expect_same( [ 'Error: Could not write to ' . $file . '.', 'cli' ], $run( static fn () => $command->export( [], [ 'file' => $file ] ) ), 'The disk is full for a moment' );
 
