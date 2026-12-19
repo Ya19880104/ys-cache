@@ -243,6 +243,8 @@ foreach ( [
     '<input type="text" value="customer">' => false,
     '<input type="hidden" name="custom_session">' => false,
     '<input type="file">' => false,
+    '<input type="radio" name="kind" value="a">' => false,
+    '<select name="area"><option value="a">A</option></select>' => false,
     '<div class="cf-turnstile"></div>' => false,
     '<script>customScript();</script>' => false,
 ] as $field => $expected ) {

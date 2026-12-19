@@ -6,34 +6,42 @@ defined( 'ABSPATH' ) || exit;
 
 /** A local HTML entry can omit a reviewed form and its localized configuration. */
 final class YSCachePublicForms {
-    private const RECORD = "ys-public-form/2\n";
+    private const RECORD = "ys-public-form/3\n";
     private const CONTACT_RECORD = "ys-public-cf7/1\n";
     private const FORM = '<!--ys-cache-private-form-->';
     private const DATA = '/*ys-cache-private-form-config*/';
+    /** 每個短代碼：版本常數，接著是確認過的版本。 */
     private const VERSIONS = [
         'wpforms' => [ 'WPFORMS_VERSION', '2.0.5.1' ],
-        'fluentform' => [ 'FLUENTFORM_VERSION', '6.2.17' ],
+        'fluentform' => [ 'FLUENTFORM_VERSION', '6.2.17', '7.0.1' ],
         'jet_fb_form' => [ 'JET_FORM_BUILDER_VERSION', '3.6.8.2' ],
     ];
     private const HANDLES = [
         'fluentform' => 'fluent-form-submission',
         'jet_fb_form' => 'jet-form-builder-frontend-forms',
     ];
+    /** 短代碼渲染之後 WordPress 對表單標記的處理，依序試到和頁面上的相同；重播時照做一次。 */
+    private const FINISHES = [ [], [ 'decodeSpinner' ], [ 'templateText' ], [ 'templateText', 'decodeSpinner' ] ];
     private static array $captured = [];
+    /** Fluent Forms 的表單渲染期間觸發的掛鉤（名稱 => true）。 */
+    private static array $formHooks = [];
     private static ?array $enqueueStart = null;
     private static bool $enqueuePrinted = false;
     private static bool $nativeContent = false;
 
-    /** Only the installed native renderer and its reviewed frontend hooks may supply a fragment. */
-    private static function nativeRenderer( string $tag ): bool {
+    /**
+     * Only the installed native renderer and its reviewed frontend hooks may supply a fragment.
+     * Fluent Forms 可以放在一般頁面裡：內文和其他頁面一樣快取，只檢查渲染這張表單時實際觸發的掛鉤（$hooks）。
+     * 自訂程式可能在那裡登記頁尾輸出或腳本，帶出這位訪客的資料。
+     */
+    private static function nativeRenderer( string $tag, array $hooks = [] ): bool {
         global $shortcode_tags, $wp_filter;
-        if ( ! self::reviewedContentFilters() ) {
+        if ( $tag === 'fluentform' ? ! $hooks : ! self::reviewedContentFilters() ) {
             return false;
         }
         $roots = [ 'wpforms' => 'WPFORMS_PLUGIN_DIR', 'fluentform' => 'FLUENTFORM_DIR_PATH', 'jet_fb_form' => 'JET_FORM_BUILDER_PATH' ];
         $patterns = [
             'wpforms' => '~^wpforms_(?:frontend_|display_|field_properties|render_)~',
-            'fluentform' => '~^fluentform[/_](?:render|form_vars|form_settings|form_fields|load_form_instance)~',
             'jet_fb_form' => '~^jet-form-builder/(?:form-render|render|field-template|frontend|fields/)~',
         ];
         $root = defined( $roots[ $tag ] ) ? realpath( constant( $roots[ $tag ] ) ) : false;
@@ -42,7 +50,7 @@ final class YSCachePublicForms {
         }
         $callbacks = [ $shortcode_tags[ $tag ] ];
         foreach ( $wp_filter as $name => $hook ) {
-            if ( ! preg_match( $patterns[ $tag ], $name ) ) {
+            if ( $tag === 'fluentform' ? ! in_array( $name, $hooks, true ) : ! preg_match( $patterns[ $tag ], $name ) ) {
                 continue;
             }
             foreach ( $hook->callbacks ?? [] as $group ) {
@@ -50,6 +58,9 @@ final class YSCachePublicForms {
                     if ( $tag === 'wpforms' && $entry['function'] === '__return_true' && preg_match(
                         '~^wpforms_frontend_modern_is_field_requires_fieldset_(?:payment-checkbox|payment-multiple|radio|checkbox)$~D', $name
                     ) ) {
+                        continue;
+                    }
+                    if ( $tag === 'fluentform' && in_array( $entry['function'], [ '__return_true', '__return_false' ], true ) ) {
                         continue;
                     }
                     $callbacks[] = $entry['function'];
@@ -105,7 +116,7 @@ final class YSCachePublicForms {
 
     public static function available( string $tag ): bool {
         $spec = self::VERSIONS[ $tag ] ?? null;
-        if ( ! $spec || ! defined( $spec[0] ) || constant( $spec[0] ) !== $spec[1] || ! shortcode_exists( $tag ) ) {
+        if ( ! $spec || ! defined( $spec[0] ) || ! in_array( constant( $spec[0] ), array_slice( $spec, 1 ), true ) || ! shortcode_exists( $tag ) ) {
             return false;
         }
         if ( $tag === 'wpforms' && function_exists( 'wpforms' ) && wpforms()->is_pro() ) {
@@ -118,20 +129,21 @@ final class YSCachePublicForms {
         $versions = [];
         foreach ( self::VERSIONS as $tag => $spec ) {
             if ( self::available( $tag ) ) {
-                $versions[] = $tag . '/' . $spec[1];
+                $versions[] = $tag . '/' . constant( $spec[0] );
             }
         }
         if ( YSCacheIntegrations::supportsPublicContactForms() ) {
             $versions[] = 'cf7/' . WPCF7_VERSION;
         }
-        return $versions ? 'local-form/2:' . implode( ',', $versions ) : '';
+        return $versions ? 'local-form/3:' . implode( ',', $versions ) : '';
     }
 
     public static function capture(): void {
-        self::$captured = [];
+        self::$captured = self::$formHooks = [];
         self::$nativeContent = false;
         self::$enqueueStart = null;
         self::$enqueuePrinted = did_action( 'wp_enqueue_scripts' ) > 0;
+        add_filter( 'pre_do_shortcode_tag', [ self::class, 'observeForm' ], PHP_INT_MAX, 2 );
         add_filter( 'do_shortcode_tag', [ self::class, 'remember' ], PHP_INT_MAX, 3 );
         add_filter( 'the_content', [ self::class, 'reviewContent' ], PHP_INT_MAX );
         add_action( 'wp_enqueue_scripts', [ self::class, 'observeEnqueueStart' ], PHP_INT_MIN );
@@ -146,6 +158,21 @@ final class YSCachePublicForms {
         self::$enqueuePrinted = self::$enqueuePrinted || self::$enqueueStart !== [ ob_get_level(), ob_get_length() ];
     }
 
+    /** Fluent Forms 的短代碼要渲染了（其他外掛沒有代為輸出）：記下渲染期間觸發的掛鉤，到 remember() 為止。 */
+    public static function observeForm( $output, $tag ) {
+        if ( $output === false && $tag === 'fluentform' ) {
+            add_action( 'all', [ self::class, 'observeHook' ] );
+        }
+        return $output;
+    }
+
+    public static function observeHook( $name ): void {
+        if ( is_string( $name ) && str_starts_with( $name, 'fluent' ) ) {
+            self::$formHooks[ $name ] = true;
+        }
+    }
+
+    /** 這一頁自己的內容剛好有一個這張表單的短代碼，而且只指定表單 id。Fluent Forms 以外的表單還要獨占整頁內容。 */
     private static function ownsShortcode( string $tag, int $id ): bool {
         $post = get_queried_object();
         if ( ! $post instanceof \WP_Post || ! is_singular() ||
@@ -157,7 +184,7 @@ final class YSCachePublicForms {
         if ( $attrs !== [ ( $tag === 'jet_fb_form' ? 'form_id' : 'id' ) => (string) $id ] ) {
             return false;
         }
-        return self::sourceShortcode( $post->post_content ) === $matches[0][0];
+        return $tag === 'fluentform' || self::sourceShortcode( $post->post_content ) === $matches[0][0];
     }
 
     private static function sourceShortcode( string $content ): string {
@@ -184,6 +211,9 @@ final class YSCachePublicForms {
     }
 
     public static function remember( string $output, string $tag, $attrs ): string {
+        if ( $tag === 'fluentform' ) {
+            remove_action( 'all', [ self::class, 'observeHook' ] );
+        }
         if ( ! is_array( $attrs ) || $output === '' || ! doing_filter( 'the_content' ) ||
             ! in_the_loop() || get_the_ID() !== get_queried_object_id() ) {
             return $output;
@@ -199,7 +229,7 @@ final class YSCachePublicForms {
         if ( array_diff( array_keys( $attrs ), [ $idKey ] ) || ! ctype_digit( (string) ( $attrs[ $idKey ] ?? '' ) ) ) {
             return $output;
         }
-        self::$captured[] = [ 'tag' => $tag, 'id' => (int) $attrs[ $idKey ], 'output' => $output ];
+        self::$captured[] = [ 'tag' => $tag, 'id' => (int) $attrs[ $idKey ], 'output' => $output, 'hooks' => $tag === 'fluentform' ? array_keys( self::$formHooks ) : [] ];
         return $output;
     }
 
@@ -209,6 +239,7 @@ final class YSCachePublicForms {
         $final = $wp_filter['the_content']->callbacks[PHP_INT_MAX] ?? [];
         $last = end( $final );
         $nativeContent = self::$nativeContent && ( $last['function'] ?? null ) === [ self::class, 'reviewContent' ];
+        remove_filter( 'pre_do_shortcode_tag', [ self::class, 'observeForm' ], PHP_INT_MAX );
         remove_filter( 'do_shortcode_tag', [ self::class, 'remember' ], PHP_INT_MAX );
         remove_filter( 'the_content', [ self::class, 'reviewContent' ], PHP_INT_MAX );
         remove_action( 'wp_enqueue_scripts', [ self::class, 'observeEnqueueStart' ], PHP_INT_MIN );
@@ -217,31 +248,32 @@ final class YSCachePublicForms {
             return null;
         }
         $forms = self::$captured;
-        if ( ! $nativeContent || count( $forms ) !== 1 ) {
+        if ( count( $forms ) !== 1 || ( ! $nativeContent && $forms[0]['tag'] !== 'fluentform' ) ) {
             return null;
         }
         $form = $forms[0];
         if ( in_array( $form['tag'], [ 'contact-form-7', 'contact-form' ], true ) ) {
             return self::publicContactDocument( $html ) ? self::CONTACT_RECORD . $html : null;
         }
-        if ( ! self::ownsShortcode( $form['tag'], $form['id'] ) || ! self::nativeRenderer( $form['tag'] ) ) {
+        if ( ! self::ownsShortcode( $form['tag'], $form['id'] ) || ! self::nativeRenderer( $form['tag'], $form['hooks'] ) ) {
             return null;
         }
         $digest = self::definition( $form['tag'], $form['id'] );
-        $form['decodeSpinner'] = false;
-        if ( $form['tag'] === 'wpforms' && substr_count( $html, $form['output'] ) === 0 ) {
-            // Core can add asynchronous decoding to the submit spinner after the shortcode runs.
-            $processed = self::decodeSpinner( $form['output'] );
-            if ( $processed !== null && substr_count( $html, $processed ) === 1 ) {
-                $form['decodeSpinner'] = true;
-                $form['output'] = $processed;
-            }
-        }
-        if ( $digest === null || substr_count( $html, $form['output'] ) !== 1 ||
-            ! self::simpleMarkup( $form['output'], $form['tag'], $form['id'] ) ) {
+        if ( $digest === null || ! self::simpleMarkup( $form['output'], $form['tag'], $form['id'] ) ) {
             return null;
         }
-        $shell = str_replace( $form['output'], self::FORM, $html );
+        $shell = null;
+        foreach ( self::FINISHES as $steps ) {
+            $output = self::finish( $form['output'], $steps );
+            if ( $output !== null && substr_count( $html, $output ) === 1 ) {
+                $form['finish'] = $steps;
+                $shell = str_replace( $output, self::FORM, $html );
+                break;
+            }
+        }
+        if ( $shell === null ) {
+            return null;
+        }
         $shell = self::stripConfig( $shell, $form['tag'] );
         if ( $shell === null || ! YSCacheIntegrations::cacheableHtml( $shell ) ) {
             return null;
@@ -266,8 +298,10 @@ final class YSCachePublicForms {
         [ $form, $digest, $shell ] = $record;
         $tag = $form['tag'] ?? '';
         $id = $form['id'] ?? 0;
-        if ( ! is_string( $tag ) || ! is_int( $id ) || ! self::ownsShortcode( $tag, $id ) ||
-            ! is_string( $digest ) || ! is_string( $shell ) || ! self::available( $tag ) || ! self::nativeRenderer( $tag ) ||
+        $hooks = $form['hooks'] ?? [];
+        $steps = $form['finish'] ?? null;
+        if ( ! is_string( $tag ) || ! is_int( $id ) || ! is_array( $hooks ) || ! in_array( $steps, self::FINISHES, true ) || ! self::ownsShortcode( $tag, $id ) ||
+            ! is_string( $digest ) || ! is_string( $shell ) || ! self::available( $tag ) || ! self::nativeRenderer( $tag, $hooks ) ||
             self::definition( $tag, $id ) !== $digest || substr_count( $shell, self::FORM ) !== 1 ||
             substr_count( $shell, self::DATA ) !== 1 ) {
             return null;
@@ -284,14 +318,9 @@ final class YSCachePublicForms {
         if ( trim( (string) $unexpected ) !== '' || ! self::simpleMarkup( $rendered, $tag, $id ) ) {
             return null;
         }
-        if ( ! empty( $form['decodeSpinner'] ) ) {
-            $rendered = self::decodeSpinner( $rendered );
-            if ( $rendered === null ) {
-                return null;
-            }
-        }
+        $rendered = self::finish( $rendered, $steps );
         $config = self::freshConfig( $tag );
-        if ( $config === null || stripos( $config, '</script' ) !== false ) {
+        if ( $rendered === null || $config === null || stripos( $config, '</script' ) !== false ) {
             return null;
         }
         return strtr( $shell, [ self::FORM => $rendered, self::DATA => $config ] );
@@ -332,6 +361,22 @@ final class YSCachePublicForms {
             YSCacheIntegrations::cacheableHtml( $html, true );
     }
 
+    private static function finish( string $markup, array $steps ): ?string {
+        foreach ( $steps as $step ) {
+            $markup = $step === 'templateText' ? self::templateText( $markup ) : self::decodeSpinner( $markup );
+            if ( $markup === null ) {
+                return null;
+            }
+        }
+        return $markup;
+    }
+
+    /** 區塊佈景主題（get_the_block_template_html()）在內容渲染後，把整個樣板的引號、連字號與表情符號再整理一次。 */
+    private static function templateText( string $markup ): string {
+        return str_replace( ']]>', ']]&gt;', convert_smilies( wptexturize( $markup ) ) );
+    }
+
+    /** Core can add asynchronous decoding to the WPForms submit spinner after the shortcode runs. */
     private static function decodeSpinner( string $markup ): ?string {
         $tags = new \WP_HTML_Tag_Processor( $markup );
         if ( ! $tags->next_tag( [ 'tag_name' => 'IMG', 'class_name' => 'wpforms-submit-spinner' ] ) ||
@@ -348,10 +393,11 @@ final class YSCachePublicForms {
             substr_count( $html, $config ) !== 1 ) {
             return null;
         }
-        $needle = $tag === 'wpforms' ? '<script type=\'text/javascript\'>' : '<script id="' . self::HANDLES[ $tag ] . '-js-extra">';
+        // 佈景主題沒有宣告支援 HTML5 的 script 時，WordPress 會加上 type。
+        $opening = $tag === 'wpforms' ? '~\A<script type=\'text/javascript\'>~' : '~\A<script(?: type="text/javascript")? id="' . self::HANDLES[ $tag ] . '-js-extra">~';
         $offset = strpos( $html, $config );
         $start = strrpos( substr( $html, 0, $offset ), '<script' );
-        if ( $start === false || substr( $html, $start, strlen( $needle ) ) !== $needle ||
+        if ( $start === false || preg_match( $opening, substr( $html, $start, $offset - $start ) ) !== 1 ||
             str_contains( substr( $html, $start, $offset - $start ), '</script' ) ) {
             return null;
         }
@@ -413,17 +459,31 @@ final class YSCachePublicForms {
                 ++$formCount;
             } elseif ( $name === 'INPUT' ) {
                 $kind = strtolower( (string) $tags->get_attribute( 'type' ) );
+                if ( $kind === 'radio' && $tag === 'fluentform' ) {
+                    // 選項和預設選擇是固定的，由 definition() 確認。
+                    continue;
+                }
                 if ( ! in_array( $kind, [ '', 'text', 'email', 'hidden', 'submit' ], true ) ||
                     ( $kind === 'hidden' && ! in_array( $tags->get_attribute( 'name' ), $hidden[ $tag ], true ) ) ||
                     ( in_array( $kind, [ '', 'text', 'email' ], true ) && (string) $tags->get_attribute( 'value' ) !== '' ) ) {
                     return false;
                 }
-            } elseif ( in_array( $name, [ 'IFRAME', 'SELECT', 'OBJECT', 'SCRIPT' ], true ) ||
+            } elseif ( in_array( $name, [ 'IFRAME', 'OBJECT', 'SCRIPT' ], true ) || ( $name === 'SELECT' && $tag !== 'fluentform' ) ||
                 ( $name === 'TEXTAREA' && $tags->get_attribute( 'value' ) !== null ) ) {
                 return false;
             }
         }
         return $formCount === 1;
+    }
+
+    /** 單選或下拉的選項與預設選擇都寫死在表單裡：沒有 {…} 這種 Fluent Forms 依訪客或請求代換的短碼。 */
+    private static function fixedChoices( array $field ): bool {
+        $choices = [ $field['settings']['dynamic_default_value'] ?? '', $field['settings']['advanced_options'] ?? [], $field['options'] ?? [], $field['attributes']['value'] ?? '' ];
+        $fixed = true;
+        array_walk_recursive( $choices, static function ( $value, $key ) use ( &$fixed ): void {
+            $fixed = $fixed && ! str_contains( $key . ( is_string( $value ) ? $value : '' ), '{' );
+        } );
+        return $fixed;
     }
 
     private static function definition( string $tag, int $id ): ?string {
@@ -439,8 +499,13 @@ final class YSCachePublicForms {
                 return null;
             }
             $fields = json_decode( (string) $row->form_fields, true )['fields'] ?? [];
-            if ( ! $fields || array_diff( array_column( $fields, 'element' ), [ 'input_text', 'input_name', 'input_email', 'textarea' ] ) ) {
+            if ( ! $fields || array_diff( array_column( $fields, 'element' ), [ 'input_text', 'input_name', 'input_email', 'textarea', 'input_radio', 'select' ] ) ) {
                 return null;
+            }
+            foreach ( $fields as $field ) {
+                if ( in_array( $field['element'] ?? '', [ 'input_radio', 'select' ], true ) && ! self::fixedChoices( $field ) ) {
+                    return null;
+                }
             }
             $metadata = \FluentForm\App\Models\FormMeta::where( 'form_id', $id )->orderBy( 'id' )->get()->toArray();
             return hash( 'sha256', serialize( [ $row->toArray(), $metadata ] ) );

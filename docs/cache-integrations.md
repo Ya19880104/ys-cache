@@ -294,11 +294,22 @@ In **Public form paths (Beta)**, enter each public path on its own line, such as
 | Form and version | Eligible local HTML | Guest submission verified |
 | --- | --- | --- |
 | WPForms Lite 2.0.5.1 | A dedicated page containing one native form shortcode. The plugin creates fresh fields, timing token, referrer and script settings. | AJAX confirmation |
-| Fluent Forms 6.2.17, free edition | One simple public form with text, name, email or message fields. The plugin creates fresh fields and script settings. | AJAX success and saved test entry |
+| Fluent Forms 6.2.17 and 7.0.1, free edition | One form in an ordinary page, the front page included, placed with the plugin's own shortcode such as `[fluentform id="3"]`. Text, name, email and message fields, and radio and dropdown fields with fixed options. The rest of the page is reused. The plugin creates fresh fields and script settings. | AJAX success, required-field errors and one saved entry, in WebKit and Chromium |
 | JetFormBuilder 3.6.8.2 | One public text or message form with a submit button and either no action or one Send Email action. The plugin creates fresh fields and signatures. | Native submission and success redirect |
 | Contact Form 7 6.2.x | A dedicated native shortcode page can reuse verified public form markup locally. A second shortcode or dynamic block bypasses the page. | Feedback endpoint on 6.2.5 |
 
 To enable the first three adapters, select the per-visitor rendering switch below the public path list. Existing Contact Form 7 paths keep their original scope until you turn it on. Builder-generated forms and footer widgets use native page rendering, preserving visitor-specific content around the form. Other versions and unsupported fields also use native page rendering. The local form adapter is opt-in and does not publish the HTML to an upstream CDN.
+
+With the early cache, pages with Fluent Forms are already cached as described above, so you usually do not need to list them here. A listed path leaves the early cache: WordPress loads on every visit, takes the page from the local cache and lets the form plugin render the form for that visitor.
+
+A listed page with Fluent Forms is rendered natively, as without caching, when:
+
+- it contains another form, or the form comes from a block, a builder widget, a footer, or a shortcode with more than the `id`;
+- the form has other fields, such as a checkbox, an upload or a payment, or uses conditional logic, a prefilled value, or a smart code such as `{get.kind}` in its options or default choice;
+- a CAPTCHA or the token-based spam protection is on. The honeypot works;
+- custom code runs while the form is rendered, for example on `fluentform/rendering_field_data_select`. Code that runs when a form is sent, such as `fluentform/submission_inserted`, makes no difference.
+
+To check a listed page, open it twice in a private window and read the `X-YS-Cache` header of the main document. `MISS` and then `HIT` means that the page came from the local cache with a new form. `BYPASS` both times means that WordPress rendered the whole page.
 
 Keep forms with payments, CAPTCHA, prefilled or private fields, login requirements, uploads, or custom form hooks on the bypass path. YS CACHE also bypasses the page when it detects another dynamic form or sensitive output. Keep the form’s protection and submission settings in place. Confirm the anonymous page renders and submit a test entry on a test host before using the option on a live site. [Contact Form 7 shortcode setup](https://contactform7.com/faq/)
 
@@ -651,11 +662,22 @@ YS CACHE 和 WP Rocket 一樣，把含 PixelYourSite 輸出的頁面當成一般
 | 表單及版本 | 可使用本機快取的範圍 | 已驗證的訪客送出流程 |
 | --- | --- | --- |
 | WPForms Lite 2.0.5.1 | 頁面內容只有一個原生表單短代碼。每位訪客取得新的欄位、時間權杖、來源網址與腳本設定。 | AJAX 送出及成功確認 |
-| Fluent Forms 免費版 6.2.17 | 一張只有文字、姓名、電子郵件或留言欄位的公開表單。每位訪客取得新的表單及腳本設定。 | AJAX 成功並保存測試紀錄 |
+| Fluent Forms 免費版 6.2.17、7.0.1 | 一般頁面（含首頁）裡的一張表單，以外掛原生短代碼放入，例如 `[fluentform id="3"]`。欄位可用文字、姓名、電子郵件、留言，以及固定選項的單選與下拉。頁面其他部分重複使用，每位訪客取得新的表單及腳本設定。 | 在 WebKit 與 Chromium 驗證 AJAX 成功、必填錯誤，且只保存一筆紀錄 |
 | JetFormBuilder 3.6.8.2 | 一張只有文字、留言、送出按鈕的公開表單，可沒有送出動作或只設定一個 Send Email 動作。每位訪客取得新的欄位及簽章。 | 原生送出並轉向成功頁 |
 | Contact Form 7 6.2.x | 只有一個原生短代碼的專用表單頁可在本機重用已驗證的公開內容。另含短代碼或動態區塊的頁面會繞過快取。 | 6.2.5 的表單回應端點 |
 
 若要啟用前三項整合，請開啟公開路徑下方的逐位訪客表單開關。既有 Contact Form 7 路徑會保留原來的範圍，直到你開啟這項設定。編輯器動態產生的表單與頁尾小工具會使用原生頁面渲染，保留表單周圍的訪客專屬內容。其他版本或欄位亦會回到原生渲染。此功能需明確填入路徑，產生的 HTML 限來源站使用。
+
+使用提前快取時，含 Fluent Forms 的頁面已經照上面的說明快取，通常不需要填在這裡。填入的路徑會離開提前快取：每次造訪都由 WordPress 載入，頁面取自本機快取，表單則由表單外掛為這位訪客渲染。
+
+填入的 Fluent Forms 頁面遇到下列情況時，整頁由 WordPress 渲染，和沒有快取時相同：
+
+- 頁面還有別的表單；或表單來自區塊、版型工具的元件、頁尾，或短代碼除了 `id` 還有其他屬性。
+- 表單有其他欄位（例如核取方塊、檔案上傳、付款）、條件邏輯、預填的值，或在選項、預設選擇裡使用 `{get.kind}` 這類短碼。
+- 開啟 CAPTCHA 或權杖式防垃圾。誘捕欄位（honeypot）可以使用。
+- 自訂程式在渲染表單時執行，例如掛在 `fluentform/rendering_field_data_select`。送出表單時才執行的程式（例如 `fluentform/submission_inserted`）不影響。
+
+要確認填入的頁面，請用無痕視窗開啟兩次，查看主文件的 `X-YS-Cache` 標頭。先 `MISS` 再 `HIT`，表示頁面取自本機快取，表單是新的。兩次都是 `BYPASS`，表示整頁由 WordPress 渲染。
 
 付款、CAPTCHA、預填或私人欄位、登入限制、檔案上傳及有自訂表單掛鉤的頁面維持排除。YS CACHE 若偵測到其他動態表單或敏感輸出，整頁也會繞過快取。請保留原本的表單防護及送出設定。上線前，請在測試站用訪客身分確認表單正常顯示並送出一筆測試資料。 [Contact Form 7 短代碼說明](https://contactform7.com/faq/)
 
