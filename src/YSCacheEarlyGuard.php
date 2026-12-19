@@ -11,13 +11,13 @@ defined( 'ABSPATH' ) || exit;
  * 讀取器（templates/early-cache.php）把請求交給 WordPress 之前呼叫 admit()，每個請求只判斷一次。命中快取的請求不經過這裡；防護資料夾
  * 沒有 config.json 的網站連這個檔案都不載入。
  * - 不送標頭、不開輸出緩衝、不改任何超全域變數；任何錯誤都放行（fail() 留下 guard-error.json，每 60 秒最多一次）。
- * - 貼標籤（labels()）；拿一格 g 槽位，索引約等於同時處理中的請求數（acquire()），在 .info 留下持有者摘要（writeInfo()）。
- * - g 索引接近工作程序上限 W 時問 PHP-FPM（fpmStatus()）：有證據塞住就記進 press.bin（evidence()、markSecond()）；接近滿、開始排隊或
- *   又碰到上限時拍快照（maybeIncident()），記下那一刻每個工作程序在跑什麼。
+ * - 貼標籤（labels()）；拿一格 g 槽位，索引是其他處理中請求數的下限（acquire()），在 .info 留下持有者摘要（writeInfo()）。
+ * - g 索引接近工作程序上限 W，或最近 10 秒內有證據時問 PHP-FPM（fpmStatus()）：有證據塞住就記進 press.bin（evidence()、markSecond()）；
+ *   接近滿、開始排隊或又碰到上限時拍快照（maybeIncident()），記下那一刻每個工作程序在跑什麼。
  * - 請求結束時（flush()，排在 WordPress 所有 shutdown 工作之後）寫一行紀錄（writeTsv()）、累加每小時計數（bumpCounters()）。
  *
  * 防護資料夾與 config.json 由 WordPress 端的 YSCacheGuard 建立與寫入，格式見 YSCacheGuard::configPayload()；這裡只在資料夾裡建立
- * 子資料夾與紀錄檔。不記訪客的 IP、User-Agent 原字串、cookie 值與參數值。
+ * 子資料夾與紀錄檔。不記訪客的 IP、User-Agent 原字串、cookie 值與參數值；路徑與名稱裡可能是個資或權杖的部分換成代號（mask()）。
  */
 final class YSCacheEarlyGuard {
     /** 請求紀錄（log-0.tsv～log-2.tsv）的欄位，以 tab 分隔（設計 4.2 節，各欄見 flush() 與 labels()）。 */
@@ -34,6 +34,8 @@ final class YSCacheEarlyGuard {
     public const INCIDENT_FILES = 50;
     /** press.bin 記得的秒數：第 t % 600 格是有證據的那一秒（uint32，little-endian）。 */
     public const PRESS_SECONDS = 600;
+    /** 有證據之後的這麼多秒內，每個請求都問 PHP-FPM。 */
+    private const PRESS_LATELY = 10;
     /** 每小時計數的直方圖：d 是 1、2、4、…、65536 毫秒，gu 是 8、16、…、4096 微秒，各再加一格更大的。 */
     public const DURATION_BUCKETS = 17;
     public const COST_BUCKETS = 10;
@@ -48,6 +50,11 @@ final class YSCacheEarlyGuard {
     /** g 索引不小於 W 減這個數時問 PHP-FPM；W 未知時用固定的 UNKNOWN_NEAR（第 7 個同時處理中的請求）。 */
     private const NEAR = 2;
     private const UNKNOWN_NEAR = 6;
+    /**
+     * 不能呼叫 fpm_get_status() 的 PHP 版本：[ 第一個, 第一個修好的 ]。拿不到計分板的鎖時 php-src 沒有檢查 NULL，工作程序會當掉、訪客看到 502
+     * （2026-12-20 逐版核對 sapi/fpm/fpm/fpm_status.c；8.5.13 的發行說明列為修正，8.3 到 8.3.38 還沒有修）。
+     */
+    private const FPM_STATUS_CRASHES = [ [ 80000, 80127 ], [ 80200, 80214 ], [ 80300, 80301 ], [ 80328, 80400 ], [ 80415, 80428 ], [ 80500, 80513 ] ];
     private const KINDS = [ 'cart', 'checkout', 'thankyou', 'account', 'shop', 'product', 'category', 'tag' ];
     private const SALT_PROBE = 'ys-cache-guard-salt-probe|v1';
 
@@ -112,8 +119,10 @@ final class YSCacheEarlyGuard {
 
     /** 靜態檔案的副檔名。 */
     private const STATIC_FILE = '~\.(?:css|js|mjs|map|jpe?g|png|gif|webp|avif|svg|ico|bmp|tiff?|woff2?|ttf|otf|eot|mp[34]|m4[av]|webm|mov|ogg|wav|pdf|zip|gz|docx?|xlsx?|pptx?)\z~';
-    /** 掃描器常打的路徑：以點開頭的路徑段（/.well-known/ 除外）、設定與備份檔、不屬於 WordPress 的程式檔。 */
-    private const SCAN_PATH = '~(?:\A|/)\.(?!well-known(?:/|\z))[^/]|\.(?:env|sql|bak|old|orig|swp|ini|db|log|tar|tgz|7z|rar|aspx?|jsp|cgi)\z|(?<!/index)(?<!\Aindex)\.php\d?(?:/|\z)~';
+    /** 掃描器常打的路徑：以點開頭的路徑段（/.well-known/ 除外）、設定與備份檔、不屬於 WordPress 的程式檔、.php 後面多了東西（.php5、.php~、.php.bak）。 */
+    private const SCAN_PATH = '~(?:\A|/)\.(?!well-known(?:/|\z))[^/]|\.(?:env|sql|bak|old|orig|swp|ini|db|log|tar|tgz|7z|rar|aspx?|jsp|cgi)\z|(?<!/index)(?<!\Aindex)\.php(?:/|\z)|\.php[^/?&=;%]~';
+    /** 像權杖的英數字串（8 個字元以上，見 mask()）：同時有數字、小寫與大寫；16 個字元以上、同時有數字與字母；5 段以上的單字與數字相接。 */
+    private const TOKEN = '~\A(?:(?=.*[0-9])(?=.*[a-z]).*[A-Z]|(?=.{16})(?=.*[0-9]).*[A-Za-z]|(?:(?>[A-Z]?[a-z]+|[A-Z]+|[0-9]+)(?=.)){4})~';
 
     /** 測試用：取代現在的時間（Unix 秒，可以有小數）。 */
     private static ?\Closure $clock = null;
@@ -169,11 +178,12 @@ final class YSCacheEarlyGuard {
             register_shutdown_function( [ self::class, 'outerShutdown' ] );
             $workers = $cfg['workers'];
             $status = null;
-            $near = $slot === -1 || ( $slot !== null && $slot >= ( $workers > 0 ? $workers - self::NEAR : self::UNKNOWN_NEAR ) );
-            if ( $near ) {
+            $failed = false;
+            $ask = $slot === -1 || ( $slot !== null && $slot >= ( $workers > 0 ? $workers - self::NEAR : self::UNKNOWN_NEAR ) ) || self::pressedLately( (int) $now );
+            if ( $ask ) {
                 $workers = self::effectiveWorkers( $workers );
-                self::noteSeen( $slot === -1 ? $cfg['slots'] + 1 : $slot + 1, $workers );
-                $status = self::fpmStatus();
+                self::noteSeen( $slot === -1 ? $cfg['slots'] + 1 : (int) $slot + 1, $workers );
+                $status = self::fpmStatus( $failed );
                 if ( $status !== null ) {
                     self::$record['fq'] = $status['listen-queue'];
                     self::$record['fa'] = $status['active-processes'];
@@ -183,9 +193,10 @@ final class YSCacheEarlyGuard {
                 }
             }
             self::$record['gu'] = intdiv( hrtime( true ) - $clock, 1000 );
-            if ( $near ) {
+            // 問 FPM 失敗時不知道現在的狀態：留給下一個請求，不用掉這一分鐘的快照。
+            if ( $ask && ! $failed ) {
                 $clock = hrtime( true );
-                $why = self::incidentReasons( $status, $workers, $slot === -1 );
+                $why = self::incidentReasons( $status, $workers, $slot );
                 if ( $why !== [] ) {
                     self::maybeIncident( $why, $status, $workers, $slot, $cfg );
                 }
@@ -298,12 +309,15 @@ final class YSCacheEarlyGuard {
         $source = self::source( $server, $cfg );
         $cookies = self::cookieFacts( $cookie, $cfg );
         [ $names, $unknown ] = self::queryNames( $query, $config );
-        $decoded = self::lower( rawurldecode( substr( $path, 0, 2048 ) ) );
+        $plain = rawurldecode( substr( $path, 0, 2048 ) );
+        $decoded = self::lower( $plain );
         $site = self::sitePath( $path, $cfg, $config );
-        $route = self::restRoute( $decoded, $get );
+        // 路由與 wc-api 的名稱留著原本的大小寫：mask() 靠大小寫認出權杖。
+        $named = self::restRoute( $plain, $get );
+        $route = $named === null ? null : self::lower( $named );
         $ajax = $entry === 'ajax' || str_ends_with( $decoded, '/wp-admin/admin-ajax.php' ) ? self::text( $post['action'] ?? $get['action'] ?? '' ) : null;
         $api = self::text( $get['wc-api'] ?? '' );
-        if ( $api === '' && preg_match( '~(?:\A|/)wc-api/([^/]+)~', $decoded, $match ) === 1 ) {
+        if ( $api === '' && preg_match( '~(?:\A|/)wc-api/([^/]+)~i', $plain, $match ) === 1 ) {
             $api = $match[1];
         }
         $wcAjax = self::text( $get['wc-ajax'] ?? '' );
@@ -311,9 +325,9 @@ final class YSCacheEarlyGuard {
         $nonce = self::text( $server['HTTP_X_WP_NONCE'] ?? '' ) !== '';
         $writes = ! in_array( $method, [ 'GET', 'HEAD', 'OPTIONS' ], true );
         $script = self::lower( self::text( $server['SCRIPT_NAME'] ?? '' ) );
-        $facts = [ 'entry' => $entry, 'decoded' => $decoded, 'site' => $site, 'route' => $route, 'ajax' => $ajax, 'api' => $api, 'wc_ajax' => $wcAjax,
-            // 請求的就是執行中的那一支程式（外掛自己的 .php 端點，由它載入 WordPress），不是掃描器猜的檔名。
-            'direct' => $script !== '' && str_starts_with( $decoded, $script ) ];
+        $facts = [ 'entry' => $entry, 'decoded' => $decoded, 'site' => $site, 'named' => $named, 'route' => $route, 'ajax' => $ajax, 'api' => $api, 'wc_ajax' => $wcAjax,
+            // 請求的就是執行中的那一支程式（外掛自己的 .php 端點，由它載入 WordPress）時，它不是掃描器猜的檔名：只看它後面接的路徑。
+            'guess' => $script !== '' && str_starts_with( $decoded . '/', $script . '/' ) ? substr( $decoded, strlen( $script ) ) : $decoded ];
         $callback = self::callback( $facts, $get, $writes );
         if ( $exit === 'sent' ) {
             $class = 'count';
@@ -416,14 +430,18 @@ final class YSCacheEarlyGuard {
     /**
      * WooCommerce session cookie 的判定（hv 欄，設計 3.3 節）：值是「編號|到期|快到期|雜湊」（也接受舊的 || 分隔），雜湊是
      * hash_hmac( 'md5', '編號|到期', wp_hash( '編號|到期' ) )。鹽只取 wp-config.php 的常數；常數不能用、指紋與 WordPress 端算的不同（有 salt
-     * 篩選器）或 session handler 不是 WC_Session_Handler 時是 unverifiable。其他是 valid、expired（雜湊正確但過期）、forged、malformed。
+     * 篩選器）或 session handler 不是 WC_Session_Handler 時是 unverifiable。WooCommerce 10 在 WordPress 6.8 以上改用 wp_fast_hash()
+     *（$generic$ 加 40 個字元）：沒有金鑰，誰都算得出來，也是 unverifiable。其他是 valid、expired（過期）、forged、malformed。
      */
     public static function wooSession( string $value, array $cfg, int $now ): string {
         if ( ltrim( $cfg['woo_handler'], '\\' ) !== 'WC_Session_Handler' || $cfg['woo_cookie'] === '' ) {
             return 'unverifiable';
         }
-        if ( preg_match( '~\A([A-Za-z0-9_-]{1,64})\|{1,2}([0-9]{10})\|{1,2}[0-9]{10}\|{1,2}([0-9a-f]{32})\z~', $value, $parts ) !== 1 ) {
+        if ( preg_match( '~\A([A-Za-z0-9_-]{1,64})\|{1,2}([0-9]{10})\|{1,2}[0-9]{10}\|{1,2}([0-9a-f]{32}|\$generic\$[A-Za-z0-9_-]{40})\z~', $value, $parts ) !== 1 ) {
             return 'malformed';
+        }
+        if ( $parts[3][0] === '$' ) {
+            return (int) $parts[2] < $now ? 'expired' : 'unverifiable';
         }
         require_once __DIR__ . '/YSCachePreloadToken.php';
         if ( ! YSCachePreloadToken::constantsUsable() || ! hash_equals( $cfg['salt_fp'], hash_hmac( 'sha256', self::SALT_PROBE, \AUTH_KEY . \AUTH_SALT ) ) ) {
@@ -574,16 +592,16 @@ final class YSCacheEarlyGuard {
         return '';
     }
 
-    /** REST 路由（/wp-json/ 之後的部分，或 rest_route 參數）：解碼、小寫、頭尾沒有 /；不是 REST 請求時是 null。 */
-    private static function restRoute( string $decoded, array $get ): ?string {
-        $at = strpos( $decoded . '/', '/wp-json/' );
+    /** REST 路由（/wp-json/ 之後的部分，或 rest_route 參數）：解碼、頭尾沒有 /、大小寫不變；不是 REST 請求時是 null。 */
+    private static function restRoute( string $plain, array $get ): ?string {
+        $at = strpos( self::lower( $plain ) . '/', '/wp-json/' );
         if ( $at !== false ) {
-            return trim( substr( $decoded, $at + 8 ), '/' );
+            return trim( substr( $plain, $at + 8 ), '/' );
         }
-        return isset( $get['rest_route'] ) && is_string( $get['rest_route'] ) ? trim( self::lower( $get['rest_route'] ), '/' ) : null;
+        return isset( $get['rest_route'] ) && is_string( $get['rest_route'] ) ? trim( substr( $get['rest_route'], 0, 2048 ), '/' ) : null;
     }
 
-    /** 路徑種類（pk 欄）：名稱只留 [a-z0-9_/-]，最多 40 個字元。 */
+    /** 路徑種類（pk 欄）；後面接的名稱見 name()。 */
     private static function pathKind( array $facts, array $get, array $cfg ): string {
         $decoded = $facts['decoded'];
         $file = substr( $decoded, (int) strrpos( $decoded, '/' ) + 1 );
@@ -602,7 +620,7 @@ final class YSCacheEarlyGuard {
             return 'admin';
         }
         if ( $facts['route'] !== null ) {
-            return 'rest:' . self::name( self::routeName( $facts['route'] ) );
+            return 'rest:' . self::name( self::routeName( $facts['named'] ) );
         }
         if ( $facts['api'] !== '' ) {
             return 'wc-api:' . self::name( $facts['api'] );
@@ -619,7 +637,7 @@ final class YSCacheEarlyGuard {
         if ( isset( $get['feed'] ) || preg_match( '~(?:\A|/)feed(?:/(?:rss2?|rdf|atom))?/?\z~', $decoded ) === 1 ) {
             return 'feed';
         }
-        if ( ! $facts['direct'] && preg_match( self::SCAN_PATH, $decoded ) === 1 ) {
+        if ( preg_match( self::SCAN_PATH, $facts['guess'] ) === 1 ) {
             return 'scan';
         }
         if ( preg_match( self::STATIC_FILE, $file ) === 1 ) {
@@ -646,7 +664,7 @@ final class YSCacheEarlyGuard {
         $parts = explode( '/', $route );
         $take = 2;
         foreach ( $parts as $index => $part ) {
-            if ( preg_match( '~\Av\d+\z~', $part ) === 1 ) {
+            if ( preg_match( '~\Av\d+\z~i', $part ) === 1 ) {
                 $take = $index + 2;
                 break;
             }
@@ -655,22 +673,47 @@ final class YSCacheEarlyGuard {
     }
 
     /**
-     * 路徑形狀（lp 欄）：解碼後，電子郵件換成 :e、16 位以上的十六進位字串換成 :h、4 位以上的數字換成 :n，超過 40 個字元的路徑段截斷，
-     * 最多 120 個字元。不含查詢字串。
+     * 路徑形狀（lp 欄）：解碼兩次（有些信件會再編碼一次），個資與機密換成代號（mask()），/search/ 後面的搜尋詞換成 :s，超過 40 個字元的路徑段
+     * 截斷，最多 120 個字元。不含查詢字串；少了 ? 或 ? 被編碼、參數混進路徑的網址，從那裡開始換成 :q。
      */
     public static function pathShape( string $path ): string {
-        $text = rawurldecode( substr( $path, 0, 1024 ) );
+        $text = rawurldecode( rawurldecode( substr( $path, 0, 1024 ) ) );
+        $bare = self::bare( $text );
+        $shape = (string) preg_replace( '~(?<![^/])(search/)[^/]+~i', '$1:s', self::mask( $bare ) ) . ( $bare === $text ? '' : ':q' );
+        $shape = (string) preg_replace( [ '~([^/]{40})[^/]+~u', '~\A(.{119}).{2,}\z~us' ], [ '$1…', '$1…' ], $shape );
+        return $shape === '' ? '-' : $shape;
+    }
+
+    /** 第一個 ?、&、=、; 或 # 之前的部分：後面是參數，可能有參數值。 */
+    private static function bare( string $text ): string {
+        return substr( $text, 0, strcspn( $text, '?&=;#' ) );
+    }
+
+    /**
+     * 請求者的文字裡可能是個資或機密的部分換成代號：有 @ 的路徑段是 :e（電子郵件）；有權杖的路徑段是 :t（WooCommerce 的訂單金鑰、TOKEN）；
+     * 16 位以上的十六進位字串與 UUID 是 :h；4 位以上的數字，以及以符號分組、7 位以上的號碼（電話、日期、IP）是 :n。空白、控制字元、引號與
+     * 角括號換成 _。
+     */
+    private static function mask( string $text ): string {
         if ( preg_match( '//u', $text ) !== 1 ) {
             $text = (string) preg_replace( '~[^\x20-\x7e]+~', '?', $text );
         }
-        $text = (string) preg_replace( [ '~[\p{Z}\p{C}]+~u', '~[^/]*@[^/]*~', '~[0-9a-f]{16,}~i', '~[0-9]{4,}~' ], [ '_', ':e', ':h', ':n' ], $text );
-        $text = (string) preg_replace( [ '~([^/]{40})[^/]+~u', '~\A(.{119}).{2,}\z~us' ], [ '$1…', '$1…' ], $text );
-        return $text === '' ? '-' : $text;
+        $text = (string) preg_replace( [ '~[\p{Z}\p{C}<>"\'`\\\\]+~u', '~[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{16,}~i' ], [ '_', ':h' ], $text );
+        $parts = explode( '/', $text );
+        foreach ( $parts as $index => $part ) {
+            if ( str_contains( $part, '@' ) ) {
+                $parts[ $index ] = ':e';
+            } elseif ( str_contains( $part, 'wc_order_' ) || ( preg_match_all( '~[0-9A-Za-z]{8,}~', $part, $words ) > 0 && preg_grep( self::TOKEN, $words[0] ) !== [] ) ) {
+                $parts[ $index ] = ':t';
+            }
+        }
+        return (string) preg_replace( '~\p{Nd}(?:[\p{Pd}_.()+]{0,2}\p{Nd}){6,}|\p{Nd}{4,}~u', ':n', implode( '/', $parts ) );
     }
 
     /**
      * 查詢字串的參數名稱（q 欄）：不認得的前面加 ?，排序後最多 8 個（? 排在英文字母前面），以逗號相連；第二個值是有沒有不認得的參數。
-     * 名稱超過 24 個字元時只留前 8 個字元加 ~（那多半是權杖，不是名稱）；不記參數值。
+     * 不記參數值：沒有 =、名稱也不認得的是 ?~（?ann@example.com 整個都是值）；陣列的鍵不留（a[b] 是 a[]）；名稱裡的個資與權杖換成代號（mask()），
+     * 超過 24 個字元時只留前 8 個字元加 ~。
      *
      * @return array{0:string,1:bool}
      */
@@ -684,8 +727,14 @@ final class YSCacheEarlyGuard {
             $name = rawurldecode( str_replace( '+', ' ', explode( '=', $pair, 2 )[0] ) );
             $known = $index < self::MAX_PARAMS && self::knownParam( $name, $config );
             $unknown = $unknown || ! $known;
-            $short = (string) preg_replace( '~[^A-Za-z0-9_.\[\]-]~', '_', strlen( $name ) > 24 ? substr( $name, 0, 8 ) : $name );
-            $names[ ( $known ? '' : '?' ) . $short . ( strlen( $name ) > 24 ? '~' : '' ) ] = true;
+            $short = self::bare( rawurldecode( $name ) );
+            if ( ! $known && ! str_contains( $pair, '=' ) && ! self::knownParam( $short, $config ) ) {
+                $names['?~'] = true;
+                continue;
+            }
+            $short = (string) preg_replace( '~\[.*~s', '[]', self::mask( $short ) );
+            $long = strlen( $short ) > 24;
+            $names[ ( $known ? '' : '?' ) . preg_replace( '~[^A-Za-z0-9_.\[\]:-]~', '_', $long ? substr( $short, 0, 8 ) : $short ) . ( $long ? '~' : '' ) ] = true;
         }
         $names = array_map( 'strval', array_keys( $names ) );
         sort( $names, SORT_STRING );
@@ -764,7 +813,8 @@ final class YSCacheEarlyGuard {
     }
 
     /**
-     * 拿一格槽位：依序試 <池>0、<池>1……，拿到第一格沒有人持有的。鎖由核心管理：程序不論怎麼結束（exit、致命錯誤、逾時、被殺）都會釋放，
+     * 拿一格槽位：依序試 <池>0、<池>1……，拿到第一格沒有人持有的。前面的格子都有人持有，所以索引是其他處理中請求數的下限，不是它的數目：池子
+     * 一直滿的時候，新請求拿到的是剛放開的那一格，索引平均分布在 0 到 W - 1。鎖由核心管理：程序不論怎麼結束（exit、致命錯誤、逾時、被殺）都會釋放，
      * 不會留下殘留的佔用。以 close-on-exec 開檔，外掛執行的子程序不會繼承鎖。不探測、不重試：失敗就是真的有人持有。
      *
      * @return int|null 索引；全部都有人持有時是 -1；槽位檔建不出來或檔案系統不支援 flock 時是 null。
@@ -796,17 +846,29 @@ final class YSCacheEarlyGuard {
     private static function writeInfo( ?int $slot, array $labels, int $start ): void {
         $folder = $slot !== null && $slot >= 0 ? self::folder( '.info' ) : '';
         if ( $folder !== '' ) {
-            $row = [ 't' => $start, 'pid' => (int) getmypid() ] + $labels;
+            $row = [ 't' => $start, 'pid' => function_exists( 'getmypid' ) ? (int) getmypid() : 0 ] + $labels;
             @file_put_contents( $folder . '/g' . $slot, implode( "\t", array_map( static fn ( string $column ): string => (string) $row[ $column ], self::INFO_COLUMNS ) ) . "\n" );
         }
     }
 
+    /** 這個 PHP 版本（PHP_VERSION_ID）可以呼叫 fpm_get_status()：失敗時回傳 false，不會讓工作程序當掉（FPM_STATUS_CRASHES）。 */
+    public static function fpmStatusSafe( int $version ): bool {
+        foreach ( self::FPM_STATUS_CRASHES as [ $first, $fixed ] ) {
+            if ( $version >= $first && $version < $fixed ) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * fpm_get_status() 的結果：鍵改成小寫、空白改成連字號（狀態頁與函式的寫法不同），池的數字一律是整數（缺少時是 0），程序清單在 procs。
-     * 不是 FPM、函式被停用或失敗時是 null。active-processes 包含呼叫者自己。
+     * 不是 FPM、函式被停用、這個 PHP 版本不能呼叫，或這一次失敗時是 null；$failed 為 true 是最後一種（計分板正被別的程序鎖住，再問一次多半
+     * 就有）。active-processes 包含呼叫者自己。
      */
-    public static function fpmStatus(): ?array {
-        $status = self::$fpm !== null ? ( self::$fpm )() : ( function_exists( 'fpm_get_status' ) ? @fpm_get_status() : null );
+    public static function fpmStatus( ?bool &$failed = null ): ?array {
+        $status = self::$fpm !== null ? ( self::$fpm )() : ( function_exists( 'fpm_get_status' ) && self::fpmStatusSafe( PHP_VERSION_ID ) ? @fpm_get_status() : null );
+        $failed = $status === false;
         if ( ! is_array( $status ) || $status === [] ) {
             return null;
         }
@@ -869,10 +931,18 @@ final class YSCacheEarlyGuard {
         }
         $at = ( $now % self::PRESS_SECONDS ) * 4;
         $value = pack( 'V', $now );
-        if ( fseek( $handle, $at ) === 0 && fread( $handle, 4 ) !== $value && fseek( $handle, $at ) === 0 ) {
-            fwrite( $handle, $value );
+        // 磁碟滿時 fwrite() 會留下 notice，這時 WordPress 還沒載入：印在頁面前面會讓 cookie 與轉址失效。
+        if ( fseek( $handle, $at ) === 0 && @fread( $handle, 4 ) !== $value && fseek( $handle, $at ) === 0 ) {
+            @fwrite( $handle, $value );
         }
         fclose( $handle );
+    }
+
+    /** 最近 10 秒內有沒有證據。有證據才會寫 press.bin，檔案最近沒有改過時不必讀內容。 */
+    private static function pressedLately( int $now ): bool {
+        $file = self::$dir . '/press.bin';
+        clearstatcache( true, $file );
+        return is_file( $file ) && (int) @filemtime( $file ) > $now - self::PRESS_LATELY && self::pressedSeconds( self::$dir, $now, self::PRESS_LATELY ) > 0;
     }
 
     /** 最近 $window 秒（最多 600）裡有證據的秒數；未來的時間（時鐘被往回調）與檔案尾端不完整的一格不算。 */
@@ -888,25 +958,26 @@ final class YSCacheEarlyGuard {
 
     /**
      * 要不要拍快照，以及原因：limit（FPM 又碰到上限）、queue（有人在排隊）、full（全部在忙）、near（只剩一個空的）；slots 是沒有 FPM 狀態時
-     * 只知道 g 索引接近 W，或槽位全滿。W 未知時以 7 個同時忙碌當作接近滿。條件比 evidence() 寬：快照只是紀錄。
+     * 只知道 g 索引接近 W，或槽位全滿。W 未知時以 7 個同時忙碌當作接近滿。條件比 evidence() 寬：快照只是紀錄。只有一個請求在跑時不算接近滿：
+     * 只有 2 個工作程序的池子，一位訪客慢慢逛就會一直拍。
      *
+     * @param int|null $slot g 索引（acquire()）
      * @return string[]
      */
-    private static function incidentReasons( ?array $status, int $w, bool $full ): array {
+    private static function incidentReasons( ?array $status, int $w, ?int $slot ): array {
         if ( $status === null ) {
-            return [ 'slots' ];
+            return $slot === 0 ? [] : [ 'slots' ];
         }
         $why = self::limitReached( $status ) ? [ 'limit' ] : [];
         if ( $status['listen-queue'] >= 1 ) {
             $why[] = 'queue';
         }
         $workers = max( $w, self::workersNow( $status, $w ) );
-        if ( $workers > 0 && $status['active-processes'] >= $workers ) {
-            $why[] = 'full';
-        } elseif ( $status['active-processes'] >= ( $workers > 0 ? $workers - 1 : self::UNKNOWN_NEAR + 1 ) ) {
-            $why[] = 'near';
+        $busy = $status['active-processes'];
+        if ( $busy >= 2 && $busy >= ( $workers > 0 ? $workers - 1 : self::UNKNOWN_NEAR + 1 ) ) {
+            $why[] = $workers > 0 && $busy >= $workers ? 'full' : 'near';
         }
-        return $why === [] && $full ? [ 'slots' ] : $why;
+        return $why === [] && $slot === -1 ? [ 'slots' ] : $why;
     }
 
     /**
@@ -998,7 +1069,7 @@ final class YSCacheEarlyGuard {
                     'state'    => substr( self::text( $process['state'] ?? '' ), 0, 40 ),
                     'ms'       => intdiv( (int) ( $process['request-duration'] ?? 0 ), 1000 ),
                     'requests' => (int) ( $process['requests'] ?? 0 ),
-                    'm'        => substr( self::text( $process['request-method'] ?? '' ), 0, 12 ),
+                    'm'        => preg_match( '~\A[A-Za-z]{0,12}\z~', self::text( $process['request-method'] ?? '' ) ) === 1 ? (string) ( $process['request-method'] ?? '' ) : 'other',
                     'lp'       => self::pathShape( $path ),
                     'q'        => self::queryNames( $query, [] )[0],
                     // 同一個池也服務其他網站時，只留檔名。
@@ -1029,7 +1100,8 @@ final class YSCacheEarlyGuard {
 
     /**
      * 正在跑的請求：讀 .info 裡有開始時間、沒有結束標記的摘要。FPM 有程序清單時以它為準：同一個程序還在跑、而且這個請求不是在摘要寫下之後
-     * 才開始的（工作程序會接著處理下一個請求，被殺掉或 shutdown 裡 exit 的請求沒有結束標記）。沒有程序清單時只算開始不到 180 秒的。
+     * 才開始的（工作程序會接著處理下一個請求，被殺掉或 shutdown 裡 exit 的請求沒有結束標記）。沒有程序清單，或摘要沒有程序編號（主機停用
+     * getmypid()）時，只算開始不到 180 秒的。
      *
      * @return array<int,array<string,mixed>>
      */
@@ -1051,7 +1123,7 @@ final class YSCacheEarlyGuard {
             $holder = array_combine( self::INFO_COLUMNS, $values );
             $age = $now - (int) $holder['t'] / 1000;
             $begin = $started[ (int) $holder['pid'] ] ?? null;
-            if ( $started !== [] ? $begin === null || $begin > $now - $age + 1 : $age >= self::HOLDER_AGE ) {
+            if ( $started !== [] && (int) $holder['pid'] > 0 ? $begin === null || $begin > $now - $age + 1 : $age >= self::HOLDER_AGE ) {
                 continue;
             }
             unset( $holder['t'] );
@@ -1106,16 +1178,19 @@ final class YSCacheEarlyGuard {
      * 外部 API 的時間，這裡出錯也不會讓 WooCommerce 存不了 session。記憶體不夠時什麼都不做。
      *
      * 紀錄的欄位（LOG_COLUMNS）：t 開始時間（Unix 毫秒）、d 總耗時（毫秒）、cpu（毫秒）、mb 記憶體最高用量、gu 防護本身的耗時（微秒：讀設定、貼標籤、
-     * 拿槽位、問 FPM）、sx 快照與輪替的耗時（微秒）、g 槽位索引（-1 是全滿，- 是沒有檔案鎖）、s 狀態碼、k 決定（admit；槽位全滿時是 gover）、
+     * 拿槽位、問 FPM）、sx 快照與輪替的耗時（微秒）、g 槽位索引（開始時至少還有這麼多個請求在跑；-1 是全滿，- 是沒有檔案鎖）、s 狀態碼、k 決定（admit；槽位全滿時是 gover）、
      * w 這一行代表幾筆、fq 與 fa 問到的 FPM 佇列與忙碌數；其他見 labels()。
      */
     public static function flush(): void {
         $record = self::$record;
         self::$record = null;
-        if ( $record === null || ! self::memoryLeft() ) {
+        if ( $record === null ) {
             return;
         }
         try {
+            if ( ! self::memoryLeft() ) {
+                return;
+            }
             $clock = hrtime( true );
             $rotating = false;
             $logs = self::rotate( $rotating );
@@ -1126,7 +1201,7 @@ final class YSCacheEarlyGuard {
                 't'   => $record['start'],
                 'd'   => max( 0, (int) round( ( $clock - $record['clock'] ) / 1000000 + $record['lead'] ) ),
                 'cpu' => max( 0, intdiv( self::cpu() - $record['cpu'], 1000 ) ),
-                'mb'  => round( memory_get_peak_usage() / 1048576, 1 ),
+                'mb'  => function_exists( 'memory_get_peak_usage' ) ? round( memory_get_peak_usage() / 1048576, 1 ) : 0,
                 'gu'  => $record['gu'],
                 'sx'  => $record['sx'] + $rotated,
                 'g'   => $slot ?? '-',
@@ -1183,7 +1258,8 @@ final class YSCacheEarlyGuard {
 
     /**
      * 每小時計數 cnt/<YmdH>-g<索引>.json（UTC，以請求結束的時間為準）：n 是「類別|出口|狀態碼區間|決定」→ [ 次數, 耗時總和, CPU 總和, 最長耗時 ]
-     * （毫秒），d 與 gu 是耗時與防護耗時的 log2 直方圖。依持有的 g 槽位分檔，同一時間只有一個程序讀寫，不必上鎖；g 索引的分布就是各檔的次數。
+     * （毫秒），d 與 gu 是耗時與防護耗時的 log2 直方圖。依持有的 g 槽位分檔，同一時間只有一個程序讀寫，不必上鎖；g 索引的分布就是各檔的次數
+     * （索引只是下限，見 acquire()：池子一直滿時平均分布在每一格）。
      * 槽位全滿的請求寫進 <YmdH>-over.json，拿到鎖才寫（試 5 次）。
      */
     private static function bumpCounters( array $row, int $slot ): void {
@@ -1206,7 +1282,8 @@ final class YSCacheEarlyGuard {
             }
         }
         if ( $locked ) {
-            $data = json_decode( (string) stream_get_contents( $handle ), true );
+            $old = (string) @stream_get_contents( $handle );
+            $data = json_decode( $old, true );
             $data = [ 'n' => is_array( $data['n'] ?? null ) ? $data['n'] : [], 'd' => self::buckets( $data['d'] ?? null, self::DURATION_BUCKETS ), 'gu' => self::buckets( $data['gu'] ?? null, self::COST_BUCKETS ) ];
             $key = $row['c'] . '|' . $row['r'] . '|' . intdiv( $row['s'], 100 ) . 'xx|' . $row['k'];
             if ( ! isset( $data['n'][ $key ] ) && count( $data['n'] ) >= self::MAX_COUNTERS ) {
@@ -1217,9 +1294,13 @@ final class YSCacheEarlyGuard {
             $data['d'][ self::bucket( $row['d'], 1, self::DURATION_BUCKETS ) ]++;
             $data['gu'][ self::bucket( $row['gu'], 8, self::COST_BUCKETS ) ]++;
             $json = (string) json_encode( $data, JSON_UNESCAPED_SLASHES );
-            // 先寫再截斷：內容只會變長或差幾個位元組，途中被殺時最多是這一份讀不懂（下次從頭算）。
-            if ( rewind( $handle ) && fwrite( $handle, $json ) === strlen( $json ) ) {
-                ftruncate( $handle, strlen( $json ) );
+            // 先寫再截斷：內容只會變長或差幾個位元組，途中被殺時最多是這一份讀不懂（下次從頭算）。磁碟滿、只寫進一部分時把原本的內容放回去
+            // （那些區塊本來就是這個檔案的），這個請求不算。
+            foreach ( [ $json, $old ] as $bytes ) {
+                if ( rewind( $handle ) && @fwrite( $handle, $bytes ) === strlen( $bytes ) ) {
+                    ftruncate( $handle, strlen( $bytes ) );
+                    break;
+                }
             }
         }
         fclose( $handle );
@@ -1293,8 +1374,11 @@ final class YSCacheEarlyGuard {
         return $free === false || $free >= self::FREE_BYTES;
     }
 
-    /** 記憶體還夠不夠寫紀錄：離上限至少 2 MB，而且拿得到新的區塊（2 MB），或已經拿到的區塊裡還有 1 MB。 */
+    /** 記憶體還夠不夠寫紀錄：離上限至少 2 MB，而且拿得到新的區塊（2 MB），或已經拿到的區塊裡還有 1 MB。主機停用了這兩個函式時當作夠。 */
     private static function memoryLeft(): bool {
+        if ( ! function_exists( 'ini_get' ) || ! function_exists( 'memory_get_usage' ) ) {
+            return true;
+        }
         $setting = trim( (string) ini_get( 'memory_limit' ) );
         $limit = (int) $setting * ( [ 'g' => 1073741824, 'm' => 1048576, 'k' => 1024 ][ self::lower( substr( $setting, -1 ) ) ] ?? 1 );
         if ( $limit <= 0 ) {
@@ -1337,9 +1421,9 @@ final class YSCacheEarlyGuard {
         return strtr( $value, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz' );
     }
 
-    /** 請求者決定的名稱（action、端點、路由）：只留 [a-z0-9_/-]，最多 40 個字元；空的是 -。 */
+    /** 請求者決定的名稱（action、端點、路由）：個資與權杖換成代號（mask()），只留 [a-z0-9_/:-]，最多 40 個字元；空的是 -。 */
     private static function name( string $value ): string {
-        $value = substr( (string) preg_replace( '~[^a-z0-9_/-]+~', '', self::lower( substr( $value, 0, 200 ) ) ), 0, 40 );
+        $value = substr( (string) preg_replace( '~[^a-z0-9_/:-]+~', '', self::lower( self::mask( self::bare( substr( $value, 0, 200 ) ) ) ) ), 0, 40 );
         return $value === '' ? '-' : $value;
     }
 }

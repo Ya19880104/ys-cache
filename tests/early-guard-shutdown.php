@@ -53,7 +53,11 @@ if ( ( $argv[1] ?? '' ) === '--child' ) {
         }
         $note( 'shutdown done' );
         if ( $scenario === 'no memory left' ) {
-            // 上限降到已經取得的區塊：剩下的不到 2 MB。
+            // 已經取得的區塊用到剩不到 1 MB，上限降到那裡：拿不到新的區塊。
+            $GLOBALS['filler'] = [];
+            while ( memory_get_usage( true ) - memory_get_usage() >= 1048576 ) {
+                $GLOBALS['filler'][] = str_repeat( 'x', 100000 );
+            }
             ini_set( 'memory_limit', (string) memory_get_usage( true ) );
         }
     } );
@@ -89,19 +93,19 @@ file_put_contents( $dir . '/config.json', substr( $body, 0, -1 ) . ',"hash":"' .
 chmod( $dir . '/config.json', 0600 );
 
 /** 以另一個程序跑一個情境：[ 結束碼, 標準輸出, 錯誤輸出, 事件 ]。 */
-$start = static function ( string $scenario ) use ( $dir, $events ) {
+$start = static function ( string $scenario, string $disabled = '' ) use ( $dir, $events ) {
     foreach ( array_merge( [ $events ], glob( $dir . '/*.tsv' ), glob( $dir . '/guard-error.json' ), glob( $dir . '/.info/*' ) ) as $file ) {
         @unlink( $file );
     }
-    $process = proc_open( [ PHP_BINARY, '-d', 'memory_limit=64M', '-d', 'display_errors=stderr', '-d', 'log_errors=0', __FILE__, '--child', $scenario, $dir, $events ],
+    $process = proc_open( [ PHP_BINARY, '-d', 'memory_limit=64M', '-d', 'display_errors=stderr', '-d', 'log_errors=0', '-d', 'disable_functions=' . $disabled, __FILE__, '--child', $scenario, $dir, $events ],
         [ 0 => [ 'pipe', 'r' ], 1 => [ 'pipe', 'w' ], 2 => [ 'pipe', 'w' ] ], $pipes );
     if ( ! is_resource( $process ) ) {
         throw new RuntimeException( 'Could not start a PHP process.' );
     }
     return [ $process, $pipes ];
 };
-$run = static function ( string $scenario ) use ( $start, $events ): array {
-    [ $process, $pipes ] = $start( $scenario );
+$run = static function ( string $scenario, string $disabled = '' ) use ( $start, $events ): array {
+    [ $process, $pipes ] = $start( $scenario, $disabled );
     $output = stream_get_contents( $pipes[1] );
     $errors = stream_get_contents( $pipes[2] );
     return [ proc_close( $process ), $output, $errors, file( $events, FILE_IGNORE_NEW_LINES ) ];
@@ -142,6 +146,13 @@ try {
     // 快沒有記憶體：不寫紀錄，也不會再引發一次記憶體用盡。
     expect_same( [ 0, 'page', '', $complete ], $run( 'no memory left' ), 'Skip the log without memory' );
     expect_same( [ null, false, true ], [ $logged(), is_file( $dir . '/guard-error.json' ), slot_free( $dir . '/slots/g0' ) ], 'No log and no failure without memory' );
+    // 主機停用的函式（disable_functions）：照樣記錄，缺的數字是 0，頁面上與 guard-error.json 都沒有錯誤。
+    foreach ( [ 'getmypid', 'memory_get_usage', 'ini_get', 'memory_get_peak_usage', 'getrusage', 'disk_free_space', 'getmypid,memory_get_usage,memory_get_peak_usage,ini_get,getrusage,disk_free_space' ] as $disabled ) {
+        expect_same( [ 0, 'page', '', $complete ], $run( 'normal', $disabled ), 'Finish the page without ' . $disabled );
+        $row = $logged();
+        expect_same( [ 'query', false ], [ $row['r'] ?? null, is_file( $dir . '/guard-error.json' ) ], 'Log the request without ' . $disabled );
+        expect_same( [ str_contains( $disabled, 'getmypid' ), str_contains( $disabled, 'peak' ) ], [ explode( "\t", (string) file_get_contents( $dir . '/.info/g0' ) )[1] === '0', $row['mb'] === '0' ], 'A missing number is 0 without ' . $disabled );
+    }
     // 被強制結束：什麼都沒寫，槽位由作業系統釋放，下一個請求拿到同一格。
     [ $process, $pipes ] = $start( 'killed' );
     for ( $try = 0; $try < 100 && ! is_file( $events ); $try++ ) {

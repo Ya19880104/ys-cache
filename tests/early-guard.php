@@ -53,6 +53,18 @@ namespace YangSheep\Cache {
         return empty( $GLOBALS['rename_fails'] ) && \rename( $from, $to );
     }
 
+    /**
+     * 測試替身：$GLOBALS['disk_full'][檔名] 是磁碟滿的時候還寫得進去的位元組數（0 是一個都寫不進去）。PHP 的 fwrite() 失敗時會留下 notice。
+     */
+    function fwrite( $handle, string $data ) {
+        $fits = $GLOBALS['disk_full'][ basename( (string) ( stream_get_meta_data( $handle )['uri'] ?? '' ) ) ] ?? null;
+        if ( $fits === null || strlen( $data ) <= $fits ) {
+            return \fwrite( $handle, $data );
+        }
+        trigger_error( 'fwrite(): Write of ' . strlen( $data ) . ' bytes failed with errno=28 No space left on device', E_USER_NOTICE );
+        return $fits > 0 ? \fwrite( $handle, substr( $data, 0, $fits ) ) : false;
+    }
+
     /** 測試替身：測試資料夾（$GLOBALS['root']）以外的寫入只記在 $GLOBALS['outside']，不真的寫。 */
     function file_put_contents( string $file, $data, int $flags = 0 ) {
         if ( ! str_starts_with( early_guard_key( $file ), $GLOBALS['root'] . '/' ) ) {
@@ -368,7 +380,9 @@ namespace {
             [ 'GET /?p=12', 'anon', '-', 'post', 'p', '/' ],
             [ 'GET /?page_id=12', 'anon', '-', 'page', 'page_id', '/' ],
             [ 'GET /?s=%E9%A6%99%E7%9A%82&post_type=product', 'anon', '-', 'search', 'post_type,s', '/' ],
-            [ 'GET /search/soap/', 'anon', '-', 'search', '-', null ],
+            [ 'GET /search/soap/', 'anon', '-', 'search', '-', '/search/:s/' ],
+            [ 'GET /en/search/%E7%8E%8B%E5%B0%8F%E6%98%8E%200912/page/2/', 'anon', '-', 'search', '-', '/en/search/:s/page/2/' ],
+            [ 'GET /research/soap/', 'anon', '-', 'other', '-', null ],
             [ 'GET /search/', 'anon', '-', 'other', '-', null ],
             [ 'GET /shop/', 'anon', '-', 'shop', '-', null ],
             [ 'GET /shop', 'anon', '-', 'shop', '-', null ],
@@ -545,9 +559,18 @@ namespace {
             [ 'GET /', 'anon', '-', 'home', '-', null, [ 'exit' => 'env' ], [ 'r' => 'env' ] ],
             [ 'GET /wp-admin/admin-ajax.php', 'anon', '-', 'ajax:-', '-', null, [ 'entry' => 'ajax', 'exit' => 'entry' ] ],
             [ 'POST /wp-admin/admin-ajax.php', 'login', 'L', 'ajax:heartbeat', '-', null, $ajax( 'heartbeat', [ 'cookie' => $login ] ) ],
-            [ 'POST /wp-admin/admin-ajax.php', 'anon', '-', 'ajax:abscriptc', '-', null, $ajax( "a b<script>\tc" ) ],
-            [ 'POST /wp-admin/admin-ajax.php', 'anon', '-', 'ajax:' . str_repeat( 'a', 40 ), '-', null, $ajax( str_repeat( 'A', 60 ) ) ],
+            [ 'POST /wp-admin/admin-ajax.php', 'anon', '-', 'ajax:a_b_script_c', '-', null, $ajax( "a b<script>\tc" ) ],
+            [ 'POST /wp-admin/admin-ajax.php', 'anon', '-', 'ajax:' . str_repeat( 'g', 40 ), '-', null, $ajax( str_repeat( 'G', 60 ) ) ],
             [ 'GET /wp-admin/admin-ajax.php?action[]=x', 'anon', '-', 'ajax:-', 'action[]', '/wp-admin/admin-ajax.php', [ 'entry' => 'ajax', 'exit' => 'entry' ] ],
+            // 名稱的位置是權杖、電子郵件或號碼
+            [ 'GET /wp-json/myhook/aB3dE5gH7jK9mN1pQ3sTuV5wX7yZ9aBc', 'anon', '-', 'rest:myhook/:t', '-', '/wp-json/myhook/:t' ],
+            [ 'GET /?rest_route=/MyHook/aB3dE5gH7jK9mN1pQ3sTuV5wX7yZ9aBc', 'anon', '-', 'rest:myhook/:t', 'rest_route', '/' ],
+            [ 'GET /wp-json/tg/v1/123456789:AAEhBOweik6ad9r_QXMENQjcrGbqCr4K-bc', 'anon', '-', 'rest:tg/v1/:t', '-', '/wp-json/tg/v1/:t' ],
+            [ 'GET /wp-json/myhook/ann%40example.com', 'anon', '-', 'rest:myhook/:e', '-', '/wp-json/myhook/:e' ],
+            [ 'GET /wp-json/myhook%3Fkey%3Dab12', 'anon', '-', 'rest:myhook', '-', '/wp-json/myhook:q' ],
+            [ 'GET /wc-api/aB3dE5gH7jK9mN1pQ3sT/', 'cb:s', '-', 'wc-api::t', '-', '/wc-api/:t/' ],
+            [ 'POST /wp-admin/admin-ajax.php', 'anon', '-', 'ajax::e', '-', null, $ajax( 'ann.lee@example.com' ) ],
+            [ 'GET /?wc-ajax=aB3dE5gH7jK9mN1pQ3sT', 'anon', '-', 'wc-ajax::t', 'wc-ajax', '/' ],
 
             // 固定檔案與掃描
             [ 'GET /robots.txt', 'anon', '-', 'robots', '-', null ],
@@ -575,6 +598,16 @@ namespace {
             [ 'GET /wp-content/plugins/pay/notify.php', 'anon', '-', 'scan', '-', null ],
             // 外掛自己的 .php 端點（執行中的就是它）不是掃描
             [ 'POST /wp-content/plugins/pay/notify.php?a=1', 'anon', 'Q', 'other', '?a', '/wp-content/plugins/pay/notify.php', [ 'server' => [ 'SCRIPT_NAME' => '/wp-content/plugins/pay/notify.php' ] ] ],
+            // index.php 的備份與變形、它後面的隱藏檔案；index.php 後面接路徑是 WordPress 的固定網址
+            [ 'GET /index.php.bak', 'anon', '-', 'scan', '-', null ],
+            [ 'GET /index.php~', 'anon', '-', 'scan', '-', null ],
+            [ 'GET /index.php5', 'anon', '-', 'scan', '-', null ],
+            [ 'GET /index.phps', 'anon', '-', 'scan', '-', null ],
+            [ 'GET /old/index.php_old', 'anon', '-', 'scan', '-', null ],
+            [ 'GET /index.php/.env', 'anon', '-', 'scan', '-', null ],
+            [ 'GET /index.php/about/', 'anon', '-', 'other', '-', null ],
+            [ 'GET /wp-content/plugins/pay/notify.php.bak', 'anon', '-', 'scan', '-', null, [ 'server' => [ 'SCRIPT_NAME' => '/wp-content/plugins/pay/notify.php' ] ] ],
+            [ 'GET /wp-content/plugins/pay/notify.php/return', 'anon', '-', 'other', '-', null, [ 'server' => [ 'SCRIPT_NAME' => '/wp-content/plugins/pay/notify.php' ] ] ],
             [ 'GET /.well-known/assetlinks.json', 'anon', '-', 'other', '-', null ],
             [ 'GET /.well-knownx/a', 'anon', '-', 'scan', '-', null ],
 
@@ -590,9 +623,25 @@ namespace {
             [ 'GET /?k=1&j=1&i=1&h=1&g=1&f=1&e=1&d=1&c=1&utm_source=x', 'anon', 'Q', 'home', '?c,?d,?e,?f,?g,?h,?i,?j', '/' ],
             [ 'GET /?abcdefghijklmnopqrstuvwxyz=1', 'anon', 'Q', 'home', '?abcdefgh~', '/' ],
             [ 'GET /?abcdefghijklmnopqrstuvwx=1', 'anon', 'Q', 'home', '?abcdefghijklmnopqrstuvwx', '/' ],
-            [ 'GET /?filter%5Bcolor%5D=1', 'anon', 'Q', 'home', '?filter[color]', '/' ],
+            [ 'GET /?filter%5Bcolor%5D=1', 'anon', 'Q', 'home', '?filter[]', '/' ],
+            [ 'GET /?a[b][c]=1&a[d]=2&s[]=x', 'anon', 'Q', 'search', '?a[],s[]', '/' ],
             [ 'GET /?&&utm_source=a&', 'anon', '-', 'home', 'utm_source', '/' ],
             [ 'GET /?=1', 'anon', 'Q', 'home', '?', '/' ],
+
+            // 查詢字串裡不是參數名稱的部分不留：沒有 = 的值、編碼過的 =、名稱裡的電子郵件、號碼與權杖
+            [ 'GET /?ann@example.com', 'anon', 'Q', 'home', '?~', '/' ],
+            [ 'GET /?0912345678', 'anon', 'Q', 'home', '?~', '/' ],
+            [ 'GET /?wc_order_AbCdEfGh12345', 'anon', 'Q', 'home', '?~', '/' ],
+            [ 'GET /?preview&x=1', 'anon', 'Q', 'home', '?x,preview', '/' ],
+            [ 'GET /my-account/lost-password/?key%3DaB3dE5gH%26id%3D17', 'anon', 'Q', 'account', '?key', '/my-account/lost-password/' ],
+            [ 'GET /?ann%3D1', 'anon', 'Q', 'home', '?~', '/' ],
+            [ 'GET /?ann%40example.com=1', 'anon', 'Q', 'home', '?:e', '/' ],
+            [ 'GET /?id=17?key=aB3dE5gH7jK9mN1p', 'anon', '-', 'home', 'id', '/' ],
+            [ 'GET /?id%3F17=1', 'anon', 'Q', 'home', '?id', '/' ],
+            [ 'GET /?pay_for_order=true&amp;key=wc_order_AbC', 'anon', 'Q', 'home', '?amp,pay_for_order', '/' ],
+            [ 'GET /?tel0912345678=1&aB3dE5gH7jK9=1', 'anon', 'Q', 'home', '?:t,?tel:n', '/' ],
+            [ 'GET /?ann%2540example.com=1', 'anon', 'Q', 'home', '?:e', '/' ],
+
             [ 'GET /?a%09b=1', 'anon', 'Q', 'home', '?a_b', '/' ],
             [ 'GET /?a+b=1', 'anon', 'Q', 'home', '?a_b', '/' ],
             [ 'GET /?UTM_Source=a', 'anon', '-', 'home', 'UTM_Source', '/' ],
@@ -604,6 +653,30 @@ namespace {
             [ 'GET /unsubscribe/ann%40example.com/', 'anon', '-', 'other', '-', '/unsubscribe/:e/' ],
             [ 'GET /reset/0123456789abcdef0123456789ABCDEF/', 'anon', '-', 'other', '-', '/reset/:h/' ],
             [ 'GET /tel/0912345678/', 'anon', '-', 'other', '-', '/tel/:n/' ],
+            [ 'GET /tel/0912-345-678/', 'anon', '-', 'other', '-', '/tel/:n/' ],
+            [ 'GET /tel/%EF%BC%90%EF%BC%99%EF%BC%91%EF%BC%92%EF%BC%93%EF%BC%94/', 'anon', '-', 'other', '-', '/tel/:n/' ],
+            [ 'GET /event-2026-12-20/', 'anon', '-', 'other', '-', '/event-:n/' ],
+            [ 'GET /set-1-2-3/', 'anon', '-', 'other', '-', null ],
+            [ 'GET /unsubscribe/ann.lee%2540example.com/', 'anon', '-', 'other', '-', '/unsubscribe/:e/' ],
+            [ 'GET /order-status/550e8400-e29b-41d4-a716-446655440000/', 'anon', '-', 'other', '-', '/order-status/:h/' ],
+            [ 'GET /cache/autoptimize_d41d8cd98f00b204e9800998ecf8427e.css', 'anon', '-', 'static', '-', '/cache/autoptimize_:h.css' ],
+            [ 'GET /magic-login/aB3dE5gH7jK9mN1pQ3sTuV5wX7yZ9aBc/', 'anon', '-', 'other', '-', '/magic-login/:t/' ],
+            [ 'GET /i/x7-aB3dE5gH.html', 'anon', '-', 'other', '-', '/i/:t' ],
+            [ 'GET /verify/eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', 'anon', '-', 'other', '-', '/verify/:t' ],
+            [ 'GET /order/wc_order_AbCdEfGhIjKlM/', 'anon', '-', 'other', '-', '/order/:t/' ],
+            // 一般的代稱、檔名與尺寸照樣看得到
+            [ 'GET /product/iphone15-pro-256gb/', 'anon', '-', 'product', '-', null ],
+            [ 'GET /product/soap-100g-x-3-set-2-free-1/', 'anon', '-', 'product', '-', null ],
+            [ 'GET /tools/phpMyAdmin/', 'anon', '-', 'other', '-', null ],
+            [ 'GET /app/MyAccountPage/', 'anon', '-', 'other', '-', null ],
+            // 少了 ? 或 ? 被編碼的網址：參數混進路徑
+            [ 'GET /my-account/lost-password/&key=aB3dE5gH7jK9mN1pQ3sT&id=17', 'anon', '-', 'account', '-', '/my-account/lost-password/:q' ],
+            [ 'GET /wp-login.php%3Faction=rp&key=aB3dE5gH7jK9mN1pQ3sT&login=ann', 'anon', '-', 'other', '-', '/wp-login.php:q' ],
+            [ 'GET /wp-login.php%253Faction=rp&key=aB3dE5gH7jK9mN1pQ3sT', 'anon', '-', 'other', '-', '/wp-login.php:q' ],
+            [ 'GET /page;jsessionid=ab12', 'anon', '-', 'other', '-', '/page:q' ],
+            [ 'GET /token=ab12/', 'anon', '-', 'other', '-', '/token:q' ],
+            [ 'GET /a%23ab12', 'anon', '-', 'other', '-', '/a:q' ],
+            [ 'GET /a%3Cscript%3Ealert%28%27x%27%29%22%60%5C/', 'anon', '-', 'other', '-', '/a_script_alert(_x_)_/' ],
             [ 'GET /' . str_repeat( 'x', 60 ) . '/b/', 'anon', '-', 'other', '-', '/' . str_repeat( 'x', 40 ) . '…/b/' ],
             [ 'GET /' . str_repeat( 'ab/', 60 ), 'anon', '-', 'other', '-', '/' . substr( str_repeat( 'ab/', 60 ), 0, 118 ) . '…' ],
             [ 'GET ', 'anon', '-', 'home', '-', '-' ],
@@ -790,6 +863,12 @@ namespace {
             [ '|' . $valid, 'malformed', [] ],
             [ str_repeat( 'a', 65 ) . '|' . ( $now + 10 ) . '|' . $now . '|' . str_repeat( 'a', 32 ), 'malformed', [] ],
             [ '4 2|' . ( $now + 10 ) . '|' . $now . '|' . str_repeat( 'a', 32 ), 'malformed', [] ],
+            // WooCommerce 10 在 WordPress 6.8 以上改用 wp_fast_hash()：沒有金鑰，誰都算得出來，只看得出過期
+            [ 't_' . str_repeat( 'a', 30 ) . '|' . ( $now + 10 ) . '|' . $now . '|$generic$' . str_repeat( 'aB3-_', 8 ), 'unverifiable', [] ],
+            [ '42|' . ( $now - 1 ) . '|' . ( $now - 9 ) . '|$generic$' . str_repeat( 'aB3-_', 8 ), 'expired', [] ],
+            [ '42|' . ( $now + 10 ) . '|' . $now . '|$generic$' . str_repeat( 'a', 39 ), 'malformed', [] ],
+            [ '42|' . ( $now + 10 ) . '|' . $now . '|$generic$' . str_repeat( 'a', 41 ), 'malformed', [] ],
+            [ '42|' . ( $now + 10 ) . '|' . $now . '|$wp$' . str_repeat( 'a', 40 ), 'malformed', [] ],
             [ $valid, 'unverifiable', [ 'woo_handler' => 'My_Session_Handler' ] ],
             [ $valid, 'valid', [ 'woo_handler' => '\\WC_Session_Handler' ] ],
             [ $valid, 'unverifiable', [ 'woo_handler' => '' ] ],
@@ -825,16 +904,24 @@ namespace {
         // ---------------------------------------------------------------- FPM 與證據
         $status = static fn ( array $values ): array => array_merge( [ 'pool' => 'www', 'process-manager' => 'ondemand', 'start-time' => $now - 86400, 'accepted-conn' => 100, 'listen-queue' => 0, 'max-listen-queue' => 0,
             'listen-queue-len' => 511, 'idle-processes' => 0, 'active-processes' => 1, 'total-processes' => 1, 'max-active-processes' => 1, 'max-children-reached' => 0, 'slow-requests' => 0, 'procs' => [] ], $values );
+        $failed = true;
         set_static( 'fpm', static fn () => null );
-        expect_same( null, Guard::fpmStatus(), 'No status without PHP-FPM' );
+        expect_same( [ null, false ], [ Guard::fpmStatus( $failed ), $failed ], 'No status without PHP-FPM' );
         set_static( 'fpm', static fn () => false );
-        expect_same( null, Guard::fpmStatus(), 'No status when the function fails' );
+        expect_same( [ null, true ], [ Guard::fpmStatus( $failed ), $failed ], 'Tell a failed call from a missing function' );
         set_static( 'fpm', static fn () => [] );
-        expect_same( null, Guard::fpmStatus(), 'An empty status is no status' );
+        expect_same( [ null, false ], [ Guard::fpmStatus( $failed ), $failed ], 'An empty status is no status' );
+        // 這些版本的 fpm_get_status() 拿不到計分板的鎖時工作程序會當掉（逐版核對 php-src 的結果）。
+        foreach ( [ 80000 => false, 80030 => false, 80100 => false, 80126 => false, 80127 => true, 80134 => true, 80200 => false, 80213 => false, 80214 => true, 80237 => true, 80300 => false, 80301 => true,
+            80327 => true, 80328 => false, 80338 => false, 80400 => true, 80414 => true, 80415 => false, 80427 => false, 80428 => true, 80429 => true, 80500 => false, 80512 => false, 80513 => true, 80600 => true ] as $version => $safe ) {
+            expect_same( $safe, Guard::fpmStatusSafe( $version ), 'Ask PHP-FPM on PHP ' . $version );
+        }
         // 狀態頁的空格寫法與函式的連字號寫法都接受；缺少的數字是 0。
         set_static( 'fpm', static fn () => [ 'pool' => 'www', 'process manager' => 'Static', 'listen queue' => '3', 'active processes' => 4, 'max children reached' => 1,
             'procs' => [ [ 'pid' => 5, 'request duration' => 70, 'request uri' => '/a' ], 'junk' ] ] );
         $read = Guard::fpmStatus();
+        Guard::fpmStatus( $failed );
+        expect_same( false, $failed, 'A status is not a failure' );
         expect_same( [ 'static', 3, 4, 0, 1, [ [ 'pid' => 5, 'request-duration' => 70, 'request-uri' => '/a' ] ] ],
             [ $read['process-manager'], $read['listen-queue'], $read['active-processes'], $read['total-processes'], $read['max-children-reached'], $read['procs'] ], 'Normalize both spellings of the status keys' );
         set_static( 'fpm', null );
@@ -916,6 +1003,20 @@ namespace {
         file_put_contents( $dir . '/press.bin', substr( (string) file_get_contents( $dir . '/press.bin' ), 0, 7 ) );
         clearstatcache();
         expect_same( 1, Guard::pressedSeconds( $dir, $now + 600 ), 'A damaged file counts what it can' );
+        $GLOBALS['disk_full'] = [ 'press.bin' => 0 ];
+        call( 'markSecond', $now + 601 );
+        unset( $GLOBALS['disk_full'] );
+        expect_same( [ 1, [] ], [ Guard::pressedSeconds( $dir, $now + 601 ), $GLOBALS['php_errors'] ], 'A full disk leaves no notice on the page' );
+        unlink( $dir . '/press.bin' );
+        // 最近 10 秒內有證據。
+        expect_same( false, call( 'pressedLately', $now ), 'No evidence yet' );
+        call( 'markSecond', $now );
+        expect_same( [ true, true, false, false ], [ call( 'pressedLately', $now ), call( 'pressedLately', $now + 9 ), call( 'pressedLately', $now + 10 ), call( 'pressedLately', $now - 1 ) ],
+            'Evidence counts as recent for 10 seconds, and never before it happened' );
+        call( 'markSecond', time() );
+        expect_same( true, call( 'pressedLately', time() ), 'Recent evidence with the real clock' );
+        touch( $dir . '/press.bin', time() - 60 );
+        expect_same( false, call( 'pressedLately', time() ), 'Do not read a file that has not changed lately' );
         unlink( $dir . '/press.bin' );
 
         // fpm.last 與 w.seen。
@@ -944,21 +1045,31 @@ namespace {
 
         // 快照的觸發原因。
         foreach ( [
-            [ [ 'slots' ], null, 8, false ],
-            [ [], [ 'active-processes' => 6, 'max-active-processes' => 6 ], 8, false ],
-            [ [ 'near' ], [ 'active-processes' => 7 ], 8, false ],
-            [ [ 'full' ], [ 'active-processes' => 8 ], 8, false ],
-            [ [ 'queue', 'near' ], [ 'active-processes' => 7, 'listen-queue' => 1 ], 8, false ],
-            [ [], [ 'active-processes' => 6 ], 0, false ],
-            [ [ 'near' ], [ 'active-processes' => 7 ], 0, false ],
-            [ [ 'slots' ], [ 'active-processes' => 2 ], 8, true ],
-            [ [], [ 'process-manager' => 'static', 'total-processes' => 16, 'active-processes' => 8 ], 8, false ],
-        ] as $index => [ $expected, $values, $w, $full ] ) {
+            [ [ 'slots' ], null, 8, 6 ],
+            [ [], [ 'active-processes' => 6, 'max-active-processes' => 6 ], 8, 6 ],
+            [ [ 'near' ], [ 'active-processes' => 7 ], 8, 6 ],
+            [ [ 'full' ], [ 'active-processes' => 8 ], 8, 6 ],
+            [ [ 'queue', 'near' ], [ 'active-processes' => 7, 'listen-queue' => 1 ], 8, 6 ],
+            [ [], [ 'active-processes' => 6 ], 0, 6 ],
+            [ [ 'near' ], [ 'active-processes' => 7 ], 0, 6 ],
+            [ [ 'slots' ], [ 'active-processes' => 2 ], 8, -1 ],
+            [ [], [ 'process-manager' => 'static', 'total-processes' => 16, 'active-processes' => 8 ], 8, 6 ],
+            // 很小的池子：只有一個請求在跑時不算接近滿（有人在排隊時照樣算），第二個開始才算
+            [ [], [ 'process-manager' => 'static', 'total-processes' => 2, 'active-processes' => 1 ], 2, 0 ],
+            [ [ 'full' ], [ 'process-manager' => 'static', 'total-processes' => 2, 'active-processes' => 2 ], 2, 1 ],
+            [ [], [ 'process-manager' => 'static', 'total-processes' => 3, 'active-processes' => 1 ], 3, 1 ],
+            [ [ 'near' ], [ 'process-manager' => 'static', 'total-processes' => 3, 'active-processes' => 2 ], 3, 1 ],
+            [ [], [ 'process-manager' => 'static', 'total-processes' => 1, 'active-processes' => 1 ], 1, 0 ],
+            [ [ 'queue' ], [ 'process-manager' => 'static', 'total-processes' => 1, 'active-processes' => 1, 'listen-queue' => 2 ], 1, 0 ],
+            [ [], null, 2, 0 ],
+            [ [ 'slots' ], null, 2, 1 ],
+            [ [ 'slots' ], null, 2, -1 ],
+        ] as $index => [ $expected, $values, $w, $slot ] ) {
             @unlink( $dir . '/fpm.last' );
-            expect_same( $expected, call( 'incidentReasons', $values === null ? null : $status( $values ), $w, $full ), 'Incident reasons, case ' . $index );
+            expect_same( $expected, call( 'incidentReasons', $values === null ? null : $status( $values ), $w, $slot ), 'Incident reasons, case ' . $index );
         }
-        call( 'incidentReasons', $status( [ 'max-children-reached' => 1, 'max-active-processes' => 8, 'active-processes' => 3 ] ), 8, false );
-        expect_same( [ 'limit', 'queue' ], call( 'incidentReasons', $status( [ 'max-children-reached' => 2, 'max-active-processes' => 8, 'active-processes' => 3, 'listen-queue' => 2 ] ), 8, false ), 'The limit was reached again' );
+        call( 'incidentReasons', $status( [ 'max-children-reached' => 1, 'max-active-processes' => 8, 'active-processes' => 3 ] ), 8, 6 );
+        expect_same( [ 'limit', 'queue' ], call( 'incidentReasons', $status( [ 'max-children-reached' => 2, 'max-active-processes' => 8, 'active-processes' => 3, 'listen-queue' => 2 ] ), 8, 6 ), 'The limit was reached again' );
         unlink( $dir . '/fpm.last' );
 
         // ---------------------------------------------------------------- 槽位與持有者摘要
@@ -1281,6 +1392,17 @@ namespace {
         $bump( [], 5 );
         $counts = json_decode( (string) file_get_contents( $counter ), true );
         expect_same( [ [ 1, 5, 2, 5 ], 1, 1 ], [ $counts['n']['anon|miss|2xx|admit'], array_sum( $counts['d'] ), array_sum( $counts['gu'] ) ], 'Start over with damaged values' );
+        // 磁碟滿：寫不進去或只寫進一部分時，留著原本的計數，頁面上沒有 notice；有空間之後接著算。
+        foreach ( [ 'nothing fits' => false, 'only the old size fits' => true ] as $case => $partly ) {
+            $bytes = (string) file_get_contents( $counter );
+            $GLOBALS['disk_full'] = [ basename( $counter ) => $partly ? strlen( $bytes ) : 0 ];
+            $bump( [ 'r' => 'another exit' ], 5 );
+            unset( $GLOBALS['disk_full'] );
+            clearstatcache();
+            expect_same( [ $bytes, [] ], [ (string) file_get_contents( $counter ), $GLOBALS['php_errors'] ], 'Keep the counts when the disk is full: ' . $case );
+        }
+        $bump( [], 5 );
+        expect_same( 2, json_decode( (string) file_get_contents( $counter ), true )['n']['anon|miss|2xx|admit'][0], 'Go on counting once there is space again' );
         // 最多 256 種，其他的合併。
         unlink( $counter );
         for ( $index = 0; $index < 258; $index++ ) {
@@ -1343,6 +1465,22 @@ namespace {
         expect_same( [ 'pool' => 'www', 'process-manager' => 'ondemand', 'start-time' => $now - 86400, 'accepted-conn' => 100, 'listen-queue' => 3, 'max-listen-queue' => 0, 'listen-queue-len' => 511, 'idle-processes' => 0,
             'active-processes' => 8, 'total-processes' => 8, 'max-active-processes' => 8, 'max-children-reached' => 5, 'slow-requests' => 0 ], $snapshot['fpm'], 'Keep every pool value' );
 
+        // 10 秒內有證據：池子一直滿時，新請求拿到的是剛放開的那一格，索引不接近 W 也要問，證據才接得下去。
+        fclose( $others[0] );
+        unset( $others[0] );
+        $asked = 0;
+        $clock += 1;
+        $run( 'miss', [], $watch );
+        expect_same( [ 0, 1, 3, 2 ], [ get_static( 'record' )['slot'], $asked, get_static( 'record' )['fq'], Guard::pressedSeconds( $dir, (int) $clock ) ], 'Ask PHP-FPM from any slot while the evidence is recent' );
+        $finish();
+        expect_same( false, is_file( $dir . '/w.seen' ), 'A low slot says nothing about the number of workers' );
+        $clock += 10;
+        $run( 'miss', [], $watch );
+        $finish();
+        expect_same( [ 1, 2 ], [ $asked, Guard::pressedSeconds( $dir, (int) $clock ) ], 'Stop asking 10 seconds after the last evidence' );
+        $clock -= 11;
+        $occupy( 0 );
+
         // 看過的忙碌數比 W 多時以它為準：8 個忙碌、有人排隊還不算塞住；沒有人排隊時也不算。
         unlink( $dir . '/press.bin' );
         file_put_contents( $dir . '/w.seen', '16' );
@@ -1372,6 +1510,7 @@ namespace {
         $finish();
         fclose( $others[5] );
         unset( $others[5] );
+        unlink( $dir . '/press.bin' );
         $run( 'miss', [], $watch );
         $finish();
         expect_same( 1, $asked, 'With an unknown limit, ask PHP-FPM from slot 6' );
@@ -1439,6 +1578,15 @@ namespace {
         $snapshot = json_decode( (string) file_get_contents( $dir . '/incidents/incident-' . $number % 50 . '.json' ), true );
         expect_same( [ 'slots', 'ok', '-', '-', '6', null, 0, [] ], [ $last['why'], $last['result'], $last['fq'], $last['fa'], $last['g'], $snapshot['fpm'], $snapshot['w_now'], $snapshot['processes'] ], 'Take a snapshot without PHP-FPM status' );
         $taken = static fn ( int $n ): bool => is_file( $dir . '/incidents/incident-' . $n % 50 . '.json' );
+        // 問 FPM 失敗一次：不知道現在的狀態，不拍（也不用掉這 60 秒的那一份），下一個請求問到了再拍。
+        $clock += 60;
+        unlink( $dir . '/incidents.tsv' );
+        $run( 'miss', [], static fn () => false );
+        $finish();
+        expect_same( [ false, $number ], [ is_file( $dir . '/incidents.tsv' ), (int) file_get_contents( $dir . '/incident.last' ) ], 'Skip the snapshot when PHP-FPM does not answer' );
+        $again();
+        $number++;
+        expect_same( [ [ 'ok' ], true ], [ $results(), $taken( $number ) ], 'Take it with the next request' );
         // 等鎖的時候別的程序剛拍完：不再拍一份。
         unlink( $dir . '/incidents.tsv' );
         $clock += 60;
@@ -1467,6 +1615,7 @@ namespace {
             [ 'pid' => 72, 'state' => 'Idle', 'request-duration' => 100, 'request-uri' => '/a?b=1', 'script' => '/srv/other-site/private/index.php' ],
             // fpm_get_status() 的 request-uri 是程式的路徑，參數在 query-string。
             [ 'pid' => 73, 'state' => 'Running', 'request-uri' => '/index.php', 'query-string' => 's=SECRET&x=1', 'script' => ABSPATH . 'wp-admin/admin-ajax.php' ],
+            [ 'pid' => 74, 'state' => 'Running', 'request-uri' => '/reset/&key=SECRET', 'query-string' => 'SECRET', 'request-method' => '<b>', 'script' => ABSPATH . 'index.php' ],
         ];
         file_put_contents( $dir . '/purges.tsv', implode( "\n", [ ( $clock - 601 ) * 1000 . "\tsite\told", ( $clock - 600 ) * 1000 + 1 . "\tsite\tnew", ( $clock - 1 ) * 1000 . "\tpage\tnewest" ] ) . "\n" );
         $run( 'miss', [], static fn (): array => $full( [ 'procs' => $GLOBALS['processes'] ] ) );
@@ -1476,6 +1625,7 @@ namespace {
             [ 'pid' => 71, 'state' => 'Running', 'ms' => 2500, 'requests' => 9, 'm' => 'GET', 'lp' => '/product/:n/', 'q' => '?token,utm_source', 'script' => 'index.php', 'cpu' => 12.35, 'mem' => 4096, 'length' => 12 ],
             [ 'pid' => 72, 'state' => 'Idle', 'ms' => 0, 'requests' => 0, 'm' => '', 'lp' => '/a', 'q' => '?b', 'script' => '…/index.php', 'cpu' => 0, 'mem' => 0, 'length' => 0 ],
             [ 'pid' => 73, 'state' => 'Running', 'ms' => 0, 'requests' => 0, 'm' => '', 'lp' => '/index.php', 'q' => '?x,s', 'script' => 'wp-admin/admin-ajax.php', 'cpu' => 0, 'mem' => 0, 'length' => 0 ],
+            [ 'pid' => 74, 'state' => 'Running', 'ms' => 0, 'requests' => 0, 'm' => 'other', 'lp' => '/reset/:q', 'q' => '?~', 'script' => 'index.php', 'cpu' => 0, 'mem' => 0, 'length' => 0 ],
         ], $snapshot['processes'], 'Describe every PHP-FPM process without private values' );
         expect_same( [ ( $clock - 600 ) * 1000 + 1 . "\tsite\tnew", ( $clock - 1 ) * 1000 . "\tpage\tnewest" ], $snapshot['purges'], 'Add the purges of the last 10 minutes' );
         unlink( $dir . '/purges.tsv' );
@@ -1504,6 +1654,9 @@ namespace {
         $holder( 0, 100, 179.9 );
         $holder( 3, 103, 180.0 );
         expect_same( [ 0, 4 ], array_keys( $running( [] ) ), 'A holder without an end mark counts for 180 seconds' );
+        $holder( 0, 0, 170.0 );
+        $holder( 3, 0, 190.0 );
+        expect_same( [ 0 => 170000, 4 => 5000 ], $running( [ $process( 104, 5.0 ) ] ), 'A holder without a process number counts for 180 seconds' );
         // 摘要列出各類別的數目，多的在前（這個請求自己是 anon）。
         $clock += 60;
         $number++;
