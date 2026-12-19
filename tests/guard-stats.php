@@ -237,6 +237,8 @@ namespace {
         unset( $GLOBALS['unlink_fails'] );
         expect_same( [ 'options:' . Guard::STATS_OPTION ], $GLOBALS['cache_deletes'], 'Start from what is in the database' );
         expect_same( [ [ '2026121901-g0.json' ], 1 ], [ $names(), $saved()['days']['2026-12-19']['n']['anon|miss|2xx|admit'][0] ], 'A file that cannot be deleted stays' );
+        // 清空：關閉觀察時併掉的這一小時，重新開啟後會接著寫同一個檔案；舊的數字留著就會再算一次。
+        expect_same( '', file_get_contents( $dir . '/cnt/2026121901-g0.json' ), 'Nothing counted is left in a file that stays' );
         Stats::roll( $dir, null, $utc( 12, 0, 1 ) );
         expect_same( [ [], 1, false, $utc( 12, 0, 1 ) ], [ $names(), $saved()['days']['2026-12-19']['n']['anon|miss|2xx|admit'][0], $GLOBALS['autoload'][ Guard::STATS_OPTION ], $saved()['t'] ],
             'Count a file once even when it could not be deleted' );

@@ -66,7 +66,7 @@ final class YSCacheGuardStats {
 
     /**
      * 彙總一次（YSCacheGuard::hourly() 在鎖裡呼叫），回傳 scanLogs() 找到的內部排程來源。計數檔在統計存好之後才刪：存不了時留著，下次再併；
-     * 刪不掉的（Windows 上被開著）清空，不會算兩次。$deadline 見 mergeCounters()，沒有上限的是每小時排程；$last 為 true 是關閉觀察後的最後
+     * 刪不掉的（Windows 上被開著）清空，之後再寫進同一個檔案時不會連舊的數字一起算。$deadline 見 mergeCounters()，沒有上限的是每小時排程；$last 為 true 是關閉觀察後的最後
      * 一次，還沒結束的這一小時也併。
      *
      * @return array<string,array{0:int,1:int}>
