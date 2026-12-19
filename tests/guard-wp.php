@@ -2025,19 +2025,19 @@ namespace {
         expect_same( [ true, true ], [ Guard::saveSettings( [], 'admin' ), Guard::resetSecret() ], 'Saving the same settings is fine, and so is a new key' );
 
         // 關閉觀察：剩下的計數檔（包括這一小時的）併進每日總計，之後沒有排程會再併。已經關閉時不再做；命令列用不了資料夾時留著。
-        $late = static function () use ( $guardDir ): void {
-            file_put_contents( $guardDir . '/cnt/' . gmdate( 'YmdH' ) . '-g0.json', '{"n":{"anon|miss|2xx|admit":[1000,1,1,1]}}' );
+        $late = static function ( int $requests ) use ( $guardDir ): void {
+            file_put_contents( $guardDir . '/cnt/' . gmdate( 'YmdH' ) . '-g0.json', '{"n":{"anon|miss|2xx|admit":[' . $requests . ',1,1,1]}}' );
         };
         $left = static fn (): array => [ count( glob( $guardDir . '/cnt/*' ) ), json_decode( (string) ( $GLOBALS['options'][ Guard::STATS_OPTION ] ?? '[]' ), true )['days'][ gmdate( 'Y-m-d' ) ]['n']['anon|miss|2xx|admit'][0] ?? 0 ];
         foreach ( [ 'saveSettings' => static fn (): bool => Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), 'rescueOff' => static fn (): bool => Guard::rescueOff( 'admin' ) ] as $name => $stop ) {
             Guard::rescueOn();
             unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
-            $late();
+            $late( 1000 );
             Guard::hourly();
             expect_same( [ 1, 0 ], $left(), 'The hourly job leaves the current hour alone' );
-            $job = json_decode( $GLOBALS['options'][ Guard::STATS_OPTION ], true )['h'];
-            expect_same( [ true, [ 0, 1000 ], $job ], [ $stop(), $left(), json_decode( $GLOBALS['options'][ Guard::STATS_OPTION ], true )['h'] ], $name . ' counts what is left' );
-            $late();
+            guard_store( Guard::STATS_OPTION, '{"v":1,"t":5,"h":4}' );
+            expect_same( [ true, [ 0, 1000 ], 4 ], [ $stop(), $left(), json_decode( $GLOBALS['options'][ Guard::STATS_OPTION ], true )['h'] ], $name . ' counts what is left' );
+            $late( 500 );
             expect_same( [ true, [ 1, 1000 ] ], [ $stop(), $left() ], $name . ' when observation is already off' );
         }
         unlink( $guardDir . '/cnt/' . gmdate( 'YmdH' ) . '-g0.json' );
@@ -2047,8 +2047,9 @@ namespace {
                 throw new \RuntimeException( 'The database went away.' );
             }
         }, 1, 10 ];
-        $late();
-        expect_same( true, Guard::rescueOff( 'admin' ), 'An error in the last rollup does not matter' );
+        $late( 250 );
+        $GLOBALS['option_writes'] = [];
+        expect_same( [ true, true ], [ Guard::rescueOff( 'admin' ), in_array( Guard::STATS_OPTION, $GLOBALS['option_writes'], true ) ], 'An error in the last rollup does not matter' );
         unset( $GLOBALS['hooks']['updated_option']['guard-test'] );
         unlink( $guardDir . '/cnt/' . gmdate( 'YmdH' ) . '-g0.json' );
         Guard::rescueOn();

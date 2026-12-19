@@ -262,10 +262,12 @@ namespace {
         $counter( $three[1], [ 'n' => [ 'anon|miss|2xx|admit' => [ 5, 10, 5, 10 ] ] ] );
         Stats::roll( $dir, null, $utc( 12 ) );
         expect_same( [ 8, [] ], [ $total(), $names() ], 'A file that was not reached is still known as counted, and a changed file is new' );
-        $counter( $three[0], $one );
-        touch( $dir . '/cnt/' . $three[0], $utc( 12 ) );
+        // 剛併完就刪掉的檔案，同一個小時又寫了一份內容一模一樣的（關閉觀察又馬上打開）：修改時間不同，算新的。
+        $counter( $three[2], $one );
+        touch( $dir . '/cnt/' . $three[2], $utc( 12 ) );
+        expect_same( true, isset( $saved()['done'][ $three[2] ] ), 'The last rollup remembers the file it deleted' );
         Stats::roll( $dir, null, $utc( 12 ) );
-        expect_same( [ 9, [] ], [ $total(), $names() ], 'A new file with the same name counts' );
+        expect_same( [ 9, [] ], [ $total(), $names() ], 'A new file with the same name and content counts' );
         Stats::roll( $dir, null, $utc( 12 ) );
         expect_same( [], $saved()['done'], 'Forget the files that are gone' );
 
