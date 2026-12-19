@@ -739,8 +739,8 @@ foreach ( [ 'rank-math-options-titles', 'rank-math-options-general' ] as $option
     expect_global( 'added_option', $option, $rankMathNew );
 }
 expect_nothing( 'updated_option', 'rank-math-options-sitemap', $rankMathOld, $rankMathNew );
-// 表單的欄位與設定印在每個放了這張表單的頁面裡。WPForms 與 JetFormBuilder 的表單是文章；計數之類的 meta 隨送出寫入，不清除。
-foreach ( [ 'wpforms', 'jet-form-builder' ] as $type ) {
+// 表單的欄位與設定印在每個放了這張表單的頁面裡。Contact Form 7、WPForms 與 JetFormBuilder 的表單是文章；計數之類的 meta 隨送出寫入，不清除。
+foreach ( [ 'wpcf7_contact_form', 'wpforms', 'jet-form-builder' ] as $type ) {
     $form = new WP_Post( 27, $type, 'publish', 0, 'contact' );
     $draftForm = new WP_Post( 27, $type, 'draft', 0, 'contact' );
     $GLOBALS['posts'][27] = $form;
@@ -764,7 +764,7 @@ $formRequest = static function ( string $method, string $route, $response = null
     }
     fire( 'shutdown' );
 };
-foreach ( [ [ 'POST', 'forms/3' ], [ 'DELETE', 'forms/3' ], [ 'POST', 'forms/3/convert' ], [ 'POST', 'settings/3' ], [ 'DELETE', 'settings/3' ],
+foreach ( [ [ 'POST', 'forms/3' ], [ 'PUT', 'forms/3' ], [ 'PATCH', 'forms/3' ], [ 'DELETE', 'forms/3' ], [ 'POST', 'forms/3/convert' ], [ 'POST', 'settings/3' ], [ 'DELETE', 'settings/3' ],
     [ 'POST', 'settings/3/general' ], [ 'POST', 'settings/3/customizer' ], [ 'POST', 'settings/3/store-conversational-design' ],
     [ 'POST', 'settings/3/save-preset' ] ] as [ $method, $route ] ) {
     $formRequest( $method, '/fluentform/v1/' . $route );
@@ -778,14 +778,18 @@ foreach ( [ [ 'GET', '/fluentform/v1/forms/3' ], [ 'HEAD', '/fluentform/v1/forms
     $formRequest( $method, $route );
     assert_count( 0, 'Keep the site after ' . $method . ' ' . $route );
 }
-foreach ( [ new WP_Error(), new WP_REST_Response( [ 'message' => 'no' ], 422 ), new WP_REST_Response( [], 403 ) ] as $refused ) {
+foreach ( [ new WP_Error(), new WP_REST_Response( [], 400 ), new WP_REST_Response( [ 'message' => 'no' ], 422 ), new WP_REST_Response( [], 403 ) ] as $refused ) {
     $formRequest( 'POST', '/fluentform/v1/forms/3', $refused );
     assert_count( 0, 'Keep the site after a refused form change' );
 }
 // 表單外掛的共用設定：防垃圾欄位、驗證碼與樣式。開啟 Fluent Forms 的誘捕欄位後，舊頁面沒有那個欄位，送出會被拒絕。
 foreach ( [ '_fluentform_global_form_settings', '_fluentform_reCaptcha_details', '_fluentform_hCaptcha_details', '_fluentform_turnstile_details',
-    'wpforms_settings', 'jet_form_builder_settings__options-tab', 'jet_form_builder_settings__captcha-tab' ] as $option ) {
+    'wpforms_settings', 'jet_form_builder_settings__options-tab', 'jet_form_builder_settings__captcha-tab', 'wpcf7' ] as $option ) {
     expect_global( 'updated_option', $option, [ 'misc' => [ 'honeypotStatus' => 'no' ] ], [ 'misc' => [ 'honeypotStatus' => 'yes' ] ] );
+}
+// 日期與時間的顯示方式、時區、網站語言。
+foreach ( [ 'date_format', 'time_format', 'timezone_string', 'gmt_offset', 'WPLANG' ] as $option ) {
+    expect_global( 'updated_option', $option, '', 'changed' );
 }
 foreach ( [ '_fluentform_reCaptcha_keys_status', '_fluentform_email_report_summary', 'wpforms_version', 'wpforms_process_forms_locator_status' ] as $option ) {
     expect_nothing( 'updated_option', $option, 'a', 'b' );
