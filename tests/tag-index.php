@@ -473,10 +473,11 @@ namespace {
         store_page( '/secure/', '12', 399, 's5678' );
         store_page( '/cleared/', '12', 300, 's1234' );
         store_page( '/again/', '12', 200.5, 's1234' );
-        $GLOBALS['purged_at'] = [ '/cleared' => (int) NOW - 299, '/again' => (int) NOW - 201, '/plain' => (int) NOW - 600 ];
+        store_page( '/same/', '12', 150, 's1234' );
+        $GLOBALS['purged_at'] = [ '/cleared' => (int) NOW - 299, '/again' => (int) NOW - 201, '/same' => (int) NOW - 150, '/plain' => (int) NOW - 600 ];
         Index::changed( [ '12' ] );
-        expect_same( [ '/plain/', '/secure/', '/again/' ], run_job(), 'copies made after the last purge of their page' );
-        expect_same( [ 'http://example.test:8443/plain/', 'https://example.test:8443/secure/', 'https://example.test:8443/again/' ], $GLOBALS['queued'], 'with the scheme of the visitor' );
+        expect_same( [ '/plain/', '/secure/', '/again/', '/same/' ], run_job(), 'copies made after the last purge of their page' );
+        expect_same( [ 'http://example.test:8443/plain/', 'https://example.test:8443/secure/', 'https://example.test:8443/again/', 'https://example.test:8443/same/' ], $GLOBALS['queued'], 'with the scheme of the visitor' );
         expect_same( [], $GLOBALS['asked'], 'the early store is not involved' );
         $GLOBALS['generation_reads'] = 0;
         expect_same( [], run_job( 60 ), 'nothing is left' );
@@ -549,6 +550,8 @@ namespace {
     reset_site();
     file_put_contents( $folder . '/tags.tsv', "\n\t\t\t\t\n1\t2\t3\n1799999000.000\t1800009999\td\t/x/\t12\t12\n1799999000.000\tsoon\td\t/y/\t12\n" );
     store_page( '/good/', '12' );
+    // 變更檔最後一行寫到一半：標籤可能被截短成另一個。
+    store_page( '/one/', '1' );
     file_put_contents( $folder . '/tags.tsv', "1799999000.000\t1800009999\td\t/cut/\t12", FILE_APPEND );
     $GLOBALS['cached'][] = 'd /cut/';
     file_put_contents( $folder . '/tags.events', "\n1800000000.000\nx\t12\n1800000000.000\t12\n1800000000.000\t1" );

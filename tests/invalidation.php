@@ -232,10 +232,10 @@ function get_taxonomy( string $taxonomy ): object {
     return (object) [ 'public' => $taxonomy === 'series', 'object_type' => match ( $taxonomy ) {
         'category' => [ 'page', 'post' ],
         'post_tag', 'series' => [ 'post' ],
-        'product_visibility', 'product_cat', 'product_tag', 'product_brand', 'pa_color', 'product_shipping_class' => [ 'product' ],
+        'product_visibility', 'product_cat', 'product_tag', 'product_brand', 'pa_color', 'product_shipping_class', 'product_type' => [ 'product' ],
         'shelf' => [ 'novel', 'tome' ],
         // Polylang 的語言：不公開、不能瀏覽，註冊給要翻譯的文章類型。
-        'language' => [ 'post', 'page', 'product' ],
+        'language', 'post_translations' => [ 'post', 'page', 'product' ],
         default => [ 'user' ],
     } ];
 }
@@ -3751,6 +3751,8 @@ $tagCase( 'a featured product', [ 'shows 21', 'cards /product/linen-shirt', 'lis
 $tagCase( 'a new star rating', [ 'price 21', 'cards /product/linen-shirt', 'values' ], static fn () => $relate( 21, [ 105 ], [ 104 ], 'product_visibility' ) );
 $tagCase( 'in stock and no longer featured', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], static fn () => $relate( 21, [], [ 101, 102 ], 'product_visibility' ) );
 $tagCase( 'a shipping class', [], static fn () => fire( 'added_term_relationship', 21, 16, 'product_shipping_class' ) );
+$tagCase( 'a product type', [ 'price 21', 'cards /product/linen-shirt', 'values' ], static fn () => fire( 'added_term_relationship', 21, 18, 'product_type' ) );
+$tagCase( 'a group of translations', [], static fn () => fire( 'added_term_relationship', 12, 19, 'post_translations' ) );
 $tagCase( 'a language', [ 'shows 41', 'links /blog/moving', 'links /en/blog/moving', 'lists 41' ], static function () use ( $moving ): void {
     $GLOBALS['posts'][41] = $moving;
     $GLOBALS['object_terms'][41] = [];
@@ -3779,15 +3781,22 @@ $crud = static function ( int $id, ?array $changes ): callable {
         fire( $id === 22 ? 'woocommerce_update_product_variation' : 'woocommerce_update_product', $id, new WC_Product( $id ) );
     };
 };
+$listed = [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ];
 foreach ( [
-    'name' => [ 'shows 21', 'links /product/linen-shirt' ], 'slug' => [ 'shows 21', 'links /product/linen-shirt' ],
-    'image_id' => [ 'shows 21', 'cards /product/linen-shirt' ], 'a field of another plugin' => [ 'shows 21', 'cards /product/linen-shirt' ],
-    'category_ids' => [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], 'featured' => [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ],
-    'menu_order' => [ 'lists 21', 'values' ], 'description' => [ 'content 21' ], 'attributes' => [ 'content 21' ],
-    'regular_price' => $card, 'date_on_sale_from' => $card, 'backorders' => $card, 'tax_class' => $card,
-    'weight' => [], 'upsell_ids' => [], 'purchase_note' => [],
-] as $field => $expected ) {
-    $tagCase( 'WooCommerce saves ' . $field, $expected, $crud( 21, [ $field, 'stock_quantity' ] ) );
+    [ [ 'name', 'slug', 'status', 'parent_id', 'post_password' ], [ 'shows 21', 'links /product/linen-shirt' ] ],
+    [ [ 'image_id', 'gallery_image_ids', 'a field of another plugin' ], [ 'shows 21', 'cards /product/linen-shirt' ] ],
+    [ [ 'featured', 'catalog_visibility', 'date_created', 'category_ids', 'tag_ids', 'brand_ids' ], $listed ],
+    [ [ 'menu_order' ], [ 'lists 21', 'values' ] ],
+    [ [ 'description', 'short_description', 'attributes', 'default_attributes' ], [ 'content 21' ] ],
+    [ [ 'price', 'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to', 'tax_status', 'tax_class', 'manage_stock', 'stock_status', 'backorders',
+        'average_rating', 'rating_counts', 'review_count' ], $card ],
+    [ [ 'low_stock_amount', 'total_sales', 'date_modified', 'upsell_ids', 'cross_sell_ids', 'purchase_note', 'reviews_allowed', 'sold_individually', 'weight', 'length',
+        'width', 'height', 'shipping_class_id', 'virtual', 'downloadable', 'downloads', 'download_limit', 'download_expiry' ], [] ],
+] as [ $fields, $expected ] ) {
+    foreach ( $fields as $field ) {
+        // 與重量、庫存數量一起改：只有庫存欄位的儲存另外處理（T5）。
+        $tagCase( 'WooCommerce saves ' . $field, $expected, $crud( 21, [ $field, 'weight', 'stock_quantity' ] ) );
+    }
 }
 $tagCase( 'WooCommerce saves unknown changes', [ 'shows 21', 'cards /product/linen-shirt' ], $crud( 21, null ) );
 $tagCase( 'WooCommerce saves a price and a description', [ ...$card, 'content 21' ], $crud( 21, [ 'sale_price', 'description' ] ) );
@@ -3828,6 +3837,14 @@ $tagCase( 'out of stock inside a grouped product in a shop that hides it', [ 'sh
         $grouped();
         $hidden();
     } );
+$tagCase( 'a grouped product and a product inside it, in a shop that hides them', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values', 'shows 50', 'cards /product/gift-set', 'lists 50' ],
+    static function () use ( $status ): void {
+        $status( 50 )();
+        $status( 21 )();
+    }, static function () use ( $grouped, $hidden ): void {
+        $grouped();
+        $hidden();
+    } );
 $tagCase( 'a translated product shares the stock', [ ...$card, 'price 121', 'cards /en/product/linen-shirt-en' ], $status( 21 ), static function () use ( $englishProduct ): void {
     $GLOBALS['posts'][121] = $englishProduct;
     $GLOBALS['pll_posts'] = [ 21 => 'zh', 121 => 'en' ];
@@ -3848,6 +3865,10 @@ foreach ( [ '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_imag
     $tagCase( $field . ' of an image in use', $usedTags, static fn () => fire( 'updated_post_meta', 1, 18, $field, 'x' ), $used );
     $tagCase( $field . ' of an attached image', [ 'content 21' ], static fn () => fire( 'updated_post_meta', 1, 20, $field, 'x' ) );
 }
+$tagCase( 'the image of a variation', [ 'content 21' ], static fn () => fire( 'updated_post_meta', 1, 20, '_wp_attached_file', 'x' ), static function () use ( $productImage ): void {
+    $GLOBALS['posts'][20] = clone $productImage;
+    $GLOBALS['posts'][20]->post_parent = 22;
+} );
 $tagCase( 'delete an image in use', $usedTags, static fn () => fire( 'delete_attachment', 18, $media ), $used );
 $tagCase( 'delete an attached image', [ 'content 21' ], static fn () => fire( 'delete_attachment', 20, $productImage ) );
 $tagCase( 'the caption of an image in use', $usedTags, static function () use ( $media ): void {

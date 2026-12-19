@@ -188,9 +188,9 @@ Saving a product or post clears these pages:
 
 Weglot and ConveyThis keep the translated addresses of a page in their own service, where WordPress cannot look them up. With either plugin, a content change therefore clears the whole site. Inventory changes still clear only the pages below, so translated copies show the old stock until they expire.
 
-Other pages that show or link to the content are not cleared, for example related posts or products and a list of recent posts in a sidebar. Previous and next links are cleared only as described above. Neighbours that a theme or plugin chooses another way are not cleared, for example:
+Other pages that show or link to the content, for example related posts or products and a list of recent posts in a sidebar, are cleared a little later: see [Other pages that show the content](#other-pages-that-show-the-content). That includes previous and next links that already point to the item. A page whose previous or next link should start to point to the item, for example once it is published, is cleared only as described above. Neighbours that a theme or plugin chooses another way show the new link when they expire, for example:
 
-- Storefront skipping hidden products, and out-of-stock products when the store hides them, or wrapping around from the last product to the first. After a product is unpublished, trashed or deleted, such a product page can keep linking to it until the page expires.
+- Storefront skipping hidden products, and out-of-stock products when the store hides them, or wrapping around from the last product to the first
 - an order that Post Types Order applies on the front end only
 - taxonomies other than categories and product categories, unless the filter adds them
 - categories that a theme excludes by passing them to its previous and next link functions. Categories excluded with the `get_previous_post_excluded_terms` and `get_next_post_excluded_terms` filters are followed.
@@ -203,7 +203,7 @@ A request that changes many items at once clears only some of their neighbours. 
 1. for each post type and language, the item just before the earliest changed item and the item just after the latest one, in date order
 2. then, taking turns, the other neighbours in date order and the neighbours within a category or product category. Those within a category start with the item just before the earliest changed item and the item just after the latest one in each category. The others follow the order in which the items were changed
 
-When the changed items are picked here and there, not in a run, the two kinds of neighbours share the limit about equally, so some pages of each kind keep their old links. That includes the product pages of themes that link only to the previous and next item in the same category, such as Storefront and OceanWP. Neighbours left out show the change when their own copies expire. To update such a page at once, open it and use **Purge cache** › **Purge this page** in the toolbar.
+When the changed items are picked here and there, not in a run, the two kinds of neighbours share the limit about equally, so some pages of each kind keep their old links. That includes the product pages of themes that link only to the previous and next item in the same category, such as Storefront and OceanWP. Neighbours left out that link to an item whose title, address or publish status changed are cleared a little later, like the other pages that show it. The rest show the change when their own copies expire. To update such a page at once, open it and use **Purge cache** › **Purge this page** in the toolbar.
 
 Changes that affect only one page clear that page, such as variations, product images, prices, thumbnails (a new featured image also clears the previous and next posts or products listed above), the SEO title, description, robots, canonical and social sharing settings of Rank Math or Yoast SEO, and approved comments. WooCommerce saves through the REST API or CSV import clear the product the same way. Inventory changes clear the product and the grouped products that contain it. When availability changes, they also clear the shop, the product's archives in every public product taxonomy (categories, tags, brands and attributes, with their parent terms) and the front page. Replacing, editing or deleting a media file, or changing its title, caption or description, also clears the products, posts and category archives that use it as a featured image, gallery image or category thumbnail, and for a featured image also the previous and next posts or products of those products and posts. Creating missing sizes of an image clears those pages but not their previous and next posts or products: WooCommerce creates them when a page shows an image at a size it does not have yet, and in the background when it regenerates the shop thumbnails, for example after the image sizes change; some image plugins create them when a page shows the image. The sizes WooCommerce creates only for the Customizer preview clear no pages; publishing the change clears the whole site. Changing a category's thumbnail or WooCommerce display type clears the category and its parents, the shop and the front page, and Rank Math's SEO settings of a category clear its archive.
 
@@ -227,6 +227,36 @@ These changes clear the whole site:
 The `ys_cache_post_is_global` filter can mark more posts as site-wide.
 
 Activating, deactivating or updating a plugin clears the site. Apart from the plugins named above, YS CACHE cannot tell when the settings of another plugin change. After you change a plugin that alters every page, such as a consent, image, CDN or translation plugin, or the site-wide settings of Yoast SEO, use **Purge entire site**.
+
+### Other pages that show the content
+
+When WordPress renders a page for the cache, YS CACHE also records which posts and products the page shows, what kind of content its lists show, and which addresses of the site it links to. When content changes, WP-Cron looks it up in these records and clears the other pages it appears on, for example:
+
+- product pages that show it as a related product or an upsell
+- pages with a product shortcode, a product or query block, or a list made with a page builder
+- pages with a list of recent posts or products in the sidebar or footer
+- pages that link to it, when its title, address, password or publish status changed
+
+Nobody waits for this. The change itself only adds a line to a file. The lookup runs about 30 seconds later, so that it also finds pages that were being rendered at that moment, and clears up to 20 pages a minute, so that a small server does not have to render many pages at once. Pages that show or link to the item come first, then the lists it can now appear in. It never clears the whole site. If the server runs WP-Cron on its own schedule, each run clears up to 20 pages.
+
+Only pages that the change can alter are cleared. A new price, stock status or rating clears the pages that show the price or an **Add to cart** button, and the lists of products on sale or sorted by price or rating. New text clears the pages that show the text or the excerpt. These clear no other pages: a new stock quantity, a sale, a comment, an SEO setting, a page template, and saving without changes.
+
+Some pages show the change only when they expire:
+
+- Lists on more than 100 pages, such as the latest products in the footer of the whole site, do not pick up a new item earlier. Pages that already show a changed item are cleared however many there are.
+- Lists sorted by sales, and the number of items next to a category
+- Related products do not pick up a new product earlier. Neither does a list that a theme or plugin reads with its own database query.
+- The full text in a Latest Posts block, after the text was edited
+- Parts of a page that another plugin stores itself, such as Elementor's element cache: the page is rendered again, but that plugin still prints its stored part
+- Items and links beyond the first 1,000 of each on a page, and pages that are cached for five minutes or less
+
+If a theme or plugin shows an item in a way that WordPress cannot see, it can record the item while it renders the page:
+
+```php
+do_action( 'ys_cache_shows_post', $post_id );
+```
+
+The records are in the cache directory and are deleted when the whole site is cleared. Changes made with WP-CLI as a user other than the web server's are not looked up. Nothing is recorded when automatic purging is off or with YS CLOUD, which can only clear the whole site. To turn this off, add `define( 'YS_CACHE_TAGS', false );` to `wp-config.php`.
 
 ### Response headers
 
@@ -569,9 +599,9 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 
 Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPress 查不到。使用這兩個外掛時，內容變更會清除全站。庫存變更仍只清除下述頁面，所以翻譯頁會顯示舊庫存，直到快取到期。
 
-其他頁面上顯示或連到這篇內容的地方不會跟著清除，例如相關文章或相關商品，以及側欄的最新文章清單。「上一篇／下一篇」只依上面的方式清除。佈景主題或外掛用其他方式選出的前後篇不會清除，例如：
+其他顯示或連到這篇內容的頁面，例如相關文章或相關商品，以及側欄的最新文章清單，稍後才清除，見[顯示這些內容的其他頁面](#顯示這些內容的其他頁面)。「上一篇／下一篇」已經連到這篇內容的頁面也包括在內。「上一篇／下一篇」現在才應該連到這篇內容的頁面（例如這篇內容剛發布），只依上面的方式清除。佈景主題或外掛用其他方式選出的前後篇，要等快取到期才會出現新的連結，例如：
 
-- Storefront 略過隱藏的商品（商店設定隱藏缺貨商品時也略過缺貨商品），或從最後一個商品繞回第一個。商品下架、移到回收桶或刪除之後，這類商品頁在快取到期前可能仍連到它。
+- Storefront 略過隱藏的商品（商店設定隱藏缺貨商品時也略過缺貨商品），或從最後一個商品繞回第一個
 - Post Types Order 只在前台套用的排序
 - 分類與商品分類以外的分類法（除非以篩選器加入）
 - 佈景主題呼叫上一篇／下一篇連結函式時直接傳入、要排除的分類。以 `get_previous_post_excluded_terms`、`get_next_post_excluded_terms` 篩選器排除的分類會照著計算。
@@ -584,7 +614,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 1. 每種文章類型與語言依日期最外側的兩篇，也就是最早一篇的上一篇與最晚一篇的下一篇
 2. 接著輪流清依日期的其他前後篇，以及同一個分類或商品分類裡的前後篇。同分類的先清每個分類裡最早一篇的上一篇與最晚一篇的下一篇，其餘依內容變更的順序
 
-變更的內容是零散挑選、而不是連續的一段時，兩種前後篇大約各占一半的名額，所以各有一些頁面會留下舊連結，包括只連到同分類上一篇／下一篇的佈景主題（例如 Storefront、OceanWP 的商品頁）。沒有清到的前後篇要等自己的快取到期才會更新。需要立即更新某一頁時，請開啟那一頁，按工具列的「清除快取」›「清除此頁快取」。
+變更的內容是零散挑選、而不是連續的一段時，兩種前後篇大約各占一半的名額，所以各有一些頁面會留下舊連結，包括只連到同分類上一篇／下一篇的佈景主題（例如 Storefront、OceanWP 的商品頁）。沒有清到的前後篇，如果連到的內容改了標題、網址或發布狀態，會和其他顯示它的頁面一樣稍後清除；其他的要等自己的快取到期才會更新。需要立即更新某一頁時，請開啟那一頁，按工具列的「清除快取」›「清除此頁快取」。
 
 只影響單頁的變更只清除該頁，例如商品變體、商品圖片、價格、縮圖（換精選圖片時也清除上方所列的前後篇）、Rank Math 或 Yoast SEO 的 SEO 標題、描述、robots、標準網址與社群分享設定，以及已核准的留言。透過 REST API 或 CSV 匯入儲存的 WooCommerce 商品也一樣只清除該商品。庫存變更會清除該商品與包含它的組合商品。可售狀態改變時，也會清除商店、商品在每一種公開商品分類法的彙整頁（分類、標籤、品牌與商品屬性，含上層項目）及首頁。替換、編輯或刪除媒體檔案，或修改它的標題、說明或描述時，也會清除把它當作精選圖片、商品圖庫或分類縮圖的商品、文章與分類彙整頁；當作精選圖片時，也清除這些商品與文章的前後篇。只是補產生圖片缺少的尺寸時，清除這些頁面，不清前後篇：WooCommerce 會在頁面要顯示圖片還沒有的尺寸時補產生，也會在背景重新產生商店縮圖（例如改圖片尺寸之後）；有些圖片外掛也會在頁面顯示圖片時補產生。WooCommerce 只給自訂器預覽用的尺寸不清除任何頁面，發布變更時清除全站。分類的縮圖或 WooCommerce 顯示方式改變時，清除該分類及其上層、商店頁與首頁；分類的 Rank Math SEO 設定改變時，清除該分類彙整。
 
@@ -608,6 +638,36 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 可以用 `ys_cache_post_is_global` 篩選器把更多文章標示為全站引用。
 
 啟用、停用或更新外掛會清除全站。除了上面列出的外掛，YS CACHE 無法得知其他外掛的設定何時改變。更改會影響每一頁的外掛（例如 Cookie 同意、圖片、CDN 或翻譯外掛，以及 Yoast SEO 的全站設定）之後，請按「清除全站快取」。
+
+#### 顯示這些內容的其他頁面
+
+WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪些文章與商品、頁面上的清單列出哪一類內容，以及連到哪些站內網址。內容改變時，WP-Cron 從這些紀錄查出它還出現在哪些頁面並清除，例如：
+
+- 把它列為相關商品或加購商品的商品頁
+- 放了商品短代碼、商品或查詢迴圈區塊，或用頁面產生器做出清單的頁面
+- 側欄或頁尾有最新文章或最新商品清單的頁面
+- 連到它的頁面（標題、網址、密碼或發布狀態改變時）
+
+沒有人需要等這件事：變更當下只在檔案裡多寫一行。大約 30 秒後才查，這樣變更當下還在產生的頁面也找得到；每分鐘最多清除 20 頁，小型主機不必同時重新產生很多頁。先清顯示或連到這篇內容的頁面，再清它現在可能出現的清單。永遠不會因此清除全站。由主機排程執行 WP-Cron 時，每次執行最多清除 20 頁。
+
+只清除這項變更會影響的頁面。價格、有貨狀態或評價改變時，清除顯示它的價格或「加入購物車」按鈕的頁面，以及特價商品清單和依價格或評價排序的清單。內文改變時，清除顯示它的內文或摘要的頁面。下列變更不清除其他頁面：庫存數量、賣出商品、留言、SEO 設定、頁面範本，以及沒有修改就儲存。
+
+有些頁面要等快取到期才會更新：
+
+- 出現在超過 100 個頁面的清單（例如全站頁尾的最新商品），不會為了新內容提前更新。已經顯示這篇內容的頁面不論多少都會清除。
+- 依銷量排序的清單，以及分類旁邊的項目數量
+- 相關商品不會為了新商品提前更新；佈景主題或外掛自己查詢資料庫列出的清單也一樣。
+- 「最新文章」區塊顯示的全文，在內文修改之後
+- 其他外掛自己存起來的頁面片段，例如 Elementor 的元件快取：頁面會重新產生，但那個外掛仍輸出它存的片段
+- 一頁裡第 1,000 篇以後的內容與第 1,000 個以後的連結，以及快取時間五分鐘以內的頁面
+
+佈景主題或外掛用 WordPress 看不出來的方式顯示某篇內容時，可以在產生頁面時自己記下：
+
+```php
+do_action( 'ys_cache_shows_post', $post_id );
+```
+
+紀錄放在快取目錄裡，清除全站時一併刪除。用網頁伺服器以外的使用者執行 WP-CLI 所做的變更不會查詢。關閉自動清除，或使用只能清除全站的 YS CLOUD 時，不做紀錄。要關閉這項功能，請在 `wp-config.php` 加上 `define( 'YS_CACHE_TAGS', false );`。
 
 #### 回應標頭
 

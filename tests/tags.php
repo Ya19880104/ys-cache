@@ -277,6 +277,7 @@ namespace {
         [ 'a category by ID, the old way', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ], 'field' => 'id' ] ], '+post:category=3' ],
         [ 'several categories', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3, 4 ] ] ], '+post:category=3 +post:category=4' ],
         [ 'posts in all of several categories', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3, 4 ], 'operator' => 'and' ] ], '+post:category=3 +post:category=4' ],
+        [ 'a category by name and one tag', [], [ [ 'taxonomy' => 'category', 'terms' => [ 'News' ], 'field' => 'name' ], [ 'taxonomy' => 'post_tag', 'terms' => [ 9 ] ] ], '+post:post_tag=9' ],
         [ 'two conditions without a relation', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ] ], [ 'taxonomy' => 'post_tag', 'terms' => [ 9 ] ] ], '+post:category=3' ],
         [ 'visible products in a category', [ 'post_type' => 'product' ], [ 'relation' => 'AND', [ 'taxonomy' => 'product_visibility', 'terms' => [ 'exclude-from-catalog' ], 'field' => 'name', 'operator' => 'NOT IN' ], [ 'taxonomy' => 'product_cat', 'terms' => [ 59 ] ] ], '+product:product_cat=59' ],
         [ 'either of two taxonomies', [ 'post_type' => 'product' ], [ 'relation' => 'OR', [ 'taxonomy' => 'product_cat', 'terms' => [ 59 ] ], [ 'taxonomy' => 'product_tag', 'terms' => [ 60 ] ] ], '+product' ],
