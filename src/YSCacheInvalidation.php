@@ -25,7 +25,8 @@ final class YSCacheInvalidation {
     /** 版面共用的文章類型：內容會出現在任何頁面，變更時清除全站。可用 ys_cache_global_post_types 增減。 */
     private const GLOBAL_POST_TYPES = [
         'custom_css', 'nav_menu_item', 'wp_block', 'wp_global_styles', 'wp_navigation', 'wp_template', 'wp_template_part',
-        'wpcf7_contact_form',
+        // 表單（Contact Form 7、WPForms、JetFormBuilder）：欄位與設定印在每個放了這張表單的頁面裡。
+        'wpcf7_contact_form', 'wpforms', 'jet-form-builder',
         // 頁面產生器的頁首、頁尾、彈窗與列表範本（Elementor、JetThemeCore／JetEngine、Blocksy 內容區塊等）。
         'elementor_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'ct_content_block', 'bricks_template',
         'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'fl-builder-template',
@@ -53,7 +54,10 @@ final class YSCacheInvalidation {
         'blogdescription', 'blogname', 'category_base', 'date_format', 'home',
         'page_for_posts', 'page_on_front', 'permalink_structure', 'posts_per_page',
         'show_on_front', 'sidebars_widgets', 'site_icon', 'siteurl', 'sticky_posts', 'tag_base',
-        'time_format', 'timezone_string', 'gmt_offset', 'WPLANG', 'wpcf7',
+        'time_format', 'timezone_string', 'gmt_offset', 'WPLANG',
+        // 表單外掛的共用設定：防垃圾欄位、驗證碼與樣式。開啟 Fluent Forms 的誘捕欄位後，舊頁面沒有那個欄位，送出會被拒絕。
+        'wpcf7', 'wpforms_settings', '_fluentform_global_form_settings', '_fluentform_reCaptcha_details', '_fluentform_hCaptcha_details',
+        '_fluentform_turnstile_details', 'jet_form_builder_settings__options-tab', 'jet_form_builder_settings__captcha-tab',
         // 區塊佈景主題的網站標誌（網站編輯器只存這個選項）。
         'site_logo',
         // 「設定 › 討論」裡改變已發佈頁面留言區的設定：頭像、誰可以留言、巢狀與分頁、排序、Cookie 勾選框、自動關閉舊文章的留言。
@@ -129,6 +133,8 @@ final class YSCacheInvalidation {
     private const MAX_ADJACENT_LOOKUPS = 60;
     /** 一次請求最多補清幾個前後文章的網址（不含本身已在清除範圍的文章）；滿了就停止查詢，不改為清除全站。 */
     private const MAX_ADJACENT_URLS = 30;
+    /** Fluent Forms 的 REST API 裡改變一張表單輸出的路徑：欄位、狀態、設定、自訂 CSS 與對話式版面。 */
+    private const FLUENT_FORM_ROUTES = '~^/fluentform/v1/(?:forms/\d+(?:/convert)?|settings/\d+(?:/(?:general|customizer|store-conversational-design|save-preset))?)$~';
     /** Woo Discount Rules 後台 AJAX（wdr_ajax）中會改變規則的方法。 */
     private const DISCOUNT_RULE_METHODS = '/save|status|delete|duplicate|import|bulk/i';
     /**
@@ -266,6 +272,8 @@ final class YSCacheInvalidation {
             'wp_delete_nav_menu', 'activated_plugin', 'deactivated_plugin', 'upgrader_process_complete',
             'ys_tp_settings_saved', 'trp_save_editor_translations_regular_strings',
             'trp_save_editor_translations_gettext_strings', 'ys_cache_content_changed', 'wpcf7_after_save',
+            // Fluent Forms 的表單在自己的資料表：編輯器與設定頁以 AJAX 儲存、刪除表單（其他變更見 fluentFormsRequest()）。
+            'fluentform/before_updating_form', 'fluentform/after_save_form_settings', 'fluentform/after_form_delete',
             // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉（Other Slugs 的類型名稱是 other-slug）。
             'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug',
             'trp_update_other-slug_slug',
@@ -289,6 +297,7 @@ final class YSCacheInvalidation {
         ] as $hook ) {
             add_action( $hook, [ $this, 'mark' ], 10, 0 );
         }
+        add_filter( 'rest_request_after_callbacks', [ $this, 'fluentFormsRequest' ], 10, 3 );
         // 在 WooCommerce 的處理器之前執行（處理器最後會 wp_die()，shutdown 的清除照常送出）。
         add_action( 'wp_ajax_woocommerce_tax_rates_save_changes', [ $this, 'taxRatesRequest' ], 1, 0 );
         // 狀態工具：後台是前者，REST API 與 WP-CLI（wp wc tool run）是後者。
@@ -1715,6 +1724,15 @@ final class YSCacheInvalidation {
         if ( get_option( $option ) !== $old ) {
             $this->mark();
         }
+    }
+
+    /** Fluent Forms 停用表單、改名、存自訂 CSS 時沒有掛鉤，從它的 REST API 請求判斷；權限由它自己檢查，被拒絕的請求不算。 */
+    public function fluentFormsRequest( $response, $handler, $request ) {
+        if ( ! is_wp_error( $response ) && ( ! $response instanceof \WP_HTTP_Response || $response->get_status() < 400 )
+            && in_array( $request->get_method(), [ 'POST', 'PUT', 'PATCH', 'DELETE' ], true ) && preg_match( self::FLUENT_FORM_ROUTES, $request->get_route() ) ) {
+            $this->mark();
+        }
+        return $response;
     }
 
     /** Woo Discount Rules 的規則存在自己的資料表；管理員透過 wdr_ajax 儲存、切換、刪除、複製或匯入規則時清除全站。 */

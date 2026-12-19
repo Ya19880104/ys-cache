@@ -33,6 +33,35 @@ final class WP_Post {
     ) {}
 }
 
+/** REST API 的請求與回應：只有 YS CACHE 讀取的部分。 */
+class WP_HTTP_Response {
+    public function __construct( public $data = null, private int $status = 200 ) {}
+
+    public function get_status(): int {
+        return $this->status;
+    }
+}
+
+final class WP_REST_Response extends WP_HTTP_Response {}
+
+final class WP_REST_Request {
+    public function __construct( private string $method, private string $route ) {}
+
+    public function get_method(): string {
+        return $this->method;
+    }
+
+    public function get_route(): string {
+        return $this->route;
+    }
+}
+
+final class WP_Error {}
+
+function is_wp_error( $thing ): bool {
+    return $thing instanceof WP_Error;
+}
+
 final class WP_Comment {
     public function __construct( public int $comment_post_ID, public string $comment_approved ) {}
 }
@@ -478,6 +507,7 @@ function assert_count( int $expected, string $context ): void {
 
 function request( bool $scoped = true ): void {
     $GLOBALS['actions'] = $GLOBALS['action_stack'] = [];
+    unset( $GLOBALS['filters']['rest_request_after_callbacks'] );
     $GLOBALS['purges'] = 0;
     $GLOBALS['scoped_purges'] = $GLOBALS['scoped_content'] = $GLOBALS['catalog_term_queries'] = $GLOBALS['queries'] = [];
     $GLOBALS['filter_overrides'] = [];
@@ -555,8 +585,13 @@ function assert_lookups( int $expected, string $label ): void {
 }
 
 /** 計算前後文章之後：暫時掛上的篩選器都已移除，也沒有留下全域 $post。 */
+/** 暫時掛上的篩選器（register() 一直掛著的 rest_request_after_callbacks 不算）。 */
+function temporary_filters(): array {
+    return array_diff_key( $GLOBALS['filters'] ?? [], [ 'rest_request_after_callbacks' => true ] );
+}
+
 function assert_clean( string $label ): void {
-    if ( ( $GLOBALS['filters'] ?? [] ) !== [] || array_key_exists( 'post', $GLOBALS ) ) {
+    if ( temporary_filters() !== [] || array_key_exists( 'post', $GLOBALS ) ) {
         throw new RuntimeException( $label . ': leaves filters or a global post behind' );
     }
 }
@@ -683,6 +718,57 @@ foreach ( [ 'rank-math-options-titles', 'rank-math-options-general' ] as $option
     expect_global( 'added_option', $option, $rankMathNew );
 }
 expect_nothing( 'updated_option', 'rank-math-options-sitemap', $rankMathOld, $rankMathNew );
+// 表單的欄位與設定印在每個放了這張表單的頁面裡。WPForms 與 JetFormBuilder 的表單是文章；計數之類的 meta 隨送出寫入，不清除。
+foreach ( [ 'wpforms', 'jet-form-builder' ] as $type ) {
+    $form = new WP_Post( 27, $type, 'publish', 0, 'contact' );
+    $draftForm = new WP_Post( 27, $type, 'draft', 0, 'contact' );
+    $GLOBALS['posts'][27] = $form;
+    expect_global( 'wp_after_insert_post', 27, $form, true, $form );
+    expect_global( 'wp_after_insert_post', 27, $draftForm, true, $form );
+    expect_nothing( 'wp_after_insert_post', 27, $draftForm, true, $draftForm );
+    expect_nothing( 'updated_post_meta', 1, 27, 'wpforms_entries_count', 12 );
+}
+unset( $GLOBALS['posts'][27] );
+// Fluent Forms 的表單在自己的資料表：編輯器與舊的設定頁以 AJAX 儲存，各有掛鉤；停用、改名、自訂 CSS 與對話式版面走它的 REST API。
+foreach ( [ 'fluentform/before_updating_form', 'fluentform/after_save_form_settings', 'fluentform/after_form_delete' ] as $hook ) {
+    expect_global( $hook, 3, [] );
+}
+$formRequest = static function ( string $method, string $route, $response = null ): void {
+    request();
+    $answer = $response ?? new WP_REST_Response( [ 'message' => 'ok' ] );
+    $request = new WP_REST_Request( $method, $route );
+    $result = apply_filters( 'rest_request_after_callbacks', $answer, [], $request );
+    if ( $result !== $answer ) {
+        throw new RuntimeException( 'The response of ' . $method . ' ' . $route . ' was changed' );
+    }
+    fire( 'shutdown' );
+};
+foreach ( [ [ 'POST', 'forms/3' ], [ 'DELETE', 'forms/3' ], [ 'POST', 'forms/3/convert' ], [ 'POST', 'settings/3' ], [ 'DELETE', 'settings/3' ],
+    [ 'POST', 'settings/3/general' ], [ 'POST', 'settings/3/customizer' ], [ 'POST', 'settings/3/store-conversational-design' ],
+    [ 'POST', 'settings/3/save-preset' ] ] as [ $method, $route ] ) {
+    $formRequest( $method, '/fluentform/v1/' . $route );
+    assert_count( 1, 'Clear the site after ' . $method . ' ' . $route );
+    assert_scoped( [], 'Clear the site after ' . $method . ' ' . $route );
+}
+foreach ( [ [ 'GET', '/fluentform/v1/forms/3' ], [ 'HEAD', '/fluentform/v1/forms/3' ], [ 'GET', '/fluentform/v1/settings/3/general' ], [ 'POST', '/fluentform/v1/forms' ],
+    [ 'POST', '/fluentform/v1/forms/3/duplicate' ], [ 'POST', '/fluentform/v1/forms/3/clearHistory' ], [ 'POST', '/fluentform/v1/settings/3/entry-columns' ],
+    [ 'POST', '/fluentform/v1/form-submit' ], [ 'POST', '/fluentform/v1/submissions/8/status' ], [ 'DELETE', '/fluentform/v1/submissions/8' ],
+    [ 'POST', '/wp/v2/forms/3' ] ] as [ $method, $route ] ) {
+    $formRequest( $method, $route );
+    assert_count( 0, 'Keep the site after ' . $method . ' ' . $route );
+}
+foreach ( [ new WP_Error(), new WP_REST_Response( [ 'message' => 'no' ], 422 ), new WP_REST_Response( [], 403 ) ] as $refused ) {
+    $formRequest( 'POST', '/fluentform/v1/forms/3', $refused );
+    assert_count( 0, 'Keep the site after a refused form change' );
+}
+// 表單外掛的共用設定：防垃圾欄位、驗證碼與樣式。開啟 Fluent Forms 的誘捕欄位後，舊頁面沒有那個欄位，送出會被拒絕。
+foreach ( [ '_fluentform_global_form_settings', '_fluentform_reCaptcha_details', '_fluentform_hCaptcha_details', '_fluentform_turnstile_details',
+    'wpforms_settings', 'jet_form_builder_settings__options-tab', 'jet_form_builder_settings__captcha-tab' ] as $option ) {
+    expect_global( 'updated_option', $option, [ 'misc' => [ 'honeypotStatus' => 'no' ] ], [ 'misc' => [ 'honeypotStatus' => 'yes' ] ] );
+}
+foreach ( [ '_fluentform_reCaptcha_keys_status', '_fluentform_email_report_summary', 'wpforms_version', 'wpforms_process_forms_locator_status' ] as $option ) {
+    expect_nothing( 'updated_option', $option, 'a', 'b' );
+}
 // TranslatePress SEO Pack 改了 slug 翻譯：翻譯網址換了，舊網址的副本要清掉。掛鉤名稱是 trp_update_{類型}_slug，
 // Other Slugs 的類型是 other-slug（分頁前綴、附件與自訂文章類型前綴都屬於它）。
 foreach ( [ 'trp_update_post_slug', 'trp_update_term_slug', 'trp_update_taxonomy_slug', 'trp_update_post-type-base_slug', 'trp_update_other-slug_slug' ] as $slugHook ) {
@@ -2201,7 +2287,7 @@ unset( $GLOBALS['adjacent_fails'] );
 assert_count( 0, 'a failing adjacent lookup' );
 assert_scoped( [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ],
     urls( '/product/soap-b/', '/product/soap-d/', '/product/soap-a/', '/product/soap-e/' ) ], 'a failing lookup skips only that post' );
-if ( ( $GLOBALS['post'] ?? null ) !== $page || ( $GLOBALS['filters'] ?? [] ) !== [] ) {
+if ( ( $GLOBALS['post'] ?? null ) !== $page || temporary_filters() !== [] ) {
     throw new RuntimeException( 'A failing lookup restores the global post and removes the temporary filters' );
 }
 // news 第一次查詢就出錯：它其餘的查詢都略過，不再重試。

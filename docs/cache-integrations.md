@@ -218,6 +218,7 @@ These changes clear the whole site:
 - Finishing an import with the WordPress Importer or WooCommerce's tax rate CSV import
 - Drag-and-drop sorting of products, and changing the order of product categories, brands or attribute terms, by drag and drop or through the REST API or WP-CLI
 - Saving Rank Math's **Titles & Meta** or **General Settings**, such as the title separator, title templates, robots defaults or removing the product base
+- Saving, disabling or deleting a Contact Form 7, WPForms, Fluent Forms or JetFormBuilder form, and changing the shared spam protection, CAPTCHA or style settings of these plugins, because every page that shows the form contains its fields
 - Autoptimize deleting its optimized files, because cached pages still link to them
 - A title, address, parent or publish-status change of a post, page or product that appears in a menu, has child pages, or is the front, blog or shop page, and a date or author change of such an item whose permalink contains the date or the author
 - Polylang settings and string translations, adding, editing or deleting a Polylang language, TranslatePress settings, and translations edited in ConveyThis, which checks for them with WP-Cron and reports them at most every five minutes. Polylang and TranslatePress settings and Polylang languages clear the early cache even when automatic purging is off, because cached pages are sent according to the language settings they were made with.
@@ -588,6 +589,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 - 以 WordPress 匯入工具或 WooCommerce 的稅率 CSV 匯入完成時
 - 以拖曳方式排序商品，以及調整商品分類、品牌或屬性詞彙的順序（拖曳，或以 REST API、WP-CLI 修改）
 - 儲存 Rank Math 的「標題與 Meta」或「一般設定」，例如標題分隔符號、標題範本、robots 預設值或移除商品基底
+- 儲存、停用或刪除 Contact Form 7、WPForms、Fluent Forms 或 JetFormBuilder 的表單，以及修改這些外掛共用的防垃圾、驗證碼或樣式設定，因為放了表單的每一頁都含有它的欄位
 - Autoptimize 刪除它最佳化後的檔案時，因為快取頁面仍會連到這些檔案
 - 出現在選單、有子頁面，或身為首頁、文章頁、商店頁的文章、頁面或商品，其標題、網址、上層或發布狀態改變，以及這類內容在固定網址含日期或作者時改了日期或作者
 
