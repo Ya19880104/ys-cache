@@ -3011,12 +3011,12 @@ if ( count( $GLOBALS['scoped_purges'] ) !== 2
 }
 assert_lookups( 35, 'removed items keep their remaining lookups first' );
 
-// A73 一組其餘的分類查詢依 adjacentJobs() 的順序：news 在分類 2、5 與標籤 6（篩選器加入 post_tag），在三條線上都不是兩端。它的六次
-// 查詢依分類法（篩選器的順序）、詞彙 ID 由小到大、先上一篇再下一篇。
+// A73 一組其餘的分類查詢依 adjacentJobs() 的順序：news 在分類 2、5 與標籤 6（篩選器加入 post_tag，而且排在 category 前面，與字母
+// 順序相反），在三條線上都不是兩端。它的六次查詢依分類法（篩選器的順序）、詞彙 ID 由小到大、先上一篇再下一篇。
 $adjacentReset();
 $GLOBALS['object_terms'][12] = [ 2, 5, 6 ];
 request();
-$GLOBALS['filter_overrides']['ys_cache_adjacent_taxonomies'] = static fn ( array $taxonomies, string $type ): array => $type === 'post' ? [ 'category', 'post_tag' ] : $taxonomies;
+$GLOBALS['filter_overrides']['ys_cache_adjacent_taxonomies'] = static fn ( array $taxonomies, string $type ): array => $type === 'post' ? [ 'post_tag', 'category' ] : $taxonomies;
 foreach ( [ 501 => 'alpha', 502 => 'bravo', 503 => 'charlie' ] as $id => $name ) {
     $retitle( $adjacentPosts[ $id ], new WP_Post( $id, 'post', 'publish', 0, $name, 3, $adjacentPosts[ $id ]->post_date, ucfirst( $name ) . '!' ) );
 }
@@ -3026,8 +3026,8 @@ foreach ( [ 504 => 'delta', 506 => 'echo' ] as $id => $name ) {
 }
 fire( 'shutdown' );
 $newsTermCalls = array_values( array_filter( $GLOBALS['adjacent_calls'], static fn ( array $call ): bool => $call[0] === 12 && $call[2] !== null ) );
-if ( $newsTermCalls !== [ [ 12, 'previous', 'category', [ 2 ] ], [ 12, 'next', 'category', [ 2 ] ], [ 12, 'previous', 'category', [ 5 ] ], [ 12, 'next', 'category', [ 5 ] ],
-    [ 12, 'previous', 'post_tag', [ 6 ] ], [ 12, 'next', 'post_tag', [ 6 ] ] ] ) {
+if ( $newsTermCalls !== [ [ 12, 'previous', 'post_tag', [ 6 ] ], [ 12, 'next', 'post_tag', [ 6 ] ], [ 12, 'previous', 'category', [ 2 ] ], [ 12, 'next', 'category', [ 2 ] ],
+    [ 12, 'previous', 'category', [ 5 ] ], [ 12, 'next', 'category', [ 5 ] ] ] ) {
     throw new RuntimeException( 'Remaining term lookups of a group follow adjacentJobs(): ' . json_encode( [ $newsTermCalls, $GLOBALS['adjacent_calls'] ] ) );
 }
 
