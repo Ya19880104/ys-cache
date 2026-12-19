@@ -424,7 +424,11 @@ final class YSCacheStorage {
         return is_string( $html ) && strlen( $html ) <= self::MAX_BYTES && $html !== '' ? $html : null;
     }
 
-    public static function write( string $directory, string $key, string $html ): void {
+    /**
+     * 寫入一份頁面。$shorten 是這一頁比設定的壽命少幾秒（頁面裡的 nonce 較早失效）：檔案的修改時間往前調這麼多，read() 就會提早
+     * 視為過期，檔案太多時也先被淘汰。
+     */
+    public static function write( string $directory, string $key, string $html, int $shorten = 0 ): void {
         if ( strlen( $html ) > self::MAX_BYTES || $html === '' ) {
             return;
         }
@@ -454,7 +458,7 @@ final class YSCacheStorage {
                 return;
             }
             if ( dirname( $temp ) !== $bucket || @file_put_contents( $temp, $html ) !== strlen( $html ) ||
-                ! @rename( $temp, $target ) ) {
+                ( $shorten > 0 && ! @touch( $temp, time() - $shorten ) ) || ! @rename( $temp, $target ) ) {
                 @unlink( $temp );
             }
         } finally {

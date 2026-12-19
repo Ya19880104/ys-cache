@@ -116,7 +116,12 @@ namespace {
         }
         function apply_filters( string $hook, $value, ...$args ) {
             if ( $hook === 'nonce_life' ) {
-                return $GLOBALS['fixture_nonce_life'] ?? $value;
+                // 主檔載入時就把 sawNonce() 掛在最後（ys-cache.php）。
+                return YangSheep\Cache\YSCacheIntegrations::sawNonce( $GLOBALS['fixture_nonce_lives'][ $args[0] ?? -1 ] ?? $GLOBALS['fixture_nonce_life'] ?? $value, $args[0] ?? -1 );
+            }
+            // 網站開啟 Fluent Forms 的 nonce 驗證。
+            if ( $hook === 'fluentform/nonce_verify' ) {
+                return isset( $_SERVER['HTTP_X_FIXTURE_VERIFY_FORMS'] ) ? true : $value;
             }
             if ( $hook === 'ys_cache_allow_request' ) {
                 return $GLOBALS['fixture_allow_request'] ?? $value;
@@ -973,6 +978,11 @@ namespace {
         }
         $cache->protectPrivateResponse();
         $cache->serveOrCapture( 'fixture-template.php' );
+        if ( isset( $_SERVER['HTTP_X_FIXTURE_NONCE'] ) ) {
+            [ $nonceAction, $nonceLife ] = explode( '=', (string) $_SERVER['HTTP_X_FIXTURE_NONCE'] );
+            $GLOBALS['fixture_nonce_lives'][ $nonceAction ] = (int) $nonceLife;
+            apply_filters( 'nonce_life', DAY_IN_SECONDS, $nonceAction );
+        }
 
         // 以下模擬樣板輸出期間。
         if ( $path === '/session-cookie/' ) {
@@ -1097,6 +1107,8 @@ namespace {
             echo fixture_page( '<script>var member = {"session":"' . htmlspecialchars( (string) ( $_COOKIE['swpm_session'] ?? '' ) ) . '"};</script>' );
         } elseif ( $path === '/form-identity/' ) {
             echo fixture_page( '<form class="frm-fluent-form"><input type="hidden" name="ga" value="' . htmlspecialchars( (string) ( $_COOKIE['_ga'] ?? '' ) ) . '"></form>' );
+        } elseif ( $path === '/fluent-form/' ) {
+            echo fixture_page( '<form data-form_id="3" id="fluentform_3" class="frm-fluent-form"><input type="hidden" name="_fluentform_3_fluentformnonce" value="a1b2c3d4e5"></form>' );
         } elseif ( $path === '/form-ip/' ) {
             echo fixture_page( '<form class="wpforms-form"><input type="hidden" name="ip" value="' . htmlspecialchars( (string) ( $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '' ) ) . '"></form>' );
         } elseif ( $path === '/session-token/' ) {
@@ -1938,6 +1950,22 @@ namespace {
             expect_same( 'MISS', $header( $fetch( $path ), 'x-ys-cache' ), $label . ' is a candidate' );
             expect_same( true, is_array( $stored( $path ) ), $label . ' is stored' );
         }
+        // 頁面裡其他外掛的 nonce 有效期較短：這一頁的壽命跟著縮短，其他頁面不受影響；有效期太短就不寫入。
+        foreach ( [ [ [], 36000, 'A form page without a shorter nonce' ], [ [ 'X-Fixture-Nonce: fluentform-submit-form=7200' ], 3300, 'A form whose nonce action lives two hours' ],
+            [ [ 'X-Fixture-Nonce: fluentform-submit-form=600' ], null, 'A form whose nonce action lives ten minutes' ] ] as [ $extra, $ttl, $label ] ) {
+            expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/fluent-form/' ] ) )['body'], $label . ': purge the form page' );
+            $nextSecond();
+            $formReply = $fetch( '/fluent-form/', $extra );
+            expect_same( [ $ttl === null ? 'BYPASS' : 'MISS', $ttl ], [ $header( $formReply, 'x-ys-cache' ), $stored( '/fluent-form/' )['ttl'] ?? null ], $label . ' decides how long the page is stored' );
+        }
+        // 網站開啟表單的 nonce 驗證：只存到目前這個半週期結束，最後一刻打開的頁面仍有至少一半的有效期。
+        expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/fluent-form/' ] ) )['body'], 'Purge the form page before the verification check' );
+        $nextSecond();
+        $before = time();
+        $fetch( '/fluent-form/', [ 'X-Fixture-Nonce: fluentform-submit-form=80000', 'X-Fixture-Verify-Forms: 1' ] );
+        $verifiedForm = $stored( '/fluent-form/' );
+        $left = (int) ( ceil( $before / 40000 ) * 40000 ) - $before - 2;
+        expect_same( true, $left < 60 || ( is_array( $verifiedForm ) && abs( $verifiedForm['ttl'] - min( 36000, $left ) ) <= 5 ), 'A verified form is stored until its nonce period ends' );
         $bypassed( $fetch( '/nonce-expiring/' ), 'A page whose nonces would expire within the lifetime' );
         expect_same( null, $stored( '/nonce-expiring/' ), 'Never store a page whose nonces would expire first' );
         foreach ( [ '/vary-cookie/' => 'A page that varies by cookie', '/redirect-header/' => 'A response with a Location header' ] as $path => $label ) {

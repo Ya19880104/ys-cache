@@ -486,12 +486,10 @@ final class YSCachePreload {
             $policy = YSCacheEarly::policyDigest();
             $variant = static fn ( string $path, string $device ): ?string => YSCacheEarlyRequest::variant(
                 self::server( $device, self::pathLocale( $path, $config, $locale ) ) + [ 'REQUEST_URI' => $path ], $config );
-            $fresh = static function ( string $item, string $device ) use ( $directory, $host, $settings, $variant, $policy ): bool {
+            $fresh = static function ( string $item, string $device ) use ( $directory, $host, $variant, $policy ): bool {
                 [ $path, $query ] = self::split( $item );
                 $key = $variant( $path, $device );
-                // 依這個路徑自己的壽命（ttl_paths 可設較短）計算門檻，否則短壽命的頁面永遠不會被視為新鮮。
-                $threshold = self::timing( YSCacheEarly::ttl( $settings, $path ) )[1];
-                return $key !== null && YSCacheEarlyStore::fresh( $directory, $host, $path, $key, $threshold, $policy, $query );
+                return $key !== null && self::fresh( YSCacheEarlyStore::read( $directory, $host, $path, $key, $query ), $policy, time() );
             };
             $fetch = static function ( string $path, string $device ) use ( $host, $config, $locale ): array {
                 $started = microtime( true );
@@ -595,6 +593,15 @@ final class YSCachePreload {
             $skipped += isset( $cooldown[ $path ] ) ? 1 : 0;
         }
         return [ 'at' => $now, 'paths' => count( $paths ), 'desktop' => $counts[0], 'phone' => $counts[1], 'skipped' => $skipped ];
+    }
+
+    /**
+     * 這個項目（YSCacheEarlyStore::read()）還夠新，這一輪不必重新產生。門檻（timing()）依副本實際的壽命計算：ttl_paths 可以替路徑設
+     * 較短的壽命，頁面裡的 nonce 也可能讓這一頁存得更短（YSCacheEarly::ttl()），用網站的壽命算的話這些頁面每一輪都會重做。
+     * 安全政策（$policy）改變後讀取器拒送舊副本，所以也不算新鮮。
+     */
+    public static function fresh( ?array $entry, string $policy, int $now ): bool {
+        return $entry !== null && $entry['policy'] === $policy && $entry['expires'] - $now >= self::timing( $entry['expires'] - $entry['created'] )[1];
     }
 
     /** 已要求整批預載、距離上次整批超過一小時，或儲存區整體換代（全站清除）時，重新排入全部網址。 */

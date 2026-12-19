@@ -43,9 +43,11 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         return true;
     }
     function has_action( ...$args ) { return false; }
-    function apply_filters( $name, $value ) {
+    function apply_filters( $name, $value, ...$args ) {
         if ( $name === 'nonce_life' ) {
-            return 2 * ( time() + ( $_SERVER['REQUEST_URI'] === '/nonce-expiring/' ? 2 : 3600 ) );
+            // 一般的動作在這個測試裡不會到期；樣板裡外掛自己的動作用 $GLOBALS['fixture_plugin_life']。主檔把 sawNonce() 掛在最後。
+            return YangSheep\Cache\YSCacheIntegrations::sawNonce( ( $args[0] ?? -1 ) === 'fixture-plugin' ? $GLOBALS['fixture_plugin_life']
+                : 2 * ( time() + ( $_SERVER['REQUEST_URI'] === '/nonce-expiring/' ? 2 : 3600 ) ), $args[0] ?? -1 );
         }
         // 站方的 ys_cache_allow_html 回呼出錯。
         if ( $name === 'ys_cache_allow_html' && str_ends_with( (string) $_SERVER['REQUEST_URI'], 'throwing/' ) ) {
@@ -83,6 +85,14 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     function __( $message, $domain = '' ) { return $message; }
 
     $path = parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
+    // LiteSpeed Cache 的快取控制：伺服器預設存 300 秒，limitLiteSpeedTtl() 縮短時記下的秒數以 X-Fixture-Native-Ttl 回報。
+    final class FixtureLiteSpeed {
+        public static function cls( string $name ): self { return new self(); }
+        public function get_ttl(): int { return 300; }
+        public static function set_custom_ttl( int $ttl, string $reason ): void { header( 'X-Fixture-Native-Ttl: ' . $ttl ); }
+    }
+    class_alias( FixtureLiteSpeed::class, 'LiteSpeed\Root' );
+    class_alias( FixtureLiteSpeed::class, 'LiteSpeed\Control' );
     final class FixtureNginx {
         public static function configured(): bool { return ! str_starts_with( $GLOBALS['path'], '/nginx-offline' ); }
         public static function purge( array $urls ): array {
@@ -335,6 +345,11 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         $cache->renderCachedPage();
         return;
     }
+    if ( str_contains( $path, 'plugin-nonce' ) ) {
+        // 外掛在樣板裡產生有效期較短的 nonce：目前的半週期剩 40 秒（-ending/ 剩 1 秒）。設定的壽命是 180 秒。
+        $GLOBALS['fixture_plugin_life'] = 2 * ( time() + ( str_ends_with( $path, '-ending/' ) ? 1 : 40 ) );
+        apply_filters( 'nonce_life', DAY_IN_SECONDS, 'fixture-plugin' );
+    }
     if ( in_array( $path, [ '/late-cookie/', '/local-late-cookie/' ], true ) ) {
         header( 'Set-Cookie: fixture=private; HttpOnly' );
     }
@@ -376,6 +391,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         echo '<!doctype html><html><p>fixture</p><div id="cookie-notice">Cookies</div></html>';
     } else {
         echo '<!doctype html><html><p>fixture</p></html>';
+    }
+    if ( str_starts_with( $path, '/native-plugin-nonce' ) ) {
+        // LiteSpeed Cache 可能在 shutdown 先算好標頭（litespeed_control_finalize），之後才以輸出緩衝檢查頁面內容。
+        $cache->limitLiteSpeedTtl();
     }
     return;
 }
@@ -455,6 +474,20 @@ try {
     check( preg_match( '/\A@(\d+)\z/', $expiry, $expires ) === 1 && (int) $expires[1] >= $before + 180
         && (int) $expires[1] <= time() + 180, true, 'FastCGI gets the configured absolute TTL after full render' );
     check( $headers['content-security-policy'] ?? '', 'upgrade-insecure-requests', 'CSP remains' );
+    // 樣板裡外掛自己的 nonce 只剩 40 秒的半週期：轉交的伺服器、LiteSpeed、CDN 都只存到那時；剩 1 秒就不共用。
+    foreach ( [ '/plugin-nonce/' => 'Enhance', '/nginx-plugin-nonce/' => 'Nginx' ] as $path => $label ) {
+        $before = time();
+        [ , $headers ] = request( $address, $path );
+        check( preg_match( '/\A@(\d+)\z/', $headers['x-accel-expires'] ?? '', $expires ) === 1 && (int) $expires[1] >= $before + 37
+            && (int) $expires[1] <= time() + 38, true, $label . ' stores the page until the plugin nonce period ends' );
+        [ , $headers ] = request( $address, str_replace( 'plugin-nonce/', 'plugin-nonce-ending/', $path ) );
+        check( [ $headers['x-accel-expires'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], [ '0', true ], $label . ' does not store a page whose plugin nonce period is ending' );
+    }
+    [ , $headers ] = request( $address, '/native-plugin-nonce/' );
+    check( [ $headers['x-litespeed-cache-control'] ?? '', in_array( (int) ( $headers['x-fixture-native-ttl'] ?? 0 ), [ 36, 37, 38 ], true ) ], [ 'public,max-age=300,esi=on', true ],
+        'LiteSpeed stores a page until the plugin nonce period ends' );
+    [ , $headers ] = request( $address, '/native-plugin-nonce-ending/' );
+    check( [ $headers['x-litespeed-cache-control'] ?? '', str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], [ 'no-cache,esi=on', true ], 'LiteSpeed does not store a page whose plugin nonce period is ending' );
     check( $headers['strict-transport-security'] ?? '', 'max-age=63072000', 'HSTS remains' );
     check( $headers['permissions-policy'] ?? '', 'camera=()', 'Permissions Policy remains' );
     check( $headers['cross-origin-embedder-policy'] ?? '', 'unsafe-none', 'COEP remains' );
@@ -496,6 +529,24 @@ try {
     check( count( glob( $root . '/ys-cache-*/*/*.html' ) ), 1, 'Local cache writes a file in local mode' );
     [ , $headers ] = request( $address, '/local/' );
     check( $headers['x-ys-cache'] ?? '', 'HIT', 'Local cache can serve a hit after switching back' );
+    // WordPress 內的快取：檔案的修改時間往前調，read() 在外掛的 nonce 半週期結束時就視為過期；剩 1 秒的不寫入。
+    $localFiles = static fn (): array => glob( $root . '/ys-cache-*/*/*.html' );
+    $known = $localFiles();
+    $before = time();
+    [ , $headers ] = request( $address, '/local-plugin-nonce/' );
+    $added = array_values( array_diff( $localFiles(), $known ) );
+    check( [ $headers['x-ys-cache'] ?? '', count( $added ) ], [ 'MISS', 1 ], 'Store a page with a plugin nonce locally' );
+    clearstatcache();
+    $usable = (int) filemtime( $added[0] ) + 180 - $before;
+    check( $usable >= 37 && $usable <= 40, true, 'The local copy expires with the plugin nonce period' );
+    [ , $headers ] = request( $address, '/local-plugin-nonce/' );
+    check( $headers['x-ys-cache'] ?? '', 'HIT', 'Serve the local copy until then' );
+    touch( $added[0], time() - 180 );
+    [ , $headers ] = request( $address, '/local-plugin-nonce/' );
+    check( $headers['x-ys-cache'] ?? '', 'MISS', 'Render the page again afterwards' );
+    $known = $localFiles();
+    [ , $headers ] = request( $address, '/local-plugin-nonce-ending/' );
+    check( [ $headers['x-ys-cache'] ?? '', $localFiles() ], [ 'BYPASS', $known ], 'Do not store a page whose plugin nonce period is ending' );
     request( $address, '/local-other/' );
     [ $results ] = request( $address, '/single-purge/', [], 'POST' );
     check( json_decode( $results, true )[0]['status'] ?? '', 'ok', 'Single-page purge succeeded' );
@@ -525,6 +576,8 @@ try {
         check( preg_match( '/^public, max-age=0, s-maxage=\d+, must-revalidate$/', $headers['cache-control'] ?? '' ), 1, 'Eligible HTML can enter the CDN cache' );
         check( $headers['x-accel-expires'] ?? '', '0', 'FastCGI remains bypassed when cache storage is local' );
     }
+    [ , $headers ] = request( $address, '/edge-plugin-nonce/' );
+    check( preg_match( '/s-maxage=(\d+)/', $headers['cache-control'] ?? '', $age ) === 1 && (int) $age[1] <= 38 && (int) $age[1] >= 34, true, 'The CDN stores the page until the plugin nonce period ends' );
     foreach ( [ [ '/edge/', [ 'Cookie: wordpress_logged_in_mock=fixture' ] ], [ '/edge-static/', [] ], [ '/edge-unverified/', [] ] ] as [ $path, $sent ] ) {
         [ , $headers ] = request( $address, $path, $sent );
         check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'Ineligible edge HTML remains private for ' . $path );

@@ -56,8 +56,7 @@ try {
     expect_same( 'gzip', $entry['encoding'], 'Mark the encoding' );
     expect_same( substr( hash( 'sha256', $html ), 0, 32 ), $entry['etag'], 'Derive a stable ETag from the HTML' );
     expect_same( true, $entry['expires'] - time() > 590 && $entry['expires'] - time() <= 600, 'Keep the requested lifetime' );
-    expect_same( true, YSCacheEarlyStore::fresh( $directory, $host, $path, 'd', 300 ), 'Report a fresh entry for preload' );
-    expect_same( false, YSCacheEarlyStore::fresh( $directory, $host, $path, 'd', 900 ), 'Report entries close to expiry as not fresh' );
+    expect_same( true, abs( $entry['created'] - time() ) <= 10, 'Report when the copy was made' );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, trim( $path, '/' ), 'd' ), 'Deny a noncanonical alternate path' );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, rtrim( $path, '/' ), 'd' ), 'Never reuse the body for the trailing slash alias' );
     expect_same( null, YSCacheEarlyStore::read( $directory, 'other.example.test', $path, 'd' ), 'Never reuse the body for a second host' );
@@ -88,7 +87,7 @@ try {
     $lower = '/%e6%89%8b%e5%b7%a5%e7%9a%82/';
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $upper, YSCacheEarlyStore::snapshot( $directory, $upper ), $headers, $html, 600, 'd' ), 'Write from an uppercase-encoded request' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $lower, 'd' ) ), 'Visitors following the lowercase WordPress link hit the same entry' );
-    expect_same( true, YSCacheEarlyStore::fresh( $directory, $host, $lower, 'd', 300 ), 'Preload finds the entry under the permalink path' );
+    expect_same( true, YSCacheEarlyStore::read( $directory, $host, $lower, 'd' ) !== null, 'Preload finds the entry under the permalink path' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, '/%E6%89%8b%E5%B7%A5%E7%9A%82/', 'd' ) ), 'Mixed-case encoding reads the same entry' );
     expect_same( true, YSCacheEarlyStore::initialize( $directory ), 'Repeated initialization keeps existing generations' );
     expect_same( $snapshot, YSCacheEarlyStore::snapshot( $directory, $path ), 'Do not rotate the generation on initialization' );
@@ -242,8 +241,8 @@ try {
         YSCacheEarlyStore::cached( $directory, $host, $other, 'm' ), YSCacheEarlyStore::cached( $directory, 'other.example.test', $other, 'd' ) ], 'Count only current entries for coverage' );
     // 安全政策改變後讀取器拒送舊副本：預載要重新產生，覆蓋率也不算它們。
     $otherPolicy = str_repeat( 'a', 64 );
-    expect_same( [ true, false, true, false ], [ YSCacheEarlyStore::cached( $directory, $host, $other, 'd', '' ), YSCacheEarlyStore::cached( $directory, $host, $other, 'd', $otherPolicy ),
-        YSCacheEarlyStore::fresh( $directory, $host, $other, 'd', 300, '' ), YSCacheEarlyStore::fresh( $directory, $host, $other, 'd', 300, $otherPolicy ) ], 'Treat copies written under another security policy as missing' );
+    expect_same( [ true, false, '' ], [ YSCacheEarlyStore::cached( $directory, $host, $other, 'd', '' ), YSCacheEarlyStore::cached( $directory, $host, $other, 'd', $otherPolicy ),
+        YSCacheEarlyStore::read( $directory, $host, $other, 'd' )['policy'] ], 'Treat copies written under another security policy as missing' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $other, 'd' ) ), 'Preserve unrelated paths on a scoped purge' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $path, 'm' ) ), 'Preserve other cached pages on a scoped purge' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $category, YSCacheEarlyStore::snapshot( $directory, $category ), $headers, $html, 600, 'd' ), 'Refill after a scoped purge' );
@@ -418,8 +417,8 @@ try {
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=other' ), 'Another value has no entry' );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'm', 'product=abc-soap' ), 'Devices stay separate for query variants' );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'Product=abc-soap' ), 'Reading a noncanonical query never matches' );
-    expect_same( [ true, false, true, false ], [ YSCacheEarlyStore::cached( $directory, $host, $shop, 'd', null, 'product=abc-soap' ), YSCacheEarlyStore::cached( $directory, $host, $shop, 'd', null, 'product=other' ),
-        YSCacheEarlyStore::fresh( $directory, $host, $shop, 'd', 300, null, 'product=abc-soap' ), YSCacheEarlyStore::fresh( $directory, $host, $shop, 'd', 300, null, 'product=other' ) ], 'Coverage and preload see query variants' );
+    expect_same( [ true, false ], [ YSCacheEarlyStore::cached( $directory, $host, $shop, 'd', null, 'product=abc-soap' ), YSCacheEarlyStore::cached( $directory, $host, $shop, 'd', null, 'product=other' ) ],
+        'Coverage sees query variants' );
     // 沒有參數的項目沿用原本的鍵與中繼資料（不寫 query 欄位），舊版寫入的項目照常讀得到。
     $plainKey = hash( 'sha256', $host . "\n" . $shop . "\nd" );
     [ $plainMeta ] = explode( "\n", (string) file_get_contents( $directory . '/' . substr( $plainKey, 0, 2 ) . '/' . $plainKey . '.page' ), 2 );

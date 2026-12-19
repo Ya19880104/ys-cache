@@ -280,12 +280,6 @@ final class YSCacheEarlyStore {
             && ( $policy === null || ( $data['policy'] ?? null ) === $policy );
     }
 
-    /** 預載用：已有剩餘壽命至少 $minRemaining 秒的有效項目時回傳 true（指定 $policy 時安全政策也要相同）。 */
-    public static function fresh( string $directory, string $host, string $path, string $variant, int $minRemaining, ?string $policy = null, string $query = '' ): bool {
-        $entry = self::read( $directory, $host, $path, $variant, $query );
-        return $entry !== null && $entry['expires'] - time() >= $minRemaining && ( $policy === null || $entry['policy'] === $policy );
-    }
-
     private static function readEntry( string $directory, string $host, string $path, string $variant, string $query, string $key ): ?array {
         $bucket = $directory . '/' . substr( $key, 0, 2 );
         $record = self::readFile( $bucket . '/' . $key . '.page', self::MAX_METADATA + self::MAX_STORED + 1 );

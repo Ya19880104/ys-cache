@@ -784,7 +784,7 @@ final class YSCache {
         $html = self::fragmentsHtml( $json );
         // 原始 JSON 與解碼後的 HTML 一起比對：值可能以任一種寫法出現。
         $content = $json . "\n" . $html;
-        $ttl = YSCacheEarly::ttl( $settings, (string) $this->fragmentsRequest['path'] );
+        $ttl = YSCacheEarly::ttl( $settings, (string) $this->fragmentsRequest['path'], $content );
         $status = http_response_code();
         // 外掛在 parse_request 之後才讓未登入訪客各有自己的 nonce（例如在 wp 或片段回呼裡登記 nonce_user_logged_out）：輸出時再確認一次。
         if ( $html === null || $ttl <= 0 || headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() ||
@@ -1204,6 +1204,8 @@ final class YSCache {
         }
         $status = http_response_code();
         $headers = headers_list();
+        // LiteSpeed Cache 可能先算標頭（limitLiteSpeedTtl()）或先過頁面內容，兩邊都依這次渲染用到的 nonce 縮短。
+        $this->liteSpeedExpiry = self::renderedExpiry( $this->liteSpeedExpiry );
         try {
             $refused = ! $this->liteSpeedCandidate || headers_sent() || ( $status !== false && $status !== 200 ) ||
                 ! self::isCompleteHtml( $html ) || ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
@@ -1221,7 +1223,14 @@ final class YSCache {
         return $html;
     }
 
+    /** 共用回應的到期時間，再依這次渲染用到的其他 nonce 提前（YSCacheIntegrations::renderedHtmlTtl()）。 */
+    private static function renderedExpiry( int $expiry ): int {
+        $now = time();
+        return $now + YSCacheIntegrations::renderedHtmlTtl( max( 0, $expiry - $now ) );
+    }
+
     public function limitLiteSpeedTtl(): void {
+        $this->liteSpeedExpiry = self::renderedExpiry( $this->liteSpeedExpiry );
         if ( $this->liteSpeedCandidate && ! YSCacheLiteSpeed::limitTtl( $this->liteSpeedExpiry - time() ) ) {
             $this->excludeLiteSpeedResponse();
         }
@@ -1825,7 +1834,7 @@ final class YSCache {
             $headers = array_values( array_filter( $headers, static fn ( string $header ): bool => stripos( $header, 'Set-Cookie:' ) !== 0 ) );
         }
         $path = $this->earlyRequest['path'];
-        $ttl = YSCacheEarly::ttl( $settings, $path );
+        $ttl = YSCacheEarly::ttl( $settings, $path, $html );
         $language = YSCacheIntegrations::languagePreference();
         if ( $hold === false || $headers === null || ! self::headersAllowCache( $headers ) || self::headersProhibitSharedCache( $headers ) ||
             $ttl <= 0 || $language === null || is_user_logged_in() ) {
@@ -1873,10 +1882,12 @@ final class YSCache {
                 }
             }
             $status = http_response_code();
+            // 這次渲染用到的其他外掛的 nonce 讓這一頁只能存這麼久（逐位訪客表單每次重新產生，不計入）。
+            $ttl = YSCacheIntegrations::renderedHtmlTtl( $settings['ttl_seconds'], $fragments );
             // 外掛在樣板輸出期間才登記訪客各自的 nonce 身分（nonce_user_logged_out）或改了 nonce 有效期時，頁面裡是這位訪客自己的
             // nonce：與提前快取、LiteSpeed、共用 HTML 的寫入端相同，輸出時再查一次，不寫入。
             try {
-                $refused = ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) || YSCacheIntegrations::nonceVariant() !== $nonce ||
+                $refused = $ttl <= 0 || ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) || YSCacheIntegrations::nonceVariant() !== $nonce ||
                     ! self::lateHeadersAllowCache( $baseline, $this->htmlResponseHeaders() ) || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ||
                     ! self::isCompleteHtml( $html ) ||
                     YSCacheEarlyStore::responseNonce( $html ) ||
@@ -1895,7 +1906,7 @@ final class YSCache {
             }
 
             if ( $directory !== null ) {
-                YSCacheStorage::write( $directory, $key, $record );
+                YSCacheStorage::write( $directory, $key, $record, $settings['ttl_seconds'] - $ttl );
             }
             if ( $shared !== null ) {
                 $this->releaseSharedHtml( $html, $shared );
@@ -1925,6 +1936,7 @@ final class YSCache {
             $this->pendingSharedHtml = $state;
             return;
         }
+        $state['expiry'] = self::renderedExpiry( $state['expiry'] );
         $remaining = $state['expiry'] - time();
         if ( $remaining <= 0 || headers_sent() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders(), true ) ||
             ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||

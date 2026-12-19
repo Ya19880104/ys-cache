@@ -92,4 +92,10 @@ add_action( 'plugins_loaded', static function (): void {
 add_filter( 'pll_preferred_language', [ \YangSheep\Cache\YSCacheIntegrations::class, 'languageAsked' ], PHP_INT_MAX );
 add_action( 'pll_home_requested', [ \YangSheep\Cache\YSCacheIntegrations::class, 'polylangHome' ], 10, 0 );
 
+// 記下這次請求產生的每一個 nonce 與它的有效期，快取的壽命依此計算。在這裡掛上，比任何外掛產生 nonce 都早（可覆寫函式在所有外掛載入後
+// 才存在）。
+if ( ! is_admin() ) {
+    add_filter( 'nonce_life', [ \YangSheep\Cache\YSCacheIntegrations::class, 'sawNonce' ], PHP_INT_MAX, 2 );
+}
+
 add_action( 'plugins_loaded', [ \YangSheep\Cache\YSCache::class, 'instance' ], 11 );

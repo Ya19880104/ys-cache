@@ -152,6 +152,10 @@ Each copy expires after the cache lifetime or a shorter path lifetime under **Ex
 
 YS CACHE caps each copy at half of `nonce_life` minus five minutes, which is 42,900 seconds by default. A site that shortens `nonce_life` gets a shorter cap. The lifetime setting accepts up to 43,200 seconds, and the default is 28,800 seconds. Preload or the next clean visit refills expired copies.
 
+Code can also shorten the lifetime of a single nonce action. YS CACHE notes each nonce that is created while a page renders and applies the same cap to it: half of its lifetime minus five minutes. Pages that do not print that nonce keep the normal lifetime. A page is not stored when half of the lifetime is five minutes or less, or when the lifetime is not a positive number. The local WordPress cache, delegated server caches, LiteSpeed and CDNs store such a page until the current half of the nonce lifetime ends.
+
+The `nonce_life` filter is code, not a cache setting. Clear the site cache after you add or change it, so that pages stored under the old lifetime are rendered again.
+
 ### Preload
 
 With **Preload public pages (desktop and phone)** on, WordPress Cron renders public pages in the background, so visitors rarely meet an empty cache. Preload covers the front page, the WooCommerce and YS CART shop pages, the blog page, and published pages other than cart, checkout, account, private YS CART pages and excluded paths. It also covers non-empty terms of every public taxonomy, YS CART categories, published WooCommerce and YS CART products, and every published post and public custom post type. YS CART products come from its product sitemap, the same canonical URLs search engines see. Under **Preload these pages**, uncheck the kinds of pages that preload should leave alone, such as posts or tags on a large blog: the front page, the shop page, the posts page, pages, posts, WooCommerce products and product categories (with WooCommerce brands, when the site has them), YS CART products and categories, other categories, tags, other content types and other pages listed in sitemaps. Unchecked pages are still cached when a visitor opens them, but preload does not render them, not even after a purge. With TranslatePress, each address is followed by its translated addresses. When every published language has an address of its own, as with a subdirectory for the default language too, the plain address only redirects to them and is left out. TranslatePress's **Do not translate certain paths** setting changes this: a page it leaves untranslated is listed at its plain address alone, because its address in every language redirects there, and with **Translate Only Certain Paths** a translated page keeps its plain address as well. With Polylang, content in every language is listed, including the front page of each language. Beyond 2,000 URLs, the list keeps the front page, pages, categories and products first, then the newest posts, then tags, and other pages listed in sitemaps come last. YS CART products and categories linked with `?product=` or `?ys_ec_cat=` are preloaded like other pages. Addresses with any other query string cannot be served early, so preload skips them, and the settings page shows how many there are with an example. Adjust the list with the `ys_cache_preload_paths` filter. Preload requests each URL once as a desktop and once as a phone. Both User-Agents end in `YSCachePreload/1`. The requests carry no cookies and a signed `X-YS-Cache-Preload` header, so they always reach WordPress.
@@ -280,6 +284,8 @@ YS CACHE caches pages with PixelYourSite output like any other page, as WP Rocke
 ## Forms and lifetime
 
 With the early cache, pages with WPForms, Fluent Forms, JetFormBuilder or Contact Form 7 forms are cached like other pages. Their guest nonces and WPForms' time-based token stay valid for longer than a cached copy lives. JetFormBuilder forms with **Enable csrf protection** are not stored, because that token belongs to the visitor who loaded the page. If a form depends on server-side session state that the page does not print, such as a CAPTCHA answer kept in a PHP session, add its page to **Exclusions**. Without the early cache, the local page cache still checks the current page’s shortcodes and blocks and the rendered output: WPForms, Fluent Forms, and JetFormBuilder bypass by default because rendered forms can include expiring tokens, session data, dynamic fields, and payment or validation state, and Contact Form 7 normally bypasses too. [WPForms cache and form tokens](https://wpforms.com/docs/how-to-optimize-cache-settings-to-fix-submission-errors/) · [Fluent Forms payments and caching](https://fluentforms.com/why-fluent-forms-payments-break-with-caching-plugins-and-solutions/)
+
+Fluent Forms checks the nonce of a submitted form only when the site returns `true` from the `fluentform/nonce_verify` filter. On such a site, YS CACHE stores a page with a Fluent Forms form until the current half of the nonce lifetime ends. A visitor who opens the cached page has at least half of the lifetime left to submit the form, the same minimum as without caching. Fluent Forms' token-based spam protection uses its own nonce, which follows the same rule. YS CACHE adds no script to the form and never submits a form itself. A tab that stays open for longer than the nonce lifetime gets the form plugin's own error message, as it does without caching.
 
 ### Simple public form pages (Beta)
 
@@ -503,6 +509,10 @@ Password Protected、LightStart、Maintenance、Minimal Coming Soon 或 WP Maint
 
 YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為 42,900 秒。縮短 `nonce_life` 的網站，上限也會跟著縮短。效期設定最多可填 43,200 秒，預設為 28,800 秒。到期的快取會由預載或下一個乾淨的造訪補回。
 
+程式碼也可以只縮短某一個 nonce 動作的有效期。YS CACHE 會記下頁面產生時用到的每一個 nonce，並套用相同的上限：它的有效期的一半減五分鐘。沒有印出這個 nonce 的頁面維持一般效期。有效期的一半不到或剛好五分鐘，或有效期不是正數時，該頁不會寫入。本機的 WordPress 內快取、交給伺服器的快取、LiteSpeed 與 CDN 則把這種頁面存到該 nonce 目前這半個有效期結束為止。
+
+`nonce_life` 篩選器是程式碼，不是快取設定。新增或修改之後請清除全站快取，讓依舊有效期存下的頁面重新產生。
+
 #### 預載
 
 開啟「預載公開頁面（桌機與手機）」後，WordPress Cron 會在背景產生公開頁面，訪客很少遇到空的快取。預載範圍包括首頁、WooCommerce 與 YS CART 的商店頁、文章列表頁，以及購物車、結帳、帳戶、YS CART 私有頁與排除路徑以外的已發布頁面。也包括所有公開分類法中有內容的分類、YS CART 分類、已發布的 WooCommerce 與 YS CART 商品，以及全部已發布文章與公開的自訂內容類型。YS CART 商品網址取自它的商品 sitemap，與搜尋引擎看到的標準網址相同。在「預載這些頁面」可以取消不需要預載的頁面種類，例如大型部落格的文章或標籤：首頁、商店頁、文章列表頁、頁面、文章、WooCommerce 商品與商品分類（網站有 WooCommerce 品牌時也包括品牌）、YS CART 商品與分類、其他分類、標籤、其他內容類型，以及網站地圖（sitemap）列出的其他頁面。取消的頁面在訪客開啟時仍會照常快取，只是預載不產生它們，清除之後也不會重新產生。使用 TranslatePress 時，每個網址後面會接著它的各語言網址；每個發布語言都有自己的網址時（例如預設語言也加子目錄），原網址只會轉址到它們，所以不列入。TranslatePress 的「不翻譯特定路徑」設定例外：不翻譯的頁面只列入原網址，因為各語言的網址都會轉址到它；選「只翻譯特定路徑」時，有翻譯的頁面也保留原網址。使用 Polylang 時，所有語言的內容都會列入，包括每種語言的首頁。超過 2,000 個網址時，優先保留首頁、頁面、分類與商品，其次是較新的文章，然後是標籤，網站地圖列出的其他頁面排在最後。YS CART 以 `?product=` 或 `?ys_ec_cat=` 連結的商品與分類，和其他頁面一樣預載。帶有其他查詢字串的網址無法提前送出，預載會略過，設定頁會顯示數量並舉例。可用 `ys_cache_preload_paths` 篩選器調整清單。每個網址各以桌機與手機請求一次，兩者的 User-Agent 都以 `YSCachePreload/1` 結尾。請求不帶 Cookie，並帶有簽章的 `X-YS-Cache-Preload` 標頭，因此一定會交給 WordPress。
@@ -631,6 +641,8 @@ YS CACHE 和 WP Rocket 一樣，把含 PixelYourSite 輸出的頁面當成一般
 ### 表單和快取效期
 
 使用提前快取時，含 WPForms、Fluent Forms、JetFormBuilder 或 Contact Form 7 表單的頁面和其他頁面一樣快取。訪客 nonce 與 WPForms 依時間產生的權杖，有效期都比一份快取的壽命長。開啟「Enable csrf protection」的 JetFormBuilder 表單不會寫入，因為該權杖屬於載入頁面的那位訪客。表單若依賴頁面上沒有印出的伺服器端工作階段狀態（例如答案存在 PHP session 的驗證碼），請把該頁加入「排除」。未使用提前快取時，本機頁面快取仍會檢查當前頁面的短代碼、區塊及實際輸出：WPForms、Fluent Forms 和 JetFormBuilder 預設繞過快取，因為表單可能含會到期的權杖、工作階段資料、動態欄位或付款及驗證狀態；Contact Form 7 預設也會繞過。 [WPForms 快取與表單權杖](https://wpforms.com/docs/how-to-optimize-cache-settings-to-fix-submission-errors/) · [Fluent Forms 付款及快取](https://fluentforms.com/why-fluent-forms-payments-break-with-caching-plugins-and-solutions/)
+
+只有在網站讓 `fluentform/nonce_verify` 篩選器回傳 `true` 時，Fluent Forms 才會檢查送出表單的 nonce。這種網站上，含 Fluent Forms 表單的頁面只存到目前這半個 nonce 有效期結束為止。訪客打開快取頁面後，至少還有一半的有效期可以送出表單，與沒有快取時保證的相同。Fluent Forms 的權杖式防垃圾使用另一個 nonce，規則相同。YS CACHE 不會在表單加入任何程式，也不會自己送出表單。分頁開著超過 nonce 有效期才送出時，會看到表單外掛自己的錯誤訊息，與沒有快取時一樣。
 
 #### 簡單公開表單頁面（Beta）
 

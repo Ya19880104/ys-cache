@@ -431,7 +431,7 @@ namespace {
         $writer = Request::writerPath( $server + [ 'QUERY_STRING' => (string) ( explode( '?', $sent, 2 )[1] ?? '' ) ], $args['cookies'], $site );
         if ( $writer !== null && ! in_array( $writer['path'], $GLOBALS['uncacheable'] ?? [], true ) ) {
             Store::write( YSCacheEarly::$directory, YSCacheEarly::storeHost(), $writer['path'], Store::snapshot( YSCacheEarly::$directory, $writer['path'] ),
-                [ 'Content-Type: text/html; charset=UTF-8' ], '<!doctype html><html><body>' . $writer['path'] . '</body></html>', 36000, $writer['variant'], $GLOBALS['policy_digest'] ?? '',
+                [ 'Content-Type: text/html; charset=UTF-8' ], '<!doctype html><html><body>' . $writer['path'] . '</body></html>', $GLOBALS['page_ttl'][ $writer['path'] ] ?? 36000, $writer['variant'], $GLOBALS['policy_digest'] ?? '',
                 null, $writer['query'] ?? '' );
         }
         return [ 'response' => [ 'code' => 200 ] ];
@@ -1473,7 +1473,17 @@ namespace {
         // process()：每個路徑處理桌機與手機，跳過新鮮項目，失敗兩次或轉址就放棄並進入冷卻。
         $config = [ 'host' => $host ];
         $variant = static fn ( string $device ): string => Request::variant( Preload::server( $device, 'zh_TW' ), $config );
-        $fresh = static fn ( string $path, string $device ): bool => Store::fresh( $directory, $host, $path, $variant( $device ), 1800 );
+        // 門檻依副本實際的壽命計算：寫入端因為頁面裡的 nonce 縮短壽命（YSCacheEarly::ttl()）的頁面，剛寫入時也要算新鮮，否則每一輪都重做。
+        foreach ( [ [ 28800, 5400, true ], [ 28800, 5399, false ], [ 43200, 5400, true ], [ 3300, 3300, true ], [ 3300, 2475, true ], [ 3300, 2474, false ],
+            [ 198, 198, true ], [ 198, 167, false ], [ 20, 20, true ] ] as [ $lifetime, $remaining, $expected ] ) {
+            $entry = [ 'created' => $now - ( $lifetime - $remaining ), 'expires' => $now + $remaining, 'policy' => 'p' ];
+            expect_same( $expected, Preload::fresh( $entry, 'p', $now ), 'A copy with ' . $remaining . ' of ' . $lifetime . ' seconds left' );
+            expect_same( false, Preload::fresh( $entry, 'q', $now ), 'A copy made under another security policy is never fresh' );
+        }
+        expect_same( false, Preload::fresh( null, 'p', $now ), 'A page without a copy is not fresh' );
+        $stored = static fn ( string $path, string $device, string $query = '' ): bool =>
+            ( Store::read( $directory, $host, $path, $variant( $device ), $query )['expires'] ?? 0 ) - time() >= 1800;
+        $fresh = static fn ( string $path, string $device ): bool => $stored( $path, $device );
         $store = static function ( string $path, string $device, int $ttl = 3600 ) use ( $directory, $host, $variant ): void {
             expect_same( true, Store::write( $directory, $host, $path, Store::snapshot( $directory, $path ), [ 'Content-Type: text/html; charset=UTF-8' ],
                 '<!doctype html><html><body>' . $path . $device . '</body></html>', $ttl, $variant( $device ) ), 'Seed ' . $path . ' ' . $device );
@@ -1919,7 +1929,7 @@ namespace {
         expect_same( [ $productItem ], array_keys( Preload::readState( $directory )['pending'] ), 'Queue the canonical product item and drop a noncanonical query' );
         Preload::run();
         expect_same( [ 'https://store.example.test' . $productItem, 'https://store.example.test' . $productItem ], array_column( $GLOBALS['remote'], 0 ), 'Request the product URL once per device' );
-        $freshQuery = static fn ( string $device ): bool => Store::fresh( $directory, $host, '/store/', $variant( $device ), 1800, null, 'product=%e4%b8%8a%e5%b8%9d-2' );
+        $freshQuery = static fn ( string $device ): bool => $stored( '/store/', $device, 'product=%e4%b8%8a%e5%b8%9d-2' );
         expect_same( [ true, true, false ], [ $freshQuery( 'd' ), $freshQuery( 'm' ), $fresh( '/store/', 'd' ) ], 'Store the product variant, not the plain shop page' );
         expect_same( [ 0, '' ], [ Preload::status()['pending'], Preload::status()['last_error'] ], 'Product items finish without a "not cached" report' );
         // 清除一個路徑會讓它所有參數值的副本一起失效：整批預載記下的參數項目，同群組的一起重新排入。
@@ -2095,8 +2105,20 @@ namespace {
         Preload::persist();
         Preload::run();
         expect_same( [ 'https://store.example.test/about/', 'https://store.example.test/about/' ], array_column( $GLOBALS['remote'], 0 ), 'Re-render copies written under another security policy' );
-        expect_same( true, Store::fresh( $directory, $host, '/about/', $variant( 'd' ), 1800, $GLOBALS['policy_digest'] ), 'Store the page under the current policy' );
+        expect_same( true, Store::cached( $directory, $host, '/about/', $variant( 'd' ), $GLOBALS['policy_digest'] ), 'Store the page under the current policy' );
         $GLOBALS['policy_digest'] = '';
+
+        // 頁面裡的 nonce 讓這一頁只能存 50 分鐘（網站的壽命是 10 小時）：下一次整批預載時它仍然新鮮，不重送、也不算無法快取。
+        $GLOBALS['page_ttl'] = [ '/form/' => 3000 ];
+        foreach ( [ 2, 0 ] as $requests ) {
+            $GLOBALS['remote'] = [];
+            Preload::enqueuePaths( [ '/form/' ] );
+            Preload::persist();
+            Preload::run();
+            expect_same( [ $requests, 0, '' ], [ count( $GLOBALS['remote'] ), Preload::status()['pending'], Preload::status()['last_error'] ],
+                'Do not render a page with a shorter lifetime again while its copy is fresh' );
+        }
+        unset( $GLOBALS['page_ttl'] );
 
         // 排程是否有被觸發：快取命中不會啟動 WP-Cron，停用 WP-Cron 的網站要由主機排程呼叫 wp-cron.php。
         $GLOBALS['scheduled']['ys_cache_preload'] = 1000;

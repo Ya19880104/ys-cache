@@ -16,6 +16,11 @@ final class YSCacheIntegrations {
 	private static array $geolocationHashes = [];
 	/** Polylang 依訪客的偏好決定這一頁的語言（languageAsked()、polylangHome()）。 */
 	private static bool $languageAsked = false;
+	/** Fluent Forms 的 nonce：表單的隱藏欄位（網站開啟驗證才檢查），以及開啟「權杖式防垃圾」時向伺服器要權杖用的（一定檢查）。 */
+	private const FLUENT_FORM_NONCE = 'fluentform-submit-form';
+	private const FLUENT_TOKEN_NONCE = 'fluentform_generate_token_nonce';
+	/** 這次請求產生過的 nonce：動作 => [ 有效期的一半, 失效的時間 ]（sawNonce()）。 */
+	private static array $nonces = [];
 	/** Meta 進階比對會帶入的個人資料欄位。 */
 	/** 真正的個人資料欄位。external_id 是 PixelYourSite 以 cookie 產生的識別碼，瀏覽器端會換成訪客自己的值，不在此列。 */
 	private const PERSONAL_MATCHING_KEYS = [ 'em', 'ph', 'fn', 'ln', 'ct', 'st', 'zp', 'db', 'ge', 'country' ];
@@ -1024,26 +1029,103 @@ final class YSCacheIntegrations {
 		return implode( ':', array_map( 'wp_nonce_tick', self::nonceActions() ) );
 	}
 
-	/** Expire Nginx HTML before the earliest known nonce action enters the next tick. */
-	public static function externalHtmlTtl( int $configuredSeconds ): int {
-		$now = time();
-		$ttl = max( 0, $configuredSeconds );
-		foreach ( self::nonceActions() as $action ) {
-			$lifetime = apply_filters( 'nonce_life', DAY_IN_SECONDS, $action );
-			if ( ! is_numeric( $lifetime ) || ! is_finite( (float) $lifetime ) || $lifetime <= 0 ) {
-				return 0;
-			}
-			$half_lifetime = $lifetime / 2;
-			if ( $half_lifetime <= 2 ) {
-				return 0;
-			}
-			$remaining = ceil( $now / $half_lifetime ) * $half_lifetime - $now;
-			// Allow two seconds for the response to reach FastCGI and for whole-second expiry.
-			$ttl = (int) min( $ttl, max( 0, floor( $remaining - 2 ) ) );
-		}
-		return $ttl;
+	/**
+	 * nonce_life 篩選器（最後執行，主檔載入時掛上）：原值傳回，只記下這個動作的有效期。WordPress 產生 nonce 時一定先問這個篩選器並帶著
+	 * 動作名稱，所以不必列出每個外掛的動作，也只影響真的用到它的頁面。外掛可能只在產生 nonce 的前後才縮短有效期，所以在當下記，
+	 * 同一個動作取最短的。
+	 */
+	public static function sawNonce( $life, $action = -1 ) {
+		$key = is_scalar( $action ) ? (string) $action : '';
+		[ $half, $until ] = self::nonceWindow( $life );
+		$seen = self::$nonces[ $key ] ?? [ $half, $until ];
+		self::$nonces[ $key ] = [ min( $seen[0], $half ), min( $seen[1], $until ) ];
+		return $life;
 	}
 
+	/**
+	 * 現在產生的 nonce：[ 有效期的一半, 失效的時間 ]。WordPress 接受這個與前一個半週期產生的 nonce，所以剩餘的有效時間在一半與全部之間。
+	 * 有效期不是正數時無法判斷，回傳 [ 0, 0 ]（不共用）。
+	 */
+	private static function nonceWindow( $life ): array {
+		if ( ! is_numeric( $life ) || ! is_finite( (float) $life ) || $life <= 0 ) {
+			return [ 0, 0 ];
+		}
+		$half = $life / 2;
+		return [ $half, ( ceil( time() / $half ) + 1 ) * $half ];
+	}
+
+	/**
+	 * 提前快取的一份頁面最多能存幾秒，頁面裡的 nonce 才不會因為快取而失效（$seconds 是設定的壽命，只會縮短）：
+	 * - 一般的 nonce：不超過有效期的一半減 $margin 秒，送出的頁面至少還有 $margin 秒有效。$html 是剛渲染的頁面時，除了固定清單
+	 *   （nonceActions()）也計入這次渲染用到的每一個 nonce（sawNonce()）；沒有表單的頁面不受表單的有效期影響。
+	 * - Fluent Forms 送出時會驗證的 nonce：只存到目前這半個週期結束。送出的頁面至少還有一半的有效期，與 WordPress 即時產生的頁面保證的
+	 *   相同，分頁開著一段時間再送出不會因為快取而失敗。
+	 */
+	public static function nonceTtl( int $seconds, int $margin, ?string $html = null ): int {
+		$ttl = $seconds;
+		foreach ( self::nonceActions() as $action ) {
+			$ttl = min( $ttl, self::nonceWindow( apply_filters( 'nonce_life', DAY_IN_SECONDS, $action ) )[0] - $margin );
+		}
+		if ( $html !== null ) {
+			$now = time();
+			foreach ( self::$nonces as $action => [ $half, $until ] ) {
+				$checked = $action === self::FLUENT_TOKEN_NONCE || ( $action === self::FLUENT_FORM_NONCE && self::fluentFormsVerify( $html ) );
+				$ttl = min( $ttl, $checked ? self::periodTtl( $half, $until, $now ) : min( $half, $until - $now ) - $margin );
+			}
+		}
+		return (int) max( 0, floor( $ttl ) );
+	}
+
+	/** 這個 nonce 的半週期還剩幾秒：這段時間內送出的頁面，nonce 至少還有一半的有效期。留兩秒給傳送與整數秒的到期時間。 */
+	private static function periodTtl( $half, $until, int $now ): float {
+		return (float) ( $until - $half - $now - 2 );
+	}
+
+	/**
+	 * 頁面上的 Fluent Forms 表單送出時會不會驗證 nonce：預設不驗證，網站以 fluentform/nonce_verify（舊名 fluentform_nonce_verify）開啟，
+	 * 與 FormValidationService::validateNonce() 問的相同。無法判斷時當成會驗證。
+	 */
+	private static function fluentFormsVerify( string $html ): bool {
+		preg_match_all( '~_fluentform_([0-9]{1,18})_fluentformnonce~', $html, $forms );
+		try {
+			foreach ( array_unique( $forms[1] ) as $id ) {
+				if ( apply_filters( 'fluentform/nonce_verify', apply_filters( 'fluentform_nonce_verify', false, (int) $id ), (int) $id ) ) {
+					return true;
+				}
+			}
+		} catch ( \Throwable $failure ) {
+			return true;
+		}
+		return false;
+	}
+
+	/** Expire Nginx HTML before the earliest known nonce action enters the next tick. */
+	public static function externalHtmlTtl( int $configuredSeconds ): int {
+		$ttl = $configuredSeconds;
+		foreach ( self::nonceActions() as $action ) {
+			[ $half, $until ] = self::nonceWindow( apply_filters( 'nonce_life', DAY_IN_SECONDS, $action ) );
+			$ttl = min( $ttl, self::periodTtl( $half, $until, time() ) );
+		}
+		return (int) max( 0, floor( $ttl ) );
+	}
+
+	/**
+	 * 轉交伺服器、LiteSpeed、CDN 與 WordPress 內的快取，渲染後再依這次用到的其他 nonce 縮短壽命：只存到它們的半週期結束，與固定清單的
+	 * 動作（快取鍵 nonceVariant() 與 externalHtmlTtl()）相同的標準。$rebuilt 是逐位訪客表單的外層 HTML：表單每次都重新產生，它的 nonce
+	 * 不在存下的內容裡，不計入。
+	 */
+	public static function renderedHtmlTtl( int $seconds, bool $rebuilt = false ): int {
+		$ttl = $seconds;
+		$skipped = $rebuilt ? [ ...self::nonceActions(), self::FLUENT_FORM_NONCE, self::FLUENT_TOKEN_NONCE ] : self::nonceActions();
+		foreach ( self::$nonces as $action => [ $half, $until ] ) {
+			if ( ! in_array( $action, $skipped, true ) ) {
+				$ttl = min( $ttl, self::periodTtl( $half, $until, time() ) );
+			}
+		}
+		return (int) max( 0, floor( $ttl ) );
+	}
+
+	/** 每一頁都可能帶著的 nonce：WordPress 核心、PixelYourSite 與 YS CART。其他外掛的由 sawNonce() 在渲染時記下。 */
 	private static function nonceActions(): array {
 		// PixelYourSite 把 AJAX 事件 nonce（pysOptions.ajax_event）印在共用 HTML 裡。
 		$actions = [ -1, 'wp_rest', 'ajax-event-nonce' ];

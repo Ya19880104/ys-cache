@@ -830,20 +830,12 @@ final class YSCacheEarly {
     }
 
     /**
-     * 這個路徑的項目壽命：套用路徑規則，並確保頁面裡的訪客 nonce 在壽命內一直有效。
-     * WordPress 接受前一個 tick 的 nonce，所以只要壽命不超過 nonce_life 的一半就安全。
+     * 這個路徑的項目壽命：套用路徑規則，並確保頁面裡的訪客 nonce 在壽命內一直有效（YSCacheIntegrations::nonceTtl()）。
+     * 寫入端傳入剛渲染的 $html，連同這次渲染用到的其他外掛的 nonce 一起計算；預載估算壽命時沒有頁面可看，只算固定清單。
      */
-    public static function ttl( array $settings, string $path ): int {
+    public static function ttl( array $settings, string $path, ?string $html = null ): int {
         $ttl = YSCache::pathLifetime( (int) ( $settings['ttl_seconds'] ?? 0 ), (string) ( $settings['ttl_paths'] ?? '' ), $path );
-        $cap = YSCacheEarlyStore::MAX_TTL;
-        foreach ( [ -1, 'wp_rest', 'ajax-event-nonce', 'ys_ec_auth', 'ys_ec_cart_nonce' ] as $action ) {
-            $life = apply_filters( 'nonce_life', DAY_IN_SECONDS, $action );
-            if ( ! is_numeric( $life ) || ! is_finite( (float) $life ) || $life <= 0 ) {
-                return 0;
-            }
-            $cap = min( $cap, (int) floor( $life / 2 ) - self::NONCE_MARGIN );
-        }
-        return max( 0, min( $ttl, $cap ) );
+        return YSCacheIntegrations::nonceTtl( min( $ttl, YSCacheEarlyStore::MAX_TTL ), self::NONCE_MARGIN, $html );
     }
 
     /**
