@@ -1951,12 +1951,16 @@ namespace {
             expect_same( true, is_array( $stored( $path ) ), $label . ' is stored' );
         }
         // 頁面裡其他外掛的 nonce 有效期較短：這一頁的壽命跟著縮短，其他頁面不受影響；有效期太短就不寫入。
-        foreach ( [ [ [], 36000, 'A form page without a shorter nonce' ], [ [ 'X-Fixture-Nonce: fluentform-submit-form=7200' ], 3300, 'A form whose nonce action lives two hours' ],
-            [ [ 'X-Fixture-Nonce: fluentform-submit-form=600' ], null, 'A form whose nonce action lives ten minutes' ] ] as [ $extra, $ttl, $label ] ) {
+        foreach ( [ 0 => 'A form page without a shorter nonce', 7200 => 'A form whose nonce action lives two hours', -1 => 'A form whose nonce lifetime is not a positive number' ] as $life => $label ) {
             expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/fluent-form/' ] ) )['body'], $label . ': purge the form page' );
             $nextSecond();
-            $formReply = $fetch( '/fluent-form/', $extra );
-            expect_same( [ $ttl === null ? 'BYPASS' : 'MISS', $ttl ], [ $header( $formReply, 'x-ys-cache' ), $stored( '/fluent-form/' )['ttl'] ?? null ], $label . ' decides how long the page is stored' );
+            $before = time();
+            $formReply = $fetch( '/fluent-form/', $life === 0 ? [] : [ 'X-Fixture-Nonce: fluentform-submit-form=' . $life ] );
+            // 兩小時：到目前這一小時結束，或 55 分鐘，取較長的。
+            $expected = $life === 0 ? 36000 : ( $life < 0 ? 0 : max( 3300, (int) ceil( $before / 3600 ) * 3600 - $before - 2 ) );
+            $ttl = $stored( '/fluent-form/' )['ttl'] ?? 0;
+            expect_same( [ $expected === 0 ? 'BYPASS' : 'MISS', true ], [ $header( $formReply, 'x-ys-cache' ), abs( $ttl - $expected ) <= 3 || ( $life > 0 && $ttl >= 3300 && $ttl <= 3600 ) ],
+                $label . ' decides how long the page is stored (' . $ttl . ')' );
         }
         // 網站開啟表單的 nonce 驗證：只存到目前這個半週期結束，最後一刻打開的頁面仍有至少一半的有效期。
         expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/fluent-form/' ] ) )['body'], 'Purge the form page before the verification check' );

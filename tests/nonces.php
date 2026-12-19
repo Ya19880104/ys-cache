@@ -115,36 +115,48 @@ namespace {
     // issue #1：只縮短 Fluent Forms 這個動作的有效期。表單頁跟著縮短，同一個網站沒有表單的頁面不受影響。
     request( $day + 100, [ SUBMIT => 7200 ] );
     $html = fluent_form();
-    expect_same( 3300, early( 28800, $html ), 'Cap a form page at half of the lifetime of its own nonce action' );
+    expect_same( 3498, early( 28800, $html ), 'Cap a form page at the lifetime of its own nonce action: until the half period ends' );
+    $GLOBALS['clock'] += 3000;
+    request( $GLOBALS['clock'], [ SUBMIT => 7200 ] );
+    $html = fluent_form();
+    expect_same( 3300, early( 28800, $html ), 'Cap a form page at the lifetime of its own nonce action: half of it minus five minutes' );
     request( $day + 100, [ SUBMIT => 7200 ] );
     wp_create_nonce();
     expect_same( 28800, early( 28800, '<p>page</p>' ), 'Pages without the form keep the full lifetime' );
     request( $day + 100, [ SUBMIT => 600 ] );
     $html = fluent_form();
-    expect_same( 0, early( 28800, $html ), 'Never store a page whose nonce may expire within five minutes of being served' );
+    expect_same( 198, early( 28800, $html ), 'A nonce with a ten-minute lifetime: until the half period ends' );
+    request( $day + 298, [ SUBMIT => 600 ] );
+    $html = fluent_form();
+    expect_same( 0, early( 28800, $html ), 'Never store a page for the last two seconds of a period' );
 
     // 其他外掛自己的動作也一樣，不必逐一列出；數字動作（例如文章編號）、沒有動作名稱的照樣記。
-    request( $day + 100, [ 'some-plugin-action' => 3600, 42 => 4000 ] );
+    request( $day + 1000, [ 'some-plugin-action' => 3600, 42 => 4000 ] );
     wp_create_nonce( 'some-plugin-action' );
     expect_same( 1500, early( 28800, '' ), 'Cap a page at the lifetime of any nonce created while rendering' );
-    request( $day + 100, [ 42 => 4000 ] );
+    request( $day + 1000, [ 42 => 3600 ] );
     wp_create_nonce( 42 );
-    expect_same( 1700, early( 28800, '' ), 'Count numeric nonce actions' );
+    expect_same( 1500, early( 28800, '' ), 'Count numeric nonce actions' );
 
     foreach ( [ 4.5, true, null, [ 'x' ] ] as $odd ) {
-        request( $day + 100 );
-        expect_same( 4000, Integrations::sawNonce( 4000, $odd ), 'The filter never changes the lifetime' );
-        expect_same( 1700, early( 28800, '' ), 'Count nonce actions that are not text: ' . json_encode( $odd ) );
+        request( $day + 1000 );
+        expect_same( 3600, Integrations::sawNonce( 3600, $odd ), 'The filter never changes the lifetime' );
+        expect_same( 1500, early( 28800, '' ), 'Count nonce actions that are not text: ' . json_encode( $odd ) );
     }
 
     // 外掛只在產生 nonce 的前後才縮短有效期，寫入時篩選器已經拿掉。
-    request( $day + 100 );
+    request( $day + 1000 );
     $short = static fn (): int => 3600;
     add_filter( 'nonce_life', $short );
     wp_create_nonce( 'short-lived' );
     remove_filter( 'nonce_life', $short );
     wp_create_nonce( 'short-lived' );
     expect_same( 1500, early( 28800, '' ), 'Remember the shortest lifetime seen when the nonce was created' );
+    // 同一個動作混用不同的有效期：各自的半週期分開算，取最早結束的。800 秒的在 +2400 結束，720 秒的在 +2520 結束。
+    request( $day + 2390 );
+    Integrations::sawNonce( 800, 'mixed' );
+    Integrations::sawNonce( 720, 'mixed' );
+    expect_same( 8, Integrations::renderedHtmlTtl( 28800 ), 'Use the period that ends first when one action has two lifetimes' );
 
     // 有效期無法判斷：不共用。
     foreach ( [ 0, -5, 'soon', INF, NAN, null ] as $life ) {
@@ -230,8 +242,11 @@ namespace {
                 $html = fluent_form();
                 preg_match( '~value="([0-9a-f]{10})"~', $html, $value );
                 $ttl = early( 43200, $html );
-                // 打開後再填 $minutes 秒才送出：開啟驗證的表單是有效期的一半（即時產生的頁面保證的最低值），其他是 300 秒。
-                $wait = $verified ? intdiv( $life, 2 ) : 300;
+                // 有效期再短也存到半週期結束（最後兩秒產生的不寫入）；會驗證的表單不多存，其他的可以再長一些。
+                $period = min( 42900, max( 0, (int) ceil( $start / ( $life / 2 ) ) * intdiv( $life, 2 ) - $start - 2 ) );
+                expect_same( $verified ? $period : max( $period, $ttl ), $ttl, sprintf( 'Store the page until the period ends (lifetime %d, rendered at +%d)', $life, $offset ) );
+                // 打開後再填 $wait 秒才送出：開啟驗證的表單是有效期的一半（即時產生的頁面保證的最低值），其他最多 300 秒。
+                $wait = $verified ? intdiv( $life, 2 ) : min( 300, intdiv( $life, 2 ) );
                 if ( $ttl > 0 ) {
                     $GLOBALS['clock'] = $start + $ttl - 1 + $wait;
                     expect_same( true, wp_verify_nonce( $value[1], SUBMIT ) !== false, sprintf( 'A page opened at the end of its lifetime can still be submitted %d seconds later (lifetime %d, rendered at +%d, %s)', $wait, $life, $offset, $verified ? 'verified' : 'default' ) );

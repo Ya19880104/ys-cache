@@ -152,7 +152,7 @@ Each copy expires after the cache lifetime or a shorter path lifetime under **Ex
 
 YS CACHE caps each copy at half of `nonce_life` minus five minutes, which is 42,900 seconds by default. A site that shortens `nonce_life` gets a shorter cap. The lifetime setting accepts up to 43,200 seconds, and the default is 28,800 seconds. Preload or the next clean visit refills expired copies.
 
-Code can also shorten the lifetime of a single nonce action. YS CACHE notes each nonce that is created while a page renders and applies the same cap to it: half of its lifetime minus five minutes. Pages that do not print that nonce keep the normal lifetime. A page is not stored when half of the lifetime is five minutes or less, or when the lifetime is not a positive number. The local WordPress cache, delegated server caches, LiteSpeed and CDNs store such a page until the current half of the nonce lifetime ends.
+Code can also shorten the lifetime of a single nonce action. YS CACHE notes each nonce that is created while a page renders and shortens the copies of that page only. When a visitor receives a copy, its nonces stay valid for at least five more minutes, or for half of their lifetime if that is shorter. Half of the lifetime is also what WordPress guarantees for a page that is not cached. A page is not stored when the lifetime is not a positive number. The local WordPress cache, delegated server caches, LiteSpeed and CDNs store such a page until the current half of the nonce lifetime ends.
 
 The `nonce_life` filter is code, not a cache setting. Clear the site cache after you add or change it, so that pages stored under the old lifetime are rendered again.
 
@@ -509,7 +509,7 @@ Password Protected、LightStart、Maintenance、Minimal Coming Soon 或 WP Maint
 
 YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為 42,900 秒。縮短 `nonce_life` 的網站，上限也會跟著縮短。效期設定最多可填 43,200 秒，預設為 28,800 秒。到期的快取會由預載或下一個乾淨的造訪補回。
 
-程式碼也可以只縮短某一個 nonce 動作的有效期。YS CACHE 會記下頁面產生時用到的每一個 nonce，並套用相同的上限：它的有效期的一半減五分鐘。沒有印出這個 nonce 的頁面維持一般效期。有效期的一半不到或剛好五分鐘，或有效期不是正數時，該頁不會寫入。本機的 WordPress 內快取、交給伺服器的快取、LiteSpeed 與 CDN 則把這種頁面存到該 nonce 目前這半個有效期結束為止。
+程式碼也可以只縮短某一個 nonce 動作的有效期。YS CACHE 會記下頁面產生時用到的每一個 nonce，只縮短該頁的快取效期。訪客拿到快取頁面時，其中的 nonce 至少還有五分鐘有效；有效期很短時，則至少還有一半的有效期，與 WordPress 對沒有快取的頁面保證的相同。有效期不是正數時，該頁不會寫入。WordPress 內的本機快取、交給伺服器的快取、LiteSpeed 與 CDN 則把這種頁面存到該 nonce 目前這半個有效期結束為止。
 
 `nonce_life` 篩選器是程式碼，不是快取設定。新增或修改之後請清除全站快取，讓依舊有效期存下的頁面重新產生。
 

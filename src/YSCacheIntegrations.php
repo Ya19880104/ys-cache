@@ -19,7 +19,7 @@ final class YSCacheIntegrations {
 	/** Fluent Forms 的 nonce：表單的隱藏欄位（網站開啟驗證才檢查），以及開啟「權杖式防垃圾」時向伺服器要權杖用的（一定檢查）。 */
 	private const FLUENT_FORM_NONCE = 'fluentform-submit-form';
 	private const FLUENT_TOKEN_NONCE = 'fluentform_generate_token_nonce';
-	/** 這次請求產生過的 nonce：動作 => [ 有效期的一半, 失效的時間 ]（sawNonce()）。 */
+	/** 這次請求產生過的 nonce：動作 => [ 有效期的一半, 目前半週期結束的時間 ]（sawNonce()）。 */
 	private static array $nonces = [];
 	/** Meta 進階比對會帶入的個人資料欄位。 */
 	/** 真正的個人資料欄位。external_id 是 PixelYourSite 以 cookie 產生的識別碼，瀏覽器端會換成訪客自己的值，不在此列。 */
@@ -1036,30 +1036,30 @@ final class YSCacheIntegrations {
 	 */
 	public static function sawNonce( $life, $action = -1 ) {
 		$key = is_scalar( $action ) ? (string) $action : '';
-		[ $half, $until ] = self::nonceWindow( $life );
-		$seen = self::$nonces[ $key ] ?? [ $half, $until ];
-		self::$nonces[ $key ] = [ min( $seen[0], $half ), min( $seen[1], $until ) ];
+		[ $half, $end ] = self::nonceWindow( $life );
+		$seen = self::$nonces[ $key ] ?? [ $half, $end ];
+		self::$nonces[ $key ] = [ min( $seen[0], $half ), min( $seen[1], $end ) ];
 		return $life;
 	}
 
 	/**
-	 * 現在產生的 nonce：[ 有效期的一半, 失效的時間 ]。WordPress 接受這個與前一個半週期產生的 nonce，所以剩餘的有效時間在一半與全部之間。
-	 * 有效期不是正數時無法判斷，回傳 [ 0, 0 ]（不共用）。
+	 * 現在產生的 nonce：[ 有效期的一半, 目前半週期結束的時間 ]。WordPress 接受這個與前一個半週期產生的 nonce，所以它在結束的時間再加一半
+	 * 才失效，即時產生的頁面至少有一半的有效期可用。有效期不是正數時無法判斷，回傳 [ 0, 0 ]（不共用）。
 	 */
 	private static function nonceWindow( $life ): array {
 		if ( ! is_numeric( $life ) || ! is_finite( (float) $life ) || $life <= 0 ) {
 			return [ 0, 0 ];
 		}
 		$half = $life / 2;
-		return [ $half, ( ceil( time() / $half ) + 1 ) * $half ];
+		return [ $half, ceil( time() / $half ) * $half ];
 	}
 
 	/**
 	 * 提前快取的一份頁面最多能存幾秒，頁面裡的 nonce 才不會因為快取而失效（$seconds 是設定的壽命，只會縮短）：
-	 * - 一般的 nonce：不超過有效期的一半減 $margin 秒，送出的頁面至少還有 $margin 秒有效。$html 是剛渲染的頁面時，除了固定清單
-	 *   （nonceActions()）也計入這次渲染用到的每一個 nonce（sawNonce()）；沒有表單的頁面不受表單的有效期影響。
-	 * - Fluent Forms 送出時會驗證的 nonce：只存到目前這半個週期結束。送出的頁面至少還有一半的有效期，與 WordPress 即時產生的頁面保證的
-	 *   相同，分頁開著一段時間再送出不會因為快取而失敗。
+	 * - 固定清單（nonceActions()）：不超過有效期的一半減 $margin 秒，送出的頁面至少還有 $margin 秒有效。
+	 * - $html 是剛渲染的頁面時，也計入這次渲染用到的每一個 nonce（sawNonce()），沒有用到的頁面不受影響。送出的頁面至少還有 $margin 秒，
+	 *   或一半的有效期（與 WordPress 即時產生的頁面保證的相同），所以有效期很短的 nonce 也能存到目前的半週期結束。
+	 * - Fluent Forms 送出時會驗證的 nonce：一定留一半的有效期，分頁開著一段時間再送出不會因為快取而失敗。
 	 */
 	public static function nonceTtl( int $seconds, int $margin, ?string $html = null ): int {
 		$ttl = $seconds;
@@ -1068,17 +1068,17 @@ final class YSCacheIntegrations {
 		}
 		if ( $html !== null ) {
 			$now = time();
-			foreach ( self::$nonces as $action => [ $half, $until ] ) {
+			foreach ( self::$nonces as $action => [ $half, $end ] ) {
 				$checked = $action === self::FLUENT_TOKEN_NONCE || ( $action === self::FLUENT_FORM_NONCE && self::fluentFormsVerify( $html ) );
-				$ttl = min( $ttl, $checked ? self::periodTtl( $half, $until, $now ) : min( $half, $until - $now ) - $margin );
+				$ttl = min( $ttl, max( self::periodTtl( $end, $now ), $checked ? 0 : min( $half, $end + $half - $now ) - $margin ) );
 			}
 		}
 		return (int) max( 0, floor( $ttl ) );
 	}
 
-	/** 這個 nonce 的半週期還剩幾秒：這段時間內送出的頁面，nonce 至少還有一半的有效期。留兩秒給傳送與整數秒的到期時間。 */
-	private static function periodTtl( $half, $until, int $now ): float {
-		return (float) ( $until - $half - $now - 2 );
+	/** 半週期還剩幾秒：這段時間內送出的頁面，nonce 至少還有一半的有效期。留兩秒給傳送與整數秒的到期時間。 */
+	private static function periodTtl( $end, int $now ): float {
+		return (float) ( $end - $now - 2 );
 	}
 
 	/**
@@ -1103,8 +1103,7 @@ final class YSCacheIntegrations {
 	public static function externalHtmlTtl( int $configuredSeconds ): int {
 		$ttl = $configuredSeconds;
 		foreach ( self::nonceActions() as $action ) {
-			[ $half, $until ] = self::nonceWindow( apply_filters( 'nonce_life', DAY_IN_SECONDS, $action ) );
-			$ttl = min( $ttl, self::periodTtl( $half, $until, time() ) );
+			$ttl = min( $ttl, self::periodTtl( self::nonceWindow( apply_filters( 'nonce_life', DAY_IN_SECONDS, $action ) )[1], time() ) );
 		}
 		return (int) max( 0, floor( $ttl ) );
 	}
@@ -1117,9 +1116,9 @@ final class YSCacheIntegrations {
 	public static function renderedHtmlTtl( int $seconds, bool $rebuilt = false ): int {
 		$ttl = $seconds;
 		$skipped = $rebuilt ? [ ...self::nonceActions(), self::FLUENT_FORM_NONCE, self::FLUENT_TOKEN_NONCE ] : self::nonceActions();
-		foreach ( self::$nonces as $action => [ $half, $until ] ) {
+		foreach ( self::$nonces as $action => [ , $end ] ) {
 			if ( ! in_array( $action, $skipped, true ) ) {
-				$ttl = min( $ttl, self::periodTtl( $half, $until, time() ) );
+				$ttl = min( $ttl, self::periodTtl( $end, time() ) );
 			}
 		}
 		return (int) max( 0, floor( $ttl ) );
