@@ -283,7 +283,8 @@ namespace {
         Index::remember( '/a/', 'd', (int) NOW + 600, '12' );
         return round( $GLOBALS['now'] - NOW, 2 );
     } ), 'a visitor waits at most 0.1 s for the lock' );
-    expect_same( $line, file_text( 'tags.tsv' ), 'and the page stays without tags' );
+    expect_same( $line . "1799999998.765\t1800000600\td\t/a/\t12\n", file_text( 'tags.tsv' ), 'and the line is written without it' );
+    file_put_contents( $folder . '/tags.tsv', $line );
     Index::remember( '/a/', 'd', (int) NOW + 600, $long = str_repeat( 'x', 32768 - strlen( "1799999998.765\t1800000600\td\t/a/\t\n" ) ) );
     expect_same( strlen( $line ) + 32768, strlen( file_text( 'tags.tsv' ) ), 'the longest line' );
     file_put_contents( $folder . '/tags.tsv', $line . "1799999998.765\t18000" );

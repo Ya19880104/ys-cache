@@ -58,7 +58,7 @@ final class YSCacheTagIndex {
     }
 
     /**
-     * 一份頁面剛交給快取：附加它的標籤。這次渲染沒有在記錄、效期很短、拿不到鎖或寫入失敗時什麼都不做。
+     * 一份頁面剛交給快取：附加它的標籤。這次渲染沒有在記錄、效期很短或寫入失敗時什麼都不做。
      *
      * @param string $page    訪客的路徑，有另外快取的參數時加上 ?參數。
      * @param string $variant 同一個網址的不同副本（裝置、語言）。提前快取以外的快取以 s 開頭表示 HTTPS（見 purgePages()）。
@@ -81,11 +81,11 @@ final class YSCacheTagIndex {
         }
     }
 
-    /** 內容改變：記下要找的標籤，交給排程。拿不到鎖時照樣附加，變更不可以默默遺失。 */
+    /** 內容改變：記下要找的標籤，交給排程。 */
     public static function changed( array $tags ): void {
         $directory = $tags === [] || ! self::wanted( YSCache::settings() ) ? '' : YSCacheStorage::directory();
         if ( $directory !== '' ) {
-            self::append( $directory, self::EVENTS, self::event( microtime( true ), implode( ' ', $tags ) ), self::MAX_EVENTS, true );
+            self::append( $directory, self::EVENTS, self::event( microtime( true ), implode( ' ', $tags ) ), self::MAX_EVENTS );
             self::schedule( self::SETTLE + 1 );
         }
     }
@@ -362,9 +362,10 @@ final class YSCacheTagIndex {
     }
 
     /**
-     * 在鎖裡附加到檔案最後，回傳附加後的大小；檔案已經超過 $limit、拿不到鎖（$always 為 true 時不管鎖）或打不開時不附加，回傳 0。
+     * 附加到檔案最後，回傳附加後的大小；檔案已經超過 $limit 或打不開時不附加，回傳 0。
+     * 在鎖裡附加，才不會寫進正要被 replace() 換掉的檔案。機器很忙、等不到鎖時照樣附加：那時多半沒有在換檔案，放棄則一定會少一行。
      */
-    private static function append( string $directory, string $name, string $line, int $limit, bool $always = false ): int {
+    private static function append( string $directory, string $name, string $line, int $limit ): int {
         $write = static function () use ( $directory, $name, $line, $limit ): int {
             $file = $directory . $name;
             $handle = is_link( $file ) ? false : @fopen( $file, 'a+b' );
@@ -387,7 +388,7 @@ final class YSCacheTagIndex {
                 fclose( $handle );
             }
         };
-        return self::locked( $directory, self::LOCK, $write ) ?? ( $always ? $write() : 0 );
+        return self::locked( $directory, self::LOCK, $write ) ?? $write();
     }
 
     /** 在排他鎖裡執行 $action；$wait 秒內拿不到鎖時不執行，回傳 null。 */

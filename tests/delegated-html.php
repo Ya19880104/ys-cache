@@ -12,7 +12,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     define( 'LSCWP_V', '7.9.2' );
 
     function is_admin() { return false; }
-    function is_ssl() { return false; }
+    function is_ssl() { return isset( $_SERVER['HTTP_X_FIXTURE_HTTPS'] ); }
     function is_user_logged_in() { return false; }
     function is_404() { return false; }
     function is_search() { return false; }
@@ -35,6 +35,9 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         }
         if ( $args[0] === 'trp_translateable_information' ) {
             $GLOBALS['fixture_slug_hooks'][] = $args[1];
+        }
+        if ( $args[0] === 'ys_cache_tagged_pages' ) {
+            header( 'X-Fixture-Tag-Job: ' . implode( '::', $args[1] ) );
         }
     }
     function sanitize_title( $title ) { return trim( (string) preg_replace( '~[^a-z0-9]+~', '-', strtolower( $title ) ), '-' ); }
@@ -173,7 +176,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     $cache = YangSheep\Cache\YSCache::instance();
     $native = str_starts_with( $path, '/native-' );
     if ( $native ) {
-        ob_start( [ $cache, 'protectLiteSpeedBody' ] );
+        // LiteSpeed Cache 對同一份內容依序套用 litespeed_buffer_before 與 litespeed_buffer_finalize。
+        ob_start( static fn ( string $html ): string => $cache->protectLiteSpeedBody( $cache->protectLiteSpeedBody( $html ) ) );
     }
     if ( $_SERVER['REQUEST_METHOD'] === 'POST' && str_ends_with( $path, '-purge/' ) ) {
         header( 'Content-Type: application/json' );
@@ -602,7 +606,7 @@ try {
         check( [ count( $added ), $page, $tags ], [ 1, $path, $soap ], 'One line with the links of ' . $path );
         check( [ (float) $start >= $from - 1 && (float) $start <= time() + 1, (int) $expires >= $from + 1795 && (int) $expires <= time() + 1800 ], [ true, true ],
             'The line of ' . $path . ' carries the start of the request and the lifetime of the copy' );
-        check( preg_match( '/\Ah[0-9a-f]{8}\z/', $variant ), 1, 'The line of ' . $path . ' names the plain HTTP copy' );
+        check( preg_match( '/\A' . ( in_array( 'X-Fixture-Https: 1', $sent, true ) ? 's' : 'h' ) . '[0-9a-f]{8}\z/', $variant ), 1, 'The line of ' . $path . ' names the scheme of the copy' );
         return $variant;
     };
     $variant = $tagged( '/local-tagged/', 'MISS' );
@@ -614,6 +618,8 @@ try {
     // 同一個網址的手機版與另一個語言是不同的副本。
     $copies = [ $variant, $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Phone: 1' ] ), $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Locale: de_DE' ] ) ];
     check( count( array_unique( array_filter( $copies ) ) ), 3, 'Each device and language has its own line' );
+    check( $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Https: 1' ] ), 's' . substr( $variant, 1 ), 'A page that was requested over HTTPS' );
+    check( request( $address, '/nginx-tagged/' )[1]['x-fixture-tag-job'] ?? '', 'YangSheep\Cache\YSCacheTagIndex::run', 'The job that clears the tagged pages has a handler' );
     foreach ( [
         [ '/local-tagged-private/', 'BYPASS' ], [ '/native-tagged-private/', 'no-cache,esi=on' ], [ '/local-tagged-auto-off/', 'MISS' ], [ '/nginx-tagged-auto-off/', 'DELEGATED' ],
         [ '/nginx-tagged/', 'BYPASS', [ 'Cookie: wordpress_logged_in_mock=fixture' ] ], [ '/nginx-tagged/', 'BYPASS', [], 'HEAD' ],
@@ -623,7 +629,7 @@ try {
     foreach ( [ [ '/local-tagged-device-error/', 'MISS' ], [ '/local-tagged-device-error/', 'HIT' ], [ '/native-tagged-device-error/', 'public,max-age=300,esi=on' ] ] as $case ) {
         check( $tagged( ...$case ), null, 'A failing filter of another plugin only keeps the page out of the tag index: ' . $case[0] );
     }
-    check( count( $tagLines() ), 6, 'All lines of this fixture' );
+    check( count( $tagLines() ), 8, 'All lines of this fixture' );
     request( $address, '/site-purge/', [], 'POST' );
     check( is_file( $tagFile ), false, 'Clearing the whole site clears the tag index' );
 
