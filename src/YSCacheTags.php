@@ -116,7 +116,7 @@ final class YSCacheTags {
             return;
         }
         $vars = is_array( $query->query_vars ) ? $query->query_vars : [];
-        $terms = isset( $query->tax_query ) && is_object( $query->tax_query ) ? ( $query->tax_query->queries ?? [] ) : ( $vars['tax_query'] ?? [] );
+        $terms = $query->tax_query->queries ?? $vars['tax_query'] ?? [];
         self::noteQuery( $vars, is_array( $terms ) ? $terms : [], (bool) $query->is_tax );
     }
 
@@ -140,9 +140,8 @@ final class YSCacheTags {
 
     /** 變體記成它所屬的商品：變更時也以所屬商品查找。 */
     private static function noteProduct( $product, int $part = 0 ): void {
-        if ( is_object( $product ) && is_callable( [ $product, 'get_id' ] ) ) {
-            $parent = is_callable( [ $product, 'get_parent_id' ] ) ? (int) $product->get_parent_id() : 0;
-            self::note( $parent > 0 ? $parent : $product->get_id(), $part );
+        if ( is_object( $product ) && is_callable( [ $product, 'get_parent_id' ] ) ) {
+            self::note( $product->get_parent_id() ?: $product->get_id(), $part );
         }
     }
 
@@ -171,15 +170,15 @@ final class YSCacheTags {
                 return;
             }
         }
-        $types = array_values( array_filter( (array) ( $vars['post_type'] ?? '' ), static fn ( $type ): bool => is_string( $type ) && $type !== '' ) );
+        $types = array_filter( (array) ( $vars['post_type'] ?? '' ), static fn ( $type ): bool => is_string( $type ) && $type !== '' );
         $types = $types === [] ? [ $anyType ? '*' : 'post' ] : ( in_array( 'any', $types, true ) ? [ '*' ] : $types );
-        $types = array_values( array_filter( $types, static fn ( string $type ): bool => $type === '*' || is_post_type_viewable( $type ) ) );
+        $types = array_filter( $types, static fn ( string $type ): bool => $type === '*' || is_post_type_viewable( $type ) );
         if ( $types === [] ) {
             return;
         }
         $product = in_array( 'product', $types, true );
         if ( ! empty( $vars['post__in'] ) ) {
-            $ids = array_values( array_filter( array_map( 'intval', array_filter( (array) $vars['post__in'], 'is_numeric' ) ), static fn ( int $id ): bool => $id > 0 ) );
+            $ids = array_filter( array_map( 'intval', array_filter( (array) $vars['post__in'], 'is_numeric' ) ), static fn ( int $id ): bool => $id > 0 );
             if ( $product && self::onSale( $ids ) ) {
                 self::noteTag( '$product' );
             } elseif ( count( $ids ) <= self::MAX_FIXED && self::showsAll( $vars, count( $ids ) ) ) {
@@ -213,7 +212,7 @@ final class YSCacheTags {
         if ( ! function_exists( 'wc_get_product_ids_on_sale' ) ) {
             return false;
         }
-        $onSale = array_unique( array_map( 'intval', (array) wc_get_product_ids_on_sale() ) );
+        $onSale = array_map( 'intval', (array) wc_get_product_ids_on_sale() );
         return count( $ids ) === count( $onSale ) && array_diff( $onSale, $ids ) === [];
     }
 
@@ -240,8 +239,8 @@ final class YSCacheTags {
         foreach ( $clauses as $clause ) {
             $taxonomy = $clause['taxonomy'] ?? '';
             $operator = is_string( $clause['operator'] ?? null ) ? strtoupper( $clause['operator'] ) : 'IN';
-            $field = is_string( $clause['field'] ?? null ) ? strtolower( $clause['field'] ) : 'term_id';
-            if ( ! is_string( $taxonomy ) || $taxonomy === '' || ! in_array( $field, [ 'term_id', 'id', 'slug', 'term_taxonomy_id' ], true )
+            $field = $clause['field'] ?? 'term_id';
+            if ( ! is_string( $taxonomy ) || ! in_array( $field, [ 'term_id', 'id', 'slug', 'term_taxonomy_id' ], true )
                 || ! in_array( $operator, [ 'IN', 'AND' ], true ) || ! is_taxonomy_viewable( $taxonomy ) ) {
                 continue;
             }
@@ -318,7 +317,7 @@ final class YSCacheTags {
             }
         }
         $tags = [];
-        foreach ( array_unique( $limits ) as $limit ) {
+        foreach ( $limits as $limit ) {
             array_push( $tags, '+' . $type . $limit, '+*' . $limit );
         }
         return $tags;
@@ -330,8 +329,8 @@ final class YSCacheTags {
             return '';
         }
         // 購買按鈕：不顯示價格的 [add_to_cart] 只有按鈕帶著商品編號，缺貨時按鈕要換成「查看內容」。
-        if ( preg_match_all( '~\sdata-product[_-]id\s*=\s*["\']?([1-9][0-9]{0,17})(?![0-9])~i', $html, $buttons ) ) {
-            foreach ( array_unique( $buttons[1] ) as $id ) {
+        if ( preg_match_all( '~\sdata-product[_-]id\s*=\s*["\']?(\d{1,18})(?!\d)~i', $html, $buttons ) ) {
+            foreach ( $buttons[1] as $id ) {
                 self::note( $id, self::PRICE );
             }
         }
@@ -380,7 +379,7 @@ final class YSCacheTags {
             }
             $url = $parts[2];
         }
-        if ( $url === '' || $url[0] !== '/' || strlen( $url ) > 2048 ) {
+        if ( $url === '' || $url[0] !== '/' ) {
             return '';
         }
         $path = self::normalized( $url );
@@ -406,7 +405,6 @@ final class YSCacheTags {
         $home = (string) get_option( 'home', '' );
         if ( $site === null || $for !== $home ) {
             $parts = wp_parse_url( $home );
-            $parts = is_array( $parts ) ? $parts : [];
             $host = strtolower( ( $parts['host'] ?? '' ) . ( isset( $parts['port'] ) ? ':' . $parts['port'] : '' ) );
             $site = [ 'hosts' => [ $host, ...YSCacheIntegrations::languageHosts() ], 'home' => self::normalized( $parts['path'] ?? '' ) ];
             $for = $home;

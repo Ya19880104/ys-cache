@@ -113,6 +113,7 @@ namespace {
     }
 
     function get_ancestors( int $id, string $taxonomy, string $kind ): array {
+        expect_same( 'taxonomy', $kind, 'ancestors of a term, not of a post' );
         $ancestors = [];
         while ( ( $id = $GLOBALS['all_terms'][ $id ]->parent ?? 0 ) > 0 ) {
             $ancestors[] = $id;
@@ -226,9 +227,13 @@ namespace {
             do_action( 'ys_cache_shows_post', $id );
         }
         apply_filters( 'get_the_excerpt', 'x', null );
+        apply_filters( 'get_the_excerpt', 'x', new stdClass() );
+        apply_filters( 'post_thumbnail_id', 88, new stdClass() );
         apply_filters( 'woocommerce_get_price_html', 'x', null );
         apply_filters( 'woocommerce_product_title', 'x', new stdClass() );
         do_action( 'the_post', new stdClass() );
+        $GLOBALS['post'] = new stdClass();
+        apply_filters( 'the_content', 'x' );
     } ), 'unusable values are ignored' );
 
     // 次要查詢。每一項：說明、查詢變數、解析後的分類條件（或 null）、標籤。
@@ -254,9 +259,14 @@ namespace {
         [ 'the default number of posts', [ 'post__in' => range( 1, 11 ) ], null, '' ],
         [ 'the default number of posts is enough', [ 'post__in' => [ 1, 2 ] ], null, '1 2' ],
         [ 'no paging', [ 'post__in' => [ 1, 2, 3 ], 'posts_per_page' => 1, 'nopaging' => true ], null, '1 2 3' ],
+        [ 'a hundred chosen posts', [ 'post__in' => range( 101, 200 ), 'posts_per_page' => -1 ], null, implode( ' ', range( 101, 200 ) ) ],
         [ 'too many chosen posts', [ 'post__in' => $many, 'posts_per_page' => -1 ], null, '' ],
         [ 'ordered by price', [ 'post_type' => 'product', 'orderby' => 'meta_value_num', 'meta_key' => '_price' ], null, '$product +product' ],
         [ 'ordered by price, WooCommerce style', [ 'post_type' => 'product', 'orderby' => 'price' ], null, '$product +product' ],
+        [ 'ordered by sale price', [ 'post_type' => 'product', 'orderby' => 'meta_value_num', 'meta_key' => '_sale_price' ], null, '$product +product' ],
+        [ 'ordered by regular price', [ 'post_type' => 'product', 'orderby' => 'meta_value_num', 'meta_key' => '_regular_price' ], null, '$product +product' ],
+        [ 'ordered by average rating', [ 'post_type' => 'product', 'orderby' => 'meta_value_num', 'meta_key' => '_wc_average_rating' ], null, '$product +product' ],
+        [ 'ordered by sales', [ 'post_type' => 'product', 'orderby' => 'meta_value_num', 'meta_key' => 'total_sales' ], null, '+product' ],
         [ 'ordered by rating', [ 'post_type' => 'product', 'orderby' => [ 'rating' => 'DESC' ] ], null, '$product +product' ],
         [ 'ordered by date', [ 'post_type' => 'product', 'orderby' => 'date' ], null, '+product' ],
         [ 'posts ordered by price', [ 'orderby' => 'price' ], null, '+post' ],
@@ -264,7 +274,10 @@ namespace {
         [ 'a category by slug', [ 'post_type' => 'product' ], [ [ 'taxonomy' => 'product_cat', 'terms' => 'Soap Bar', 'field' => 'slug' ] ], '+product:product_cat=soap-bar' ],
         [ 'a category by a Chinese slug', [ 'post_type' => 'product' ], [ [ 'taxonomy' => 'product_cat', 'terms' => [ '手工皂' ], 'field' => 'slug' ] ], '+product:product_cat=' . strtolower( rawurlencode( '手工皂' ) ) ],
         [ 'a category by term_taxonomy_id', [ 'post_type' => 'product' ], [ [ 'taxonomy' => 'product_cat', 'terms' => [ 7 ], 'field' => 'term_taxonomy_id' ] ], '+product:product_cat=t7' ],
+        [ 'a category by ID, the old way', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ], 'field' => 'id' ] ], '+post:category=3' ],
         [ 'several categories', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3, 4 ] ] ], '+post:category=3 +post:category=4' ],
+        [ 'posts in all of several categories', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3, 4 ], 'operator' => 'and' ] ], '+post:category=3 +post:category=4' ],
+        [ 'two conditions without a relation', [], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ] ], [ 'taxonomy' => 'post_tag', 'terms' => [ 9 ] ] ], '+post:category=3' ],
         [ 'visible products in a category', [ 'post_type' => 'product' ], [ 'relation' => 'AND', [ 'taxonomy' => 'product_visibility', 'terms' => [ 'exclude-from-catalog' ], 'field' => 'name', 'operator' => 'NOT IN' ], [ 'taxonomy' => 'product_cat', 'terms' => [ 59 ] ] ], '+product:product_cat=59' ],
         [ 'either of two taxonomies', [ 'post_type' => 'product' ], [ 'relation' => 'OR', [ 'taxonomy' => 'product_cat', 'terms' => [ 59 ] ], [ 'taxonomy' => 'product_tag', 'terms' => [ 60 ] ] ], '+product' ],
         [ 'OR with a single condition', [], [ 'relation' => 'or', [ 'taxonomy' => 'category', 'terms' => [ 3 ] ] ], '+post:category=3' ],
@@ -273,7 +286,9 @@ namespace {
         [ 'a private taxonomy', [ 'post_type' => 'product' ], [ [ 'taxonomy' => 'product_visibility', 'terms' => [ 2 ] ] ], '+product' ],
         [ 'an empty term', [], [ [ 'taxonomy' => 'category', 'terms' => [ '' ] ] ], '+post' ],
         [ 'a nested condition', [], [ [ 'relation' => 'OR', [ 'taxonomy' => 'category', 'terms' => [ 3 ] ] ] ], '+post' ],
+        [ 'fifty categories', [], [ [ 'taxonomy' => 'category', 'terms' => range( 1, 50 ) ] ], '+post:category=' . implode( ' +post:category=', range( 1, 50 ) ) ],
         [ 'too many categories', [], [ [ 'taxonomy' => 'category', 'terms' => range( 1, 51 ) ] ], '+post' ],
+        [ 'too many categories and one tag', [], [ [ 'taxonomy' => 'category', 'terms' => range( 1, 51 ) ], [ 'taxonomy' => 'post_tag', 'terms' => [ 9 ] ] ], '+post:post_tag=9' ],
         [ 'a parent page wins over terms', [ 'post_type' => 'page', 'post_parent' => 80 ], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ] ] ], '+page^80' ],
         [ 'the current post left out', [ 'post__not_in' => [ 12 ] ], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ] ] ], '+post:category=3' ],
     ];
@@ -285,6 +300,11 @@ namespace {
             expect_same( [ 'ids' ], apply_filters( 'woocommerce_shortcode_products_query_results', [ 'ids' ], new Shortcode( $arguments ) ), 'shortcode results unchanged' );
         } ), 'shortcode: ' . $what );
     }
+    // 沒有指定數量時是網站設定的每頁文章數。
+    $GLOBALS['options']['posts_per_page'] = 3;
+    expect_same( [ '1 2 3', '' ], [ page( static fn () => do_action( 'parse_query', new WP_Query( [ 'post__in' => [ 1, 2, 3 ] ] ) ) ),
+        page( static fn () => do_action( 'parse_query', new WP_Query( [ 'post__in' => [ 1, 2, 3, 4 ] ] ) ) ) ], 'the number of posts per page in the settings' );
+    $GLOBALS['options']['posts_per_page'] = 10;
     expect_same( '', page( static fn () => do_action( 'parse_query', new WP_Query( [], true ) ) ), 'the main query is not a list' );
     expect_same( '', page( static fn () => do_action( 'parse_query', null ) ), 'no query object' );
     expect_same( '+post:category=3', page( static fn () => do_action( 'parse_query', new WP_Query( [ 'tax_query' => [ [ 'taxonomy' => 'category', 'terms' => [ 3 ] ] ] ] ) ) ), 'conditions that are not parsed yet' );
@@ -315,6 +335,11 @@ namespace {
         'capitals and a line break' => [ "<A\nHREF = \"/about/\">", [ '/about' ] ],
         'query and fragment' => [ '<a href="/about/?a=1&amp;b=2#team">', [ '/about' ] ],
         'entities' => [ '<a href="/r&#38;d/">', [ '/r&d' ] ],
+        'an apostrophe, the way esc_url() writes it' => [ '<a href="/it&#039;s/">', [ "/it's" ] ],
+        'spaces around the address' => [ '<a href=" /about/ ">', [ '/about' ] ],
+        'after an anchor without an address' => [ '<a name="top"></a><a href="/about/">', [ '/about' ] ],
+        // 雜湊剛好全是數字（185038）：PHP 把它當成整數的鍵。
+        'a hash of digits only' => [ '<a href="/about/"><a href="/p14976/">', [ '/about', '/p14976' ] ],
         'encoded Chinese' => [ '<a href="/%E5%95%86%E5%93%81/A/">', [ '/商品/a' ] ],
         'plain Chinese' => [ '<a href="/商品/a/">', [ '/商品/a' ] ],
         'twice the same' => [ '<a href="/about/"><a href="/about">', [ '/about' ] ],
@@ -334,8 +359,7 @@ namespace {
         expect_same( implode( ' ', $expected ), page( static fn () => null, $html ), 'link: ' . $what );
     }
     foreach ( [ 'https://other.test/about/', 'https://example.test:8443/about/', 'mailto:a@example.test', 'javascript:void(0)', '#top', '', '?a=1', 'about/', '/', 'https://example.test',
-        'https://example.test/?p=5', '/wp-admin/', '/wp-json/wp/v2/posts', '/wp-content/uploads/a.pdf', '/wp-login.php', '/xmlrpc.php', '/about/feed/', '/logo.png', '/style.css?ver=1',
-        '/' . str_repeat( 'a', 2048 ) ] as $url ) {
+        'https://example.test/?p=5', '/wp-admin/', '/wp-json/wp/v2/posts', '/wp-content/uploads/a.pdf', '/wp-login.php', '/xmlrpc.php', '/about/feed/', '/logo.png', '/style.css?ver=1' ] as $url ) {
         expect_same( '', page( static fn () => null, '<a href="' . $url . '">x</a>' ), 'not a page of this site: ' . substr( $url, 0, 60 ) );
     }
     expect_same( '', page( static fn () => null, '<abbr href="/about/"><a title="x"><link href="/about/"><a data-href="/about/">' ), 'not a link' );

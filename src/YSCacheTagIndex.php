@@ -195,7 +195,7 @@ final class YSCacheTagIndex {
                 if ( $cached ) {
                     --$limit;
                     // 分頁與主頁同一個群組；通知預載的是主頁。清不掉（資料庫或儲存區寫不進去）時留到下一次。
-                    $main = (string) preg_replace( '~/(?:page/[0-9]+|comment-page-[0-9]+)(?=/?\z)~', '', $path );
+                    $main = (string) preg_replace( '~/(?:page/|comment-page-)\d+(?=/?\z)~', '', $path );
                     if ( YSCacheSettingsRepo::invalidatePage( $main === '' ? '/' : $main ) ) {
                         $gone .= self::line( $start, $expires, $variant, $page, '' );
                         $urls[] = ( $early || $variant[0] === 's' ? 'https://' : 'http://' ) . $host . $path;

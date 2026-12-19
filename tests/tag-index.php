@@ -110,7 +110,7 @@ namespace YangSheep\Cache {
     /** 提前快取的儲存區：$GLOBALS['cached'] 是還在的副本（「變體 路徑?參數」）。 */
     final class YSCacheEarlyStore {
         public static function cached( string $directory, string $host, string $path, string $variant, ?string $policy = null, string $query = '' ): bool {
-            if ( $directory !== $GLOBALS['storage'] . '/early' || $host !== 'example.test:8443' || $policy !== null ) {
+            if ( $directory !== $GLOBALS['storage'] . '/early' || $host !== 'example.test:8443' || $policy !== null || str_contains( $path, '?' ) ) {
                 throw new \RuntimeException( 'Unexpected store' );
             }
             $GLOBALS['asked'][] = $variant . ' ' . $path . ( $query === '' ? '' : '?' . $query );
@@ -371,14 +371,20 @@ namespace {
     store_page( '/kept/', '12', 100 );
     store_page( '/kept/', '12', 99, 'm' );
     store_page( '/kept/page/2/', '12', 98 );
-    store_page( '/kept/?product=soap', '12', 97 );
+    store_page( '/kept/?product=soap?x', '12', 97 );
     Index::changed( [ '12' ] );
     expect_same( [ '/kept/' ], run_job(), 'only the copies that are still there' );
-    expect_same( [ 'd /kept/', 'm /kept/', 'd /kept/page/2/', 'd /kept/?product=soap' ], array_slice( $GLOBALS['asked'], 25 ), 'every copy was looked up once' );
+    expect_same( [ 'd /kept/', 'm /kept/', 'd /kept/page/2/', 'd /kept/?product=soap?x' ], array_slice( $GLOBALS['asked'], 25 ), 'every copy was looked up once' );
     $GLOBALS['asked'] = [];
     store_page( '/kept/', '12', -1 );
     run_job( 60 );
     expect_same( [], $GLOBALS['asked'], 'a new copy is not outdated, the old ones are gone' );
+    reset_site();
+    store_page( '/gone/', '12' );
+    store_page( '/gone-too/', '13' );
+    $GLOBALS['cached'] = [];
+    Index::changed( [ '12', '13' ] );
+    expect_same( [ [], '', [] ], [ run_job(), file_text( 'tags.events' ), $GLOBALS['scheduled'] ], 'nothing to look up again when every copy was gone' );
 
     // 分頁：清的是主頁的群組，預載補上的也是主頁。送到其他快取的是實際的網址。
     foreach ( [ '/shop/page/2/' => '/shop/', '/shop/page/2' => '/shop', '/page/3/' => '/', '/page/3' => '/', '/post/comment-page-2/' => '/post/', '/post/2/' => '/post/2/', '/2026/12/' => '/2026/12/', '/page/' => '/page/', '/homepage/2/' => '/homepage/2/' ] as $path => $main ) {
@@ -390,7 +396,7 @@ namespace {
 
     // 每次最多 20 頁：有編號或連結的在前，只有清單的在後，同一類先清最早的；其餘一分鐘後。
     reset_site();
-    foreach ( range( 1, 15 ) as $n ) {
+    foreach ( range( 15, 1 ) as $n ) {
         store_page( '/list-' . $n . '/', '+post $product', 5000 - $n );
         store_page( '/link-' . $n . '/', '~abcdef +post', 1000 - $n );
     }
@@ -400,6 +406,15 @@ namespace {
     expect_same( array_map( static fn ( int $n ): string => '/list-' . $n . '/', range( 6, 15 ) ), run_job( 60 ), 'the others a minute later' );
     expect_same( [], run_job( 60 ), 'done' );
     expect_same( [], $GLOBALS['scheduled'], 'no more runs' );
+    // 還沒輪到的與剛清掉的頁面的標籤都留到下一次。
+    reset_site();
+    foreach ( range( 1, 15 ) as $n ) {
+        store_page( '/old-' . $n . '/', '12', 5000 - $n );
+        store_page( '/new-' . $n . '/', '13', 1000 - $n );
+    }
+    Index::changed( [ '12', '13', '14' ] );
+    run_job();
+    expect_same( "1800000000.000\t12\n1800000000.000\t13\n", file_text( 'tags.events' ), 'every tag that needs another look' );
 
     // 變更當下開始、很久才存好的頁面：第二次查看時找到。
     reset_site();
@@ -427,6 +442,15 @@ namespace {
         expect_same( $count === 100 ? 20 : 1, count( run_job() ), $count . ' pages with the same list' );
         expect_same( $count === 100, str_contains( file_text( 'tags.events' ), '+post' ), 'the list is ' . ( $count === 100 ? 'kept' : 'dropped' ) );
     }
+
+    reset_site();
+    foreach ( range( 1, 40 ) as $n ) {
+        foreach ( [ '', '?color=red', '?color=blue' ] as $query ) {
+            store_page( '/p-' . $n . '/' . $query, '+post' );
+        }
+    }
+    Index::changed( [ '+post' ] );
+    expect_same( 20, count( run_job() ), '40 pages in three versions are still 40 pages' );
 
     // 清除佇列的空位（CDN 或主機快取）：不超過它；沒有空位時整批留著。
     reset_site();
@@ -488,6 +512,13 @@ namespace {
     $GLOBALS['now'] += 20;
     Index::changed( [ '12' ] );
     expect_same( [ '/between/' ], run_job(), 'the later of two changes counts' );
+    // 等鎖時，較早的變更可能寫在較晚的後面：還不能查的全部留著，其他的照常處理。
+    reset_site();
+    store_page( '/one/', '12' );
+    $waiting = sprintf( "%.3F\t13\n%.3F\t14 15\n", NOW + 25, NOW + 30 );
+    file_put_contents( $folder . '/tags.events', $waiting . sprintf( "%.3F\t12\n", NOW ) );
+    expect_same( [ '/one/' ], run_job( 40 ), 'an older change written after newer ones' );
+    expect_same( $waiting . "1800000000.000\t12\n", file_text( 'tags.events' ), 'every recent change is kept' );
 
     // 同時只有一個排程在跑；沒有儲存區或不用標籤時什麼都不做。
     reset_site();
@@ -532,6 +563,8 @@ namespace {
     }
     store_page( '/expired/', '9', 2000, 'd', 310 );
     store_page( '/quiet/', '9', 3000 );
+    store_page( '/cleared/', '9', 2500 );
+    file_put_contents( $folder . '/tags.tsv', "1799997500.000\t1800028800\td\t/cleared/\t\n", FILE_APPEND );
     Index::changed( [ '99' ] );
     expect_same( [], run_job( 320 ), 'no page shows it' );
     $kept = explode( "\n", rtrim( file_text( 'tags.tsv' ), "\n" ) );
@@ -547,15 +580,21 @@ namespace {
     Index::changed( [ '99' ] );
     run_job();
     expect_same( $before, file_text( 'tags.tsv' ), 'a small index is left alone' );
-    reset_site();
-    foreach ( range( 1, 110 ) as $n ) {
-        store_page( '/useful-' . $n . '/', '12' . $padding );
+    foreach ( [ 59 => true, 61 => false ] as $superseded => $alone ) {
+        reset_site();
+        // 最後一輪是有用的那一行。
+        foreach ( range( 0, $superseded ) as $round ) {
+            store_page( '/busy/', '12' . $padding, 2000 - $round );
+        }
+        foreach ( range( 1, 59 ) as $n ) {
+            store_page( '/useful-' . $n . '/', '12' . $padding );
+        }
+        $before = file_text( 'tags.tsv' );
+        expect_same( true, strlen( $before ) > 1048576, 'a larger index' );
+        Index::changed( [ '99' ] );
+        run_job();
+        expect_same( $alone, $before === file_text( 'tags.tsv' ), 'an index with ' . $superseded . ' old lines and 60 useful ones' );
     }
-    $before = file_text( 'tags.tsv' );
-    expect_same( true, strlen( $before ) > 1048576, 'a larger index' );
-    Index::changed( [ '99' ] );
-    run_job();
-    expect_same( true, $before === file_text( 'tags.tsv' ), 'a useful index is left alone' );
     // 暫存檔建不了：舊的索引完整留著。
     foreach ( range( 1, 120 ) as $round ) {
         store_page( '/busy/', '12' . $padding, 1000 - $round );
