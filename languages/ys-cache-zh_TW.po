@@ -2343,4 +2343,4 @@ msgstr "因為頁面回應較慢，預載已放慢速度。"
 #, php-format
 msgid "%s address learned from visitors is preloaded after the listed pages."
 msgid_plural "%s addresses learned from visitors are preloaded after the listed pages."
-msgstr[0] "有 %s 個從訪客學到的網址會在上述頁面之後預載。"
+msgstr[0] "另有 %s 個訪客看過的網址，會在清單裡的頁面之後預載。"
