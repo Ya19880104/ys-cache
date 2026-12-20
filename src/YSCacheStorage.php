@@ -425,6 +425,61 @@ final class YSCacheStorage {
     }
 
     /**
+     * 刪除內嵌本機快取裡過期或無效的檔案（YSCachePrune 每小時呼叫），在時間預算內盡量完成。判斷與 read() 完全相同：
+     * 修改時間已經超過 $ttl（$shorten 提早失效的頁面，修改時間已在寫入時往前調）、檔案是空的或超過大小上限，read() 都會當成沒有而重新產生，
+     * 這些檔案留著沒有用。另外移除一小時以上沒有動的暫存檔（write() 中途失敗的殘留）。只碰儲存區裡單一字元桶底下
+     * 「64 位元十六進位 .html」與「.ys- 開頭」的一般檔案，不跟隨 symlink，也不動 .lock、提前快取的 early 資料夾與標籤索引。
+     * 與 write() 用同一把桶鎖（拿不到就略過這個桶，下一小時再來），不會刪掉剛寫好的檔。
+     */
+    public static function prune( string $directory, int $ttl, float $budgetSeconds = 2.0 ): int {
+        if ( $directory === '' || is_link( $directory ) || ! is_dir( $directory ) ) {
+            return 0;
+        }
+        $deadline = microtime( true ) + max( 0.1, $budgetSeconds );
+        $removed = 0;
+        foreach ( glob( $directory . DIRECTORY_SEPARATOR . '[0-9a-f]', GLOB_ONLYDIR ) ?: [] as $bucket ) {
+            if ( is_link( $bucket ) ) {
+                continue;
+            }
+            $lock_path = $bucket . DIRECTORY_SEPARATOR . '.lock';
+            $lock = is_link( $lock_path ) ? false : @fopen( $lock_path, 'c' );
+            if ( ! $lock ) {
+                continue;
+            }
+            try {
+                if ( ! flock( $lock, LOCK_EX | LOCK_NB ) ) {
+                    continue;
+                }
+                foreach ( scandir( $bucket ) ?: [] as $name ) {
+                    $page = preg_match( '/\A[0-9a-f]{64}\.html\z/', $name ) === 1;
+                    if ( ! $page && strncmp( $name, '.ys-', 4 ) !== 0 ) {
+                        continue;
+                    }
+                    if ( microtime( true ) > $deadline ) {
+                        return $removed;
+                    }
+                    $file = $bucket . DIRECTORY_SEPARATOR . $name;
+                    clearstatcache( true, $file );
+                    if ( is_link( $file ) || ! is_file( $file ) ) {
+                        continue;
+                    }
+                    $modified = @filemtime( $file );
+                    $size = @filesize( $file );
+                    $stale = $page
+                        ? ! $modified || time() - $modified >= $ttl || ! is_int( $size ) || $size === 0 || $size > self::MAX_BYTES
+                        : $modified && time() - $modified >= 3600;
+                    if ( $stale && @unlink( $file ) ) {
+                        $removed++;
+                    }
+                }
+            } finally {
+                fclose( $lock );
+            }
+        }
+        return $removed;
+    }
+
+    /**
      * 寫入一份頁面。$shorten 是這一頁比設定的壽命少幾秒（頁面裡的 nonce 較早失效）：檔案的修改時間往前調這麼多，read() 就會提早
      * 視為過期，檔案太多時也先被淘汰。
      */
