@@ -35,6 +35,8 @@ final class YSCacheSettingsRepo {
             'ttl_seconds'     => self::DEFAULT_TTL_SECONDS,
             'ttl_unit'        => 's',
             'auto_purge'      => true,
+            // 內容變更時永遠一併清除的本站路徑（每行一條、不支援萬用字元、最多 50 行）。
+            'always_purge'    => '',
             'auto_detect'     => true,
             'early'           => true,
             // 購物車有商品的顧客也送快取頁面（與 WP Rocket 相同）：迷你購物車由 WooCommerce 購物車片段更新，購物車、結帳與帳戶頁

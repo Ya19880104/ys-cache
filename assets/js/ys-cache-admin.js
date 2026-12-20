@@ -296,6 +296,7 @@
                 ttl_seconds: seconds,
                 ttl_unit: lifetimeUnit.value,
                 auto_purge: field('auto_purge'),
+                always_purge: field('always_purge'),
                 auto_detect: field('auto_detect'),
                 exclude_paths: field('exclude_paths'),
                 early: field('early'),
@@ -354,6 +355,8 @@
             if (Array.isArray(data.alias_hosts)) form.elements.alias_hosts.value = data.alias_hosts.join('\n');
             // 「不預載這些頁面」改顯示存下的規則：完整網址只留路徑、WP Rocket 的 (.*) 轉成 *、含查詢字串的規則已拿掉。
             if (typeof data.preload_exclude === 'string') form.elements.preload_exclude.value = data.preload_exclude;
+            // 「永遠清除」改顯示正規化後的本站路徑。
+            if (typeof data.always_purge === 'string') form.elements.always_purge.value = data.always_purge;
             list.querySelectorAll('[data-cdn-row]').forEach((row) => {
                 const identity = credentialIdentity(rowData(row));
                 const index = savedCdn.findIndex((saved) => credentialIdentity(saved) === identity);

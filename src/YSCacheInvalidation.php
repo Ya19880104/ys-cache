@@ -205,6 +205,7 @@ final class YSCacheInvalidation {
     private \Closure $invalidate;
     private ?\Closure $invalidatePages;
     private ?\Closure $tagged;
+    private ?\Closure $alwaysPurge;
     private ?array $globalTypes = null;
     /** 立即算出的網址（變更前網址、已刪除文章、分類縮圖）。 */
     private array $urls = [];
@@ -275,11 +276,13 @@ final class YSCacheInvalidation {
      *                                       $content 為 false 表示只有庫存變更，true 表示包含內容變更。回傳 false 表示沒有逐頁清除
      *                                       （關閉自動清除，或已改為清除全站），這時不再計算上一篇／下一篇；其他回傳值（含 void）照常計算。
      * @param callable|null $tagged          記下要找的快取標籤：( string[] $tags )。只在逐頁清除之後呼叫。
+     * @param callable|null $alwaysPurge     內容變更時永遠一併清除的本站路徑（回傳 string[]，庫存變更不加入）。
      */
-    public function __construct( callable $invalidate, ?callable $invalidatePages = null, ?callable $tagged = null ) {
+    public function __construct( callable $invalidate, ?callable $invalidatePages = null, ?callable $tagged = null, ?callable $alwaysPurge = null ) {
         $this->invalidate = \Closure::fromCallable( $invalidate );
         $this->invalidatePages = $invalidatePages === null ? null : \Closure::fromCallable( $invalidatePages );
         $this->tagged = $tagged === null ? null : \Closure::fromCallable( $tagged );
+        $this->alwaysPurge = $alwaysPurge === null ? null : \Closure::fromCallable( $alwaysPurge );
     }
 
     public function register(): void {
@@ -489,7 +492,55 @@ final class YSCacheInvalidation {
                 $urls[] = $url;
             }
         }
+        // 這次有文章、分類或網址的內容變更時，加入「永遠清除」的路徑（純庫存變更不加入）；照舊計入 MAX_URLS 上限。
+        $content = (bool) ( $this->urls || $this->posts || $this->terms );
+        if ( $content && $urls !== [] ) {
+            foreach ( $this->alwaysPurgeUrls() as $url ) {
+                $urls[] = $url;
+            }
+        }
         return self::unique( $urls );
+    }
+
+    /** 把「永遠清除」設定的本站路徑換成本站絕對網址（比照 YSCache::siteBase()，避免翻譯外掛改寫 home_url() 造成雙重前綴）。 */
+    private function alwaysPurgeUrls(): array {
+        if ( $this->alwaysPurge === null ) {
+            return [];
+        }
+        $paths = ( $this->alwaysPurge )();
+        if ( ! is_array( $paths ) || $paths === [] ) {
+            return [];
+        }
+        $request = wp_parse_url( home_url( '/' ) );
+        $home = function_exists( 'get_option' ) ? (string) get_option( 'home', '' ) : '';
+        $site = $home !== '' ? wp_parse_url( rtrim( $home, '/' ) . '/' ) : $request;
+        if ( ! is_array( $site ) || empty( $site['scheme'] ) || empty( $site['host'] ) ) {
+            return [];
+        }
+        if ( is_array( $request ) && isset( $request['scheme'], $request['host'] ) && strcasecmp( $request['host'], $site['host'] ) === 0 ) {
+            $site['scheme'] = $request['scheme'];
+        }
+        $defaultPort = strtolower( (string) $site['scheme'] ) === 'https' ? 443 : 80;
+        $authority = $site['scheme'] . '://' . $site['host'];
+        if ( isset( $site['port'] ) && (int) $site['port'] !== $defaultPort ) {
+            $authority .= ':' . (int) $site['port'];
+        }
+        $urls = [];
+        foreach ( $paths as $entry ) {
+            if ( ! is_string( $entry ) ) {
+                continue;
+            }
+            $entry = trim( $entry );
+            if ( $entry === '' ) {
+                continue;
+            }
+            if ( str_starts_with( $entry, '/' ) ) {
+                $urls[] = $authority . $entry;
+            } elseif ( preg_match( '~\Ahttps?://~i', $entry ) ) {
+                $urls[] = $entry;
+            }
+        }
+        return $urls;
     }
 
     private function noteChange( int $id, int $what ): void {

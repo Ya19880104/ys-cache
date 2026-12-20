@@ -59,6 +59,7 @@ $mainFiles = @(
     'src/Admin/YSCacheAdminBar.php',
     'src/Admin/YSCacheGuardAdmin.php',
     'src/Admin/YSCacheImportAdmin.php',
+    'src/Admin/YSCachePostAdmin.php',
     'src/Database/YSCacheSettingsRepo.php',
     'src/Migration/YSCacheImport.php',
     'src/Migration/YSCacheImportSettings.php',

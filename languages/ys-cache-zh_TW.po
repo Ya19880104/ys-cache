@@ -2112,3 +2112,93 @@ msgstr "這個使用者讀不到網站的防護資料夾，診斷包裡只有狀
 #, php-format
 msgid "Diagnostics saved to %s."
 msgstr "診斷包已存到 %s。"
+
+#: templates/admin/settings.php
+msgid "Always purge these pages"
+msgstr "永遠清除這些頁面"
+
+#: templates/admin/settings.php
+msgid "Enter one path on this site per line (or a full URL on this site, which is saved as a path). Wildcards are not supported, and at most 50 lines are allowed. These pages are purged whenever published content changes (inventory-only updates do not purge them)."
+msgstr "每行輸入一個本站路徑（或本站完整網址，存檔時會自動轉為路徑）。不支援萬用字元，最多 50 行。每當已發布的內容變更時都會一併清除這些頁面（僅變更庫存時不清除）。"
+
+#. translators: 1: 1-based line number in Paths, 2: the rule on that line.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “Paths” (%2$s) matches the entire site, so the settings were not saved. Remove or narrow that rule and save again."
+msgstr "「路徑」第 %1$d 行（%2$s）會符合整個網站，所以沒有儲存設定。請移除或縮小這條規則再重新儲存。"
+
+#. translators: 1: 1-based line number in "Do not preload these pages", 2: the rule on that line.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “Do not preload these pages” (%2$s) matches the entire site, so the settings were not saved. Remove or narrow that rule and save again."
+msgstr "「不預載這些頁面」第 %1$d 行（%2$s）會符合整個網站，所以沒有儲存設定。請移除或縮小這條規則再重新儲存。"
+
+#. translators: %d: maximum number of lines in "Always purge these pages".
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "“Always purge these pages” accepts at most %d lines, so the settings were not saved."
+msgstr "「永遠清除這些頁面」最多接受 %d 行，所以沒有儲存設定。"
+
+#. translators: 1: 1-based line number, 2: invalid entry.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “Always purge these pages” (%2$s) is not on this site, so the settings were not saved."
+msgstr "「永遠清除這些頁面」第 %1$d 行（%2$s）不是本站的網址，所以沒有儲存設定。"
+
+#. translators: 1: 1-based line number, 2: invalid entry.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “Always purge these pages” (%2$s) contains a query string, which is not supported, so the settings were not saved."
+msgstr "「永遠清除這些頁面」第 %1$d 行（%2$s）含有查詢字串（不支援），所以沒有儲存設定。"
+
+#. translators: 1: 1-based line number, 2: invalid entry.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “Always purge these pages” (%2$s) contains a wildcard (*), which is not supported, so the settings were not saved."
+msgstr "「永遠清除這些頁面」第 %1$d 行（%2$s）含有萬用字元（*，不支援），所以沒有儲存設定。"
+
+#. translators: 1: 1-based line number, 2: invalid entry.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “Always purge these pages” (%2$s) is not a valid path on this site, so the settings were not saved."
+msgstr "「永遠清除這些頁面」第 %1$d 行（%2$s）不是有效的本站路徑，所以沒有儲存設定。"
+
+#. translators: 1: number of always-purge entries that were skipped, 2: list of those entries (at most five).
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%1$d always-purge URL was skipped because “Always purge these pages” accepts exact site paths without wildcards or query strings: %2$s."
+msgid_plural "%1$d always-purge URLs were skipped because “Always purge these pages” accepts exact site paths without wildcards or query strings: %2$s."
+msgstr[0] "略過 %1$d 筆永遠清除的網址，因為「永遠清除這些頁面」只接受不含萬用字元與查詢字串的精確本站路徑：%2$s。"
+
+#. translators: %d is the number of always-purge URLs that exceeded the 50-line limit.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%d always-purge URL exceeded the 50-line limit of “Always purge these pages” and was not imported."
+msgid_plural "%d always-purge URLs exceeded the 50-line limit of “Always purge these pages” and was not imported."
+msgstr[0] "有 %d 筆永遠清除的網址超過「永遠清除這些頁面」的 50 行上限，沒有匯入。"
+
+#: src/Admin/YSCachePostAdmin.php
+msgid "Do not cache this page"
+msgstr "不要快取這個頁面"
+
+#: src/Admin/YSCachePostAdmin.php
+msgid "You do not have permission to purge the cache."
+msgstr "你沒有清除快取的權限。"
+
+#: src/Admin/YSCachePostAdmin.php
+msgid "Verification failed. Reload the page and try again."
+msgstr "驗證失敗。請重新整理頁面再試一次。"
+
+#: src/Admin/YSCachePostAdmin.php
+msgid "Invalid purge target."
+msgstr "無效的清除目標。"
+
+#: src/Admin/YSCachePostAdmin.php
+msgid "The target page URL could not be resolved."
+msgstr "無法解析目標頁面的網址。"
+
+#. translators: %s: path of the purged page.
+#: src/Admin/YSCachePostAdmin.php
+#, php-format
+msgid "Cache purge finished for %s."
+msgstr "%s 的快取清除已完成。"
