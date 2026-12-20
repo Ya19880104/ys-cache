@@ -2906,8 +2906,8 @@ if ( count( $GLOBALS['adjacent_attempts'] ) !== 60 || array_slice( $GLOBALS['adj
 }
 
 // A67 查詢的順序：依序改 news、delta、charlie、bravo 的標題。先查不限分類那條線的兩端（最早的 bravo 的上一篇、最晚的 delta 的
-// 下一篇）；再輪流查其餘的不限分類查詢（依組的順序）與分類線的兩端（分類 5 從 bravo 到 news，分類 2 從 charlie 到 delta）；最後依組的
-// 順序查其餘的分類查詢（依線的順序會先查完分類 5 才查分類 2）。
+// 下一篇）；再輪流查其餘的不限分類查詢（依組的順序）與分類查詢：先是分類線的兩端（分類 5 從 bravo 到 news，分類 2 從 charlie 到
+// delta），再依組的順序查其餘的（依線的順序會先查完分類 5 才查分類 2）。
 $adjacentReset();
 request();
 $retitle( $news, $newsTitled );
@@ -2919,8 +2919,8 @@ if ( $GLOBALS['adjacent_calls'] !== [
     [ 502, 'previous', null, [] ], [ 504, 'next', null, [] ],
     [ 12, 'previous', null, [] ], [ 502, 'previous', 'category', [ 5 ] ], [ 12, 'next', null, [] ], [ 12, 'next', 'category', [ 5 ] ],
     [ 504, 'previous', null, [] ], [ 503, 'previous', 'category', [ 2 ] ], [ 503, 'previous', null, [] ], [ 504, 'next', 'category', [ 2 ] ],
-    [ 503, 'next', null, [] ], [ 502, 'next', null, [] ],
-    [ 12, 'previous', 'category', [ 5 ] ], [ 504, 'previous', 'category', [ 2 ] ], [ 503, 'next', 'category', [ 2 ] ], [ 502, 'next', 'category', [ 5 ] ],
+    [ 503, 'next', null, [] ], [ 12, 'previous', 'category', [ 5 ] ], [ 502, 'next', null, [] ], [ 504, 'previous', 'category', [ 2 ] ],
+    [ 503, 'next', 'category', [ 2 ] ], [ 502, 'next', 'category', [ 5 ] ],
 ] || ( $GLOBALS['scoped_purges'][1] ?? null ) !== urls( '/blog/alpha/', '/blog/echo/', '/blog/hotel/', '/blog/india/' ) ) {
     throw new RuntimeException( 'Lookup order: ' . json_encode( [ $GLOBALS['adjacent_calls'], $GLOBALS['scoped_purges'][1] ?? null ], JSON_UNESCAPED_SLASHES ) );
 }
@@ -3029,6 +3029,36 @@ $newsTermCalls = array_values( array_filter( $GLOBALS['adjacent_calls'], static 
 if ( $newsTermCalls !== [ [ 12, 'previous', 'post_tag', [ 6 ] ], [ 12, 'next', 'post_tag', [ 6 ] ], [ 12, 'previous', 'category', [ 2 ] ], [ 12, 'next', 'category', [ 2 ] ],
     [ 12, 'previous', 'category', [ 5 ] ], [ 12, 'next', 'category', [ 5 ] ] ] ) {
     throw new RuntimeException( 'Remaining term lookups of a group follow adjacentJobs(): ' . json_encode( [ $newsTermCalls, $GLOBALS['adjacent_calls'] ] ) );
+}
+
+// A74 從單一分類零散挑選：x-9501～x-9620 單數在商品分類 31、雙數在 32，改分類 31 的 20 個（x-9503 起每六個一個）。80 次查詢都查到
+// 不同的頁面，30 個網址就用完。不限分類的前後篇都在分類 32，只顯示同分類前後篇的佈景（Storefront、OceanWP）要靠分類查詢：先查
+// 兩端（x-9502、x-9618），再一次一個輪流，不限分類的共 16 個、同分類的 14 個（先是分類線的兩端 x-9501 與 x-9619，再依組的順序）。
+$adjacentReset();
+$GLOBALS['terms'][31] = new WP_Term( 'product_cat', 31 );
+$GLOBALS['terms'][32] = new WP_Term( 'product_cat', 32 );
+$picks = [];
+for ( $i = 0; $i < 120; $i++ ) {
+    $id = 9501 + $i;
+    $picks[ $id ] = new WP_Post( $id, 'product', 'publish', 0, 'x-' . $id, 0, sprintf( '2026-03-02 %02d:%02d:00', 8 + intdiv( $i, 10 ), $i % 10 ) );
+    $GLOBALS['object_terms'][ $id ] = [ $id % 2 === 1 ? 31 : 32 ];
+}
+$GLOBALS['posts'] += $picks;
+$GLOBALS['adjacent_pool'] = array_keys( $picks );
+request();
+foreach ( range( 9503, 9617, 6 ) as $id ) {
+    $retitle( $picks[ $id ], new WP_Post( $id, 'product', 'publish', 0, 'x-' . $id, 0, $picks[ $id ]->post_date, 'Pick ' . $id ) );
+}
+fire( 'shutdown' );
+unset( $GLOBALS['terms'][31], $GLOBALS['terms'][32] );
+assert_count( 0, 'retitling 20 products picked from one category' );
+assert_lookups( 30, 'retitling 20 products picked from one category stops at 30 neighbours' );
+$pickNeighbours = array_map( static fn ( int $id ): string => home_url( '/product/x-' . $id . '/' ), [
+    9502, 9618, 9504, 9501, 9508, 9619, 9510, 9505, 9514, 9507, 9516, 9511, 9520, 9513, 9522,
+    9517, 9526, 9519, 9528, 9523, 9532, 9525, 9534, 9529, 9538, 9531, 9540, 9535, 9544, 9537,
+] );
+if ( count( $GLOBALS['scoped_purges'] ) !== 2 || $GLOBALS['scoped_purges'][1] !== $pickNeighbours ) {
+    throw new RuntimeException( 'Retitling 20 products picked from one category: unexpected neighbours ' . json_encode( $GLOBALS['scoped_purges'][1] ?? null, JSON_UNESCAPED_SLASHES ) );
 }
 
 // A 段結束：還原 fixture。
