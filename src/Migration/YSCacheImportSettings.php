@@ -3,6 +3,7 @@
 namespace YangSheep\Cache\Migration;
 
 use YangSheep\Cache\Database\YSCacheSettingsRepo;
+use YangSheep\Cache\YSCache;
 use YangSheep\Cache\YSCachePreloadRules;
 use YangSheep\Cache\YSCacheProviders;
 
@@ -97,16 +98,23 @@ final class YSCacheImportSettings
 
         // WP Rocket 的「永遠清除的網址」（cache_purge_pages）：只收不含 (.*) 或萬用字元的精確本站路徑，最多 50 行。
         // 含萬用字元、外站、查詢字串或超出上限的只略過並提醒，不阻擋整個匯入。
+        // 中文路徑與百分比編碼是同一頁：與設定本身（YSCache::alwaysPurgeList()）相同，以標準寫法去重，不重複佔用 50 行的名額。
+        // 匯入的路徑也要通過設定本身的檢查（例如編碼後不超過 2048 位元組），否則儲存時會被默默丟掉。
         $alwaysPurge = self::lines($current['always_purge'] ?? '');
+        $alwaysKeys = [];
+        foreach ($alwaysPurge as $existing) {
+            $alwaysKeys[YSCache::encodedPath($existing)] = true;
+        }
         $skippedAlways = [];
         $alwaysOverflow = 0;
         foreach (self::lines($source['cache_purge_pages'] ?? []) as $line) {
             $path = self::alwaysPurgePath($line);
-            if ($path === null) {
+            if ($path === null || YSCache::alwaysPurgeList($path)['paths'] === []) {
                 $skippedAlways[$line] = true;
                 continue;
             }
-            if (in_array($path, $alwaysPurge, true)) {
+            $key = YSCache::encodedPath($path);
+            if (isset($alwaysKeys[$key])) {
                 continue;
             }
             if (count($alwaysPurge) >= self::MAX_ALWAYS_PURGE || strlen(implode("\n", [...$alwaysPurge, $path])) > 12000) {
@@ -114,6 +122,7 @@ final class YSCacheImportSettings
                 continue;
             }
             $alwaysPurge[] = $path;
+            $alwaysKeys[$key] = true;
         }
         $current['always_purge'] = implode("\n", $alwaysPurge);
         if ($skippedAlways !== []) {
@@ -132,10 +141,10 @@ final class YSCacheImportSettings
         }
         if ($alwaysOverflow > 0) {
             $warnings[] = sprintf(
-                /* translators: %d is the number of always-purge URLs that did not fit within 50 lines or 12,000 characters. */
+                /* translators: %d is the number of always-purge URLs that did not fit within 50 lines or 12,000 bytes. */
                 _n(
-                    '%d always-purge URL did not fit in “Always purge these pages” (at most 50 lines and 12,000 characters) and was not imported.',
-                    '%d always-purge URLs did not fit in “Always purge these pages” (at most 50 lines and 12,000 characters) and were not imported.',
+                    '%d always-purge URL did not fit in “Always purge these pages” (at most 50 lines and 12,000 bytes, about 4,000 Chinese characters) and was not imported.',
+                    '%d always-purge URLs did not fit in “Always purge these pages” (at most 50 lines and 12,000 bytes, about 4,000 Chinese characters) and were not imported.',
                     $alwaysOverflow,
                     'ys-cache'
                 ),

@@ -509,7 +509,8 @@ final class YSCache {
                 continue;
             }
             $decoded = rawurldecode( $path );
-            if ( strlen( $path ) > 2048 || ! str_starts_with( $path, '/' ) || str_contains( $path, '//' ) ||
+            // 長度以清除時送出的標準寫法計算：中文每個字編碼後是 9 個位元組，清除（pagePurgeTarget()）會略過超過 2048 位元組的路徑。
+            if ( strlen( self::encodedPath( $path ) ) > 2048 || ! str_starts_with( $path, '/' ) || str_contains( $path, '//' ) ||
                 preg_match( '~%(?:2f|5c|25)|%(?![0-9a-f]{2})~i', $path ) ||
                 preg_match( '~[\x00-\x20\x7f?#\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded ) ||
                 wp_strip_all_tags( wp_check_invalid_utf8( $path ) ) !== $path ) {

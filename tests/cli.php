@@ -43,6 +43,9 @@ namespace {
     function __( string $text, string $domain = '' ): string {
         return $text;
     }
+    function is_multisite(): bool {
+        return $GLOBALS['multisite'] ?? false;
+    }
     function wp_json_encode( $value ): string {
         return json_encode( $value );
     }
@@ -98,6 +101,9 @@ namespace YangSheep\Cache {
         }
         public static function readState( string $directory ): array {
             return $GLOBALS['preload_state'] ?? [ 'full' => true, 'last_failure' => null ];
+        }
+        public static function trackingRendersServerEvents(): bool {
+            return $GLOBALS['tracking'] ?? false;
         }
     }
     final class YSCacheCatchUp {
@@ -207,8 +213,15 @@ namespace {
     [ $failed, $out ] = $run( 'preload' );
     expect_same( [ true, [], false, true ], [ $failed, $GLOBALS['calls'], str_contains( end( $out ), 'Turn it on' ), str_contains( end( $out ), 'CDN layer caches HTML' ) ],
         'The early cache is on but not used: explain why instead of asking to turn it on' );
-    // 提前快取沒在運作：說明原因，什麼都不做（run() 會直接結束、persist() 寫不進去）。
+    // 多站台：提前快取不會運作（drop-in 在多站台直接結束），說明條件，不要怪 advanced-cache.php。
     $GLOBALS['settings'] = [ 'enabled' => true, 'early' => true, 'preload' => true ];
+    $GLOBALS['multisite'] = true;
+    $GLOBALS['owned'] = false;
+    [ $failed, $out ] = $run( 'preload' );
+    expect_same( [ true, [], true, false ], [ $failed, $GLOBALS['calls'], str_contains( end( $out ), 'a single-site installation' ), str_contains( end( $out ), 'advanced-cache.php is not' ) ],
+        'Multisite: the early cache does not run there' );
+    $GLOBALS['multisite'] = false;
+    // 提前快取沒在運作：說明原因，什麼都不做（run() 會直接結束、persist() 寫不進去）。
     $GLOBALS['active'] = false;
     $GLOBALS['owned'] = false;
     foreach ( [ [], [ 'all' => true ] ] as $options ) {
@@ -225,9 +238,15 @@ namespace {
     $GLOBALS['ran'] = false;
     [ $failed, $out ] = $run( 'preload' );
     expect_same( [ true, [ [ 'run' ] ], true ], [ $failed, $GLOBALS['calls'], str_contains( end( $out ), 'Another preload round is running' ) ], 'A round that did not start is an error' );
-    $GLOBALS['preload_state'] = [ 'full' => false, 'last_failure' => [ 'reason' => 'pixelyoursite' ] ];
+    $GLOBALS['tracking'] = true;
     [ $failed, $out ] = $run( 'preload' );
     expect_same( [ true, true ], [ $failed, str_contains( end( $out ), 'Preload is paused: PixelYourSite' ) ], 'A paused preload is explained' );
+    // PixelYourSite 的伺服器事件已經關掉，佇列檔還留著上次的暫停紀錄（下一輪跑完才清掉）：另一輪正在跑時照實說。
+    $GLOBALS['tracking'] = false;
+    $GLOBALS['preload_state'] = [ 'full' => false, 'last_failure' => [ 'reason' => 'pixelyoursite' ] ];
+    [ $failed, $out ] = $run( 'preload' );
+    expect_same( [ true, true, false ], [ $failed, str_contains( end( $out ), 'Another preload round is running' ), str_contains( end( $out ), 'paused' ) ],
+        'An old pause record does not hide another running round' );
     $GLOBALS['ran'] = true;
     // --all 的佇列沒寫進儲存區。
     [ $failed, $out ] = $run( 'preload', [], [ 'all' => true ] );

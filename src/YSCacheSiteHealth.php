@@ -31,27 +31,33 @@ final class YSCacheSiteHealth {
     }
 
     /**
-     * 頁面快取：誰在快取 HTML（與設定頁的說明相同：YS CLOUD、Nginx、LiteSpeed 優先於本機快取的開關）；本機快取時有沒有別的頁面
-     * 快取讓它讓開；提前快取該運作時，WP_CACHE、drop-in 是不是我們的、提前快取是否運作。CDN 快取 HTML、TranslatePress 自動偵測語言
-     * 或多站台時提前快取本來就不用（YSCacheEarly::wanted()），本機快取照常運作，不要求開 WP_CACHE 或換掉 drop-in。
+     * 頁面快取：誰在快取 HTML（與設定頁的說明相同：YS CLOUD、Nginx、LiteSpeed 優先於本機快取的開關）；有沒有別的頁面快取讓
+     * YS CACHE 讓開（與設定頁頂端的提醒相同：YSCache::serveOrCapture() 這時不論誰快取 HTML 都不寫入、也不送出讓 CDN 或伺服器
+     * 快取的標頭）；提前快取該運作時，WP_CACHE、drop-in 是不是我們的、提前快取是否運作。CDN 快取 HTML、TranslatePress 自動偵測
+     * 語言或多站台時，提前快取的開關不論開關都不會運作（YSCacheEarly::wanted()），本機快取照常運作，不要求打開它、開 WP_CACHE
+     * 或換掉 drop-in。
      */
     public static function pageCache(): array {
         $settings = YSCache::settings();
         $problems = [];
         $running = __( 'The page cache is running.', 'ys-cache' );
-        $blocking = YSCache::usesLocalHtml( $settings ) && ! YSCache::hasEdgeHtml( $settings ) ? YSCache::blockingCache( $settings ) : '';
+        $owner = '';
         if ( YSCache::delegatesToCloud( $settings ) ) {
-            $running = __( 'YS CLOUD manages the HTML cache.', 'ys-cache' );
+            $owner = __( 'YS CLOUD manages the HTML cache.', 'ys-cache' );
         } elseif ( YSCache::usesNginx( $settings ) ) {
-            $running = __( 'Nginx manages the HTML cache.', 'ys-cache' );
+            $owner = __( 'Nginx manages the HTML cache.', 'ys-cache' );
         } elseif ( YSCache::usesLiteSpeed( $settings ) ) {
-            $running = __( 'LiteSpeed Cache manages the HTML cache.', 'ys-cache' );
-        } elseif ( empty( $settings['enabled'] ) ) {
+            $owner = __( 'LiteSpeed Cache manages the HTML cache.', 'ys-cache' );
+        }
+        $blocking = $owner !== '' || ! empty( $settings['enabled'] ) ? YSCache::blockingCache( $settings ) : '';
+        if ( $owner === '' && empty( $settings['enabled'] ) ) {
             $problems[] = __( 'The page cache is turned off in the YS CACHE settings.', 'ys-cache' );
         } elseif ( $blocking !== '' ) {
             $problems[] = YSCache::blockingNotice( $blocking );
-        } elseif ( ! empty( $settings['early'] ) && ( ! YSCacheEarly::wanted( $settings ) || ( function_exists( 'is_multisite' ) && is_multisite() ) ) ) {
-            // 提前快取本來就不用（見上），本機快取照常運作。
+        } elseif ( $owner !== '' ) {
+            $running = $owner;
+        } elseif ( ! YSCacheEarly::wanted( array_merge( $settings, [ 'early' => true ] ) ) || ( function_exists( 'is_multisite' ) && is_multisite() ) ) {
+            // 提前快取在這個網站本來就不用（見上），開關開著或關著都一樣，本機快取照常運作。
             $running = __( 'The page cache is running.', 'ys-cache' );
         } else {
             if ( empty( $settings['early'] ) ) {

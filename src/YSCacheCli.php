@@ -125,8 +125,8 @@ final class YSCacheCli {
             \WP_CLI::error( __( 'Preload needs the early cache. Turn it on in the YS CACHE settings.', 'ys-cache' ) );
             return;
         }
-        // 提前快取開著卻本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、HTML 由伺服器快取）：不要叫使用者再開一次。
-        if ( ! YSCacheEarly::wanted( $settings ) ) {
+        // 提前快取開著卻本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、HTML 由伺服器快取、多站台）：不要叫使用者再開一次。
+        if ( ! YSCacheEarly::wanted( $settings ) || ( function_exists( 'is_multisite' ) && is_multisite() ) ) {
             \WP_CLI::error( __( 'The early cache is not running. It requires HTTPS, WP_CACHE enabled in wp-config.php, a single-site installation, and an advanced-cache.php file that YS CACHE can manage. It also stays off while a CDN layer caches HTML or TranslatePress automatic language detection is active.', 'ys-cache' ) );
             return;
         }
@@ -153,7 +153,9 @@ final class YSCacheCli {
             return;
         }
         if ( ! YSCachePreload::run() ) {
-            \WP_CLI::error( ( YSCachePreload::readState( $directory )['last_failure']['reason'] ?? '' ) === 'pixelyoursite'
+            // 依現在的設定判斷，不看佇列檔記下的暫停：關掉 PixelYourSite 的伺服器事件之後，舊的暫停紀錄要等下一輪跑完才清掉，
+            // 那之前另一輪正在跑時不該說成暫停。
+            \WP_CLI::error( YSCachePreload::trackingRendersServerEvents()
                 ? __( 'Preload is paused: PixelYourSite sends server events while rendering, so preloading would record fake visits. Pages are still cached when visitors open them.', 'ys-cache' )
                 : __( 'Another preload round is running. Try again in a minute.', 'ys-cache' ) );
             return;

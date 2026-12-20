@@ -2301,6 +2301,10 @@ namespace {
         expect_same( [ [], [ '/x/' => $recent ] ], [ Preload::normalize( [ 'seen' => 'bad' ], time() )['seen'],
             Preload::normalize( [ 'seen' => [ '/x/' => $recent, 'bad' => 6, '/y/' => 'z', '/z/' => time() + 3600, '/old/' => time() - 2592000 - 10 ] ], time() )['seen'] ],
             'Keep only valid visited addresses, not ones last visited more than 30 days ago' );
+        // 整批預載接在清單後面的學到的網址自己也只取 30 天內的：讀取狀態之後才跨過 30 天的不混進來。
+        $visited = new ReflectionMethod( Preload::class, 'visited' );
+        expect_same( [ '/fresh-visit/' ], $visited->invoke( null, [ '/fresh-visit/' => time() - 100, '/stale-visit/' => time() - 2592000 - 1 ], [], [], 'store.example.test', '', time() ),
+            'Append only addresses visited in the last 30 days to a full preload' );
         // 預載拿到轉址或不存在：從學到的網址裡刪掉（WP Rocket 遇到 404 刪列），不再排入整批預載。
         $calls = [];
         $reset( [ '/redirect/' ] );
@@ -2451,14 +2455,18 @@ namespace {
         $setRunAt( time() - 45 );
         $slept = [];
         $nested = null;
-        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept, &$nested, $elapse ): void {
+        $nestedSlept = [];
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept, &$nested, &$nestedSlept, $elapse ): void {
             $slept[] = $seconds;
-            // 等待中又來一個開始的請求：輪不到它，立即結束。
-            $nested = Preload::loopbackTurn( static function ( int $seconds ): void {} );
+            // 等待中又來一個開始的請求：輪不到它，立即結束，不等待（它的等待會讓時間過去，沒有被擋下就會回報輪到它）。
+            $nested = Preload::loopbackTurn( static function ( int $seconds ) use ( &$nestedSlept, $elapse ): void {
+                $nestedSlept[] = $seconds;
+                $elapse( $seconds );
+            } );
             $elapse( $seconds );
         } );
-        expect_same( [ true, 1, true, false ], [ $turn, count( $slept ), in_array( $slept[0] ?? -1, [ 14, 15 ], true ), $nested ],
-            'One start request waits out the minute; another one arriving meanwhile ends at once' );
+        expect_same( [ true, 1, true, false, [] ], [ $turn, count( $slept ), in_array( $slept[0] ?? -1, [ 14, 15 ], true ), $nested, $nestedSlept ],
+            'One start request waits out the minute; another one arriving meanwhile ends at once without waiting' );
         $setRunAt( time() - 600 );
         $slept = [];
         $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept ): void {
@@ -2506,6 +2514,19 @@ namespace {
             $setRunAt( time() - 5 );
         } );
         expect_same( [ false, 4 ], [ $turn, count( $slept ) ], 'Give up after four waits' );
+        // 前三次等待都有別的一輪插進來，第四次等完已經可以開始：照常開始，不白等一次就放棄（等待期間它擋下的接力請求不會接手，
+        // 放棄了預載就停在這裡）。
+        $setRunAt( time() - 30 );
+        $slept = [];
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept, $setRunAt, $elapse ): void {
+            $slept[] = $seconds;
+            if ( count( $slept ) < 4 ) {
+                $setRunAt( time() - 5 );
+                return;
+            }
+            $elapse( $seconds );
+        } );
+        expect_same( [ true, 4 ], [ $turn, count( $slept ) ], 'Start after the fourth wait when the turn has come' );
         // 篩選器 ys_cache_preload_start_wait 縮短兩輪之間的一分鐘，限制在 0 到 60 秒。
         $setRunAt( time() - 15 );
         $spacing = [];
@@ -2559,6 +2580,24 @@ namespace {
         Preload::run();
         $cron = Preload::readState( $directory )['cron_at'];
         expect_same( [ 0, true ], [ $command, abs( $cron - time() ) <= 2 ], 'A server cron job through WP-CLI counts as WP-Cron; the preload command does not' );
+        // wp cron event run 的一輪還有工作、WP-Cron 每 15 分鐘才跑一次時照常接力（我們的主機排程多半是這樣，否則佇列每 15 分鐘
+        // 只前進一輪）；手動的 wp ys-cache preload 不接力。
+        Preload::enqueuePaths( [ '/cli-a/', '/cli-b/', '/cli-c/', '/cli-d/', '/cli-e/', '/cli-f/' ] );
+        Preload::persist();
+        $relayFor = static function ( bool $doingCron ) use ( $directory ): array {
+            $state = Preload::readState( $directory );
+            $state['run_at'] = time() - 61;
+            $state['cron_at'] = time() - 900;
+            $state['cron_gap'] = 900;
+            $state['relays'] = 0;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+            $GLOBALS['doing_cron'] = $doingCron;
+            YSCacheCatchUp::$relays = 0;
+            $ran = Preload::run();
+            return [ $ran, YSCacheCatchUp::$relays, Preload::readState( $directory )['pending'] !== [] ];
+        };
+        expect_same( [ [ true, 0, true ], [ true, 1, true ] ], [ $relayFor( false ), $relayFor( true ) ],
+            'A server cron job through WP-CLI relays when WP-Cron runs every 15 minutes; the preload command does not' );
         unset( $GLOBALS['filters']['ys_cache_preload_paths'], YSCache::$settings['preload_pages'], YSCache::$settings['preload_delay'] );
 
         echo "Preload checks passed.\n";

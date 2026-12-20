@@ -464,11 +464,12 @@ final class YSCachePreload {
         }
         $directory = YSCacheEarly::directory();
         $host = $languageDomain ? YSCacheEarly::storeHost() : YSCacheEarly::host();
-        $commandLine = defined( 'WP_CLI' ) && WP_CLI;
-        // WP-Cron 自己排到的執行記下時間（另一輪正在跑、拿不到鎖時也記）：接力據此判斷 WP-Cron 跟不跟得上。主機排程以
-        // wp cron event run 執行時 WP-CLI 也定義 DOING_CRON，一樣是 WP-Cron；wp ys-cache preload 不算。
+        // 手動在命令列執行的一輪（wp ys-cache preload、wp eval）。主機排程以 wp cron event run 執行時 WP-CLI 也定義 DOING_CRON，
+        // 那是 WP-Cron：我們的主機排程多半每 15 分鐘這樣跑一次，正是需要接力的情況。
+        $manual = defined( 'WP_CLI' ) && WP_CLI && ! wp_doing_cron();
+        // WP-Cron 自己排到的執行記下時間（另一輪正在跑、拿不到鎖時也記）：接力據此判斷 WP-Cron 跟不跟得上。
         $loopback = self::$loopback;
-        $byCron = ! $loopback && ( ! $commandLine || wp_doing_cron() );
+        $byCron = ! $loopback && ! $manual;
         self::$loopback = false;
         if ( $byCron && self::directoryReady( $directory ) ) {
             self::noteCron( $directory, time() );
@@ -609,9 +610,10 @@ final class YSCachePreload {
                     return $state;
                 } );
             }
-            // 接力：還有工作而 WP-Cron 跟不上時，釋放鎖之後直接派送下一輪（先釋放，下一輪才拿得到鎖）。命令列的一輪不接力。
+            // 接力：還有工作而 WP-Cron 跟不上時，釋放鎖之後直接派送下一輪（先釋放，下一輪才拿得到鎖）。手動在命令列執行的一輪不接力；
+            // wp cron event run 的一輪照常接力（送出的是網站自己的請求，與網頁裡的 WP-Cron 相同）。
             $state = self::readState( $directory );
-            $relay = $recorded && ! $commandLine && class_exists( YSCacheCatchUp::class ) && self::shouldRelay( $state, $summary, time() );
+            $relay = $recorded && ! $manual && class_exists( YSCacheCatchUp::class ) && self::shouldRelay( $state, $summary, time() );
             if ( $relay || ( $state['pending'] === [] && $state['relays'] > 0 ) ) {
                 $counted = self::mutate( $directory, static function ( array $state ) use ( $relay ): array {
                     $state['relays'] = $relay ? min( self::MAX_RELAYS, $state['relays'] + 1 ) : 0;
@@ -670,7 +672,8 @@ final class YSCachePreload {
      * 開始預載的端點（YSCacheCatchUp::handleStart()）能不能開始這一輪。同一時間只讓一個迴路請求等待，其他的立即結束（等待的那個
      * 會開始下一輪）；預載正在跑時不等，那一輪結束時自己決定要不要接力。上一輪開始不到 loopbackSpacing() 秒時等到滿（$sleep 真的等），
      * 醒來後重新判斷：期間別的一輪（WP-Cron、補作業、命令列）開始而且已經結束時，它派送的下一輪因為這裡在等而立即結束，所以由這裡
-     * 從它開始的時間起再等，預載不會就此停下；它還在跑就交給它。最多等 MAX_START_WAITS 次，不讓一個 PHP 程序一直空等。
+     * 從它開始的時間起再等，預載不會就此停下；它還在跑就交給它。最多等 MAX_START_WAITS 次，不讓一個 PHP 程序一直空等；每次醒來
+     * （包括最後一次）都重新判斷，最後一次等完已經可以開始時照常開始。
      * 儲存區或鎖檔用不了時 run() 也跑不了，直接回傳 false。
      *
      * @param callable(int):void $sleep 等待幾秒。
@@ -685,7 +688,7 @@ final class YSCachePreload {
             if ( ! flock( $start, LOCK_EX | LOCK_NB ) ) {
                 return false;
             }
-            for ( $waits = 0; $waits < self::MAX_START_WAITS; $waits++ ) {
+            for ( $waits = 0; ; $waits++ ) {
                 if ( self::running( $directory ) ) {
                     return false;
                 }
@@ -693,9 +696,11 @@ final class YSCachePreload {
                 if ( $seconds <= 0 ) {
                     return true;
                 }
+                if ( $waits >= self::MAX_START_WAITS ) {
+                    return false;
+                }
                 $sleep( $seconds );
             }
-            return false;
         } finally {
             flock( $start, LOCK_UN );
             fclose( $start );
@@ -748,7 +753,7 @@ final class YSCachePreload {
      * 免費版只定義 PYS_FREE_VERSION、不定義 PYS_VERSION，與 Pro 版共用 PixelYourSite\PYS()，所以只看這個函式是否存在。
      * 讀不到像素清單時（沒有 getRegisteredPixels()，或傳回的不是清單）保守暫停。
      */
-    private static function trackingRendersServerEvents(): bool {
+    public static function trackingRendersServerEvents(): bool {
         if ( ! function_exists( 'PixelYourSite\\PYS' ) ) {
             return false;
         }

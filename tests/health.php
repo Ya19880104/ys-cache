@@ -140,14 +140,26 @@ namespace {
         $result = $check( [ 'enabled' => false, 'early' => true, $key => true ], false, false );
         expect_same( [ 'good', '<p>' . $name . ' manages the HTML cache.</p>' ], [ $result['status'], $result['description'] ], $name . ' caches HTML even with the local switch off' );
     }
-    // 別的頁面快取外掛在運作：YS CACHE 不送出也不寫入頁面，說明原因（CDN 快取 HTML 時 YS CACHE 照常快取，不算）。
+    // 別的頁面快取外掛在運作：YS CACHE 不送出也不寫入頁面，也不送出讓 CDN、YS CLOUD、Nginx 或 LiteSpeed 快取的標頭，不論誰快取
+    // HTML 都說明原因（與設定頁頂端的提醒相同）。
     $result = $check( [ 'enabled' => true, 'early' => true, 'blocking' => 'wp-rocket' ] );
     expect_same( [ 'recommended', '<p>&lt;wp-rocket&gt; is active and has its own page cache.</p>' ], [ $result['status'], $result['description'] ], 'Another page cache plugin is explained, escaped' );
-    // 提前快取本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、多站台）：不要求 WP_CACHE（這時還沒定義）或換掉 drop-in。
-    foreach ( [ 'edge' => [ 'edge' => true, 'blocking' => 'wp-rocket' ], 'auto_language' => [ 'auto_language' => true ], 'multisite' => [] ] as $case => $extra ) {
+    foreach ( [ 'edge' => [ 'enabled' => true, 'edge' => true ], 'delegated' => [ 'delegated' => true ], 'nginx' => [ 'nginx' => true ], 'litespeed' => [ 'litespeed' => true ] ] as $case => $extra ) {
+        $result = $check( [ 'early' => true, 'blocking' => 'wp-rocket' ] + $extra, false, false );
+        expect_same( [ 'recommended', '<p>&lt;wp-rocket&gt; is active and has its own page cache.</p>' ], [ $result['status'], $result['description'] ],
+            'Another page cache plugin stops YS CACHE whoever caches HTML: ' . $case );
+    }
+    // 本機快取關閉、也沒有別人快取 HTML：說關閉就好（別的快取外掛這時不影響 YS CACHE）。
+    $result = $check( [ 'enabled' => false, 'blocking' => 'wp-rocket' ] );
+    expect_contains( 'turned off', $result['description'], 'A page cache that is off is just off' );
+    // 提前快取本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、多站台）：不要求 WP_CACHE（這時還沒定義）或換掉 drop-in，
+    // 提前快取的開關關著也不要求打開（打開了也不會運作）。
+    foreach ( [ 'edge' => [ 'edge' => true ], 'auto_language' => [ 'auto_language' => true ], 'multisite' => [] ] as $case => $extra ) {
         $GLOBALS['multisite'] = $case === 'multisite';
-        $result = $check( [ 'enabled' => true, 'early' => true ] + $extra, false, false );
-        expect_same( [ 'good', '<p>The page cache is running.</p>' ], [ $result['status'], $result['description'] ], 'No early cache needed: ' . $case );
+        foreach ( [ true, false ] as $early ) {
+            $result = $check( [ 'enabled' => true, 'early' => $early ] + $extra, false, false );
+            expect_same( [ 'good', '<p>The page cache is running.</p>' ], [ $result['status'], $result['description'] ], 'No early cache needed: ' . $case . ( $early ? '' : ', switch off' ) );
+        }
     }
     $GLOBALS['multisite'] = false;
     $result = $check( [ 'enabled' => true, 'early' => false ] );
