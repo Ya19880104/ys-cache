@@ -54,6 +54,7 @@ register_deactivation_hook( __FILE__, static function (): void {
     \YangSheep\Cache\YSCachePreload::cancel();
     \YangSheep\Cache\YSCacheEnhancePurge::cancel();
     \YangSheep\Cache\YSCacheTagIndex::cancel();
+    \YangSheep\Cache\YSCachePrune::cancel();
     // DoS 防護：刪除防護資料夾與執行期的值、取消排程；保留管理員的設定與金鑰。
     \YangSheep\Cache\YSCacheGuard::deactivate();
     // 只移除 YS CACHE 自己加入 wp-config.php 的那一行；別的外掛的 advanced-cache.php 還在時保留（它可能正依賴 WP_CACHE）。
@@ -61,6 +62,8 @@ register_deactivation_hook( __FILE__, static function (): void {
 } );
 
 if ( defined( 'WP_CLI' ) && WP_CLI ) {
+    // 父指令先登記，子指令 guard 才有地方掛。
+    \WP_CLI::add_command( 'ys-cache', \YangSheep\Cache\YSCacheCli::class );
     \WP_CLI::add_command( 'ys-cache guard', \YangSheep\Cache\YSCacheGuardCli::class );
 }
 

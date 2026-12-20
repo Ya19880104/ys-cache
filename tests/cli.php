@@ -1,0 +1,200 @@
+<?php
+// WP-CLI 指令 wp ys-cache（YSCacheCli）：status、purge、preload。WP_CLI 類別與快取各層都是替身，只記下被呼叫的方式。這裡確認：
+// - status：版本、提前快取與儲存區、各背景工作的逾時；預載的欄位照 YSCachePreload::status() 原樣一鍵一行（新增的欄位不必改這裡）；--format=json。
+// - 儲存區用不了（別的使用者、另一個暫存目錄）時說出來，不去讀、不去寫。
+// - purge：整站與逐頁，印出各層結果，有層失敗就以錯誤結束；沒有參數時不做任何事。
+// - preload：預設跑一輪；--all 排入整批並馬上寫入佇列；--status 只顯示預載；預載關閉或儲存區用不了時以錯誤結束。
+// - 指令只在 WP_CLI 時登記，而且先登記 ys-cache 才登記子指令 guard。
+
+namespace {
+    if ( PHP_SAPI !== 'cli' ) {
+        exit;
+    }
+    define( 'ABSPATH', sys_get_temp_dir() . '/' );
+    define( 'YS_CACHE_VERSION', '9.9.9-test' );
+    define( 'WP_CACHE', true );
+
+    function expect_same( $expected, $actual, string $message ): void {
+        if ( $expected !== $actual ) {
+            throw new RuntimeException( $message . ': ' . var_export( $actual, true ) . ' (expected ' . var_export( $expected, true ) . ')' );
+        }
+    }
+
+    /** WP-CLI 的替身：error() 與真的一樣結束指令（以例外代替）。 */
+    final class WP_CLI {
+        public static array $out = [];
+
+        public static function line( string $text ): void {
+            self::$out[] = $text;
+        }
+        public static function success( string $text ): void {
+            self::$out[] = 'Success: ' . $text;
+        }
+        public static function warning( string $text ): void {
+            self::$out[] = 'Warning: ' . $text;
+        }
+        public static function error( string $text ): void {
+            self::$out[] = 'Error: ' . $text;
+            throw new RuntimeException( 'wp-cli-exit' );
+        }
+    }
+    function __( string $text, string $domain = '' ): string {
+        return $text;
+    }
+    function wp_json_encode( $value ): string {
+        return json_encode( $value );
+    }
+}
+
+namespace YangSheep\Cache {
+    final class YSCache {
+        public static function settings(): array {
+            return $GLOBALS['settings'];
+        }
+        public static function purge( string $scope ): array {
+            $GLOBALS['calls'][] = [ 'purge', $scope ];
+            return $GLOBALS['purge_results'];
+        }
+        public static function purgePage( string $url ): array {
+            $GLOBALS['calls'][] = [ 'purgePage', $url ];
+            return $GLOBALS['page_results'][ $url ] ?? [ [ 'layer' => 'YS CACHE', 'status' => 'ok', 'message' => 'This page’s HTML cache was cleared.' ] ];
+        }
+    }
+    final class YSCacheEarly {
+        public static function wanted( array $settings ): bool {
+            return ! empty( $settings['early'] );
+        }
+        public static function owned(): bool {
+            return true;
+        }
+        public static function directory(): string {
+            return $GLOBALS['storage'];
+        }
+    }
+    final class YSCacheEarlyStore {
+        public static function stats( string $directory ): array {
+            return [ 'entries' => 12, 'bytes' => 3456 ];
+        }
+    }
+    final class YSCachePreload {
+        public static function status(): array {
+            $GLOBALS['calls'][] = [ 'status' ];
+            return $GLOBALS['preload_status'];
+        }
+        public static function run(): void {
+            $GLOBALS['calls'][] = [ 'run' ];
+        }
+        public static function enqueueAll(): void {
+            $GLOBALS['calls'][] = [ 'enqueueAll' ];
+        }
+        public static function persist(): void {
+            $GLOBALS['calls'][] = [ 'persist' ];
+        }
+    }
+    final class YSCacheCatchUp {
+        public static function lateness( ?int $now = null ): array {
+            return [ 'hooks' => [ 'ys_cache_preload' => 700 ], 'worst' => 700, 'threshold' => 600, 'late' => true, 'cron_disabled' => true, 'last' => null ];
+        }
+    }
+}
+
+namespace {
+    require dirname( __DIR__ ) . '/src/YSCacheCli.php';
+    use YangSheep\Cache\YSCacheCli as Cli;
+
+    $GLOBALS['settings'] = [ 'enabled' => true, 'early' => true, 'preload' => true ];
+    $GLOBALS['storage'] = '/store/early';
+    $GLOBALS['preload_status'] = [
+        'pending' => 4, 'last_run' => 1_800_000_000, 'full' => false, 'last_full' => null, 'notes' => [],
+        'coverage' => [ 'checked' => 40, 'cached' => 38 ], 'learned' => 17, 'avg_ms' => 220,
+    ];
+    $GLOBALS['purge_results'] = [ [ 'layer' => 'YS CACHE', 'status' => 'ok', 'message' => 'HTML cache cleared.' ], [ 'layer' => 'CDN', 'status' => 'skipped', 'message' => 'Not set up.' ] ];
+    $GLOBALS['page_results'] = [];
+    $GLOBALS['calls'] = [];
+
+    $run = static function ( string $method, array $args = [], array $assoc = [] ): array {
+        WP_CLI::$out = [];
+        $GLOBALS['calls'] = [];
+        $failed = false;
+        try {
+            ( new Cli() )->$method( $args, $assoc );
+        } catch ( RuntimeException $exit ) {
+            $failed = $exit->getMessage() === 'wp-cli-exit';
+            if ( ! $failed ) {
+                throw $exit;
+            }
+        }
+        return [ $failed, WP_CLI::$out ];
+    };
+
+    // status。
+    [ $failed, $out ] = $run( 'status' );
+    expect_same( false, $failed, 'status succeeds' );
+    $lines = [];
+    foreach ( $out as $line ) {
+        [ $key, $value ] = explode( ': ', $line, 2 );
+        $lines[ $key ] = $value;
+    }
+    expect_same( '9.9.9-test', $lines['version'], 'Version' );
+    expect_same( [ 'yes', 'yes', 'yes' ], [ $lines['wp_cache'], $lines['dropin'], $lines['early'] ], 'WP_CACHE, our drop-in and the early cache' );
+    expect_same( [ 'yes', '12', '3456' ], [ $lines['storage.available'], $lines['storage.entries'], $lines['storage.bytes'] ], 'Storage entries and size' );
+    expect_same( [ '4', '1800000000', 'no', '-' ], [ $lines['preload.pending'], $lines['preload.last_run'], $lines['preload.full'], $lines['preload.last_full'] ], 'Preload fields are printed as they are, empty ones as a dash' );
+    expect_same( [ '40', '38', '17', '220', '-' ], [ $lines['preload.coverage.checked'], $lines['preload.coverage.cached'], $lines['preload.learned'], $lines['preload.avg_ms'], $lines['preload.notes'] ], 'Fields the command does not know about still show up' );
+    expect_same( [ '700', '600', 'yes', '-' ], [ $lines['jobs.overdue_seconds.ys_cache_preload'], $lines['jobs.threshold'], $lines['jobs.cron_disabled'], $lines['jobs.last_catch_up'] ], 'Job lateness' );
+    expect_same( [], array_filter( $out, static fn ( string $line ): bool => strpos( $line, 'Warning' ) === 0 ), 'No warning when the storage is fine' );
+
+    // status --format=json。
+    [ , $out ] = $run( 'status', [], [ 'format' => 'json' ] );
+    expect_same( 1, count( $out ), 'One JSON document' );
+    $json = json_decode( $out[0], true );
+    expect_same( [ '9.9.9-test', 38, 220 ], [ $json['version'], $json['preload']['coverage']['cached'], $json['preload']['avg_ms'] ], 'JSON carries the same data' );
+    expect_same( true, $json['storage']['available'] && $json['jobs']['cron_disabled'], 'JSON keeps real booleans' );
+
+    // 儲存區用不了：說出來，不讀預載。
+    $GLOBALS['storage'] = '';
+    [ $failed, $out ] = $run( 'status' );
+    $text = implode( "\n", $out );
+    expect_same( false, $failed, 'status still answers' );
+    expect_same( true, strpos( $text, 'storage.available: no' ) !== false && strpos( $text, 'preload.available: no' ) !== false && strpos( $text, 'Warning: This command line cannot use the cache storage' ) !== false, 'The unusable storage is reported' );
+    expect_same( [], $GLOBALS['calls'], 'The preload queue is not read' );
+    [ $failed ] = $run( 'preload' );
+    expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'preload refuses when this command line cannot use the storage' );
+    [ $failed ] = $run( 'preload', [], [ 'all' => true ] );
+    expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'preload --all refuses too, and writes nothing' );
+    $GLOBALS['storage'] = '/store/early';
+
+    // purge。
+    [ $failed, $out ] = $run( 'purge' );
+    expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'purge without arguments does nothing' );
+    [ $failed, $out ] = $run( 'purge', [], [ 'all' => true ] );
+    expect_same( [ false, [ [ 'purge', 'all' ] ] ], [ $failed, $GLOBALS['calls'] ], 'purge --all clears the whole cache' );
+    expect_same( [ 'Whole site | YS CACHE | ok | HTML cache cleared.', 'Whole site | CDN | skipped | Not set up.', 'Success: Cache cleared.' ], $out, 'Every layer is printed' );
+    [ $failed, $out ] = $run( 'purge', [ 'https://example.test/a/', 'https://example.test/b/' ] );
+    expect_same( [ false, [ [ 'purgePage', 'https://example.test/a/' ], [ 'purgePage', 'https://example.test/b/' ] ] ], [ $failed, $GLOBALS['calls'] ], 'Each URL is purged' );
+    $GLOBALS['page_results']['https://example.test/b/'] = [ [ 'layer' => 'YS CACHE', 'status' => 'error', 'message' => 'Enter a public page URL.' ] ];
+    [ $failed, $out ] = $run( 'purge', [ 'https://example.test/a/', 'https://example.test/b/' ], [ 'all' => true ] );
+    expect_same( [ [ 'purge', 'all' ], [ 'purgePage', 'https://example.test/a/' ], [ 'purgePage', 'https://example.test/b/' ] ], $GLOBALS['calls'], '--all and URLs together' );
+    expect_same( [ true, 'Error: Some layers could not be cleared.' ], [ $failed, end( $out ) ], 'A failed layer ends with an error' );
+    expect_same( true, in_array( 'https://example.test/b/ | YS CACHE | error | Enter a public page URL.', $out, true ), 'The failing layer is shown' );
+
+    // preload。
+    [ $failed, $out ] = $run( 'preload' );
+    expect_same( [ false, [ [ 'run' ] ] ], [ $failed, $GLOBALS['calls'] ], 'preload runs one round' );
+    [ $failed, $out ] = $run( 'preload', [], [ 'all' => true ] );
+    expect_same( [ false, [ [ 'enqueueAll' ], [ 'persist' ] ] ], [ $failed, $GLOBALS['calls'] ], 'preload --all queues everything and writes the queue right away' );
+    [ $failed, $out ] = $run( 'preload', [], [ 'status' => true ] );
+    expect_same( [ false, [ [ 'status' ] ] ], [ $failed, $GLOBALS['calls'] ], 'preload --status only reads' );
+    expect_same( true, in_array( 'preload.pending: 4', $out, true ) && ! in_array( 'version: 9.9.9-test', $out, true ), 'Only the preload part is shown' );
+    $GLOBALS['settings']['preload'] = false;
+    [ $failed ] = $run( 'preload' );
+    expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'Preload turned off' );
+    $GLOBALS['settings'] = [ 'enabled' => true, 'early' => false, 'preload' => true ];
+    [ $failed ] = $run( 'preload' );
+    expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'Preload without the early cache' );
+
+    // 登記。
+    $main = (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' );
+    expect_same( 1, preg_match( "/if \( defined\( 'WP_CLI' \) && WP_CLI \) \{\s*(?:\/\/[^\n]*\s*)?\\\\WP_CLI::add_command\( 'ys-cache', [^\n]*YSCacheCli::class \);\s*\\\\WP_CLI::add_command\( 'ys-cache guard'/", $main ), 'Registered only with WP_CLI, parent before the guard subcommand' );
+
+    echo "WP-CLI tests passed.\n";
+}

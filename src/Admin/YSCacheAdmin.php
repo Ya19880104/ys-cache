@@ -70,6 +70,7 @@ final class YSCacheAdmin {
         $earlyActive = YSCacheEarly::active( $settings );
         $earlyStats = $earlyActive ? YSCacheEarlyStore::stats( YSCacheEarly::directory() ) : null;
         $preloadStatus = ! empty( $settings['preload'] ) && self::preloadSupports( 'status' ) ? YSCachePreload::status() : null;
+        $jobLateness = YSCacheCatchUp::lateness();
         $preloadSchedule = $preloadStatus !== null && $earlyActive && self::preloadSupports( 'schedule' ) ? YSCachePreload::schedule() : null;
         // 這個頁面載入時（admin_init）已經試過在 wp-config.php 開啟 WP_CACHE：結果與要自己修改的檔案。
         $wpConfigStatus = YSCacheWpConfig::status();

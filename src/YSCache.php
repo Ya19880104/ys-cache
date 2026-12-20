@@ -103,6 +103,10 @@ final class YSCache {
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ] ) )->register();
         YSCacheEnhancePurge::register();
         YSCacheTagIndex::register();
+        // 排程的清理、遲到時由後台補跑的作業，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。
+        YSCachePrune::register();
+        YSCacheCatchUp::register();
+        YSCacheSiteHealth::register();
     }
 
     /** wp_redirect 篩選器：轉到本站的網址補回讀取器拿掉的追蹤參數（wp_redirect() 之後仍會以 wp_sanitize_redirect() 清理）。 */
