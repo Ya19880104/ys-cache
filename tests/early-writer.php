@@ -263,6 +263,10 @@ namespace {
             public static function isPreloadRequest(): bool {
                 return ( $_SERVER['HTTP_X_YS_CACHE_PRELOAD'] ?? '' ) === 'fixture';
             }
+            // 寫入端在副本寫入成功後把網址記給預載（訪客看過的網址；預載自己的請求由 YSCachePreload::seen() 略過）。
+            public static function seen( string $path, string $query = '' ): void {
+                file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/seen.log', $path . ( $query === '' ? '' : '?' . $query ) . "\n", FILE_APPEND | LOCK_EX );
+            }
         }
         class_alias( FixturePreload::class, 'YangSheep\Cache\YSCachePreload' );
         final class FixtureInvalidation {
@@ -1428,6 +1432,9 @@ namespace {
         $cjkExcluded = '/%e5%85%a8%e9%83%a8%e5%95%86%e5%93%81/soap/';
         $bypassed( $fetch( $cjkExcluded ), 'A page under a Chinese exclusion rule' );
         expect_same( null, $stored( $cjkExcluded ), 'A page under a Chinese exclusion rule is not stored' );
+        $seenLog = (string) @file_get_contents( $root . '/seen.log' );
+        expect_same( [ true, false ], [ str_contains( $seenLog, "/clean/\n" ), str_contains( $seenLog, '%e5%85%a8' ) ],
+            'Tell preload about a stored visitor render, but not about a page that was not stored' );
         $cjkShort = '/%e6%b8%85%e6%bd%94%e7%94%a8%e5%93%81/';
         expect_same( 'MISS', $header( $fetch( $cjkShort ), 'x-ys-cache' ), 'A page under a Chinese shorter-lifetime rule renders as a candidate' );
         $cjkEntry = $stored( $cjkShort );

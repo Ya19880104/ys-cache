@@ -63,6 +63,25 @@ final class YSCachePreload {
     private const LOCK = '/preload.lock';
     private const RUN_LOCK = '/preload-run.lock';
     /**
+     * 學到的網址（seen()）：訪客的渲染寫入快取時附加一行到紀錄檔，預載執行時整理進佇列檔（absorbSeen()）。紀錄檔超過 256 KB 就
+     * 不再附加；佇列檔裡最多留 1,000 個、30 天沒有再寫入就淘汰（WP Rocket 刪掉一個月沒人看的網址）。
+     */
+    private const SEEN_LOG = '/preload-seen.log';
+    private const MAX_SEEN_LOG_BYTES = 262144;
+    public const MAX_SEEN = 1000;
+    private const SEEN_SECONDS = 2592000;
+    /**
+     * 依回應時間調速（WP Rocket 的負載保護）：平均回應時間（pace()）超過 5 分鐘沒有更新就重新量，與 WP Rocket 把平均存在 5 分鐘的
+     * 暫存裡相同。調速後每輪至少 10 秒；記憶體用到 memory_limit 的 90% 就結束這一輪（同 Action Scheduler）。
+     */
+    private const PACE_SECONDS = 300;
+    private const MAX_PACE = 120.0;
+    private const MIN_BUDGET_SECONDS = 10.0;
+    private const MEMORY_SHARE = 0.9;
+    /** 文章編輯畫面「不要快取這個頁面」存的 post meta（值是 '1'）；整批預載一次最多查 500 篇。 */
+    public const NEVER_CACHE_META = '_ys_cache_never_cache';
+    private const MAX_NEVER = 500;
+    /**
      * 預載速度的預設值與可設定的範圍：每輪（每分鐘）最多替幾個網址送出請求、每個請求之間至少間隔幾秒。
      * 預設與 WP Rocket 相同（rocket_preload_cache_pending_jobs_cron_rows_count 45、rocket_preload_delay_between_requests 0.5 秒）。
      */
@@ -87,6 +106,8 @@ final class YSCachePreload {
     private static bool $persistScheduled = false;
     /** checkpoint() 上次寫入時已排入的 [路徑數, 是否整批預載]：之後沒有再排入時不必再寫一次。 */
     private static array $checkpointed = [ 0, false ];
+    /** 勾了「不要快取這個頁面」的網址（neverCached()），每次執行只查一次；null 表示還沒查。 */
+    private static ?array $neverCache = null;
     /** mutate() 正持有 preload.lock：致命錯誤跳過它的 finally 時一直是 true（見 mutate()）。 */
     private static bool $locking = false;
 
@@ -229,8 +250,9 @@ final class YSCachePreload {
      * query 是整批預載時因為帶查詢字串而略過的本站網址數量與例子；sitemap 是清單滿 2,000 個、sitemap 裡的其他頁面沒有全部排入時，
      * 實際排入（included）與可排入（available）的頁數（sitemapShare()）。last_error 是上次預載錯誤的英文說明，
      * last_failure 是同一個錯誤的欄位（failure()），設定頁以它組出翻譯後的說明（YSCacheAdmin::preloadError()）。
+     * pace 是預載請求的平均回應時間（秒，pace()；還沒量過或已重新量時是 null）；seen 是學到的網址數（seen()）。
      *
-     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,last_failure:?array,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array,sitemap:?array}
+     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,last_failure:?array,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array,sitemap:?array,pace:?float,seen:int}
      */
     public static function status(): array {
         $state = self::readState( YSCacheEarly::directory() );
@@ -258,6 +280,8 @@ final class YSCachePreload {
             'coverage'      => $state['coverage'],
             'query'         => $state['query'],
             'sitemap'       => $state['sitemap'],
+            'pace'          => $state['pace'],
+            'seen'          => count( $state['seen'] ),
         ];
     }
 
@@ -447,6 +471,10 @@ final class YSCachePreload {
                 }
                 return;
             }
+            // 「不要快取這個頁面」的網址每次執行重新查一次（neverCached()）；訪客的渲染記下的網址併入佇列檔（seen()）。
+            self::$neverCache = null;
+            self::absorbSeen( $directory, time() );
+            $rules = self::excludeRules( $settings );
             $snapshot = YSCacheEarlyStore::snapshot( $directory, '/' );
             $epoch = is_array( $snapshot ) ? (string) $snapshot['epoch'] : '';
             [ $refresh, $freshness ] = self::timing( YSCacheEarly::ttl( $settings, '/' ) );
@@ -462,12 +490,14 @@ final class YSCachePreload {
                 $query = self::$queryUrls;
                 $excluded = $skipping ? array_values( array_diff( $everything, $paths ) ) : [];
                 $sitemap = self::sitemapShare( $paths, $settings );
-                self::mutate( $directory, static function ( array $state ) use ( $paths, $query, $epoch, $skipping, $excluded, $sitemap ): array {
-                    $state = self::withFull( $state, $paths, time(), $epoch, ! YSCache::geolocationRedirects() );
+                // 學到的網址（訪客看過、清單裡沒有的分頁與頁面）接在清單後面；它們不記進 listed，取消的預載對象由 process() 依內容類型判斷。
+                $full = array_merge( $paths, self::visited( self::readState( $directory )['seen'], $paths, $excluded, $host, $rules, time() ) );
+                self::mutate( $directory, static function ( array $state ) use ( $paths, $full, $query, $epoch, $skipping, $excluded, $sitemap ): array {
+                    $state = self::withFull( $state, $full, time(), $epoch, ! YSCache::geolocationRedirects() );
                     $state['query'] = [ 'count' => count( $query ), 'examples' => array_slice( $query, 0, 5 ) ];
                     $state['sitemap'] = $sitemap;
                     // 帶另外快取參數的項目（例如 YS CART 的 ?product=）：清除它們所在的路徑群組時一起重新排入。
-                    $state['query_items'] = self::queryItems( $paths );
+                    $state['query_items'] = self::queryItems( $full );
                     // 有取消的預載對象時記下兩份清單：要預載的（listed）與取消的對象的（excluded）。單頁清除排入的網址與改設定前
                     // 留下的項目在 excluded 裡就不預載；兩份都沒有的（之後才發布的內容）依內容類型判斷（itemGroup()）。
                     $state['listed'] = $skipping ? self::listedItems( $paths ) : [];
@@ -504,17 +534,25 @@ final class YSCachePreload {
             };
             [ $maxPages, $delay ] = self::speed( $settings );
             $skipped = array_flip( self::skipped( $settings ) );
-            // 單頁清除排入的網址也要套用排除路徑與「不預載這些頁面」：符合的直接移出佇列，不送請求（永不快取的頁面送了也不會寫入）。
-            $rules = self::excludeRules( $settings );
-            $exclude = $skipped === [] && $rules === '' ? null : static fn ( string $item ): bool =>
-                ( $rules !== '' && self::excluded( $rules, self::split( $item )[0] ) ) || ( $skipped !== [] && isset( $skipped[ self::itemGroup( $item, $host ) ] ) );
+            // 單頁清除排入的網址也要套用排除路徑、「不預載這些頁面」與文章的「不要快取這個頁面」：符合的直接移出佇列，不送請求
+            // （永不快取的頁面送了也不會寫入，只會記成失敗）。勾選的文章等到佇列裡有不在清單上的項目才查（每次執行一次）。
+            $never = null;
+            $exclude = static function ( string $item ) use ( $rules, $skipped, $host, &$never ): bool {
+                if ( ( $rules !== '' && self::excluded( $rules, self::split( $item )[0] ) ) || ( $skipped !== [] && isset( $skipped[ self::itemGroup( $item, $host ) ] ) ) ) {
+                    return true;
+                }
+                $never ??= array_flip( self::neverCached( $host ) );
+                return isset( $never[ $item ] );
+            };
             self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay, null, $exclude );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。等著重新檢查的路徑（withFull()）不必
             // 等：一直轉址的網址很多、又常清除全站時，佇列可能永遠清不空。全部查完後，略過的路徑比上次檢查時少（有頁面恢復了）再檢查一次。
             $state = self::readState( $directory );
             if ( $siteContext && $state['last_full'] > 0 && array_diff_key( $state['pending'], $state['cooldown'] ) === []
                 && ( ( $state['coverage']['at'] ?? 0 ) < $state['last_full'] || ( $state['pending'] === [] && count( $state['cooldown'] ) < $state['coverage']['skipped'] ) ) ) {
-                $coverage = self::coverage( self::paths(), static function ( string $item, string $device ) use ( $directory, $host, $variant, $policy ): bool {
+                $listedNow = self::paths();
+                $candidates = array_merge( $listedNow, self::visited( $state['seen'], $listedNow, $state['excluded'], $host, $rules, time() ) );
+                $coverage = self::coverage( $candidates, static function ( string $item, string $device ) use ( $directory, $host, $variant, $policy ): bool {
                     [ $path, $query ] = self::split( $item );
                     $key = $variant( $path, $device );
                     return $key !== null && YSCacheEarlyStore::cached( $directory, $host, $path, $key, $policy, $query );
@@ -636,14 +674,23 @@ final class YSCachePreload {
      * 上次整批預載記下的 excluded 清單裡的項目直接移出，listed 清單裡的照常處理（整批清單已套用規則），兩份都沒有的
      * （單頁清除排入的網址、之後才發布或改了網址的內容）交給 $exclude 依規則與內容類型判斷。
      *
+     * 依回應時間調速（WP Rocket 的負載保護）：上一輪留下的平均回應時間（pace()，5 分鐘內的才算）換算成這一輪的頁數與時間
+     * （pagesFor()、budgetFor()），伺服器越慢做得越少；這一輪每個請求的時間再併入平均。記憶體用到 memory_limit 的 90% 時，
+     * 送出下一個請求前結束這一輪（stopped 是 memory），佇列留到下一輪。
+     *
      * @param callable(int):void|null                                                               $sleep   等待微秒數，預設 usleep()。
      * @param callable(string):bool|null                                                            $exclude 不在兩份清單裡的項目是否屬於取消的對象。
+     * @param callable():bool|null                                                                  $memoryFull 記憶體是否快用完，預設 memoryFull()。
      * @return array{checked:int,requests:int,rendered:int,skipped:int,error:string,stopped:string}
      */
     public static function process( string $directory, callable $fetch, callable $fresh, float $budget, int $maxPages = PHP_INT_MAX, float $delay = 0.0,
-        ?callable $sleep = null, ?callable $exclude = null ): array {
+        ?callable $sleep = null, ?callable $exclude = null, ?callable $memoryFull = null ): array {
         $started = microtime( true );
         $state = self::readState( $directory );
+        $pace = $state['last_run'] > 0 && time() - $state['last_run'] <= self::PACE_SECONDS ? $state['pace'] : null;
+        $maxPages = self::pagesFor( $maxPages, $pace );
+        $budget = self::budgetFor( $budget, $pace );
+        $memoryFull ??= static fn (): bool => self::memoryFull();
         $summary = [ 'checked' => 0, 'requests' => 0, 'rendered' => 0, 'skipped' => 0, 'error' => '', 'stopped' => '' ];
         $failure = null;
         $results = [];
@@ -692,6 +739,10 @@ final class YSCachePreload {
                     $stop = 'budget';
                     break;
                 }
+                if ( $memoryFull() ) {
+                    $stop = 'memory';
+                    break;
+                }
                 if ( $results ) {
                     // 送出請求前先存下進度，程序被中止時不會重做已完成的路徑。
                     self::applyResults( $directory, $results );
@@ -704,6 +755,7 @@ final class YSCachePreload {
                 $attempts[ $index ]++;
                 $response = $fetch( $path, $device );
                 $summary['requests']++;
+                $pace = self::pace( $pace, (float) ( $response['seconds'] ?? 0 ) );
                 $status = (int) ( $response['status'] ?? 0 );
                 if ( (float) ( $response['seconds'] ?? 0 ) > self::SLOW_SECONDS && ++$slow >= 2 ) {
                     $stop = 'slow';
@@ -736,21 +788,25 @@ final class YSCachePreload {
                 break;
             }
         }
-        self::applyResults( $directory, $results, $summary['checked'] > 0 ? $summary : null, $failure );
+        self::applyResults( $directory, $results, $summary['checked'] > 0 ? $summary : null, $failure, $pace );
         return $summary;
     }
 
-    /** $failure 是這一輪最後一個錯誤的欄位（failure()），與 $summary['error'] 一起記下；只在有 $summary 時使用。 */
-    private static function applyResults( string $directory, array $results, ?array $summary = null, ?array $failure = null ): void {
+    /**
+     * $failure 是這一輪最後一個錯誤的欄位（failure()），與 $summary['error'] 一起記下；$pace 是這一輪結束時的平均回應時間
+     * （過期而這一輪沒有請求時是 null，清掉舊的平均，last_run 更新後它才不會又算成 5 分鐘內的）。兩者只在有 $summary 時使用。
+     */
+    private static function applyResults( string $directory, array $results, ?array $summary = null, ?array $failure = null, ?float $pace = null ): void {
         if ( $results === [] && $summary === null ) {
             return;
         }
-        self::mutate( $directory, static function ( array $state ) use ( $results, $summary, $failure ): array {
+        self::mutate( $directory, static function ( array $state ) use ( $results, $summary, $failure, $pace ): array {
             $now = time();
             foreach ( $results as [ $path, $seq, $attempts, $finished, $gaveUp, $failed, $note ] ) {
                 $state = self::withResult( $state, $path, $seq, $attempts, $finished, $gaveUp, $failed, $now, $note );
             }
             if ( $summary !== null ) {
+                $state['pace'] = $pace;
                 $state['last_run'] = $now;
                 $state['last_rendered'] = $summary['rendered'];
                 $state['last_error'] = self::message( $summary['error'] );
@@ -832,6 +888,194 @@ final class YSCachePreload {
         $pages = is_numeric( $settings['preload_pages'] ?? null ) ? (int) $settings['preload_pages'] : self::DEFAULT_RUN_PAGES;
         $delay = is_numeric( $settings['preload_delay'] ?? null ) ? (float) $settings['preload_delay'] : self::DEFAULT_DELAY;
         return [ max( 1, min( self::MAX_RUN_PAGES, $pages ) ), round( max( 0.0, min( self::MAX_DELAY, $delay ) ), 1 ) ];
+    }
+
+    /**
+     * 依平均回應時間換算的比例：WP Rocket 每批的網址數 round(-5 × 平均秒數 + 55)，限制在 5 到 45，除以預設的 45。
+     * 平均 2 秒以下是 1（照設定），5 秒約 2/3，10 秒以上 1/9。
+     */
+    private static function paceShare( float $pace ): float {
+        return max( 5, min( 45, (int) round( -5 * $pace + 55 ) ) ) / 45;
+    }
+
+    /** 這一輪最多替幾個網址送出請求：設定的頁數乘上 paceShare()，最少 5 頁（設定少於 5 頁時照設定）。沒有平均或沒有限制時不變。 */
+    public static function pagesFor( int $maxPages, ?float $pace ): int {
+        if ( $pace === null || $maxPages === PHP_INT_MAX ) {
+            return $maxPages;
+        }
+        return min( $maxPages, max( 5, (int) round( $maxPages * self::paceShare( $pace ) ) ) );
+    }
+
+    /**
+     * 這一輪可用的時間：乘上同一個比例，最少 10 秒（剩下的時間本來就更少時照剩下的）。預載一次只送一個請求、每輪 40 秒，預設的 45 頁
+     * 在 40 秒內本來就做不完，伺服器變慢時只減頁數不會少做，所以時間也一起減。
+     */
+    public static function budgetFor( float $budget, ?float $pace ): float {
+        if ( $pace === null ) {
+            return $budget;
+        }
+        return min( $budget, max( self::MIN_BUDGET_SECONDS, round( $budget * self::paceShare( $pace ), 1 ) ) );
+    }
+
+    /** 併入一個請求的秒數後的平均回應時間：指數移動平均 0.7 × 舊平均 + 0.3 × 這次（同 WP Rocket），沒有舊平均時就是這次。 */
+    public static function pace( ?float $average, float $seconds ): float {
+        $seconds = max( 0.001, min( self::MAX_PACE, $seconds ) );
+        return round( $average === null ? $seconds : 0.7 * $average + 0.3 * $seconds, 3 );
+    }
+
+    /** memory_limit 換成位元組（256M、1G、512K 或純數字）；-1、空字串與看不懂的值傳回 -1（不限制）。 */
+    public static function memoryBytes( string $limit ): int {
+        if ( ! preg_match( '~\A\s*([0-9]{1,12})\s*([kmg]?)\s*\z~i', $limit, $match ) ) {
+            return -1;
+        }
+        $bytes = (int) $match[1] * [ '' => 1, 'k' => 1024, 'm' => 1048576, 'g' => 1073741824 ][ strtolower( $match[2] ) ];
+        return $bytes > 0 ? $bytes : -1;
+    }
+
+    /** 這個程序的記憶體已用到 memory_limit 的 90%（同 Action Scheduler 的檢查）。 */
+    private static function memoryFull(): bool {
+        $limit = self::memoryBytes( (string) ini_get( 'memory_limit' ) );
+        return $limit > 0 && memory_get_usage( true ) >= $limit * self::MEMORY_SHARE;
+    }
+
+    /**
+     * 訪客的渲染寫入早期快取之後記下網址（YSCache::storeEarly()）。與 WP Rocket 把訪客產生快取的網址加進預載清單相同，清單裡沒有的
+     * 分頁、篩選結果與外掛的頁面也會在整批預載時補上。快取命中不執行 PHP，所以只在寫入時記，命中沒有成本。
+     * 只附加一行（時間、Tab、路徑）到早期儲存區目錄的紀錄檔，不讀佇列檔；預載每次執行都會清空它（absorbSeen()），超過 256 KB
+     * （預載停擺時）就不再附加。預載自己的請求、預載關閉時不記。$query 是另外快取的參數（YS CART 的 product= 等）。
+     */
+    public static function seen( string $path, string $query = '' ): void {
+        $item = $path . ( $query === '' ? '' : '?' . $query );
+        if ( ! self::validPath( $item ) || empty( YSCache::settings()['preload'] ) || self::isPreloadRequest() ) {
+            return;
+        }
+        $directory = YSCacheEarly::directory();
+        if ( ! self::directoryReady( $directory ) ) {
+            return;
+        }
+        $file = $directory . self::SEEN_LOG;
+        clearstatcache( true, $file );
+        if ( is_link( $file ) || ( is_file( $file ) && (int) filesize( $file ) >= self::MAX_SEEN_LOG_BYTES ) ) {
+            return;
+        }
+        $created = ! file_exists( $file );
+        $handle = @fopen( $file, 'ab' );
+        if ( $handle === false ) {
+            return;
+        }
+        if ( $created ) {
+            @chmod( $file, 0600 );
+        }
+        if ( flock( $handle, LOCK_EX ) ) {
+            @fwrite( $handle, time() . "\t" . $item . "\n" );
+            @fflush( $handle );
+            flock( $handle, LOCK_UN );
+        }
+        fclose( $handle );
+    }
+
+    /**
+     * 把紀錄檔裡的網址併入佇列檔的 seen（同一網址取最近一次），最新的排前面；30 天沒有再寫入的、格式不對的、時間在未來的丟掉，
+     * 最多留 1,000 個。之後清空紀錄檔而不刪除，擁有者不變：命令列以其他使用者執行時，網頁照樣能附加。
+     */
+    public static function absorbSeen( string $directory, int $now ): void {
+        if ( ! self::directoryReady( $directory ) ) {
+            return;
+        }
+        $file = $directory . self::SEEN_LOG;
+        clearstatcache( true, $file );
+        if ( is_link( $file ) || ! is_file( $file ) || (int) filesize( $file ) === 0 ) {
+            return;
+        }
+        $handle = @fopen( $file, 'r+b' );
+        if ( $handle === false ) {
+            return;
+        }
+        $lines = '';
+        try {
+            if ( ! flock( $handle, LOCK_EX ) ) {
+                return;
+            }
+            $lines = (string) stream_get_contents( $handle, self::MAX_SEEN_LOG_BYTES + 65536 );
+            ftruncate( $handle, 0 );
+            flock( $handle, LOCK_UN );
+        } finally {
+            fclose( $handle );
+        }
+        $found = [];
+        foreach ( explode( "\n", $lines ) as $line ) {
+            $parts = explode( "\t", $line, 2 );
+            if ( count( $parts ) !== 2 || ! ctype_digit( $parts[0] ) || strlen( $parts[0] ) > 11 ) {
+                continue;
+            }
+            $time = (int) $parts[0];
+            if ( $time > $now - self::SEEN_SECONDS && $time <= $now + 60 && self::validPath( $parts[1] ) ) {
+                $found[ $parts[1] ] = max( $time, $found[ $parts[1] ] ?? 0 );
+            }
+        }
+        self::mutate( $directory, static function ( array $state ) use ( $found, $now ): array {
+            foreach ( $found as $item => $time ) {
+                $state['seen'][ (string) $item ] = max( $time, $state['seen'][ (string) $item ] ?? 0 );
+            }
+            $state['seen'] = array_filter( $state['seen'], static fn ( int $time ): bool => $time > $now - self::SEEN_SECONDS );
+            arsort( $state['seen'] );
+            $state['seen'] = array_slice( $state['seen'], 0, self::MAX_SEEN, true );
+            return $state;
+        } );
+    }
+
+    /**
+     * 整批預載接在清單後面的學到的網址：最近寫入的優先；已在清單裡的、取消的預載對象的（$excluded）、符合排除規則的、
+     * 勾了「不要快取這個頁面」的、30 天沒有再寫入的不列入。
+     *
+     * @param array<string,int> $seen
+     * @return string[]
+     */
+    private static function visited( array $seen, array $paths, array $excluded, string $host, string $rules, int $now ): array {
+        $items = array_keys( array_filter( $seen, static fn ( int $time ): bool => $time > $now - self::SEEN_SECONDS ) );
+        if ( $items === [] ) {
+            return [];
+        }
+        $known = array_flip( array_merge( $paths, $excluded, self::neverCached( $host ) ) );
+        return array_values( array_filter( self::sitePaths( array_map( 'strval', $items ), $host, $rules, self::MAX_SEEN ),
+            static fn ( string $item ): bool => ! isset( $known[ $item ] ) ) );
+    }
+
+    /**
+     * 勾了「不要快取這個頁面」（post meta NEVER_CACHE_META 是 '1'）的已發布內容的網址，換成預載路徑。寫入端不會存這些頁面，
+     * 預載了也只會記成失敗。一次查詢最多 500 篇，所有語言（Polylang 的 lang）；同一次執行只查一次（run() 開始時重設）。
+     *
+     * @return string[]
+     */
+    private static function neverCached( string $host ): array {
+        if ( self::$neverCache !== null ) {
+            return self::$neverCache;
+        }
+        if ( ! function_exists( 'get_posts' ) ) {
+            return self::$neverCache = [];
+        }
+        $posts = get_posts( [
+            'post_type'              => 'any',
+            'post_status'            => 'publish',
+            'meta_key'               => self::NEVER_CACHE_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+            'meta_value'             => '1', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+            'fields'                 => 'ids',
+            'numberposts'            => self::MAX_NEVER,
+            'orderby'                => 'ID',
+            'order'                  => 'ASC',
+            'no_found_rows'          => true,
+            'update_post_meta_cache' => false,
+            'update_post_term_cache' => false,
+            'lang'                   => '',
+        ] );
+        $urls = [];
+        foreach ( is_array( $posts ) ? $posts : [] as $post ) {
+            $link = get_permalink( is_object( $post ) ? (int) ( $post->ID ?? 0 ) : (int) $post );
+            if ( is_string( $link ) ) {
+                $urls[] = $link;
+            }
+        }
+        return self::$neverCache = self::sitePaths( $urls, $host, '', self::MAX_NEVER );
     }
 
     /**
@@ -1181,7 +1425,10 @@ final class YSCachePreload {
         self::$queryUrls = self::queryUrls( $urls, $host );
         $list = self::withTranslations( self::sitePaths( $urls, $host, $exclude, self::MAX_PATHS ), $host, $exclude );
         $paths = apply_filters( 'ys_cache_preload_paths', $list );
-        return self::sitePaths( is_array( $paths ) ? $paths : [], $host, $exclude, self::MAX_PATHS );
+        $paths = self::sitePaths( is_array( $paths ) ? $paths : [], $host, $exclude, self::MAX_PATHS );
+        // 勾了「不要快取這個頁面」的內容（篩選器加回來的也算）：寫入端不會存，不排入預載。
+        $never = self::neverCached( $host );
+        return $never === [] ? $paths : array_values( array_diff( $paths, $never ) );
     }
 
     /**
@@ -1623,6 +1870,10 @@ final class YSCachePreload {
                 if ( $note !== null ) {
                     $state['notes'][ $path ] = [ 'time' => $now ] + $note;
                     $state = self::trimmedNotes( $state );
+                    // 學到的網址現在轉址或不存在（WP Rocket 遇到 404 就刪掉那一列）：不再排入整批預載，有訪客再寫入快取時才重新學到。
+                    if ( in_array( $note['status'], self::SKIP_STATUSES, true ) ) {
+                        unset( $state['seen'][ $path ] );
+                    }
                 }
             }
             return $state;
@@ -1702,6 +1953,9 @@ final class YSCachePreload {
             'query_items'   => self::queryItems( is_array( $data['query_items'] ?? null ) ? $data['query_items'] : [] ),
             'listed'        => self::listedItems( is_array( $data['listed'] ?? null ) ? $data['listed'] : [] ),
             'excluded'      => self::listedItems( is_array( $data['excluded'] ?? null ) ? $data['excluded'] : [] ),
+            // 學到的網址與平均回應時間不屬於某個外掛版本，升級後保留；淘汰舊網址由 absorbSeen() 與 visited() 負責。
+            'seen'          => self::seenItems( $data['seen'] ?? null, $now ),
+            'pace'          => self::paceValue( $data['pace'] ?? null ),
         ];
         foreach ( is_array( $data['pending'] ?? null ) ? $data['pending'] : [] as $path => $seq ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
@@ -1737,6 +1991,25 @@ final class YSCachePreload {
             }
         }
         return self::trimmedNotes( $state );
+    }
+
+    /** 學到的網址：路徑 => 最後寫入時間；路徑要是有效的預載項目，時間不能在未來（容許 1 分鐘），最多 1,000 個。 */
+    private static function seenItems( $value, int $now ): array {
+        $seen = [];
+        foreach ( is_array( $value ) ? $value : [] as $item => $time ) {
+            if ( count( $seen ) >= self::MAX_SEEN ) {
+                break;
+            }
+            if ( is_string( $item ) && is_int( $time ) && $time > 0 && $time <= $now + 60 && self::validPath( $item ) ) {
+                $seen[ $item ] = $time;
+            }
+        }
+        return $seen;
+    }
+
+    /** 平均回應時間：0 到 120 秒之間（不含 0）的數字，其他的當成沒有量過。 */
+    private static function paceValue( $value ): ?float {
+        return ( is_int( $value ) || is_float( $value ) ) && $value > 0 && $value <= self::MAX_PACE ? (float) $value : null;
     }
 
     /** 上次整批預載的清單（只在有取消的預載對象時記下；每份最多 2,000 個、合計 1 MB）。 */

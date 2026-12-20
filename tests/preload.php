@@ -1192,7 +1192,7 @@ namespace {
 
         // 佇列檔：位於早期儲存區（網站目錄外），0600，去除重複並依序排列。
         expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'last_failure' => null, 'full' => false, 'last_full' => null, 'total' => 0,
-            'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null, 'sitemap' => null ], Preload::status(), 'Start with an empty queue' );
+            'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null, 'sitemap' => null, 'pace' => null, 'seen' => 0 ], Preload::status(), 'Start with an empty queue' );
         expect_same( true, Preload::writeQueue( $directory, [ '/a/', '/b/', '/a/', '/wp-admin/', 'https://store.example.test/c/' ], false ), 'Write the queue' );
         $state = Preload::readState( $directory );
         expect_same( [ '/a/' => 1, '/b/' => 1 ], $state['pending'], 'Store valid unique paths in order' );
@@ -2151,6 +2151,153 @@ namespace {
         Preload::run();
         expect_same( [ 'included' => 1, 'available' => 3 ], Preload::status()['sitemap'], 'Record how many sitemap pages fit in the full preload list' );
         YSCacheSitemaps::forget();
+        unset( $GLOBALS['filters']['ys_cache_preload_paths'] );
+
+        // 0.2.0-beta.9：預載依回應時間自動調速（WP Rocket 的負載保護）。平均回應時間是指數移動平均（0.7 × 舊 + 0.3 × 新，同 WP Rocket），
+        // 每輪頁數照 WP Rocket 的 round(-5 × 平均 + 55)（5 到 45 頁）換算成設定頁數的比例：平均 2 秒以下照設定，越慢越少，最少 5 頁；
+        // 設定少於 5 頁時照設定，沒有限制（PHP_INT_MAX，測試與命令列直接呼叫）時不換算。
+        foreach ( [ [ 45, null, 45 ], [ 45, 0.0, 45 ], [ 45, 2.0, 45 ], [ 45, 5.0, 30 ], [ 45, 8.0, 15 ], [ 45, 10.0, 5 ], [ 45, 20.0, 5 ],
+            [ 200, 5.0, 133 ], [ 200, 20.0, 22 ], [ 3, 20.0, 3 ], [ 1, 5.0, 1 ], [ PHP_INT_MAX, 20.0, PHP_INT_MAX ] ] as [ $max, $pace, $expected ] ) {
+            expect_same( $expected, Preload::pagesFor( $max, $pace ), 'Pages per run for ' . $max . ' at ' . var_export( $pace, true ) . ' seconds' );
+        }
+        // 時間也乘上同一個比例（預設 45 頁在 40 秒內本來就做不完，只減頁數不會少做），最少 10 秒；剩下的時間本來就更少時照剩下的。
+        foreach ( [ [ 40.0, null, 40.0 ], [ 40.0, 2.0, 40.0 ], [ 40.0, 5.0, 26.7 ], [ 40.0, 8.0, 13.3 ], [ 40.0, 10.0, 10.0 ], [ 40.0, 20.0, 10.0 ],
+            [ 5.0, 10.0, 5.0 ], [ 0.0, 5.0, 0.0 ] ] as [ $budget, $pace, $expected ] ) {
+            expect_same( $expected, Preload::budgetFor( $budget, $pace ), 'Time budget for ' . $budget . ' seconds at ' . var_export( $pace, true ) . ' seconds' );
+        }
+        expect_same( [ 2.0, 5.0, 0.1, 0.001, 120.0 ], [ Preload::pace( null, 2.0 ), Preload::pace( 2.0, 12.0 ), Preload::pace( null, 0.1 ), Preload::pace( null, 0.0 ), Preload::pace( null, 500.0 ) ],
+            'Average response times like WP Rocket' );
+        foreach ( [ 'x', -1, 0, 121, [ 1 ] ] as $bad ) {
+            expect_same( null, Preload::normalize( [ 'pace' => $bad ], time() )['pace'], 'Ignore an invalid average: ' . var_export( $bad, true ) );
+        }
+        expect_same( 3.25, Preload::normalize( [ 'pace' => 3.25 ], time() )['pace'], 'Keep a valid average' );
+        // 每個送出的預載請求都併入平均回應時間，記在佇列檔；status() 讀得到（設定頁、WP-CLI）。
+        $calls = [];
+        $reset( [ '/pace-a/', '/pace-b/' ] );
+        $timed = static function ( string $path, string $device ) use ( &$calls, $store ): array {
+            $calls[] = $path . ' ' . $device;
+            $store( $path, $device );
+            return [ 'status' => 200, 'error' => '', 'seconds' => 1.0 ];
+        };
+        Preload::process( $directory, $timed, $fresh, 40.0 );
+        expect_same( [ 4, 1.0, 1.0 ], [ count( $calls ), Preload::readState( $directory )['pace'], Preload::status()['pace'] ], 'Record the average response time' );
+        // 上一輪平均 10 秒：這一輪只處理 5 頁（設定 45 頁）。超過 5 分鐘沒有執行就重新量（WP Rocket 的平均存在 5 分鐘的暫存裡）。
+        $slowRun = static function ( string $prefix, int $ago ) use ( &$calls, $reset, $directory, $fetch, $fresh ): array {
+            $calls = [];
+            $reset( array_map( static fn ( int $i ): string => '/' . $prefix . '-' . $i . '/', range( 1, 8 ) ) );
+            $state = Preload::readState( $directory );
+            $state['pace'] = 10.0;
+            $state['last_run'] = time() - $ago;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+            return Preload::process( $directory, $fetch, $fresh, 40.0, 45 );
+        };
+        $summary = $slowRun( 'slow', 60 );
+        expect_same( [ 10, 'limit' ], [ count( $calls ), $summary['stopped'] ], 'Render only 5 pages right after a slow run' );
+        $summary = $slowRun( 'later', 301 );
+        expect_same( [ 16, '' ], [ count( $calls ), $summary['stopped'] ], 'Measure again when the last run is more than 5 minutes old' );
+        // 記憶體用到 memory_limit 的 90%（同 Action Scheduler）：送出下一個請求前結束這一輪，佇列留著。
+        $calls = [];
+        $reset( [ '/memory-a/', '/memory-b/' ] );
+        $summary = Preload::process( $directory, $fetch, $fresh, 40.0, 45, 0.0, null, null, static fn (): bool => true );
+        expect_same( [ [], 'memory', [ '/memory-a/', '/memory-b/' ] ], [ $calls, $summary['stopped'], array_keys( Preload::readState( $directory )['pending'] ) ],
+            'Stop before the next request when memory is nearly used up' );
+        Preload::process( $directory, $fetch, $fresh, 40.0, 45, 0.0, null, null, static fn (): bool => false );
+        expect_same( [ '/memory-a/ d', '/memory-a/ m', '/memory-b/ d', '/memory-b/ m' ], $calls, 'Preload normally with memory to spare' );
+        foreach ( [ [ '256M', 268435456 ], [ '1G', 1073741824 ], [ '512k', 524288 ], [ '134217728', 134217728 ], [ '-1', -1 ], [ '', -1 ], [ 'abc', -1 ] ] as [ $limit, $bytes ] ) {
+            expect_same( $bytes, Preload::memoryBytes( $limit ), 'Read the memory limit ' . var_export( $limit, true ) );
+        }
+
+        // 0.2.0-beta.9：訪客的渲染寫入快取時記下網址（WP Rocket 把訪客產生快取的網址加進預載清單，一個月沒人看就刪），預載時整理進佇列檔，
+        // 整批預載排在清單後面；30 天沒有再寫入就淘汰，最多 1,000 個。命中不執行 PHP，所以只在寫入快取時記，命中沒有成本。
+        $seenLog = $directory . '/preload-seen.log';
+        @unlink( $seenLog );
+        // 這個測試程序先前模擬過預載請求（isPreloadRequest() 每個請求只判斷一次）：這裡改回訪客的請求，最後還原。
+        $preloadRequest = new ReflectionProperty( Preload::class, 'preloadRequest' );
+        $wasPreload = $preloadRequest->getValue();
+        $preloadRequest->setValue( null, false );
+        Preload::seen( '/blog/page/2/' );
+        Preload::seen( '/store/', 'product=12' );
+        Preload::seen( 'not a path' );
+        Preload::seen( '/blog/page/2/' );
+        $log = (string) file_get_contents( $seenLog );
+        expect_same( [ 3, true, true ], [ substr_count( $log, "\n" ), str_contains( $log, "\t/blog/page/2/\n" ), str_contains( $log, "\t/store/?product=12\n" ) ],
+            'Append one line per stored visitor render, keeping a separately cached query value' );
+        $preloadRequest->setValue( null, true );
+        Preload::seen( '/rendered-by-preload/' );
+        $preloadRequest->setValue( null, false );
+        YSCache::$settings['preload'] = false;
+        Preload::seen( '/preload-off/' );
+        YSCache::$settings['preload'] = true;
+        $log = (string) file_get_contents( $seenLog );
+        expect_same( [ false, false ], [ str_contains( $log, '/rendered-by-preload/' ), str_contains( $log, '/preload-off/' ) ],
+            'Do not record preload renders, or anything while preloading is off' );
+        file_put_contents( $seenLog, str_repeat( 'x', 262144 ) );
+        Preload::seen( '/too-late/' );
+        $preloadRequest->setValue( null, $wasPreload );
+        clearstatcache();
+        expect_same( 262144, filesize( $seenLog ), 'Stop appending once the log reaches 256 KB' );
+        // 整理：合併進佇列檔（同一網址取最近一次），最新的排前面；30 天前的、格式不對的、未來的時間都丟掉，之後清空紀錄檔（保留檔案本身，
+        // 擁有者不變：命令列以其他使用者執行時，網頁仍能附加）。
+        $now = time();
+        file_put_contents( $seenLog, implode( '', [ ( $now - 100 ) . "\t/blog/page/2/\n", ( $now - 50 ) . "\t/blog/page/2/\n", ( $now - 31 * 86400 ) . "\t/old/\n",
+            "garbage\n", ( $now - 10 ) . "\tnot-a-path\n", ( $now - 5 ) . "\t/store/?product=12\n", ( $now + 3600 ) . "\t/future/\n" ] ) );
+        $reset( [] );
+        $state = Preload::readState( $directory );
+        $state['seen'] = [ '/kept/' => $now - 86400, '/expired/' => $now - 31 * 86400 ];
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        Preload::absorbSeen( $directory, $now );
+        expect_same( [ '/store/?product=12' => $now - 5, '/blog/page/2/' => $now - 50, '/kept/' => $now - 86400 ], Preload::readState( $directory )['seen'],
+            'Merge the log into the queue file, newest first, dropping stale and invalid lines' );
+        clearstatcache();
+        expect_same( [ true, 0 ], [ is_file( $seenLog ), filesize( $seenLog ) ], 'Empty the log after merging it, keeping the file' );
+        $lines = '';
+        foreach ( range( 1, 1005 ) as $i ) {
+            $lines .= ( $now - 2000 + $i ) . "\t/many-" . $i . "/\n";
+        }
+        file_put_contents( $seenLog, $lines );
+        Preload::absorbSeen( $directory, $now );
+        $seen = Preload::readState( $directory )['seen'];
+        expect_same( [ 1000, true, true, false, false ], [ count( $seen ), isset( $seen['/many-1005/'] ), isset( $seen['/store/?product=12'] ), isset( $seen['/many-7/'] ), isset( $seen['/kept/'] ) ],
+            'Keep the 1,000 most recently stored addresses' );
+        expect_same( 1000, Preload::status()['seen'], 'Report how many visited addresses preload knows' );
+        expect_same( [ [], [ '/x/' => 5 ] ], [ Preload::normalize( [ 'seen' => 'bad' ], time() )['seen'], Preload::normalize( [ 'seen' => [ '/x/' => 5, 'bad' => 6, '/y/' => 'z', '/z/' => time() + 3600 ] ], time() )['seen'] ],
+            'Keep only valid visited addresses' );
+        // 預載拿到轉址或不存在：從學到的網址裡刪掉（WP Rocket 遇到 404 刪列），不再排入整批預載。
+        $calls = [];
+        $reset( [ '/redirect/' ] );
+        $state = Preload::readState( $directory );
+        $state['seen'] = [ '/redirect/' => $now, '/kept/' => $now ];
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        Preload::process( $directory, $fetch, $fresh, 40.0 );
+        expect_same( [ '/kept/' => $now ], Preload::readState( $directory )['seen'], 'Forget an address that now redirects' );
+        // 整批預載：清單後面接上學到的網址（已在清單裡、符合排除規則或「不要快取這個頁面」的不接）；覆蓋率也算它們。
+        @unlink( $directory . '/preload.json' );
+        Store::invalidateAll( $directory );
+        $GLOBALS['doing_cron'] = true;
+        $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/about/' ];
+        $state = Preload::readState( $directory );
+        $state['seen'] = [ '/visited/' => $now - 10, '/about/' => $now - 20, '/no-cache/' => $now - 30, '/never/' => $now - 40 ];
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        YSCache::$settings['exclude_paths'] = '/no-cache/';
+        // 「不要快取這個頁面」：每次整批預載查一次有這個 meta 的已發布文章。
+        $GLOBALS['fixture_posts']['any'] = [ (object) [ 'ID' => 77 ] ];
+        $GLOBALS['permalinks'][77] = 'https://store.example.test/never/';
+        $GLOBALS['remote'] = [];
+        Preload::enqueueAll();
+        Preload::persist();
+        Preload::run();
+        expect_same( [ 'https://store.example.test/', 'https://store.example.test/', 'https://store.example.test/about/', 'https://store.example.test/about/',
+            'https://store.example.test/visited/', 'https://store.example.test/visited/' ], array_column( $GLOBALS['remote'], 0 ),
+            'Preload visited addresses after the listed pages, skipping excluded and never-cached ones' );
+        $query = $GLOBALS['post_queries']['any'] ?? [];
+        expect_same( [ '_ys_cache_never_cache', '1', 'ids' ], [ $query['meta_key'] ?? null, $query['meta_value'] ?? null, $query['fields'] ?? null ],
+            'Look up never-cached posts by their meta' );
+        $status = Preload::status();
+        expect_same( [ 3, 3 ], [ $status['total'], $status['coverage']['paths'] ?? null ], 'Count visited addresses in the full list and the coverage' );
+        $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/about/', '/never/' ];
+        expect_same( [ '/', '/about/' ], Preload::paths(), 'Leave never-cached posts out of the preload list' );
+        YSCache::$settings['exclude_paths'] = '';
+        unset( $GLOBALS['filters']['ys_cache_preload_paths'], $GLOBALS['fixture_posts']['any'], $GLOBALS['permalinks'][77] );
 
         echo "Preload checks passed.\n";
     } finally {

@@ -120,6 +120,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         public static function skipped( array $settings ): array {
             return [];
         }
+        public static function seen( string $path, string $query = '' ): void {}
     }
     class_alias( FixturePreload::class, 'YangSheep\Cache\YSCachePreload' );
     $wpdb = new class( $path ) {

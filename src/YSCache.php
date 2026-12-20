@@ -1883,6 +1883,8 @@ final class YSCache {
             // 不要一直顯示 MISS。鎖被占住、渲染期間被清除是暫時的，維持 MISS，下一次請求再寫入。
             if ( $written ) {
                 YSCacheTagIndex::remember( $path . ( $query === '' ? '' : '?' . $query ), $variant, time() + $ttl, $html );
+                // 訪客看過的網址記給預載（清單裡沒有的分頁、篩選結果也會在整批預載時補上；預載自己的請求不記）。
+                YSCachePreload::seen( $path, $query );
             } elseif ( ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language ) ) {
                 $this->abandonEarly();
             }
