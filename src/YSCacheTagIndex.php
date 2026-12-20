@@ -12,7 +12,7 @@ defined( 'ABSPATH' ) || exit;
  * 再清，永遠不因標籤清全站。
  *
  * 檔案在儲存區的根目錄（YSCacheStorage::directory()，網站目錄外）：
- * - tags.tsv：每行「渲染開始 \t 到期 \t 變體 \t 路徑[?參數] \t 標籤 標籤 …」。同一個變體與網址只有渲染開始最晚的一行算數（相同時取後面的）；
+ * - tags.tsv：每行「渲染開始 \t 到期 \t 變體 \t 路徑[?參數] \t 標籤 標籤 …」，依存好的順序。同一個變體與網址只有最後一次渲染算數（見 latest()）；
  *   沒有標籤的行表示那一次渲染的副本已經不在快取裡。
  * - tags.events：每行「時間 \t 標籤 標籤 …」，還沒處理完的變更。
  * - tags.lock：附加與改寫上面兩個檔時的排他鎖。tags-run.lock：同時只有一個排程在跑。
@@ -34,6 +34,11 @@ final class YSCacheTagIndex {
     private const LAYOUT_PAGES = 100;
     /** 效期不超過這麼多秒的頁面不記：查到的時候也差不多到期了。 */
     private const SHORT_LIFETIME = 300;
+    /**
+     * 只記 WordPress 產生的固定網址會有的字元（中文等以百分比編碼）。Nginx 與 LiteSpeed 一次清一批網址，裡面有一個它們不接受的寫法，
+     * 整批都不清，連同內容變更本身的頁面；訪客卻能用任意寫法要求同一頁。
+     */
+    private const PAGE = '#\A(?=[^?]{1,1700}(?:\?|\z))(?:/(?!/|\.{1,2}(?:[/?]|\z))(?:[a-z0-9._~-]|%[89a-f][0-9a-f])*+)++(?:\?[\x21-\x7e]++)?\z#i';
     /** 一行的長度上限：標籤過長的頁面不記，避免索引被撐大。 */
     private const MAX_LINE = 32768;
     /** 索引超過 SMALL_INDEX、一半以上是沒用的行，或超過 COMPACT_SIZE 時壓縮，壓縮後最多 KEEP_SIZE。排程沒有在跑、超過 MAX_INDEX 時不再附加。 */
@@ -49,6 +54,8 @@ final class YSCacheTagIndex {
 
     public static function register(): void {
         add_action( self::HOOK, [ self::class, 'run' ], 10, 0 );
+        // 清除佇列每五分鐘的復原工作。
+        add_action( 'ys_cache_retry_enhance_purge', [ self::class, 'recover' ], 10, 0 );
     }
 
     /** 這個網站用不用標籤：YS_CACHE_TAGS 設為 false、關閉自動清除、YS CLOUD（只能清除全站）或沒有頁面快取時不用。 */
@@ -61,11 +68,11 @@ final class YSCacheTagIndex {
      * 一份頁面剛交給快取：附加它的標籤。這次渲染沒有在記錄、效期很短或寫入失敗時什麼都不做。
      *
      * @param string $page    訪客的路徑，有另外快取的參數時加上 ?參數。
-     * @param string $variant 同一個網址的不同副本（裝置、語言）。提前快取以外的快取以 s 開頭表示 HTTPS（見 purgePages()）。
+     * @param string $variant 同一個網址的不同副本（裝置、語言）。開頭是 d 或 m 的在提前快取；其他快取的是 s（HTTPS）或 h（HTTP）。
      * @param int    $expires 這份副本的到期時間。
      */
     public static function remember( string $page, string $variant, int $expires, string $html ): void {
-        if ( ! YSCacheTags::recording() || $expires - time() <= self::SHORT_LIFETIME || preg_match( '/[^\x21-\x7e]/', $page . $variant ) === 1 ) {
+        if ( ! YSCacheTags::recording() || $expires - time() <= self::SHORT_LIFETIME || preg_match( self::PAGE, $page ) !== 1 || preg_match( '/[^\x21-\x7e]/', $variant ) === 1 ) {
             return;
         }
         try {
@@ -105,6 +112,17 @@ final class YSCacheTagIndex {
     /** 停用外掛：取消排程。 */
     public static function cancel(): void {
         wp_clear_scheduled_hook( self::HOOK );
+    }
+
+    /**
+     * 有變更卻沒有排程時補排。儲存的請求看到的是它開始時的排程清單：那時工作還排著，存完時可能已經做完了；另一個程序也可能把較舊的清單
+     * 整份寫回去。
+     */
+    public static function recover(): void {
+        $directory = self::wanted( YSCache::settings() ) ? YSCacheStorage::location() : '';
+        if ( $directory !== '' && is_file( $directory . self::EVENTS ) && filesize( $directory . self::EVENTS ) > 0 ) {
+            self::schedule( 0 );
+        }
     }
 
     private static function schedule( int $delay ): void {
@@ -171,6 +189,9 @@ final class YSCacheTagIndex {
      * 分頁一起失效。已經清掉、被擠掉或過期的副本不必再清，也不佔這一次的名額：提前快取直接問儲存區；其他快取問不到，看這個路徑最後一次
      * 清除的時間（頁面世代的開頭）。
      *
+     * Nginx、LiteSpeed 與 CDN 只清除收到的網址：分頁的世代跟著主頁換了，它在那裡的副本還在，只有註記才表示清過。這裡換掉世代時也送出
+     * 主頁的網址，主頁的世代才一直表示它自己清過。
+     *
      * 回傳兩項：
      * - 下一次還要再查的標籤：還沒輪到的頁面的，以及剛清掉的頁面的。剛清掉的一分鐘後再看一次，變更當下開始、渲染超過 SETTLE 秒的頁面才
      *   找得到。
@@ -182,6 +203,7 @@ final class YSCacheTagIndex {
     private static function purgePages( array $pages, array $settings ): array {
         $early = YSCacheEarly::activeOnSite( $settings ) || YSCacheEarly::possible( $settings );
         $store = $early ? YSCacheEarly::directory() : '';
+        $external = YSCache::usesNginx( $settings ) || YSCache::usesLiteSpeed( $settings ) || YSCache::hasEdgeHtml( $settings );
         $host = YSCacheEarly::storeHost();
         $limit = $pages === [] ? 0 : min( self::PAGES_PER_RUN, YSCacheEnhancePurge::room( $settings ) );
         $left = [];
@@ -190,15 +212,23 @@ final class YSCacheTagIndex {
         foreach ( $pages as [ $start, $expires, $variant, $page, $tags ] ) {
             if ( $limit > 0 ) {
                 [ $path, $query ] = explode( '?', $page, 2 ) + [ '', '' ];
-                $cached = $early ? YSCacheEarlyStore::cached( $store, $host, $path, $variant, null, $query )
+                $site = ( $variant[0] === 'h' ? 'http://' : 'https://' ) . $host;
+                // 提前快取的網站也有不在提前快取裡的副本：純 http 的請求、語言網域，或 drop-in 接不上的時候。
+                $current = $early && ( $variant[0] === 'd' || $variant[0] === 'm' ) ? YSCacheEarlyStore::cached( $store, $host, $path, $variant, null, $query )
                     : $start >= (float) YSCacheSettingsRepo::pageGenerations( $path )[1];
-                if ( $cached ) {
+                // 分頁與主頁同一個群組；通知預載的是主頁。數字結尾的網址（文章的第 2 頁、日期彙整）屬於上一層（YSCacheEarlyStore::purgeGroups()）。
+                $main = (string) preg_replace( '~/(?:page/|comment-page-)\d+(?=/?\z)~', '', $path ) ?: '/';
+                $group = (string) preg_replace( '~/\d+(?=/?\z)~', '', $main ) ?: '/';
+                if ( $current || ( $external && $group !== $path && ! isset( $urls[ $site . $path ] ) ) ) {
                     --$limit;
-                    // 分頁與主頁同一個群組；通知預載的是主頁。清不掉（資料庫或儲存區寫不進去）時留到下一次。
-                    $main = (string) preg_replace( '~/(?:page/|comment-page-)\d+(?=/?\z)~', '', $path );
-                    if ( YSCacheSettingsRepo::invalidatePage( $main === '' ? '/' : $main ) ) {
+                    // 清不掉（資料庫或儲存區寫不進去）時留到下一次。
+                    if ( ! $current || YSCacheSettingsRepo::invalidatePage( $main ) ) {
                         $gone .= self::line( $start, $expires, $variant, $page, '' );
-                        $urls[] = ( $early || $variant[0] === 's' ? 'https://' : 'http://' ) . $host . $path;
+                        $urls[ $site . $path ] = true;
+                        if ( $external && $current && ! isset( $urls[ $site . $group ] ) ) {
+                            $urls[ $site . $group ] = true;
+                            --$limit;
+                        }
                     }
                 } else {
                     $gone .= self::line( $start, $expires, $variant, $page, '' );
@@ -207,7 +237,7 @@ final class YSCacheTagIndex {
             }
             $left += array_fill_keys( $tags, true );
         }
-        YSCacheEnhancePurge::onTaggedPages( $settings, $urls );
+        YSCacheEnhancePurge::onTaggedPages( $settings, array_keys( $urls ) );
         return [ $left, $gone ];
     }
 
@@ -271,6 +301,8 @@ final class YSCacheTagIndex {
      * 每個變體與網址最後一次渲染的行，去掉已經到期的：[ 渲染開始, 到期, 變體, 頁面, 在那之後改變的標籤, 在檔案裡的位置, 長度 ]。
      * 副本已經不在的（沒有標籤的行）長度是 0。
      *
+     * 先開始卻後存好的渲染蓋掉了較新的副本：兩次要找的標籤都算，從較早的開始時間算起。註記只對它那一次渲染有效，較新的副本還在。
+     *
      * @param array<int|string,float> $changes 標籤 => 改變的時間。
      * @return array<string,array{0:float,1:int,2:string,3:string,4:string[],5:int,6:int}>
      */
@@ -284,9 +316,10 @@ final class YSCacheTagIndex {
             if ( count( $parts ) === 5 && str_ends_with( $line, "\n" ) && (int) $parts[1] > $now ) {
                 $start = (float) $parts[0];
                 $key = $parts[2] . "\t" . $parts[3];
-                if ( $start >= ( $latest[ $key ][0] ?? 0.0 ) ) {
-                    $tags = rtrim( $parts[4], "\n" );
-                    $found = [];
+                $tags = rtrim( $parts[4], "\n" );
+                $late = $start < ( $latest[ $key ][0] ?? 0.0 );
+                if ( ! $late || $tags !== '' ) {
+                    $found = $late ? $latest[ $key ][4] : [];
                     foreach ( $changes === [] ? [] : array_intersect_key( array_flip( explode( ' ', $tags ) ), $changes ) as $tag => $position ) {
                         if ( $changes[ $tag ] >= $start ) {
                             $found[] = (string) $tag;

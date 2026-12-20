@@ -1,9 +1,10 @@
 <?php
 // 快取標籤的索引與排程（YSCacheTagIndex）。時鐘、儲存區、頁面世代與清除佇列都是替身，檔案是真的。這裡確認：
-// - 寫入端：一行的格式，哪些頁面不記，壞行、鎖、大小上限，儲存區不能用或出錯時不影響頁面。
+// - 寫入端：一行的格式，哪些頁面不記，壞行、鎖、大小上限，儲存區不能用或出錯時不影響頁面。記下的網址，Nginx 與 LiteSpeed 都收。
 // - 變更端：只附加一行並排程一次，拿不到鎖時照樣記下。
 // - 排程：只清除「在變更之前開始渲染、最後一次渲染仍有這個標籤、而且還在快取裡」的頁面；順序、每次的上限、第二次查看、版面共用的清單、
-//   佇列的空位、分頁與參數、清除失敗、同時執行、掃描期間的新變更；提前快取與其他快取認出「已經清掉」的方法不同。
+//   佇列的空位、分頁與參數、清除失敗、同時執行、掃描期間的新變更；提前快取與其他快取認出「已經清掉」的方法不同。先開始卻後存好的渲染；
+//   變更沒有排程時的復原。
 // - 壓縮只留有用的行，改寫失敗時舊的內容完整留著；清除全站時清空。
 // 標籤本身見 tests/tags.php；每一種變更對應的標籤見 tests/invalidation.php。
 
@@ -18,6 +19,11 @@ namespace YangSheep\Cache\Database {
             $group = \YangSheep\Cache\YSCacheEarlyStore::groupPath( $path );
             $GLOBALS['purged_at'][ $group ] = (int) $GLOBALS['now'];
             $GLOBALS['cached'] = array_filter( $GLOBALS['cached'], static fn ( string $copy ): bool => \YangSheep\Cache\YSCacheEarlyStore::groupPath( explode( '?', explode( ' ', $copy, 2 )[1], 2 )[0] ) !== $group );
+            if ( isset( $GLOBALS['after_clear'] ) ) {
+                $callback = $GLOBALS['after_clear'];
+                unset( $GLOBALS['after_clear'] );
+                $callback();
+            }
             return true;
         }
 
@@ -141,6 +147,14 @@ namespace YangSheep\Cache {
     }
 }
 
+namespace LiteSpeed {
+    final class Tag {
+        public static function get_uri_tag( string $path ): string {
+            return 'URL.' . $path;
+        }
+    }
+}
+
 namespace {
     use YangSheep\Cache\YSCacheTagIndex as Index;
 
@@ -190,7 +204,13 @@ namespace {
         unset( $GLOBALS['scheduled'][ $hook ] );
     }
 
+    function wp_parse_url( string $url ) {
+        return parse_url( $url );
+    }
+
     require dirname( __DIR__ ) . '/src/YSCacheTagIndex.php';
+    require dirname( __DIR__ ) . '/src/YSCacheNginx.php';
+    require dirname( __DIR__ ) . '/src/YSCacheLiteSpeed.php';
 
     const NOW = 1800000000.0;
     const HOOK = 'ys_cache_tagged_pages';
@@ -210,7 +230,7 @@ namespace {
         }
         $GLOBALS['database_down'] = false;
         $GLOBALS['generation_reads'] = 0;
-        unset( $GLOBALS['during_scan'] );
+        unset( $GLOBALS['during_scan'], $GLOBALS['after_clear'] );
     }
 
     function file_text( string $name ): ?string {
@@ -295,6 +315,38 @@ namespace {
     Index::remember( '/b/', 'm', (int) NOW + 900, '5' );
     expect_same( "0.000\t1800000900\tm\t/b/\t5\n", file_text( 'tags.tsv' ), 'without a start time every change counts' );
 
+    // 網址：只記 WordPress 固定網址會有的字元。清除佇列一次送一批，裡面有一個 Nginx 或 LiteSpeed 不接受的網址，整批都清不掉（連同內容變更
+    // 本身的頁面），而這裡的網址是訪客要求過的。每一個字元都試，原樣與編碼過的：記下的，兩邊都要接受。
+    unlink( $folder . '/tags.tsv' );
+    define( 'LSWCP_TAG_PREFIX', 'abc' );
+    $nginx = new ReflectionMethod( YangSheep\Cache\YSCacheNginx::class, 'pagePath' );
+    $liteSpeed = new ReflectionMethod( YangSheep\Cache\YSCacheLiteSpeed::class, 'requestedTags' );
+    $recorded = static function ( string $page ) use ( $folder ): bool {
+        Index::remember( $page, 'd', (int) NOW + 600, '12' );
+        $found = file_text( 'tags.tsv' ) !== null;
+        $found && unlink( $folder . '/tags.tsv' );
+        return $found;
+    };
+    $plain = '';
+    foreach ( range( 0, 255 ) as $byte ) {
+        foreach ( [ chr( $byte ), sprintf( '%%%02X', $byte ), sprintf( '%%%02x', $byte ) ] as $i => $character ) {
+            if ( ( $i === 0 && $character === '?' ) || ! $recorded( '/a' . $character . 'b/' ) ) {
+                continue;
+            }
+            $plain .= $i === 0 ? $character : '';
+            $url = 'https://example.test/a' . $character . 'b/';
+            expect_same( '/a' . $character . 'b/', $nginx->invoke( null, $url, [ 'scheme' => 'https', 'host' => 'example.test', 'port' => 443, 'path' => '' ] ), 'Nginx takes ' . $url );
+            expect_same( [ 'abc_URL./a' . $character . 'b/' ], $liteSpeed->invoke( null, [ $url ], [ 'scheme' => 'https', 'host' => 'example.test', 'path' => '/' ] ), 'LiteSpeed takes ' . $url );
+        }
+    }
+    expect_same( '-./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~', $plain, 'the characters that are recorded' );
+    foreach ( [ '/%e5%95%86%E5%93%81/', '/index.php/a/', '/', '/a/?product=%2C*;', '/a/page/2/' ] as $page ) {
+        expect_same( true, $recorded( $page ), 'recorded: ' . $page );
+    }
+    foreach ( [ 'a/', '', '/a/%', '/a/%4', '/a/%zz/', '/a/?b c', '/a#b' ] as $page ) {
+        expect_same( false, $recorded( $page ), 'not recorded: ' . $page );
+    }
+
     // 索引太大：超過 16 MB 時排程一次讓它壓縮，超過 32 MB（排程沒有在跑）不再附加。
     $grow = static function ( int $bytes ) use ( $folder ): void {
         $handle = fopen( $folder . '/tags.tsv', 'wb' );
@@ -353,15 +405,36 @@ namespace {
     expect_same( [], $GLOBALS['asked'], 'pages that are gone are not looked up again' );
     expect_same( [ [], '' ], [ $GLOBALS['scheduled'], file_text( 'tags.events' ) ], 'and the job stops' );
 
-    // 只有最後一次渲染算數，與檔案裡的順序無關。
+    // 只有最後一次渲染算數。先開始卻後存好的會蓋掉較新的副本：兩次的標籤都算，從較早的開始時間算起。
     reset_site();
     store_page( '/dropped/', '12', 500 );
     store_page( '/dropped/', '13', 400 );
-    store_page( '/added/', '12', 300 );
     store_page( '/added/', '13', 350 );
+    store_page( '/added/', '12', 300 );
     store_page( '/dropped/', '12', 200, 'm' );
     Index::changed( [ '12' ] );
     expect_same( [ '/added/', '/dropped/' ], run_job(), 'the latest render of each copy' );
+    expect_same( [ 'd /added/', 'm /dropped/' ], $GLOBALS['asked'], 'not the copy that no longer shows it' );
+    foreach ( [ 'the same page' => [ '12', '12' ], 'it showed the item, the newer one did not' => [ '12', '13' ], 'only the newer one shows it' => [ '13', '12' ] ] as $what => [ $slow, $quick ] ) {
+        reset_site();
+        Index::changed( [ '12' ] );
+        $GLOBALS['now'] += 20;
+        store_page( '/both/', $quick, 10 );
+        store_page( '/both/', $slow, 25 );
+        expect_same( $slow === '12' ? [ '/both/' ] : [], run_job(), 'a render that began before the change and ended after a newer one: ' . $what );
+        expect_same( [], run_job( 60 ), 'gone after that' );
+        store_page( '/both/', '12', 1 );
+        expect_same( [], run_job( 60 ), 'the next copy is current' );
+    }
+    // 註記只對它那一次渲染有效：清掉之後、註記寫入之前就重新產生的副本還在。
+    reset_site();
+    store_page( '/twice/', '12 13', 100 );
+    store_page( '/twice/', '13 12 14', 110 );
+    Index::changed( [ '12', '13', '14' ] );
+    $GLOBALS['after_clear'] = static fn () => store_page( '/twice/', '12', 0 );
+    expect_same( [ '/twice/' ], run_job( 40 ), 'cleared once' );
+    Index::changed( [ '12' ] );
+    expect_same( [ '/twice/' ], run_job( 60 ), 'the copy made before the mark is found by the next change' );
 
     // 已經不在快取裡的副本：不清、不佔名額、留下註記；同一個群組清過一次就夠。
     reset_site();
@@ -484,6 +557,75 @@ namespace {
         expect_same( [], run_job( 60 ), 'nothing is left' );
         expect_same( 0, $GLOBALS['generation_reads'], 'and nothing is asked again' );
     }
+    // 提前快取的網站裡，有些副本在 WordPress 內的本機快取（純 http 的請求、語言網域）：看頁面世代，不問提前快取。
+    reset_site();
+    store_page( '/http/', '12', 500, 'hab12cd34' );
+    store_page( '/language/', '12', 400, 'sab12cd34' );
+    store_page( '/cleared/', '12', 300, 'sab12cd34' );
+    $GLOBALS['purged_at'] = [ '/cleared' => (int) NOW ];
+    Index::changed( [ '12' ] );
+    expect_same( [ [ '/http/', '/language/' ], [] ], [ run_job(), $GLOBALS['asked'] ], 'copies outside the early store' );
+
+    // Nginx、LiteSpeed 與 CDN 逐一清除網址：主頁清過之後，它的分頁在那裡還有副本，只有註記才表示清過。主頁已經清過就不再送；兩種裝置的副本
+    // 是同一個網址。本機快取以群組清除，清過主頁就夠。
+    $site = 'https://example.test:8443';
+    foreach ( [ [ 'nginx' => true ], [ 'litespeed' => true ], [ 'edge' => true, 'local' => true ], [ 'local' => true ] ] as $layers ) {
+        reset_site( [ 'auto_purge' => true ] + $layers );
+        store_page( '/shop/', '12', 900, 's1' );
+        store_page( '/shop/page/2/', '12', 800, 's1' );
+        store_page( '/shop/page/2/', '12', 790, 's2' );
+        store_page( '/shop/page/3/', '13', 780, 's1' );
+        store_page( '/shop/page/4/', '12', 770, 's1' );
+        store_page( '/post/2/', '12', 700, 's1' );
+        store_page( '/post/comment-page-3/', '12', 600, 's1' );
+        store_page( '/2026/12/', '12', 500, 's1' );
+        store_page( '/page/2', '12', 400, 's1' );
+        // 內容變更本身已經清過商店頁、文章與首頁。
+        $GLOBALS['purged_at'] = [ '/shop' => (int) NOW, '/post' => (int) NOW, '/' => (int) NOW ];
+        Index::changed( [ '12' ] );
+        $single = ! isset( $layers['local'] ) || isset( $layers['edge'] );
+        expect_same( [ '/2026/12/' ], run_job(), 'the groups to clear on this server with ' . json_encode( $layers ) );
+        expect_same( array_map( static fn ( string $path ): string => $site . $path, $single
+            ? [ '/shop/page/2/', '/shop/page/4/', '/post/2/', '/post/comment-page-3/', '/2026/12/', '/2026/', '/page/2' ] : [ '/2026/12/' ] ),
+            $GLOBALS['queued'], 'the addresses for the other layers with ' . json_encode( $layers ) );
+        $GLOBALS['queued'] = [];
+        expect_same( [ [], [] ], [ run_job( 60 ), $GLOBALS['queued'] ], 'every address was sent once' );
+    }
+    // 只有分頁顯示它：這裡換掉群組的世代一次，也送出主頁的網址，之後主頁的世代才表示它自己清過；重新產生的主頁照樣找得到。
+    reset_site( [ 'auto_purge' => true, 'nginx' => true ] );
+    store_page( '/shop/', '13', 900, 's1' );
+    store_page( '/shop/page/2/', '12', 800, 's1' );
+    store_page( '/shop/page/3/', '12', 790, 's1' );
+    Index::changed( [ '12' ] );
+    expect_same( [ [ '/shop/' ], [ $site . '/shop/page/2/', $site . '/shop/', $site . '/shop/page/3/' ] ], [ run_job(), $GLOBALS['queued'] ], 'two pages of a list' );
+    foreach ( [ 'the copy that was sent' => [], 'the next copy' => [ '/shop/' ] ] as $what => $expected ) {
+        $expected === [] || store_page( '/shop/', '13', 0, 's1' );
+        $GLOBALS['queued'] = [];
+        Index::changed( [ '13' ] );
+        expect_same( [ $expected, $expected === [] ? [] : [ $site . '/shop/' ] ], [ run_job( 60 ), $GLOBALS['queued'] ], 'a change on the main page later, ' . $what );
+    }
+    // 數字結尾的網址屬於上一層的群組：月份彙整的第 2 頁、數字代稱的頁面、首頁的留言分頁。
+    foreach ( [ '/2026/12/page/2/' => [ '/2026/12/', '/2026/' ], '/24680/' => [ '/24680/', '/' ], '/24680' => [ '/24680', '/' ], '/comment-page-2/' => [ '/', '/' ], '/about/' => [ '/about/', '/about/' ] ] as $page => [ $cleared, $group ] ) {
+        reset_site( [ 'auto_purge' => true, 'nginx' => true ] );
+        store_page( $page, '12', 900, 's1' );
+        Index::changed( [ '12' ] );
+        expect_same( [ [ $cleared ], array_values( array_unique( [ $site . $page, $site . $group ] ) ) ], [ run_job(), $GLOBALS['queued'] ], 'the group of ' . $page );
+    }
+    // 佇列的空位算網址，不算頁數。
+    reset_site( [ 'auto_purge' => true, 'nginx' => true ] );
+    foreach ( range( 2, 6 ) as $n ) {
+        store_page( '/a/page/' . $n . '/', '12', 900 - $n, 's1' );
+        store_page( '/b-' . $n . '/page/2/', '12', 800 - $n, 's1' );
+    }
+    Index::changed( [ '12' ] );
+    $GLOBALS['room'] = 10;
+    run_job();
+    expect_same( array_map( static fn ( string $path ): string => $site . $path, [ '/a/page/2/', '/a/', '/a/page/3/', '/a/page/4/', '/a/page/5/', '/a/page/6/', '/b-2/page/2/', '/b-2/', '/b-3/page/2/', '/b-3/' ] ),
+        $GLOBALS['queued'], 'as many addresses as fit' );
+    $GLOBALS['queued'] = [];
+    run_job( 60 );
+    expect_same( 6, count( $GLOBALS['queued'] ), 'the rest a minute later' );
+
     // WP-Cron 的請求看不出 HTTPS、命令列：提前快取仍然是它的。
     reset_site( [ 'auto_purge' => true, 'local' => true, 'early' => true, 'plain_cron' => true ] );
     store_page( '/early/', '12' );
@@ -641,10 +783,32 @@ namespace {
     Index::clear();
     expect_same( [ null, null ], [ file_text( 'tags.tsv' ), file_text( 'tags.events' ) ], 'a site purge forgets everything' );
 
+    // 有變更、卻沒有排程（儲存的請求開始時工作還排著、存完時已經做完；或另一個程序把較舊的排程清單整份寫回）：清除佇列的復原工作補排。
+    reset_site();
+    Index::recover();
+    Index::changed( [ '12' ] );
+    $GLOBALS['scheduled'] = [];
+    Index::recover();
+    expect_same( [ HOOK => (int) NOW ], $GLOBALS['scheduled'], 'a change that nobody would look up' );
+    $GLOBALS['scheduled'] = [ HOOK => 7 ];
+    Index::recover();
+    expect_same( [ HOOK => 7 ], $GLOBALS['scheduled'], 'an existing event stays' );
+    $GLOBALS['scheduled'] = [];
+    $GLOBALS['settings']['auto_purge'] = false;
+    Index::recover();
+    $GLOBALS['settings']['auto_purge'] = true;
+    $GLOBALS['storage'] = '';
+    Index::recover();
+    $GLOBALS['storage'] = $folder;
+    file_put_contents( $folder . '/tags.events', '' );
+    clearstatcache();
+    Index::recover();
+    expect_same( [], $GLOBALS['scheduled'], 'nothing to recover' );
+
     // 掛鉤與停用外掛。
     $GLOBALS['actions'] = [];
     Index::register();
-    expect_same( [ [ HOOK, [ Index::class, 'run' ], 10, 0 ] ], $GLOBALS['actions'], 'the scheduled hook' );
+    expect_same( [ [ HOOK, [ Index::class, 'run' ], 10, 0 ], [ 'ys_cache_retry_enhance_purge', [ Index::class, 'recover' ], 10, 0 ] ], $GLOBALS['actions'], 'the scheduled hooks' );
     $GLOBALS['scheduled'] = [ HOOK => 5 ];
     Index::cancel();
     expect_same( [], $GLOBALS['scheduled'], 'deactivation removes the event' );
