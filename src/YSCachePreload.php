@@ -78,6 +78,14 @@ final class YSCachePreload {
     private const MAX_PACE = 120.0;
     private const MIN_BUDGET_SECONDS = 10.0;
     private const MEMORY_SHARE = 0.9;
+    /**
+     * 接力（shouldRelay()）：最近兩次由 WP-Cron 開始的預載相隔 150 秒以內、最近一次也在 150 秒內，就算 WP-Cron 跟得上，不接力；
+     * 連續接力最多 120 輪（每輪至少隔一分鐘，約 2 小時），之後交回 WP-Cron。
+     */
+    private const CRON_HEALTHY_SECONDS = 150;
+    public const MAX_RELAYS = 120;
+    /** 迴路請求開始的一輪與上一輪開始至少相隔幾秒（loopbackWait()）：同 WP-Cron 的排程，設定的「每分鐘頁數」才成立。 */
+    public const RUN_SPACING = 60;
     /** 文章編輯畫面「不要快取這個頁面」存的 post meta（值是 '1'）；整批預載一次最多查 500 篇。 */
     public const NEVER_CACHE_META = '_ys_cache_never_cache';
     private const MAX_NEVER = 500;
@@ -108,6 +116,8 @@ final class YSCachePreload {
     private static array $checkpointed = [ 0, false ];
     /** 勾了「不要快取這個頁面」的網址（neverCached()），每次執行只查一次；null 表示還沒查。 */
     private static ?array $neverCache = null;
+    /** 這次執行由迴路請求開始（排入即開始、接力或補作業，見 YSCacheCatchUp），不是 WP-Cron 自己排到的。 */
+    private static bool $loopback = false;
     /** mutate() 正持有 preload.lock：致命錯誤跳過它的 finally 時一直是 true（見 mutate()）。 */
     private static bool $locking = false;
 
@@ -223,10 +233,13 @@ final class YSCachePreload {
         self::$checkpointed = [ 0, false ];
         // 之後的 shutdown 函式若又排入路徑，會再登記一次。
         self::$persistScheduled = false;
-        if ( ( $paths === [] && ! $full ) || $written ) {
+        if ( $paths === [] && ! $full ) {
             return;
         }
-        self::write( $paths, $full );
+        // 已登入的使用者清除了頁面：立刻開始一輪預載，不必等下一次 WP-Cron（YSCacheCatchUp::kick() 自己判斷要不要送）。
+        if ( ( $written || self::write( $paths, $full ) ) && class_exists( YSCacheCatchUp::class ) ) {
+            YSCacheCatchUp::kick();
+        }
     }
 
     /** 寫入佇列，回傳是否寫入了。 */
@@ -389,6 +402,11 @@ final class YSCachePreload {
         }
     }
 
+    /** 下一次 run() 是迴路請求開始的（YSCacheCatchUp 的端點呼叫）：不算進 WP-Cron 的間隔（shouldRelay()）。 */
+    public static function startedByLoopback(): void {
+        self::$loopback = true;
+    }
+
     /** WP-Cron 回呼：處理佇列，最多約 40 秒。 */
     public static function run(): void {
         if ( ! wp_doing_cron() && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
@@ -439,10 +457,18 @@ final class YSCachePreload {
         }
         $directory = YSCacheEarly::directory();
         $host = $languageDomain ? YSCacheEarly::storeHost() : YSCacheEarly::host();
+        $commandLine = defined( 'WP_CLI' ) && WP_CLI;
+        // WP-Cron 自己排到的執行記下時間（另一輪正在跑、拿不到鎖時也記）：接力據此判斷 WP-Cron 跟不跟得上。
+        $byCron = ! self::$loopback && ! $commandLine;
+        self::$loopback = false;
+        if ( $byCron && self::directoryReady( $directory ) ) {
+            self::noteCron( $directory, time() );
+        }
         $runLock = self::directoryReady( $directory ) ? self::openLock( $directory . self::RUN_LOCK ) : null;
         if ( $runLock === null ) {
             return;
         }
+        $relay = false;
         // ALTERNATE_WP_CRON 讓 WP-Cron 在訪客的請求裡執行：在 /de/ 這類請求裡 TranslatePress 替 home_url() 加上語言前綴，WordPress
         // 就認不出 sitemap 與佇列裡的網址是哪一頁，購物車等私有頁與取消的預載對象會混進清單。執行期間請它不要加（它自己提供的篩選器），
         // 清單才與 wp-cron.php 裡算出的相同；換算各語言網址時 YSCacheIntegrations::urlForLanguage() 另外跳過整個檢查，不受影響。
@@ -544,7 +570,12 @@ final class YSCachePreload {
                 $never ??= array_flip( self::neverCached( $host ) );
                 return isset( $never[ $item ] );
             };
-            self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay, null, $exclude );
+            // 這一輪開始渲染的時間：迴路請求開始的下一輪至少隔 60 秒（loopbackWait()）。
+            self::mutate( $directory, static function ( array $state ): array {
+                $state['run_at'] = time();
+                return $state;
+            } );
+            $summary = self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay, null, $exclude );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。等著重新檢查的路徑（withFull()）不必
             // 等：一直轉址的網址很多、又常清除全站時，佇列可能永遠清不空。全部查完後，略過的路徑比上次檢查時少（有頁面恢復了）再檢查一次。
             $state = self::readState( $directory );
@@ -562,11 +593,68 @@ final class YSCachePreload {
                     return $state;
                 } );
             }
+            // 接力：還有工作而 WP-Cron 跟不上時，釋放鎖之後直接派送下一輪（先釋放，下一輪才拿得到鎖）。命令列的一輪不接力。
+            $state = self::readState( $directory );
+            $relay = ! $commandLine && class_exists( YSCacheCatchUp::class ) && self::shouldRelay( $state, $summary, time() );
+            if ( $relay || ( $state['pending'] === [] && $state['relays'] > 0 ) ) {
+                self::mutate( $directory, static function ( array $state ) use ( $relay ): array {
+                    $state['relays'] = $relay ? min( self::MAX_RELAYS, $state['relays'] + 1 ) : 0;
+                    return $state;
+                } );
+            }
         } finally {
             remove_filter( 'trp_skip_add_language_to_home_url', $plainHome, 99 );
             flock( $runLock, LOCK_UN );
             fclose( $runLock );
         }
+        if ( $relay ) {
+            YSCacheCatchUp::relay();
+        }
+    }
+
+    /**
+     * 這一輪結束後要不要直接派送下一輪（接力，YSCacheCatchUp::relay()）。全部符合才接力：
+     * - WP-Cron 跟不上：最近兩次由 WP-Cron 開始的預載相隔超過 150 秒，或最近一次已超過 150 秒（主機排程每 15 分鐘、
+     *   停用 WP-Cron 又沒有主機排程、快取命中太多而沒有請求觸發 WP-Cron）。WP-Cron 每分鐘都有跑時照每分鐘一輪，不額外加重負載。
+     * - 佇列裡還有工作，而且這一輪是正常用完時間或頁數（不是錯誤、回應太慢或記憶體不足，那些情況交給下一次 WP-Cron）。
+     * - 伺服器不慢：平均回應時間 2 秒以內（超過時 pagesFor() 已在減量，不再連續跑）。
+     * - 連續接力不到 120 輪（約 2 小時）；WP-Cron 開始的一輪或佇列清空時重新計算。
+     *
+     * @param array{stopped:string} $summary process() 的結果
+     */
+    public static function shouldRelay( array $state, array $summary, int $now ): bool {
+        $cronKeepsUp = $state['cron_at'] > 0 && $now - $state['cron_at'] <= self::CRON_HEALTHY_SECONDS
+            && $state['cron_gap'] > 0 && $state['cron_gap'] <= self::CRON_HEALTHY_SECONDS;
+        return ! $cronKeepsUp && $state['pending'] !== [] && in_array( $summary['stopped'] ?? '', [ 'budget', 'limit' ], true )
+            && ( $state['pace'] === null || $state['pace'] <= 2.0 ) && $state['relays'] < self::MAX_RELAYS;
+    }
+
+    /**
+     * 迴路請求（排入即開始、接力）開始一輪前要等幾秒：上一輪開始不到 60 秒時等到滿 60 秒。設定的「每分鐘頁數」是每一輪的上限，
+     * 原本靠 WP-Cron 每分鐘一輪維持；這一輪若很快就用完頁數，立刻開始下一輪會超過設定。等待發生在開始預載的端點自己的請求裡，
+     * 不在 wp-cron.php（那裡多等會讓 WP-Cron 的 60 秒鎖過期）。
+     */
+    public static function loopbackWait( int $now ): int {
+        $directory = YSCacheEarly::directory();
+        if ( ! self::directoryReady( $directory ) ) {
+            return 0;
+        }
+        $runAt = self::readState( $directory )['run_at'];
+        return $runAt > 0 && $runAt <= $now ? max( 0, $runAt + self::RUN_SPACING - $now ) : 0;
+    }
+
+    /** 記下 WP-Cron 開始的這一輪：與上一次相隔多久（同一分鐘內重複的不算），並重新計算連續接力的輪數。 */
+    private static function noteCron( string $directory, int $now ): void {
+        $state = self::readState( $directory );
+        if ( $state['cron_at'] > 0 && $now - $state['cron_at'] < 30 ) {
+            return;
+        }
+        self::mutate( $directory, static function ( array $state ) use ( $now ): array {
+            $state['cron_gap'] = $state['cron_at'] > 0 && $now > $state['cron_at'] ? $now - $state['cron_at'] : 0;
+            $state['cron_at'] = $now;
+            $state['relays'] = 0;
+            return $state;
+        } );
     }
 
     /** 這個程序的 home_url() 就是網站本身的網域（drop-in 服務的主機），不是多語外掛換成的語言網域。 */
@@ -1956,6 +2044,12 @@ final class YSCachePreload {
             // 學到的網址與平均回應時間不屬於某個外掛版本，升級後保留；淘汰舊網址由 absorbSeen() 與 visited() 負責。
             'seen'          => self::seenItems( $data['seen'] ?? null, $now ),
             'pace'          => self::paceValue( $data['pace'] ?? null ),
+            // WP-Cron 開始的上一輪（時間與再上一輪相隔的秒數）與連續接力的輪數（shouldRelay()）。
+            'cron_at'       => self::number( $data['cron_at'] ?? 0 ),
+            'cron_gap'      => self::number( $data['cron_gap'] ?? 0 ),
+            'relays'        => min( self::MAX_RELAYS, self::number( $data['relays'] ?? 0 ) ),
+            // 上一輪開始渲染的時間（loopbackWait()）。
+            'run_at'        => self::number( $data['run_at'] ?? 0 ),
         ];
         foreach ( is_array( $data['pending'] ?? null ) ? $data['pending'] : [] as $path => $seq ) {
             if ( count( $state['pending'] ) >= self::MAX_PENDING ) {
