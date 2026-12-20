@@ -214,6 +214,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
     </aside>
     <div class="ys-cache-main">
     <div class="ys-cache-status" data-settings-status role="status" aria-live="polite"></div>
+    <?php \YangSheep\Cache\Admin\YSCacheAdmin::preloadNotice(); ?>
     <?php if ( '' !== $blocking ) : ?>
         <p class="notice notice-warning" data-blocking="<?php echo esc_attr( $blocking ); ?>"><?php echo esc_html( \YangSheep\Cache\YSCache::blockingNotice( $blocking ) ); ?></p>
     <?php endif; ?>
@@ -436,128 +437,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <?php esc_html_e( 'Prefetch links on hover', 'ys-cache' ); ?>
             </label>
             <p class="description" id="ys-cache-prefetch-help"><?php esc_html_e( 'While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading; a mode or eagerness that another plugin or custom code sets for it is kept. Other browsers that support <link rel="prefetch">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, the login page, the first 30 path rules under Exclusions, feeds, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected.', 'ys-cache' ); ?></p>
-            <?php if ( $preloadStatus !== null || $earlyStats !== null ) : ?>
-                <div id="ys-cache-preload-status" data-preload-status>
-                    <?php if ( $preloadStatus !== null ) : ?>
-                        <?php
-                        $preloadPending = number_format_i18n( max( 0, (int) ( $preloadStatus['pending'] ?? 0 ) ) );
-                        $preloadLastRun = (int) ( $preloadStatus['last_run'] ?? 0 );
-                        $preloadRendered = max( 0, (int) ( $preloadStatus['last_rendered'] ?? 0 ) );
-                        // 上次預載錯誤：路徑解碼、裝置與原因翻譯後的說明（舊版只記下英文說明時照原樣顯示）。
-                        $preloadError = YangSheep\Cache\Admin\YSCacheAdmin::preloadError( $preloadStatus );
-                        ?>
-                        <p class="description"><?php
-                            if ( $preloadLastRun > 0 ) {
-                                echo esc_html( sprintf(
-                                    /* translators: 1: number of pages waiting to preload, 2: date and time, 3: number of pages rendered. */
-                                    _n( 'Preload queue: %1$s pending. Last run: %2$s, %3$s page rendered.', 'Preload queue: %1$s pending. Last run: %2$s, %3$s pages rendered.', $preloadRendered, 'ys-cache' ),
-                                    $preloadPending,
-                                    wp_date( 'Y-m-d H:i:s', $preloadLastRun ),
-                                    number_format_i18n( $preloadRendered )
-                                ) );
-                            } else {
-                                /* translators: %s: number of pages waiting to preload. */
-                                echo esc_html( sprintf( __( 'Preload queue: %s pending. Preload has not run yet.', 'ys-cache' ), $preloadPending ) );
-                            }
-                        ?></p>
-                        <?php // PixelYourSite 讓預載暫停時，完整預載的旗標會留著但不會執行，只顯示暫停的說明。 ?>
-                        <?php if ( ! empty( $preloadStatus['full'] ) && ! YangSheep\Cache\Admin\YSCacheAdmin::preloadPaused( $preloadStatus ) ) : ?>
-                            <p class="description"><?php esc_html_e( 'A full preload of all public pages starts on the next run.', 'ys-cache' ); ?></p>
-                        <?php endif; ?>
-                        <?php if ( $preloadError !== '' ) : ?>
-                            <p class="description" data-preload-error><?php echo esc_html( $preloadError ); ?></p>
-                        <?php endif; ?>
-                        <?php
-                        $preloadCoverage = is_array( $preloadStatus['coverage'] ?? null ) ? $preloadStatus['coverage'] : null;
-                        $preloadSkipped = max( 0, (int) ( $preloadStatus['skipped'] ?? 0 ) );
-                        $preloadNotes = is_array( $preloadStatus['notes'] ?? null ) ? $preloadStatus['notes'] : [];
-                        ?>
-                        <?php if ( $preloadCoverage !== null && (int) $preloadCoverage['paths'] > 0 ) : ?>
-                            <p class="description" data-preload-coverage><?php
-                                echo esc_html( sprintf(
-                                    /* translators: 1: date and time, 2: number of preload addresses, 3: addresses cached for desktop, 4: addresses cached for phones. */
-                                    _n( 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload address.', 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload addresses.', (int) $preloadCoverage['paths'], 'ys-cache' ),
-                                    wp_date( 'Y-m-d H:i', (int) $preloadCoverage['at'] ),
-                                    number_format_i18n( (int) $preloadCoverage['paths'] ),
-                                    number_format_i18n( (int) $preloadCoverage['desktop'] ),
-                                    number_format_i18n( (int) $preloadCoverage['phone'] )
-                                ) );
-                            ?></p>
-                        <?php endif; ?>
-                        <?php
-                        $preloadQuery = is_array( $preloadStatus['query'] ?? null ) ? $preloadStatus['query'] : null;
-                        $preloadQueryCount = $preloadQuery !== null ? max( 0, (int) $preloadQuery['count'] ) : 0;
-                        $preloadQueryExample = $preloadQueryCount > 0 && is_string( $preloadQuery['examples'][0] ?? null ) ? $preloadQuery['examples'][0] : '';
-                        ?>
-                        <?php if ( $preloadQueryCount > 0 && $preloadQueryExample !== '' ) : ?>
-                            <p class="description" data-preload-query><?php
-                                echo esc_html( sprintf(
-                                    /* translators: 1: number of addresses, 2: an example address with a query string. */
-                                    _n( '%1$s public address has a query string that is not cached separately, for example %2$s, so WordPress renders it on every visit and preload skips it.', '%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them.', $preloadQueryCount, 'ys-cache' ),
-                                    number_format_i18n( $preloadQueryCount ),
-                                    // 例子截在 300 位元組，可能切在百分比編碼的中文字中間：解碼後去掉殘缺的位元組，不讓整段說明變成空白。
-                                    YangSheep\Cache\Admin\YSCacheAdmin::displayPath( $preloadQueryExample )
-                                ) );
-                            ?></p>
-                        <?php endif; ?>
-                        <?php if ( $preloadSkipped > 0 ) : ?>
-                            <p class="description" data-preload-skipped><?php
-                                echo esc_html( sprintf(
-                                    /* translators: %s: number of pages. */
-                                    _n( '%s page redirects, no longer exists or cannot be cached. Preload checks it again after 6 hours or when it is purged.', '%s pages redirect, no longer exist or cannot be cached. Preload checks them again after 6 hours or when they are purged.', $preloadSkipped, 'ys-cache' ),
-                                    number_format_i18n( $preloadSkipped )
-                                ) );
-                            ?></p>
-                            <?php if ( $preloadNotes ) : ?>
-                                <ul class="ys-cache-preload-notes">
-                                    <?php foreach ( $preloadNotes as $notePath => $note ) : ?>
-                                        <li><code><?php echo esc_html( YangSheep\Cache\Admin\YSCacheAdmin::displayPath( (string) $notePath ) ); ?></code> <?php echo esc_html( is_array( $note ) ? YangSheep\Cache\Admin\YSCacheAdmin::preloadNote( $note ) : '' ); ?></li>
-                                    <?php endforeach; ?>
-                                </ul>
-                            <?php endif; ?>
-                        <?php endif; ?>
-                        <?php // 預載與其他背景工作（清除其他頁面、Enhance 重試、防護彙總…）任何一項等 WP-Cron 太久都在這裡提醒。 ?>
-                        <?php if ( is_array( $jobLateness ?? null ) && ! empty( $jobLateness['late'] ) ) : ?>
-                            <div class="notice notice-warning inline" data-preload-overdue data-jobs-overdue>
-                                <p><?php
-                                    $lateJobs = [];
-                                    foreach ( $jobLateness['hooks'] as $lateHook => $lateSeconds ) {
-                                        $lateJobs[] = YangSheep\Cache\YSCacheCatchUp::label( (string) $lateHook ) . ' (' . human_time_diff( time() - (int) $lateSeconds, time() ) . ')';
-                                    }
-                                    echo esc_html( YangSheep\Cache\Admin\YSCacheAdmin::sentences( [
-                                        sprintf(
-                                            /* translators: %s: list of background jobs, each with how long it has been waiting, such as "Preload (2 hours)". */
-                                            __( 'Background jobs have been waiting for WP-Cron: %s.', 'ys-cache' ),
-                                            implode( ', ', $lateJobs )
-                                        ),
-                                        ! empty( $jobLateness['cron_disabled'] )
-                                            ? __( 'WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php every minute, for example:', 'ys-cache' )
-                                            : __( 'WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:', 'ys-cache' ),
-                                    ] ) );
-                                ?></p>
-                                <p><code><?php echo esc_html( '* * * * * curl -fsS -o /dev/null ' . site_url( 'wp-cron.php' ) ); ?></code></p>
-                                <p class="description"><?php
-                                    echo esc_html( ! empty( $jobLateness['last'] )
-                                        /* translators: %s: date and time. */
-                                        ? sprintf( __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. Last catch-up: %s.', 'ys-cache' ), wp_date( 'Y-m-d H:i:s', (int) $jobLateness['last'] ) )
-                                        : __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. It has not been needed yet.', 'ys-cache' ) );
-                                ?></p>
-                            </div>
-                        <?php endif; ?>
-                    <?php endif; ?>
-                    <?php if ( $earlyStats !== null ) : ?>
-                        <?php $earlyEntries = max( 0, (int) ( $earlyStats['entries'] ?? 0 ) ); ?>
-                        <p class="description"><?php
-                            echo esc_html( sprintf(
-                                /* translators: 1: number of cached page entries, 2: storage size such as 2 MB. */
-                                _n( 'Early cache storage: %1$s entry, %2$s.', 'Early cache storage: %1$s entries, %2$s.', $earlyEntries, 'ys-cache' ),
-                                number_format_i18n( $earlyEntries ),
-                                size_format( max( 0, (int) ( $earlyStats['bytes'] ?? 0 ) ), 1 )
-                            ) );
-                        ?></p>
-                    <?php endif; ?>
-                </div>
-            <?php endif; ?>
+            <?php echo YangSheep\Cache\Admin\YSCacheAdmin::preloadStatusHtml( $settings, $preloadStatus, $earlyStats, $jobLateness ?? null, $earlyActive ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- 內部所有文字與屬性皆已跳脫。 ?>
             <div class="ys-cache-grid ys-cache-asset-exclusions">
                 <label for="ys-cache-ignore-params"><?php esc_html_e( 'Additional ignored query parameters', 'ys-cache' ); ?>
                     <textarea id="ys-cache-ignore-params" name="ignore_params" rows="3" data-max-bytes="12000" placeholder="example_campaign" aria-describedby="ys-cache-ignore-params-help"><?php echo esc_textarea( $ignoreParams ); ?></textarea>
@@ -937,6 +817,10 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
         <div class="ys-cache-form-footer"><button type="submit" class="button button-primary"><?php esc_html_e( 'Save settings', 'ys-cache' ); ?></button></div>
     </form>
     <?php \YangSheep\Cache\Admin\YSCacheGuardAdmin::render(); ?>
+    <?php // 「立即預載」表單放在主設定表單之外，按鈕透過 form 屬性送出至 admin-post.php，避免巢狀表單。 ?>
+    <form id="ys-cache-preload-now" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php?action=' . \YangSheep\Cache\Admin\YSCacheAdmin::PRELOAD_NOW ) ); ?>">
+        <?php wp_nonce_field( \YangSheep\Cache\Admin\YSCacheAdmin::PRELOAD_NOW ); ?>
+    </form>
     </div>
     </div>
 </div>

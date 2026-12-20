@@ -2311,3 +2311,36 @@ msgstr "無法解析目標頁面的網址。"
 #, php-format
 msgid "Cache purge finished for %s."
 msgstr "%s 的快取清除已完成。"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "Preload now"
+msgstr "立即預載"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "You do not have permission to start preloading."
+msgstr "你沒有啟動預載的權限。"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "A full preload of all public pages has been queued and will start on the next run."
+msgstr "所有公開頁面的完整預載已排入佇列，將在下一次執行時開始。"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "Preload could not be queued because preloading or the early cache is not active."
+msgstr "無法排入預載，因為預載功能或提前快取目前沒有作用。"
+
+#. translators: %s: average preload response time in seconds, formatted to one decimal place.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Average preload response time: %s seconds."
+msgstr "預載平均回應時間：%s 秒。"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "Preload is running slower because pages respond slowly."
+msgstr "因為頁面回應較慢，預載已放慢速度。"
+
+#. translators: %s: number of addresses learned from visitors.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "%s address learned from visitors is preloaded after the listed pages."
+msgid_plural "%s addresses learned from visitors are preloaded after the listed pages."
+msgstr[0] "有 %s 個從訪客學到的網址會在上述頁面之後預載。"

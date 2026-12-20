@@ -76,10 +76,13 @@ final class YSCacheInvalidation {
         'wpcf7_contact_form', 'wpforms', 'jet-form-builder', 'kadence_form', 'mc4wp-form', 'metform-form', 'everest_form', 'sureforms_form',
         'forminator_forms', 'forminator_polls', 'forminator_quizzes',
         // 頁面產生器的頁首、頁尾、浮動按鈕、彈窗與列表範本：Elementor 與它的擴充（Header Footer、ElementsKit、Royal、Happy）、JetThemeCore／JetEngine、
-        // Bricks、Divi、Beaver Builder。
-        'elementor_library', 'elementor_component', 'e-floating-buttons', 'elementor-hf', 'elementskit_template', 'elementskit_content',
+        // Bricks、Divi、Beaver Builder、Oxygen、Breakdance、Brizy。
+        'elementor_library', 'elementor_component', 'elementor_snippet', 'elementor_font', 'elementor_icons',
+        'e-floating-buttons', 'elementor-hf', 'elementskit_template', 'elementskit_content',
         'wpr_templates', 'wpr_mega_menu', 'ha_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'bricks_template',
-        'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'fl-builder-template', 'fl-theme-layout',
+        'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'et_code_snippet', 'et_theme_options',
+        'fl-builder-template', 'fl-theme-layout', 'ct_template',
+        'breakdance_template', 'breakdance_header', 'breakdance_footer', 'breakdance_block', 'brizy-layout', 'brizy-global-block',
         // 佈景的頁首、頁尾與共用區塊：Blocksy、Kadence、GeneratePress、Astra、OceanWP、Flatsome（blocks）、WoodMart（cms_block）。
         'ct_content_block', 'kadence_element', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'gp_elements',
         'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
@@ -383,6 +386,8 @@ final class YSCacheInvalidation {
         }
         // Woo Discount Rules 可以只切換規則狀態而不觸發儲存 hook，從後台 AJAX 請求判斷。
         add_action( 'admin_init', [ $this, 'discountRulesRequest' ], 10, 0 );
+        // ACF 選項頁（優先序 20：ACF 存完值之後）：選項頁常放頁首、頁尾與全站橫幅，不走文章 hook。
+        add_action( 'acf/save_post', [ $this, 'acfSaved' ], 20, 1 );
         // SEO Pack 清空 slug 翻譯時刪掉資料後就略過 trp_update_*_slug，String Translation 的刪除鈕也沒有任何掛鉤：
         // 從它的 AJAX 請求判斷（在它的處理器之前執行，處理器最後會 wp_die()，shutdown 的清除照常送出）。
         foreach ( self::SLUG_TRANSLATION_TYPES as $type ) {
@@ -2052,6 +2057,30 @@ final class YSCacheInvalidation {
             }
             $this->mark();
         }
+    }
+
+    /**
+     * ACF 存檔完成後（acf/save_post 優先序 20）：非數字且非 user_／term_／comment_／block_ 開頭的 post_id（例如 options 或自訂選項頁 ID）
+     * 視為全站選項頁變更，清除全站。前台的 acf_form() 也會觸發這個掛鉤，因此要求目前使用者具備 edit_posts 權限，避免訪客或一般會員清掉全站。
+     */
+    public function acfSaved( $postId = '' ): void {
+        if ( ! is_string( $postId ) || ! function_exists( 'current_user_can' ) || ! current_user_can( 'edit_posts' ) ) {
+            return;
+        }
+        $id = trim( $postId );
+        if ( $id === '' || is_numeric( $id ) ) {
+            return;
+        }
+        $lower = strtolower( $id );
+        foreach ( [ 'user_', 'term_', 'comment_', 'block_' ] as $prefix ) {
+            if ( str_starts_with( $lower, $prefix ) ) {
+                return;
+            }
+        }
+        if ( class_exists( YSCacheGuard::class ) ) {
+            YSCacheGuard::setTrigger( 'acf:' . $id );
+        }
+        $this->mark();
     }
 
     /**

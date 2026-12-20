@@ -364,9 +364,12 @@ namespace {
     expect_same( '/ab/', $display( "/a\xffb/" ), 'Keep only visible ASCII of a raw address with an invalid byte' );
 
     // 設定頁的說明句子以可翻譯的分隔接起來（YSCacheAdmin::sentences()，中文翻成不加空白）：不直接印半形空白，中文的句號後面
-    // 才不會多一個空格。
-    expect_same( [ 0, 3 ], [ preg_match_all( "~echo\s+'\s+'|,\s*'\s+',|\?\s*'\s+'\s*:~", $template ), substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::sentences( ' ) ],
-        'The settings page joins sentences with the translatable separator' );
+    // 才不會多一個空格。預載狀態區塊抽到 YSCacheAdmin::preloadStatusHtml() 與自動更新共用，兩處一起檢查。
+    expect_same( [ 0, 2, 2 ], [
+        preg_match_all( "~echo\s+'\s+'|,\s*'\s+',|\?\s*'\s+'\s*:~", $template ),
+        substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::sentences( ' ),
+        substr_count( $admin, 'self::sentences( $paceSentences )' ) + substr_count( $admin, 'echo esc_html( self::sentences( [' ),
+    ], 'The settings page joins sentences with the translatable separator' );
     // 中文以 languages/ys-cache-zh_TW.po 的譯文檢查（只讀單行的條目，夠這裡用）。
     preg_match_all( '~^(?:msgctxt "((?:[^"\\\\]|\\\\.)*)"\n)?msgid "((?:[^"\\\\]|\\\\.)+)"\nmsgstr "((?:[^"\\\\]|\\\\.)*)"$~m',
         (string) file_get_contents( dirname( __DIR__ ) . '/languages/ys-cache-zh_TW.po' ), $poEntries, PREG_SET_ORDER );
@@ -391,8 +394,11 @@ namespace {
 
     // 設定頁的「上次預載錯誤」（YSCacheAdmin::preloadError()）：依預載記下的欄位組出翻譯後的說明，路徑解碼、裝置與原因都翻譯，
     // 原因與冷卻清單相同；PixelYourSite 讓預載暫停時說明原因；舊版只記下英文說明時照原樣顯示。
-    expect_same( 0, substr_count( $template, "preloadStatus['last_error']" ), 'The settings page does not print the English error itself' );
-    expect_same( 1, substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::preloadError( $preloadStatus )' ), 'The settings page shows the translated error' );
+    expect_same( 0, substr_count( $template . $admin, "preloadStatus['last_error']" ), 'The settings page does not print the English error itself' );
+    expect_same( [ 1, 1 ], [
+        substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::preloadStatusHtml( ' ),
+        substr_count( $admin, 'self::preloadError( $preloadStatus )' ),
+    ], 'The settings page shows the translated error' );
     $preloadError = [ YangSheep\Cache\Admin\YSCacheAdmin::class, 'preloadError' ];
     $refused = [ 'last_error' => '/tag/%e7%a6%ae%e7%9b%92/ (phone): HTTP 200, not cached',
         'last_failure' => [ 'reason' => 'request', 'path' => '/tag/%e7%a6%ae%e7%9b%92/', 'device' => 'm', 'status' => 200, 'error' => '' ] ];
@@ -433,9 +439,9 @@ namespace {
         $paused, $refused, $legacy, [], [ 'last_failure' => 'pixelyoursite' ], [ 'last_failure' => [ 'reason' => 'request' ] ],
         [ 'last_error' => 'Paused: PixelYourSite sends server events while rendering', 'last_failure' => null ],
     ] ), 'Only a recorded PixelYourSite pause counts as paused' );
-    expect_same( 1, substr_count( $template, 'if ( ! empty( $preloadStatus[\'full\'] ) && ! YangSheep\Cache\Admin\YSCacheAdmin::preloadPaused( $preloadStatus ) )' ),
+    expect_same( 1, substr_count( $admin, 'if ( ! empty( $preloadStatus[\'full\'] ) && ! self::preloadPaused( $preloadStatus ) )' ),
         'Hide the full-preload line while preload is paused' );
-    expect_same( 1, substr_count( $template, "'A full preload of all public pages starts on the next run.'" ), 'The full-preload line is printed in one place' );
+    expect_same( 1, substr_count( $template . $admin, "'A full preload of all public pages starts on the next run.'" ), 'The full-preload line is printed in one place' );
 
     // TranslatePress 在某些請求裡不執行（「只翻譯某些路徑」時，區塊編輯器的 REST 請求與 WP-Cron 都不在指定的路徑裡）：SEO Pack 的 slug
     // 翻譯沒有掛上。轉換期間暫時掛上，否則清除與預載的是 /de/hello-world/，訪客看到的 /de/hallo-welt/ 會留下舊內容。
