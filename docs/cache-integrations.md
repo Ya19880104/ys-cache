@@ -246,7 +246,7 @@ Some pages show the change only when they expire:
 
 - Lists on more than 100 pages, such as the latest products in the footer of the whole site, do not pick up a new item earlier. Pages that already show a changed item are cleared however many there are.
 - Lists sorted by sales, the number of items next to a category, and the stock quantity on pages that contain a whole product page, such as `[product_page]`
-- Related products do not pick up a new product earlier. Neither does a list that a theme or plugin reads with its own database query.
+- Related products do not pick up a new product earlier, nor one that is back in stock when WooCommerce hides out of stock items. Neither does a list that a theme or plugin reads with its own database query.
 - The full text in a Latest Posts block, after the text was edited
 - With a persistent object cache, the new image of a product in WooCommerce's Recent Product Reviews widget
 - Parts of a page that another plugin stores itself, such as Elementor's element cache: the page is rendered again, but that plugin still prints its stored part
@@ -259,7 +259,7 @@ If a theme or plugin shows an item in a way that WordPress cannot see, it can re
 do_action( 'ys_cache_shows_post', $post_id );
 ```
 
-The records are in the cache directory and are deleted when the whole site is cleared. Changes made with WP-CLI as a user other than the web server's are not looked up. Nothing is recorded when automatic purging is off or with YS CLOUD, which can only clear the whole site. To turn this off, add `define( 'YS_CACHE_TAGS', false );` to `wp-config.php`.
+The records are in the cache directory and are deleted when the whole site is cleared. Changes made with WP-CLI as a user other than the web server's are not looked up. If the server runs WP-Cron with WP-CLI, run it as the web server's user: as another user, no change is looked up. Nothing is recorded when automatic purging is off or with YS CLOUD, which can only clear the whole site. To turn this off, add `define( 'YS_CACHE_TAGS', false );` to `wp-config.php`.
 
 ### Response headers
 
@@ -660,7 +660,7 @@ WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪�
 
 - 出現在超過 100 個頁面的清單（例如全站頁尾的最新商品），不會為了新內容提前更新。已經顯示這篇內容的頁面不論多少都會清除。
 - 依銷量排序的清單、分類旁邊的項目數量，以及放了整個商品頁內容（例如 `[product_page]`）的頁面上的庫存數量
-- 相關商品不會為了新商品提前更新；佈景主題或外掛自己查詢資料庫列出的清單也一樣。
+- 相關商品不會為了新商品提前更新；WooCommerce 設定隱藏缺貨商品時，恢復有貨的商品也一樣。佈景主題或外掛自己查詢資料庫列出的清單，也不會為了新內容提前更新。
 - 「最新文章」區塊顯示的全文，在內文修改之後
 - 使用持久性物件快取時，WooCommerce「近期商品評論」小工具裡的新商品圖片
 - 其他外掛自己存起來的頁面片段，例如 Elementor 的元件快取：頁面會重新產生，但那個外掛仍輸出它存的片段
@@ -673,7 +673,7 @@ WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪�
 do_action( 'ys_cache_shows_post', $post_id );
 ```
 
-紀錄放在快取目錄裡，清除全站時一併刪除。用網頁伺服器以外的使用者執行 WP-CLI 所做的變更不會查詢。關閉自動清除，或使用只能清除全站的 YS CLOUD 時，不做紀錄。要關閉這項功能，請在 `wp-config.php` 加上 `define( 'YS_CACHE_TAGS', false );`。
+紀錄放在快取目錄裡，清除全站時一併刪除。用網頁伺服器以外的使用者執行 WP-CLI 所做的變更不會查詢。主機若以 WP-CLI 執行 WP-Cron，請用網頁伺服器的使用者執行：換成其他使用者，所有變更都不會查詢。關閉自動清除，或使用只能清除全站的 YS CLOUD 時，不做紀錄。要關閉這項功能，請在 `wp-config.php` 加上 `define( 'YS_CACHE_TAGS', false );`。
 
 #### 回應標頭
 
