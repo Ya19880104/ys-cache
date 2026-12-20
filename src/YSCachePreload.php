@@ -1806,10 +1806,11 @@ final class YSCachePreload {
     /**
      * 在 preload.lock 排他鎖內讀取、修改並寫回佇列。
      *
-     * 鎖內遇到攔不到的致命錯誤（WP-Cron 的預載讀寫大佇列時記憶體用盡、執行時間上限）時，finally 不會執行，鎖要到請求結束才釋放。
+     * 鎖內遇到攔不到的致命錯誤（WP-Cron 的預載讀寫大佇列時記憶體用盡、執行時間上限）時，finally 不會執行。鎖何時釋放依 PHP 版本而定：
+     * 實測 8.5.13 在 shutdown 函式之前就釋放，8.5.4 要到請求結束。
      * flock() 的鎖屬於各自開啟的檔案，同一個程序以新的檔案代號再加鎖也要等：同一個請求之後的 shutdown 函式（清除後的 checkpoint()
      * 與 persist()）會永遠等下去（等待不花 CPU 時間，Linux 上的執行時間上限不會中止它），還擋住其他要寫佇列的請求，PHP-FPM 的
-     * worker 很快就會用完。所以這時放棄寫入：這個請求排入的路徑不會預載，鎖在請求結束時釋放。
+     * worker 很快就會用完。所以這時放棄寫入，這個請求排入的路徑不會預載。
      */
     private static function mutate( string $directory, callable $change ): bool {
         if ( self::$locking ) {

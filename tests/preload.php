@@ -493,7 +493,8 @@ namespace {
     };
 
     // 子程序（這個檔案以 --locked-fatal <儲存區目錄> 執行）：讀取佇列時記憶體用盡（攔不到的致命錯誤，發生在 preload.lock 裡），
-    // 之後的 shutdown 函式照常執行，再寫一次佇列（逐頁清除後的 checkpoint()）。先回報鎖是否仍被這個請求持有，寫入回來後再回報一次。
+    // 之後的 shutdown 函式照常執行，再寫一次佇列（逐頁清除後的 checkpoint()）。先回報這個請求的加鎖旗標，寫入回來後再回報一次。
+    // 鎖本身的狀態只供判讀：PHP 8.5.4 這時仍持有它，8.5.13 已經先釋放。
     if ( ( $argv[1] ?? '' ) === '--locked-fatal' ) {
         $directory = (string) ( $argv[2] ?? '' );
         define( 'ABSPATH', $directory . '/public/' );
@@ -507,6 +508,7 @@ namespace {
             $other = fopen( $directory . '/preload.lock', 'c+b' );
             echo flock( $other, LOCK_EX | LOCK_NB ) ? "lock free\n" : "lock held\n";
             fclose( $other );
+            echo ( new ReflectionProperty( Preload::class, 'locking' ) )->getValue() ? "guard set\n" : "guard clear\n";
             Preload::purgedPage( '/after-fatal/' );
             Preload::checkpoint();
             echo "checkpoint returned\n";
@@ -1304,16 +1306,18 @@ namespace {
         Preload::enqueueAll();
         Preload::persist();
         expect_same( true, Preload::readState( $directory )['full'], 'Shutdown writes a whole-site request made after the checkpoint' );
-        // preload.lock 裡遇到攔不到的致命錯誤（例如 WP-Cron 的預載讀寫大佇列時記憶體用盡）：finally 不會執行，鎖要到請求結束才釋放。
-        // 同一個請求之後的 shutdown 函式（清除後的 checkpoint() 與 persist()）以新的檔案代號加鎖會永遠等下去，還擋住其他要寫佇列的
-        // 請求，所以改為放棄寫入。在另一個 PHP 程序執行（約 3 MB 的佇列，記憶體上限只多 4 MB），最多等 20 秒。
+        // preload.lock 裡遇到攔不到的致命錯誤（例如 WP-Cron 的預載讀寫大佇列時記憶體用盡）：finally 不會執行。PHP 8.5.4 的鎖要到請求
+        // 結束才釋放，同一個請求之後的 shutdown 函式（清除後的 checkpoint() 與 persist()）以新的檔案代號加鎖會永遠等下去，還擋住其他要
+        // 寫佇列的請求；8.5.13 在 shutdown 函式之前就釋放。兩種情況都要放棄寫入：不會卡住，佇列檔一個位元組都不變。
+        // 在另一個 PHP 程序執行（約 3 MB 的佇列，記憶體上限只多 4 MB），最多等 20 秒。
         $locked = $root . '/locked-fatal';
         mkdir( $locked, 0700 );
         $big = [];
         for ( $i = 0; $i < 25000; $i++ ) {
             $big[ '/locked/' . str_pad( (string) $i, 110, 'x' ) . '/' ] = 1;
         }
-        file_put_contents( $locked . '/preload.json', json_encode( [ 'pending' => $big, 'seq' => 1 ], JSON_UNESCAPED_SLASHES ) );
+        $before = json_encode( [ 'pending' => $big, 'seq' => 1 ], JSON_UNESCAPED_SLASHES );
+        file_put_contents( $locked . '/preload.json', $before );
         unset( $big );
         $log = $root . '/locked-fatal.log';
         $child = proc_open( [ PHP_BINARY, '-d', 'display_errors=1', '-d', 'log_errors=0', __FILE__, '--locked-fatal', $locked ],
@@ -1328,8 +1332,10 @@ namespace {
         }
         proc_close( $child );
         $output = (string) file_get_contents( $log );
-        expect_same( [ false, true, true ], [ $hung, str_contains( $output, 'lock held' ), str_contains( $output, 'checkpoint returned' ) ],
+        expect_same( [ false, true, true, false ], [ $hung, str_contains( $output, 'guard set' ), str_contains( $output, 'checkpoint returned' ), str_contains( $output, 'no fatal error' ) ],
             'After a fatal error inside the queue lock, later writes in the same request give up instead of waiting for the lock (' . trim( $output ) . ')' );
+        expect_same( true, file_get_contents( $locked . '/preload.json' ) === $before, 'A request that died inside the queue lock leaves the queue file untouched' );
+        unset( $before );
 
         file_put_contents( $directory . '/preload.json', '{"pending":{"/ok/":3,"/../x/":4,"/neg/":-1},"attempts":{"/ok/":[7,"x"]},"seq":3,"full":"yes","last_error":"bad\u0001byte"}' );
         $state = Preload::readState( $directory );
