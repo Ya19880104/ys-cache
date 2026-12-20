@@ -234,7 +234,7 @@ namespace {
         apply_filters( 'render_block', '<p></p>', [ 'attrs' => [ 'productId' => [ 'x' ] ] ] );
     } ), 'a block for one product' );
     expect_same( '', page( static function (): void {
-        foreach ( [ 0, -3, 'abc', '', null, [] ] as $id ) {
+        foreach ( [ 0, -3, 'abc', '', null, [], new stdClass() ] as $id ) {
             do_action( 'ys_cache_shows_post', $id );
         }
         apply_filters( 'get_the_excerpt', 'x', null );

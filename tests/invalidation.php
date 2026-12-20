@@ -744,8 +744,10 @@ expect_nothing( 'updated_option', 'rank-math-options-sitemap', $rankMathOld, $ra
 foreach ( [
     'wpcf7_contact_form', 'wpforms', 'jet-form-builder', 'kadence_form', 'mc4wp-form', 'metform-form', 'everest_form', 'sureforms_form',
     'forminator_forms', 'forminator_polls', 'forminator_quizzes',
-    'e-floating-buttons', 'elementor_component', 'elementor-hf', 'elementskit_template', 'elementskit_content', 'wpr_templates', 'wpr_mega_menu', 'ha_library',
-    'fl-theme-layout', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
+    'elementor_library', 'e-floating-buttons', 'elementor_component', 'elementor-hf', 'elementskit_template', 'elementskit_content', 'wpr_templates',
+    'wpr_mega_menu', 'ha_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'bricks_template', 'et_pb_layout', 'et_template', 'et_header_layout',
+    'et_body_layout', 'et_footer_layout', 'fl-builder-template', 'fl-theme-layout', 'ct_content_block', 'gp_elements', 'kadence_element', 'kadence_header',
+    'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
     'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
 ] as $type ) {
     $form = new WP_Post( 27, $type, 'publish', 0, 'contact' );
