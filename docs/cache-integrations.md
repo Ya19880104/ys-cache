@@ -240,7 +240,7 @@ When WordPress renders a page for the cache, YS CACHE also records which posts a
 
 Nobody waits for this. The change itself only adds a line to a file. The lookup runs about 30 seconds later, so that it also finds pages that were being rendered at that moment, and clears up to 20 pages a minute, so that a small server does not have to render many pages at once. Pages that show or link to the item come first, then the lists it can now appear in. It never clears the whole site. If the server runs WP-Cron on its own schedule, each run clears up to 20 pages.
 
-Only pages that the change can alter are cleared. A new price, stock status or rating clears the pages that show the price or an **Add to cart** button, and the lists of products on sale or sorted by price or rating. New text clears the pages that show the text or an excerpt made from it. A new image, excerpt or short description clears every page that shows the item. These clear no other pages: a new stock quantity, a sale, a comment, an SEO setting, a page template, and saving without changes.
+Only pages that the change can alter are cleared. A new price or rating clears the pages that show the price or an **Add to cart** button, and the lists of products on sale or sorted by price or rating. A new stock status clears only the pages that show the price or the button. When WooCommerce hides out of stock items, a product that sells out clears every page that shows it, and a product that is back in stock also clears the lists it can appear in again. New text clears the pages that show the text or an excerpt made from it. A new image, excerpt or short description clears every page that shows the item. These clear no other pages: a new stock quantity, a sale, a comment, an SEO setting, a page template, and saving without changes.
 
 Some pages show the change only when they expire:
 
@@ -250,6 +250,7 @@ Some pages show the change only when they expire:
 - The full text in a Latest Posts block, after the text was edited
 - With a persistent object cache, the new image of a product in WooCommerce's Recent Product Reviews widget
 - Parts of a page that another plugin stores itself, such as Elementor's element cache: the page is rendered again, but that plugin still prints its stored part
+- Copies that a server cache or CDN made under another spelling of an address, such as one with capital letters
 - Items and links beyond the first 1,000 of each on a page, and pages that are cached for five minutes or less
 
 If a theme or plugin shows an item in a way that WordPress cannot see, it can record the item while it renders the page:
@@ -653,7 +654,7 @@ WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪�
 
 沒有人需要等這件事：變更當下只在檔案裡多寫一行。大約 30 秒後才查，這樣變更當下還在產生的頁面也找得到；每分鐘最多清除 20 頁，小型主機不必同時重新產生很多頁。先清顯示或連到這篇內容的頁面，再清它現在可能出現的清單。永遠不會因此清除全站。由主機排程執行 WP-Cron 時，每次執行最多清除 20 頁。
 
-只清除這項變更會影響的頁面。價格、有貨狀態或評價改變時，清除顯示它的價格或「加入購物車」按鈕的頁面，以及特價商品清單和依價格或評價排序的清單。內文改變時，清除顯示它的內文或由內文截出的摘要的頁面。圖片、摘要或商品簡短說明改變時，清除所有顯示它的頁面。下列變更不清除其他頁面：庫存數量、賣出商品、留言、SEO 設定、頁面範本，以及沒有修改就儲存。
+只清除這項變更會影響的頁面。價格或評價改變時，清除顯示它的價格或「加入購物車」按鈕的頁面，以及特價商品清單和依價格或評價排序的清單。有貨狀態改變時，只清除顯示它的價格或按鈕的頁面。WooCommerce 設定隱藏缺貨商品時，商品賣完會清除所有顯示它的頁面，恢復有貨時另外清除它可能重新出現的清單。內文改變時，清除顯示它的內文或由內文截出的摘要的頁面。圖片、摘要或商品簡短說明改變時，清除所有顯示它的頁面。下列變更不清除其他頁面：庫存數量、賣出商品、留言、SEO 設定、頁面範本，以及沒有修改就儲存。
 
 有些頁面要等快取到期才會更新：
 
@@ -663,6 +664,7 @@ WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪�
 - 「最新文章」區塊顯示的全文，在內文修改之後
 - 使用持久性物件快取時，WooCommerce「近期商品評論」小工具裡的新商品圖片
 - 其他外掛自己存起來的頁面片段，例如 Elementor 的元件快取：頁面會重新產生，但那個外掛仍輸出它存的片段
+- 伺服器快取或 CDN 以另一種網址寫法存下的頁面，例如含大寫字母的網址
 - 一頁裡第 1,000 篇以後的內容與第 1,000 個以後的連結，以及快取時間五分鐘以內的頁面
 
 佈景主題或外掛用 WordPress 看不出來的方式顯示某篇內容時，可以在產生頁面時自己記下：
