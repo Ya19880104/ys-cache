@@ -40,7 +40,7 @@ final class YSCache {
     private ?string $liteSpeedNonce = null;
     private int $liteSpeedExpiry = 0;
     private ?array $pendingSharedHtml = null;
-    /** 這次渲染的快取標籤已經記下（rememberTags()）。 */
+    /** 這次渲染的快取標籤已經記下，或不必記（rememberTags()）。 */
     private bool $tagsRemembered = false;
     /** 早期快取寫入候選：YSCacheEarlyRequest::writerPath() 回傳的路徑與變體。 */
     private ?array $earlyRequest = null;
@@ -673,6 +673,9 @@ final class YSCache {
             $this->earlyRequest = null;
             $this->earlySnapshot = null;
             remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+        } elseif ( $this->earlyRequest === null && YSCacheTags::recording() && YSCacheAliases::isAlias( YSCacheEarlyStore::canonicalPath( self::requestPath() ) ) ) {
+            // 提前快取以外的快取照樣存別名寫法的網址，只是不記它的標籤：訪客可以任意製造，會佔掉排程每次清除的名額。
+            $this->tagsRemembered = true;
         }
         $settings = self::settings();
         $early = $this->earlyRequest !== null && $this->earlyRequestEligible( $settings );

@@ -170,7 +170,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         public function query( string $query ): int { return 0; }
     };
 
-    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheGuard', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage', 'YSCacheTagIndex', 'YSCacheTags' ] as $class ) {
+    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAliases', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheGuard', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheStorage', 'YSCacheTagIndex', 'YSCacheTags' ] as $class ) {
         require ABSPATH . 'src/' . $class . '.php';
     }
     $cache = YangSheep\Cache\YSCache::instance();
@@ -293,9 +293,13 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             }
         }, $path === '/translated-snippet/' ? 'translate_snippet' : 'translate_page' ] );
     }
+    // 以 -spelled/ 結尾：WordPress 正規化後才找到內容的別名寫法（YSCacheAliases）。佈景之後以 query_posts() 等改了查詢時不受影響。
+    $alias = (object) [ 'query_vars' => [ 'page_id' => '00' ] ];
+    $wp = str_ends_with( $path, '-spelled/' ) ? $alias : null;
     $cache->holdExternalHtml();
     $cache->captureGeneration();
     $cache->reviewSharedRender();
+    $wp = $wp === null ? $alias : null;
     if ( str_contains( $path, 'pys' ) ) {
         // PixelYourSite 在 wp 優先序 10 呼叫 session_start()；PHP 的 session.cache_limiter=nocache 隨之送出這些標頭。讀得到
         // pys_skip_session 的版本在篩選器回傳 true 時不呼叫；舊版只有拿掉 controllSessionStart 這個動作時才不會呼叫。
@@ -625,6 +629,9 @@ try {
         [ '/nginx-tagged/', 'BYPASS', [ 'Cookie: wordpress_logged_in_mock=fixture' ] ], [ '/nginx-tagged/', 'BYPASS', [], 'HEAD' ],
     ] as $case ) {
         check( $tagged( ...$case ), null, 'No line for a response that is not stored, or while automatic purging is off: ' . $case[0] );
+    }
+    foreach ( [ [ '/local-tagged-spelled/', 'MISS' ], [ '/nginx-tagged-spelled/', 'DELEGATED' ], [ '/native-tagged-spelled/', 'public,max-age=300,esi=on' ] ] as $case ) {
+        check( $tagged( ...$case ), null, 'An address that visitors can make up for the same page is cached as before, but not tagged: ' . $case[0] );
     }
     foreach ( [ [ '/local-tagged-device-error/', 'MISS' ], [ '/local-tagged-device-error/', 'HIT' ], [ '/native-tagged-device-error/', 'public,max-age=300,esi=on' ] ] as $case ) {
         check( $tagged( ...$case ), null, 'A failing filter of another plugin only keeps the page out of the tag index: ' . $case[0] );
