@@ -27,8 +27,9 @@ final class YSCacheInvalidation {
     /**
      * 改變的種類，決定其他頁面以哪些快取標籤查找（changedTags()）：
      * - LINK：標題、網址、公開與否。顯示它或連到它的頁面。
-     * - SHOWN：圖片、日期、作者、分類等，或不知道改了什麼。顯示它的頁面。
-     * - CONTENT：內文或摘要。顯示它內文的頁面。
+     * - SHOWN：圖片、摘要、日期、作者、分類等卡片上的內容，或不知道改了什麼。顯示它的頁面。佈景常直接印出摘要欄位，或有摘要時才印
+     *   （has_excerpt()），產生頁面時看不出來，所以摘要不算內文。
+     * - CONTENT：內文。顯示它內文或由內文截出的摘要的頁面。
      * - PRICE：價格、有貨狀態、評價。顯示它價格的頁面，以及依價格決定的清單。
      * - LISTED：可能新出現在清單裡，或換了位置。列出這一類內容的頁面。
      */
@@ -42,7 +43,7 @@ final class YSCacheInvalidation {
         'post_title' => self::LINK, 'post_name' => self::LINK, 'post_password' => self::LINK,
         'post_parent' => self::LINK | self::LISTED, 'post_type' => self::LINK | self::LISTED,
         'post_date' => self::SHOWN | self::LISTED, 'post_author' => self::SHOWN, 'menu_order' => self::LISTED,
-        'post_content' => self::CONTENT, 'post_excerpt' => self::CONTENT,
+        'post_content' => self::CONTENT, 'post_excerpt' => self::SHOWN,
     ];
     /**
      * WooCommerce 商品欄位改變的種類；0 是只出現在商品自己的頁面，沒有列出的當成 SHOWN。後台每次儲存有屬性的商品都會把 attributes 算成
@@ -53,7 +54,7 @@ final class YSCacheInvalidation {
         'featured' => self::SHOWN | self::LISTED, 'catalog_visibility' => self::SHOWN | self::LISTED, 'date_created' => self::SHOWN | self::LISTED,
         'category_ids' => self::SHOWN | self::LISTED, 'tag_ids' => self::SHOWN | self::LISTED, 'brand_ids' => self::SHOWN | self::LISTED,
         'menu_order' => self::LISTED,
-        'description' => self::CONTENT, 'short_description' => self::CONTENT, 'attributes' => self::CONTENT, 'default_attributes' => self::CONTENT,
+        'description' => self::CONTENT, 'short_description' => self::SHOWN, 'attributes' => self::CONTENT, 'default_attributes' => self::CONTENT,
         'price' => self::PRICE, 'regular_price' => self::PRICE, 'sale_price' => self::PRICE, 'date_on_sale_from' => self::PRICE,
         'date_on_sale_to' => self::PRICE, 'tax_status' => self::PRICE, 'tax_class' => self::PRICE, 'manage_stock' => self::PRICE,
         'stock_status' => self::PRICE, 'backorders' => self::PRICE, 'average_rating' => self::PRICE, 'rating_counts' => self::PRICE,
@@ -62,15 +63,26 @@ final class YSCacheInvalidation {
         'purchase_note' => 0, 'reviews_allowed' => 0, 'sold_individually' => 0, 'weight' => 0, 'length' => 0, 'width' => 0, 'height' => 0,
         'shipping_class_id' => 0, 'virtual' => 0, 'downloadable' => 0, 'downloads' => 0, 'download_limit' => 0, 'download_expiry' => 0,
     ];
-    /** 版面共用的文章類型：內容會出現在任何頁面，變更時清除全站。可用 ys_cache_global_post_types 增減。 */
+    /**
+     * 版面共用的文章類型：內容會出現在任何頁面，變更時清除全站。可用 ys_cache_global_post_types 增減。只放後台才會寫入的類型：訪客瀏覽或送出
+     * 表單時寫入的（例如 MetForm 的 metform-entry）放進來，就會變成訪客清除全站。
+     */
     private const GLOBAL_POST_TYPES = [
         'custom_css', 'nav_menu_item', 'wp_block', 'wp_global_styles', 'wp_navigation', 'wp_template', 'wp_template_part',
-        // 表單（Contact Form 7、WPForms、JetFormBuilder）：欄位與設定印在每個放了這張表單的頁面裡。
-        'wpcf7_contact_form', 'wpforms', 'jet-form-builder',
-        // 頁面產生器的頁首、頁尾、彈窗與列表範本（Elementor、JetThemeCore／JetEngine、Blocksy 內容區塊等）。
-        'elementor_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'ct_content_block', 'bricks_template',
-        'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'fl-builder-template',
-        'kadence_element', 'gp_elements',
+        // 表單（Contact Form 7、WPForms、JetFormBuilder、Kadence、Mailchimp for WP、MetForm、Everest Forms、SureForms、Forminator）：
+        // 欄位與設定印在每個放了這張表單的頁面裡。
+        'wpcf7_contact_form', 'wpforms', 'jet-form-builder', 'kadence_form', 'mc4wp-form', 'metform-form', 'everest_form', 'sureforms_form',
+        'forminator_forms', 'forminator_polls', 'forminator_quizzes',
+        // 頁面產生器的頁首、頁尾、浮動按鈕、彈窗與列表範本：Elementor 與它的擴充（Header Footer、ElementsKit、Royal、Happy）、JetThemeCore／JetEngine、
+        // Bricks、Divi、Beaver Builder。
+        'elementor_library', 'elementor_component', 'e-floating-buttons', 'elementor-hf', 'elementskit_template', 'elementskit_content',
+        'wpr_templates', 'wpr_mega_menu', 'ha_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'bricks_template',
+        'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'fl-builder-template', 'fl-theme-layout',
+        // 佈景的頁首、頁尾與共用區塊：Blocksy、Kadence、GeneratePress、Astra、OceanWP、Flatsome（blocks）、WoodMart（cms_block）。
+        'ct_content_block', 'kadence_element', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'gp_elements',
+        'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
+        // 彈窗、投影片與表格：Popup Maker、Spectra、MetaSlider、TablePress。
+        'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
     ];
     /** 沒有自己頁面的類型：變更時清除所屬文章。 */
     private const CHILD_POST_TYPES = [ 'attachment', 'product_variation' ];
@@ -79,6 +91,8 @@ final class YSCacheInvalidation {
         '_thumbnail_id', '_wp_page_template', '_wp_attached_file', '_wp_attachment_image_alt',
         '_wp_attachment_metadata', ...self::PRODUCT_PRICES,
         '_product_image_gallery', '_wc_average_rating', '_wc_review_count',
+        // 共用版面只寫欄位、不儲存文章的設定：範本與浮動按鈕顯示在哪些頁面（Elementor 的「設為全站」、Happy Addons），MetaSlider 的投影片設定與佈景。
+        '_elementor_conditions', '_ha_display_cond', 'ml-slider_settings', 'metaslider_slideshow_theme',
     ];
     /**
      * SEO 外掛印在頁首的欄位（文章與分類的 meta）：Rank Math 與 Yoast 的標題、描述、robots、canonical，加上 SEO_META_PREFIXES 的社群預覽。
@@ -108,6 +122,9 @@ final class YSCacheInvalidation {
         // Rank Math 的「標題與 Meta」與「一般設定」：標題分隔符號與範本、robots 預設值、移除商品基底改變每一頁的標題、robots 或商品網址。
         // 設定頁、設定精靈與匯入工具都寫這兩個選項，一般瀏覽與 WP-Cron 不寫。網站地圖與即時索引的設定不影響頁面，不列入。
         'rank-math-options-titles', 'rank-math-options-general',
+        // Royal Elementor Addons 的頁首、頁尾、範本與彈窗顯示在哪些頁面。
+        'wpr_header_conditions', 'wpr_footer_conditions', 'wpr_archive_conditions', 'wpr_single_conditions', 'wpr_product_archive_conditions',
+        'wpr_product_single_conditions', 'wpr_popup_conditions',
     ];
     /** 上面討論設定裡的核取方塊：WordPress 讀取時只看真假值（if ( get_option( … ) )），'0'、'' 與 null 在畫面上相同。 */
     private const CHECKBOX_OPTIONS = [
@@ -508,7 +525,7 @@ final class YSCacheInvalidation {
      */
     private function changedTags(): array {
         // 有貨狀態：換了按鈕與庫存文字。商店設定隱藏缺貨商品時，商品從清單消失或再出現；變體缺貨只讓價格區間改變（不含缺貨的變體）。
-        // 庫存數量只出現在商品自己的頁面。
+        // 庫存數量只更新商品自己的頁面：放了整個商品（[product_page]）的其他頁面也印出數量，但每筆訂單都會變，等到期。
         $hidden = get_option( 'woocommerce_hide_out_of_stock_items' ) === 'yes';
         foreach ( $this->availability as $productId => $own ) {
             $what = $own ? self::PRICE | ( $hidden ? self::SHOWN | self::LISTED : 0 ) : ( $hidden ? self::PRICE : 0 );

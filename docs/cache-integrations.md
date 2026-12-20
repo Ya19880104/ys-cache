@@ -218,7 +218,8 @@ These changes clear the whole site:
 - Finishing an import with the WordPress Importer or WooCommerce's tax rate CSV import
 - Drag-and-drop sorting of products, and changing the order of product categories, brands or attribute terms, by drag and drop or through the REST API or WP-CLI
 - Saving Rank Math's **Titles & Meta** or **General Settings**, such as the title separator, title templates, robots defaults or removing the product base
-- Saving, disabling or deleting a Contact Form 7, WPForms, Fluent Forms or JetFormBuilder form, and changing the shared spam protection, CAPTCHA or style settings of these plugins, because every page that shows the form contains its fields
+- Saving, disabling or deleting a Contact Form 7, WPForms, Fluent Forms or JetFormBuilder form, and changing the shared spam protection, CAPTCHA or style settings of these plugins, because every page that shows the form contains its fields. Saving a form of Kadence, Mailchimp for WordPress, MetForm, Everest Forms, SureForms or Forminator does the same.
+- Saving content that other pages print: templates, synced patterns and navigation menus of the block editor, and the headers, footers, floating buttons, popups, saved templates, sliders and tables of Elementor, Header Footer Elementor, ElementsKit, Royal Addons, Happy Addons, the Jet plugins, Bricks, Divi, Beaver Builder, Blocksy, Kadence, GeneratePress, Astra, OceanWP, Flatsome, WoodMart, Popup Maker, Spectra, MetaSlider and TablePress. If another plugin or theme stores such content as a post type, add the post type with the `ys_cache_global_post_types` filter.
 - Autoptimize deleting its optimized files, because cached pages still link to them
 - A title, address, parent or publish-status change of a post, page or product that appears in a menu, has child pages, or is the front, blog or shop page, and a date or author change of such an item whose permalink contains the date or the author
 - Polylang settings and string translations, adding, editing or deleting a Polylang language, TranslatePress settings, and translations edited in ConveyThis, which checks for them with WP-Cron and reports them at most every five minutes. Polylang and TranslatePress settings and Polylang languages clear the early cache even when automatic purging is off, because cached pages are sent according to the language settings they were made with.
@@ -239,14 +240,15 @@ When WordPress renders a page for the cache, YS CACHE also records which posts a
 
 Nobody waits for this. The change itself only adds a line to a file. The lookup runs about 30 seconds later, so that it also finds pages that were being rendered at that moment, and clears up to 20 pages a minute, so that a small server does not have to render many pages at once. Pages that show or link to the item come first, then the lists it can now appear in. It never clears the whole site. If the server runs WP-Cron on its own schedule, each run clears up to 20 pages.
 
-Only pages that the change can alter are cleared. A new price, stock status or rating clears the pages that show the price or an **Add to cart** button, and the lists of products on sale or sorted by price or rating. New text clears the pages that show the text or the excerpt. These clear no other pages: a new stock quantity, a sale, a comment, an SEO setting, a page template, and saving without changes.
+Only pages that the change can alter are cleared. A new price, stock status or rating clears the pages that show the price or an **Add to cart** button, and the lists of products on sale or sorted by price or rating. New text clears the pages that show the text or an excerpt made from it. A new image, excerpt or short description clears every page that shows the item. These clear no other pages: a new stock quantity, a sale, a comment, an SEO setting, a page template, and saving without changes.
 
 Some pages show the change only when they expire:
 
 - Lists on more than 100 pages, such as the latest products in the footer of the whole site, do not pick up a new item earlier. Pages that already show a changed item are cleared however many there are.
-- Lists sorted by sales, and the number of items next to a category
+- Lists sorted by sales, the number of items next to a category, and the stock quantity on pages that contain a whole product page, such as `[product_page]`
 - Related products do not pick up a new product earlier. Neither does a list that a theme or plugin reads with its own database query.
 - The full text in a Latest Posts block, after the text was edited
+- With a persistent object cache, the new image of a product in WooCommerce's Recent Product Reviews widget
 - Parts of a page that another plugin stores itself, such as Elementor's element cache: the page is rendered again, but that plugin still prints its stored part
 - Items and links beyond the first 1,000 of each on a page, and pages that are cached for five minutes or less
 
@@ -631,7 +633,8 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 - 以 WordPress 匯入工具或 WooCommerce 的稅率 CSV 匯入完成時
 - 以拖曳方式排序商品，以及調整商品分類、品牌或屬性詞彙的順序（拖曳，或以 REST API、WP-CLI 修改）
 - 儲存 Rank Math 的「標題與 Meta」或「一般設定」，例如標題分隔符號、標題範本、robots 預設值或移除商品基底
-- 儲存、停用或刪除 Contact Form 7、WPForms、Fluent Forms 或 JetFormBuilder 的表單，以及修改這些外掛共用的防垃圾、驗證碼或樣式設定，因為放了表單的每一頁都含有它的欄位
+- 儲存、停用或刪除 Contact Form 7、WPForms、Fluent Forms 或 JetFormBuilder 的表單，以及修改這些外掛共用的防垃圾、驗證碼或樣式設定，因為放了表單的每一頁都含有它的欄位。儲存 Kadence、Mailchimp for WordPress、MetForm、Everest Forms、SureForms 或 Forminator 的表單也一樣。
+- 儲存會印在其他頁面裡的內容：區塊編輯器的範本、同步版面配置與導覽選單，以及下列外掛與佈景的頁首、頁尾、浮動按鈕、彈窗、已存範本、投影片與表格：Elementor、Header Footer Elementor、ElementsKit、Royal Addons、Happy Addons、Jet 系列外掛、Bricks、Divi、Beaver Builder、Blocksy、Kadence、GeneratePress、Astra、OceanWP、Flatsome、WoodMart、Popup Maker、Spectra、MetaSlider 與 TablePress。其他外掛或佈景若以文章類型存放這種內容，可以用 `ys_cache_global_post_types` 篩選器加入。
 - Autoptimize 刪除它最佳化後的檔案時，因為快取頁面仍會連到這些檔案
 - 出現在選單、有子頁面，或身為首頁、文章頁、商店頁的文章、頁面或商品，其標題、網址、上層或發布狀態改變，以及這類內容在固定網址含日期或作者時改了日期或作者
 
@@ -650,14 +653,15 @@ WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪�
 
 沒有人需要等這件事：變更當下只在檔案裡多寫一行。大約 30 秒後才查，這樣變更當下還在產生的頁面也找得到；每分鐘最多清除 20 頁，小型主機不必同時重新產生很多頁。先清顯示或連到這篇內容的頁面，再清它現在可能出現的清單。永遠不會因此清除全站。由主機排程執行 WP-Cron 時，每次執行最多清除 20 頁。
 
-只清除這項變更會影響的頁面。價格、有貨狀態或評價改變時，清除顯示它的價格或「加入購物車」按鈕的頁面，以及特價商品清單和依價格或評價排序的清單。內文改變時，清除顯示它的內文或摘要的頁面。下列變更不清除其他頁面：庫存數量、賣出商品、留言、SEO 設定、頁面範本，以及沒有修改就儲存。
+只清除這項變更會影響的頁面。價格、有貨狀態或評價改變時，清除顯示它的價格或「加入購物車」按鈕的頁面，以及特價商品清單和依價格或評價排序的清單。內文改變時，清除顯示它的內文或由內文截出的摘要的頁面。圖片、摘要或商品簡短說明改變時，清除所有顯示它的頁面。下列變更不清除其他頁面：庫存數量、賣出商品、留言、SEO 設定、頁面範本，以及沒有修改就儲存。
 
 有些頁面要等快取到期才會更新：
 
 - 出現在超過 100 個頁面的清單（例如全站頁尾的最新商品），不會為了新內容提前更新。已經顯示這篇內容的頁面不論多少都會清除。
-- 依銷量排序的清單，以及分類旁邊的項目數量
+- 依銷量排序的清單、分類旁邊的項目數量，以及放了整個商品頁內容（例如 `[product_page]`）的頁面上的庫存數量
 - 相關商品不會為了新商品提前更新；佈景主題或外掛自己查詢資料庫列出的清單也一樣。
 - 「最新文章」區塊顯示的全文，在內文修改之後
+- 使用持久性物件快取時，WooCommerce「近期商品評論」小工具裡的新商品圖片
 - 其他外掛自己存起來的頁面片段，例如 Elementor 的元件快取：頁面會重新產生，但那個外掛仍輸出它存的片段
 - 一頁裡第 1,000 篇以後的內容與第 1,000 個以後的連結，以及快取時間五分鐘以內的頁面
 

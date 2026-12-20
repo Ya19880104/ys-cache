@@ -739,8 +739,15 @@ foreach ( [ 'rank-math-options-titles', 'rank-math-options-general' ] as $option
     expect_global( 'added_option', $option, $rankMathNew );
 }
 expect_nothing( 'updated_option', 'rank-math-options-sitemap', $rankMathOld, $rankMathNew );
-// 表單的欄位與設定印在每個放了這張表單的頁面裡。Contact Form 7、WPForms 與 JetFormBuilder 的表單是文章；計數之類的 meta 隨送出寫入，不清除。
-foreach ( [ 'wpcf7_contact_form', 'wpforms', 'jet-form-builder' ] as $type ) {
+// 表單的欄位與設定印在每個放了這張表單的頁面裡；頁首、頁尾、浮動按鈕、彈窗、共用區塊、投影片與表格也一樣。它們是文章，有些不公開、有些有自己的
+// 網址，都清除全站。計數之類的 meta 隨瀏覽或送出寫入，不清除；訪客送出的內容（MetForm 的 metform-entry）是另一種文章。
+foreach ( [
+    'wpcf7_contact_form', 'wpforms', 'jet-form-builder', 'kadence_form', 'mc4wp-form', 'metform-form', 'everest_form', 'sureforms_form',
+    'forminator_forms', 'forminator_polls', 'forminator_quizzes',
+    'e-floating-buttons', 'elementor_component', 'elementor-hf', 'elementskit_template', 'elementskit_content', 'wpr_templates', 'wpr_mega_menu', 'ha_library',
+    'fl-theme-layout', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
+    'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
+] as $type ) {
     $form = new WP_Post( 27, $type, 'publish', 0, 'contact' );
     $draftForm = new WP_Post( 27, $type, 'draft', 0, 'contact' );
     $GLOBALS['posts'][27] = $form;
@@ -748,6 +755,28 @@ foreach ( [ 'wpcf7_contact_form', 'wpforms', 'jet-form-builder' ] as $type ) {
     expect_global( 'wp_after_insert_post', 27, $draftForm, true, $form );
     expect_nothing( 'wp_after_insert_post', 27, $draftForm, true, $draftForm );
     expect_nothing( 'updated_post_meta', 1, 27, 'wpforms_entries_count', 12 );
+}
+$GLOBALS['posts'][27] = new WP_Post( 27, 'metform-entry', 'publish', 0, 'entry-27' );
+expect_nothing( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], false, null );
+expect_nothing( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], true, $GLOBALS['posts'][27] );
+// 只寫 meta、不儲存文章的設定：範本與浮動按鈕顯示在哪裡（Elementor 的「設為全站」、Happy Addons），MetaSlider 的投影片設定與佈景。
+// 訪客點浮動按鈕時寫入的計數不清除。
+foreach ( [
+    [ 'e-floating-buttons', '_elementor_conditions' ], [ 'elementor_library', '_elementor_conditions' ], [ 'ha_library', '_ha_display_cond' ],
+    [ 'ml-slider', 'ml-slider_settings' ], [ 'ml-slider', 'metaslider_slideshow_theme' ],
+] as [ $type, $key ] ) {
+    $GLOBALS['posts'][27] = new WP_Post( 27, $type, 'publish', 0, 'call-us' );
+    expect_global( 'added_post_meta', 1, 27, $key, [ 'include/general' ] );
+    expect_global( 'updated_post_meta', 1, 27, $key, [ 'include/singular' ] );
+    expect_global( 'deleted_post_meta', [ 1 ], 27, $key, [ 'include/general' ] );
+    expect_nothing( 'updated_post_meta', 1, 27, '_elementor_click_tracking', [ 'clicks' => 3 ] );
+    $GLOBALS['posts'][27]->post_status = 'draft';
+    expect_nothing( 'updated_post_meta', 1, 27, $key, [ 'include/general' ] );
+}
+// Royal Elementor Addons 的範本顯示在哪裡存在選項。
+foreach ( [ 'header', 'footer', 'archive', 'single', 'product_archive', 'product_single', 'popup' ] as $place ) {
+    expect_global( 'added_option', 'wpr_' . $place . '_conditions', '{"user-header-1":["global"]}' );
+    expect_global( 'updated_option', 'wpr_' . $place . '_conditions', '{"user-header-1":["global"]}', '[]' );
 }
 unset( $GLOBALS['posts'][27] );
 // Fluent Forms 的表單在自己的資料表：編輯器與舊的設定頁以 AJAX 儲存，各有掛鉤；停用、改名、自訂 CSS 與對話式版面走它的 REST API。
@@ -3663,7 +3692,8 @@ foreach ( [ true, false ] as $announced ) {
     $tagCase( 'slug' . $how, [ 'shows 12', 'links /blog/news', 'links /blog/fresh-news' ], static fn () => $edit( 12, [ 'post_name' => 'fresh-news' ], $announced ) );
     $tagCase( 'password' . $how, [ 'shows 12', 'links /blog/news' ], static fn () => $edit( 12, [ 'post_password' => 'x' ], $announced ) );
     $tagCase( 'content' . $how, [ 'content 12' ], static fn () => $edit( 12, [ 'post_content' => 'More' ], $announced ) );
-    $tagCase( 'excerpt' . $how, [ 'content 12' ], static fn () => $edit( 12, [ 'post_excerpt' => 'More' ], $announced ) );
+    // 摘要是卡片上的文字，佈景常直接印出（Kadence、OceanWP）或只在有摘要時才印（has_excerpt()，Astra）：記錄的那一端看不出來。
+    $tagCase( 'excerpt' . $how, [ 'shows 12' ], static fn () => $edit( 12, [ 'post_excerpt' => 'More' ], $announced ) );
     $tagCase( 'author' . $how, [ 'shows 12' ], static fn () => $edit( 12, [ 'post_author' => 4 ], $announced ) );
     $tagCase( 'date' . $how, [ 'shows 12', 'lists 12' ], static fn () => $edit( 12, [ 'post_date' => '2026-09-01 08:00:00' ], $announced ) );
     $tagCase( 'no change' . $how, [], static fn () => $edit( 12, [], $announced ) );
@@ -3788,10 +3818,10 @@ $crud = static function ( int $id, ?array $changes ): callable {
 $listed = [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ];
 foreach ( [
     [ [ 'name', 'slug', 'status', 'parent_id', 'post_password' ], [ 'shows 21', 'links /product/linen-shirt' ] ],
-    [ [ 'image_id', 'gallery_image_ids', 'a field of another plugin' ], [ 'shows 21', 'cards /product/linen-shirt' ] ],
+    [ [ 'image_id', 'gallery_image_ids', 'short_description', 'a field of another plugin' ], [ 'shows 21', 'cards /product/linen-shirt' ] ],
     [ [ 'featured', 'catalog_visibility', 'date_created', 'category_ids', 'tag_ids', 'brand_ids' ], $listed ],
     [ [ 'menu_order' ], [ 'lists 21', 'values' ] ],
-    [ [ 'description', 'short_description', 'attributes', 'default_attributes' ], [ 'content 21' ] ],
+    [ [ 'description', 'attributes', 'default_attributes' ], [ 'content 21' ] ],
     [ [ 'price', 'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to', 'tax_status', 'tax_class', 'manage_stock', 'stock_status', 'backorders',
         'average_rating', 'rating_counts', 'review_count' ], $card ],
     [ [ 'low_stock_amount', 'total_sales', 'date_modified', 'upsell_ids', 'cross_sell_ids', 'purchase_note', 'reviews_allowed', 'sold_individually', 'weight', 'length',

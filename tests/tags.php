@@ -86,8 +86,13 @@ namespace {
         return in_array( $taxonomy, [ 'category', 'post_tag', 'product_cat', 'product_tag' ], true );
     }
 
+    /** 特價清單只能讀 WooCommerce 剛寫好的 transient：替這一頁重新計算會多一次全店查詢。 */
+    function get_transient( string $name ) {
+        return [ 'wc_products_onsale' => $GLOBALS['on_sale'] ][ $name ] ?? false;
+    }
+
     function wc_get_product_ids_on_sale(): array {
-        return $GLOBALS['on_sale'];
+        throw new RuntimeException( 'The sale list is calculated again' );
     }
 
     final class WP_Post {
@@ -186,8 +191,9 @@ namespace {
     $hooked = count( $GLOBALS['hooks']['the_post'] );
     Tags::start();
     expect_same( $hooked, count( $GLOBALS['hooks']['the_post'] ), 'starting twice does not hook twice' );
-    expect_same( '7', page( static fn () => do_action( 'ys_cache_shows_post', 7 ) ), 'a theme can declare a post by ID' );
-    expect_same( '7', page( static fn () => do_action( 'ys_cache_shows_post', new WP_Post( 7 ) ) ), 'or by object' );
+    // 宣告的內容看不出印了哪些部分：內文與價格改變時都要找得到。
+    expect_same( '7cp', page( static fn () => do_action( 'ys_cache_shows_post', 7 ) ), 'a theme can declare a post by ID' );
+    expect_same( '7cp', page( static fn () => do_action( 'ys_cache_shows_post', new WP_Post( 7 ) ) ), 'or by object' );
     expect_same( '12c', page( static function () use ( $article ): void {
         expect_same( 'excerpt', apply_filters( 'get_the_excerpt', 'excerpt', $article ), 'the excerpt is returned unchanged' );
     } ), 'an excerpt is content' );
@@ -212,6 +218,11 @@ namespace {
         apply_filters( 'woocommerce_product_title', 'Soap', new Product( 20 ) );
     } ), 'the parts of one product are combined' );
     expect_same( '20p', page( static fn () => apply_filters( 'woocommerce_get_price_html', '$5', new Product( 205, 20 ) ) ), 'a variation counts as its product' );
+    // 只有圖片與名稱的商品（近期商品評論小工具）。
+    expect_same( '23 24', page( static function (): void {
+        expect_same( 88, apply_filters( 'woocommerce_product_get_image_id', 88, new Product( 23 ) ), 'image unchanged' );
+        expect_same( '', apply_filters( 'woocommerce_product_get_image_id', '', new Product( 24 ) ), 'a missing image unchanged' );
+    } ), 'product images' );
     expect_same( '31 32', page( static function (): void {
         expect_same( false, apply_filters( 'woocommerce_product_is_visible', false, 31 ), 'a hidden product stays hidden' );
         expect_same( true, apply_filters( 'woocommerce_product_is_visible', true, 32 ), 'a visible product stays visible' );
@@ -321,6 +332,11 @@ namespace {
     expect_same( '5 6', page( static fn () => do_action( 'parse_query', new WP_Query( [ 'post__in' => [ 5, 6 ], 'posts_per_page' => -1 ] ) ) ), 'chosen posts are not the sale' );
     $GLOBALS['on_sale'] = [];
     expect_same( '$product', page( static fn () => do_action( 'parse_query', new WP_Query( [ 'post_type' => 'product', 'post__in' => [ 0 ], 'posts_per_page' => -1 ] ) ) ), 'nothing is on sale' );
+    // 沒有 transient：這個查詢的編號不是剛算出來的特價清單。
+    $GLOBALS['on_sale'] = null;
+    expect_same( '5 6', page( static fn () => do_action( 'parse_query', new WP_Query( [ 'post_type' => 'product', 'post__in' => [ 5, 6 ], 'posts_per_page' => -1 ] ) ) ), 'the sale is not known' );
+    expect_same( '', page( static fn () => do_action( 'parse_query', new WP_Query( [ 'post_type' => 'product', 'post__in' => [ 0 ], 'posts_per_page' => -1 ] ) ) ), 'no chosen products and no sale' );
+    $GLOBALS['on_sale'] = [];
 
     // WooCommerce 的商品小工具從物件快取取出整段 HTML 時沒有查詢：依小工具的設定記下它的清單，和它自己查詢時記的相同。
     foreach ( [
@@ -385,8 +401,8 @@ namespace {
 
     // 只有購買按鈕的商品（[add_to_cart show_price="false"]）：缺貨時按鈕要換。
     expect_same( '22p 5 ~' . link_hash( '/cart' ), page( static function (): void {
-        do_action( 'ys_cache_shows_post', 22 );
-        do_action( 'ys_cache_shows_post', 5 );
+        do_action( 'the_post', new WP_Post( 22 ) );
+        do_action( 'the_post', new WP_Post( 5 ) );
     }, '<a href="/cart/" class="button" data-product_id="22" data-product_sku="">' ), 'a button marks the price part of a product' );
     expect_same( '22p 23p 24p', page( static fn () => null, "<button data-product-id='22'></button><div data-product_id=23></div><div\nDATA-PRODUCT_ID = \"24\"></div><i data-product_id=\"0\"></i><i data-product_idx=\"9\"></i>" ), 'button markup' );
     expect_same( '', page( static fn () => null, '<i data-product_id="123456789012345678901"></i><i xdata-product_id="5"></i>' ), 'not a product ID' );
@@ -398,7 +414,7 @@ namespace {
     }, '<a href="/about/">' ), 'posts, links, lists' );
     $tags = explode( ' ', page( static function (): void {
         foreach ( range( 1, 1001 ) as $id ) {
-            do_action( 'ys_cache_shows_post', $id );
+            do_action( 'the_post', new WP_Post( $id ) );
         }
         apply_filters( 'woocommerce_get_price_html', '', new Product( 1 ) );
         apply_filters( 'woocommerce_get_price_html', '', new Product( 1001 ) );

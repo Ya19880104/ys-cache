@@ -41,14 +41,16 @@ final class YSCacheTags {
         self::$shown = [];
         self::$lists = [];
         add_action( 'the_post', [ self::class, 'sawPost' ], PHP_INT_MAX, 1 );
-        add_action( 'ys_cache_shows_post', [ self::class, 'sawPost' ], 10, 1 );
+        add_action( 'ys_cache_shows_post', [ self::class, 'declared' ], 10, 1 );
         add_filter( 'get_the_excerpt', [ self::class, 'sawExcerpt' ], PHP_INT_MAX, 2 );
         add_filter( 'the_content', [ self::class, 'sawContent' ], PHP_INT_MAX, 1 );
         add_filter( 'post_thumbnail_id', [ self::class, 'sawThumbnail' ], PHP_INT_MAX, 2 );
         foreach ( [ 'woocommerce_product_get_description', 'woocommerce_product_get_short_description' ] as $hook ) {
             add_filter( $hook, [ self::class, 'sawDescription' ], PHP_INT_MAX, 2 );
         }
-        add_filter( 'woocommerce_product_title', [ self::class, 'sawProduct' ], PHP_INT_MAX, 2 );
+        foreach ( [ 'woocommerce_product_title', 'woocommerce_product_get_image_id' ] as $hook ) {
+            add_filter( $hook, [ self::class, 'sawProduct' ], PHP_INT_MAX, 2 );
+        }
         add_filter( 'woocommerce_get_price_html', [ self::class, 'sawPrice' ], PHP_INT_MAX, 2 );
         // 加購、向上銷售與短碼先問商品要不要顯示：下架或缺貨隱藏的也記，恢復時才找得到這一頁。
         add_filter( 'woocommerce_product_is_visible', [ self::class, 'sawVisibility' ], PHP_INT_MAX, 2 );
@@ -62,9 +64,13 @@ final class YSCacheTags {
         return self::$recording;
     }
 
-    /** the_post；ys_cache_shows_post 動作是佈景或外掛自己宣告這一頁顯示了某篇內容（文章或編號）。 */
     public static function sawPost( $post ): void {
         self::note( is_object( $post ) ? ( $post->ID ?? 0 ) : $post );
+    }
+
+    /** ys_cache_shows_post 動作：佈景或外掛自己宣告這一頁顯示了某篇內容（文章或編號）。看不出印了哪些部分，內文與價格都算。 */
+    public static function declared( $post ): void {
+        self::note( is_object( $post ) ? ( $post->ID ?? 0 ) : $post, self::CONTENT | self::PRICE );
     }
 
     public static function sawExcerpt( $excerpt, $post = null ) {
@@ -89,9 +95,10 @@ final class YSCacheTags {
         return $description;
     }
 
-    public static function sawProduct( $title, $product = null ) {
+    /** 商品的名稱或圖片。 */
+    public static function sawProduct( $value, $product = null ) {
         self::noteProduct( $product );
-        return $title;
+        return $value;
     }
 
     public static function sawPrice( $price, $product = null ) {
@@ -224,13 +231,13 @@ final class YSCacheTags {
         return ! empty( $vars['nopaging'] ) || $limit < 0 || $limit >= $count;
     }
 
-    /** 這組固定編號就是 WooCommerce 目前的特價商品（wc_get_product_ids_on_sale()，這次渲染剛算過，讀的是快取）；目前沒有特價時兩邊都是空的。 */
+    /**
+     * 這組固定編號就是 WooCommerce 目前的特價商品；目前沒有特價時兩邊都是空的。列出特價商品的查詢之前，wc_get_product_ids_on_sale() 剛把結果
+     * 寫進這個 transient。不呼叫那個函式：儲存商品或扣庫存會刪掉 transient，其他查詢（指定編號的商品）會因此多算一次全店的特價商品。
+     */
     private static function onSale( array $ids ): bool {
-        if ( ! function_exists( 'wc_get_product_ids_on_sale' ) ) {
-            return false;
-        }
-        $onSale = array_map( 'intval', (array) wc_get_product_ids_on_sale() );
-        return count( $ids ) === count( $onSale ) && array_diff( $onSale, $ids ) === [];
+        $onSale = get_transient( 'wc_products_onsale' );
+        return is_array( $onSale ) && count( $ids ) === count( $onSale ) && array_diff( array_map( 'intval', $onSale ), $ids ) === [];
     }
 
     /** 清單依價格或評價排序（WooCommerce 的 orderby=price、rating，或以它們的 meta 排序）。 */
