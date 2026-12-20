@@ -17,6 +17,29 @@ namespace YangSheep\Cache\Migration {
 namespace YangSheep\Cache {
     final class YSCachePreload {
         public const HOOK = 'ys_cache_preload';
+        public const RUN_SPACING = 60;
+        public static array $calls = [];
+        /** 上一輪開始到現在還要等幾秒（真的類別讀 preload.json 的 run_at）。 */
+        public static int $wait = 0;
+
+        public static function loopbackWait( int $now ): int {
+            return self::$wait;
+        }
+
+        public static function startedByLoopback(): void {
+            self::$calls[] = 'loopback';
+        }
+
+        public static function run(): void {
+            self::$calls[] = 'run';
+        }
+    }
+    final class YSCache {
+        public static array $settings = [ 'preload' => true ];
+
+        public static function settings(): array {
+            return self::$settings;
+        }
     }
     final class YSCacheTagIndex {
         public const HOOK = 'ys_cache_tagged_pages';
@@ -98,6 +121,10 @@ namespace {
     function is_admin(): bool {
         return $GLOBALS['admin'];
     }
+    // 能編輯內容的使用者（排入即開始只替他們派送）：預設是已登入的編輯，can_edit 設為 false 是已登入的顧客。
+    function current_user_can( string $capability ): bool {
+        return $capability === 'edit_posts' && ! empty( $GLOBALS['logged_in'] ) && ( $GLOBALS['can_edit'] ?? true );
+    }
     function is_user_logged_in(): bool {
         return $GLOBALS['logged_in'];
     }
@@ -143,6 +170,10 @@ namespace {
     }
     function do_action_ref_array( string $hook, array $args ): void {
         $GLOBALS['events'][] = [ 'run', $hook, $args ];
+        // 測試可以在事件跑完後做事（例如讓別人接手 WP-Cron 的鎖）。
+        if ( isset( $GLOBALS['after_run'] ) ) {
+            ( $GLOBALS['after_run'] )( $hook );
+        }
     }
     function is_wp_error( $value ): bool {
         return false;
@@ -155,6 +186,15 @@ namespace {
     }
     function __( string $text, string $domain = '' ): string {
         return $text;
+    }
+    // WP-Cron 的鎖（doing_cron 暫存）存在資料庫替身的 _transient_doing_cron 列，補作業直接讀資料庫比對。
+    function set_transient( string $name, $value, int $expiration = 0 ): bool {
+        $GLOBALS['wpdb']->rows[ '_transient_' . $name ] = (string) $value;
+        return true;
+    }
+    function delete_transient( string $name ): bool {
+        unset( $GLOBALS['wpdb']->rows[ '_transient_' . $name ] );
+        return true;
     }
 
     require dirname( __DIR__ ) . '/src/YSCachePrune.php';
@@ -174,7 +214,7 @@ namespace {
         $GLOBALS['admin'] = true;
         $GLOBALS['logged_in'] = true;
         $GLOBALS['cron_request'] = false;
-        unset( $GLOBALS['before_update'] );
+        unset( $GLOBALS['before_update'], $GLOBALS['after_run'], $GLOBALS['can_edit'] );
     };
     /** 排程清單的一筆事件。 */
     $event = static fn ( string $hook, ?string $schedule = null, array $args = [] ): array => [
@@ -364,6 +404,120 @@ namespace {
     expect_same( [ [], 0, false, $now - 30 ], [ $quiet['hooks'], $quiet['worst'], $quiet['late'], $quiet['last'] ], 'Nothing is late, and the last catch-up is reported' );
     $GLOBALS['cron'] = [ $now - 700 => $event( 'ys_cache_preload', 'ys_cache_every_minute' ) ];
 
+    // WP-Cron 的鎖：wp-cron.php 正在跑（鎖在 60 秒內）時不補；過期的鎖接手；補完刪掉自己的鎖，別人接手的鎖不動。
+    $reset();
+    $GLOBALS['cron'] = [ $past => $event( 'ys_cache_tagged_pages' ) ];
+    $GLOBALS['wpdb']->rows['_transient_doing_cron'] = sprintf( '%.22F', microtime( true ) - 10 );
+    expect_same( [ 0, [] ], [ CatchUp::execute( $now ), $GLOBALS['events'] ], 'WP-Cron is running: leave the events to it' );
+    expect_same( true, isset( $GLOBALS['wpdb']->rows['_transient_doing_cron'] ), 'The lock of WP-Cron is left alone' );
+    $GLOBALS['wpdb']->rows['_transient_doing_cron'] = sprintf( '%.22F', microtime( true ) - 61 );
+    expect_same( 1, CatchUp::execute( $now ), 'An expired lock of WP-Cron is taken over' );
+    expect_same( false, isset( $GLOBALS['wpdb']->rows['_transient_doing_cron'] ), 'The catch-up removes its own lock when done' );
+    // 執行中鎖被別人接手（這一輪跑太久）：停下，不再改排程清單，也不刪別人的鎖。
+    $reset();
+    $GLOBALS['cron'] = [ $past => $event( 'ys_cache_tagged_pages' ) + $event( 'ys_cache_prune', 'hourly' ) ];
+    $GLOBALS['after_run'] = static function (): void {
+        $GLOBALS['wpdb']->rows['_transient_doing_cron'] = sprintf( '%.22F', microtime( true ) );
+    };
+    expect_same( 1, CatchUp::execute( $now ), 'Stop once another runner takes over the lock of WP-Cron' );
+    expect_same( [ [ 'unschedule', 'ys_cache_tagged_pages' ], [ 'run', 'ys_cache_tagged_pages', [] ] ], $GLOBALS['events'],
+        'The second event is neither rescheduled, removed nor run' );
+    expect_same( true, isset( $GLOBALS['wpdb']->rows['_transient_doing_cron'] ), 'The lock of the other runner is left alone' );
+    // 補跑的預載算迴路請求開始的（不算進 WP-Cron 的間隔）。
+    $reset();
+    \YangSheep\Cache\YSCachePreload::$calls = [];
+    $GLOBALS['cron'] = [ $past => $event( 'ys_cache_preload', 'ys_cache_minute' ) ];
+    CatchUp::execute( $now );
+    expect_same( [ 'loopback' ], \YangSheep\Cache\YSCachePreload::$calls, 'A preload run by the catch-up counts as started by a loopback request' );
+
+    // 排入即開始：已登入、預載開著、30 秒內沒有派送過才送；送到開始預載的端點，token 與補作業的不能互換。
+    $reset();
+    CatchUp::kick();
+    expect_same( 1, count( $GLOBALS['posts'] ), 'A logged-in user who queued pages starts preloading' );
+    [ $url, $args ] = $GLOBALS['posts'][0];
+    expect_same( [ 'https://example.test/wp-admin/admin-ajax.php', 'ys_cache_preload_start', false, 0.01 ], [ $url, $args['body']['action'], $args['blocking'], $args['timeout'] ],
+        'The start request goes to admin-ajax.php without waiting' );
+    $startTime = (string) $args['body']['time'];
+    expect_same( [ true, false ], [ CatchUp::verify( $startTime, $args['body']['token'], time(), true ), CatchUp::verify( $startTime, $args['body']['token'], time() ) ],
+        'The start token only opens the start endpoint' );
+    expect_same( false, CatchUp::verify( $startTime, CatchUp::token( (int) $startTime ), time(), true ), 'The catch-up token does not open the start endpoint' );
+    CatchUp::kick();
+    expect_same( 1, count( $GLOBALS['posts'] ), 'At most one start request every 30 seconds' );
+    expect_same( (string) ( (int) $GLOBALS['wpdb']->rows['ys_cache_preload_kick_lock'] - time() <= 30 ), '1', 'The start lock lasts 30 seconds' );
+    expect_same( false, isset( $GLOBALS['wpdb']->rows['ys_cache_catchup_lock'] ), 'The start lock is separate from the catch-up lock' );
+    $reset();
+    $GLOBALS['logged_in'] = false;
+    CatchUp::kick();
+    expect_same( [ [], [] ], [ $GLOBALS['posts'], $GLOBALS['wpdb']->rows ], 'A visitor whose order or comment purged pages does not start preloading' );
+    $reset();
+    $GLOBALS['can_edit'] = false;
+    CatchUp::kick();
+    expect_same( [ [], [] ], [ $GLOBALS['posts'], $GLOBALS['wpdb']->rows ], 'A logged-in customer whose order purged pages does not start preloading' );
+    $reset();
+    \YangSheep\Cache\YSCache::$settings['preload'] = false;
+    CatchUp::kick();
+    \YangSheep\Cache\YSCache::$settings['preload'] = true;
+    expect_same( [], $GLOBALS['posts'], 'Nothing starts while preloading is off' );
+    $reset();
+    $GLOBALS['filters']['ys_cache_catchup_enabled'] = static fn ( $enabled ) => false;
+    CatchUp::kick();
+    CatchUp::relay();
+    expect_same( [], $GLOBALS['posts'], 'The kill switch also stops starting and relaying' );
+    $GLOBALS['filters'] = [];
+
+    // 接力：不經過派送鎖（只有持有 preload-run.lock 的那一輪會接力）。
+    $reset();
+    $GLOBALS['wpdb']->rows['ys_cache_preload_kick_lock'] = (string) ( time() + 30 );
+    CatchUp::relay();
+    CatchUp::relay();
+    expect_same( [ 2, 'ys_cache_preload_start' ], [ count( $GLOBALS['posts'] ), $GLOBALS['posts'][0][1]['body']['action'] ], 'A relay is sent even while the start lock is held' );
+
+    // 開始預載的端點：POST、開始預載的 token；以 WP-Cron 的身分、標成迴路請求開始，跑一輪預載。
+    $start = static function () {
+        try {
+            CatchUp::handleStart();
+        } catch ( RuntimeException $stop ) {
+            return $stop->getMessage();
+        }
+        return 'returned';
+    };
+    $reset();
+    \YangSheep\Cache\YSCachePreload::$calls = [];
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    $_POST = [ 'time' => (string) time(), 'token' => CatchUp::startToken( time() ) ];
+    expect_same( 'die:403', $start(), 'GET is refused by the start endpoint' );
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+    $_POST = [ 'time' => (string) time(), 'token' => CatchUp::token( time() ) ];
+    expect_same( 'die:403', $start(), 'The catch-up token is refused by the start endpoint' );
+    $_POST = [ 'time' => (string) ( time() - 500 ), 'token' => CatchUp::startToken( time() - 500 ) ];
+    expect_same( 'die:403', $start(), 'An old start request is refused' );
+    expect_same( [], \YangSheep\Cache\YSCachePreload::$calls, 'Nothing ran for refused start requests' );
+    $_POST = [ 'time' => (string) time(), 'token' => CatchUp::startToken( time() ) ];
+    $waits = [];
+    $GLOBALS['filters']['ys_cache_preload_start_wait'] = static function ( $seconds ) use ( &$waits ): int {
+        $waits[] = $seconds;
+        return 0;
+    };
+    expect_same( 'die:0', $start(), 'A signed start request ends normally' );
+    expect_same( [ 'loopback', 'run' ], \YangSheep\Cache\YSCachePreload::$calls, 'A signed start request runs one preload round, marked as started by a loopback' );
+    // 上一輪開始不到 60 秒：等到滿 60 秒才開始（篩選器拿到要等的秒數，可以改短）。
+    \YangSheep\Cache\YSCachePreload::$wait = 25;
+    \YangSheep\Cache\YSCachePreload::$calls = [];
+    $start();
+    expect_same( [ [ 0, 25 ], [ 'loopback', 'run' ] ], [ $waits, \YangSheep\Cache\YSCachePreload::$calls ], 'Wait until a minute after the previous run started' );
+    // 篩選器回傳超過 60 秒或負數時限制在 0 到 60（這裡改成 1 秒，真的等一秒）。
+    $GLOBALS['filters']['ys_cache_preload_start_wait'] = static fn ( $seconds ): int => -5;
+    $before = microtime( true );
+    $start();
+    expect_same( true, microtime( true ) - $before < 0.9, 'A negative wait from the filter means no wait' );
+    $GLOBALS['filters']['ys_cache_preload_start_wait'] = static fn ( $seconds ): int => 1;
+    $before = microtime( true );
+    $start();
+    expect_same( true, microtime( true ) - $before >= 0.9, 'The wait from the filter is honored' );
+    \YangSheep\Cache\YSCachePreload::$wait = 0;
+    unset( $GLOBALS['filters']['ys_cache_preload_start_wait'] );
+    $_POST = [];
+
     // 以下常數一旦定義就拿不掉。
     define( 'DISABLE_WP_CRON', true );
     $disabled = CatchUp::lateness( $now );
@@ -376,6 +530,8 @@ namespace {
     define( 'WP_CLI', true );
     CatchUp::register();
     expect_same( false, isset( $GLOBALS['actions']['shutdown'] ), 'WP-CLI does not trigger a catch-up' );
+    CatchUp::kick();
+    expect_same( [], $GLOBALS['posts'], 'WP-CLI does not send a start request' );
 
     $reset();
     define( 'YS_CACHE_CATCHUP', false );

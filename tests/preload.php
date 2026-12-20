@@ -13,6 +13,20 @@ namespace YangSheep\Cache {
         }
     }
 
+    // 排入即開始與接力的派送（YSCacheCatchUp 有自己的測試 tests/catchup.php）：這裡只記下預載什麼時候要求派送。
+    final class YSCacheCatchUp {
+        public static int $kicks = 0;
+        public static int $relays = 0;
+
+        public static function kick(): void {
+            self::$kicks++;
+        }
+
+        public static function relay(): void {
+            self::$relays++;
+        }
+    }
+
     final class YSCacheEarly {
         public static string $directory = '';
 
@@ -182,6 +196,7 @@ namespace {
 
 namespace {
     use YangSheep\Cache\YSCache;
+    use YangSheep\Cache\YSCacheCatchUp;
     use YangSheep\Cache\YSCacheEarly;
     use YangSheep\Cache\YSCacheEarlyRequest as Request;
     use YangSheep\Cache\YSCacheEarlyStore as Store;
@@ -2298,6 +2313,87 @@ namespace {
         expect_same( [ '/', '/about/' ], Preload::paths(), 'Leave never-cached posts out of the preload list' );
         YSCache::$settings['exclude_paths'] = '';
         unset( $GLOBALS['filters']['ys_cache_preload_paths'], $GLOBALS['fixture_posts']['any'], $GLOBALS['permalinks'][77] );
+
+        // 0.2.0-beta.9：排入就開始（FlyingPress 排入即派送）。這次請求排入了預載，寫入佇列之後要求派送一次開始的請求；
+        // 沒有排入就不派送（YSCacheCatchUp::kick() 再判斷是不是已登入的使用者、30 秒內有沒有派送過）。
+        YSCacheCatchUp::$kicks = 0;
+        Preload::enqueuePaths( [ '/kick-a/' ] );
+        Preload::persist();
+        expect_same( 1, YSCacheCatchUp::$kicks, 'Ask to start preloading once something is queued' );
+        Preload::persist();
+        expect_same( 1, YSCacheCatchUp::$kicks, 'Nothing queued, nothing to start' );
+        YSCache::$settings['preload'] = false;
+        Preload::enqueuePaths( [ '/kick-b/' ] );
+        Preload::persist();
+        YSCache::$settings['preload'] = true;
+        expect_same( 1, YSCacheCatchUp::$kicks, 'Nothing is written or started while preloading is off' );
+
+        // 接力（FlyingPress 自我接力）：WP-Cron 跟不上、這一輪正常用完時間或頁數、還有工作、伺服器不慢、連續接力未滿 120 輪。
+        $now = time();
+        $relayState = static fn ( array $data ): array => Preload::normalize( $data + [ 'pending' => [ '/x/' => 1 ], 'cron_at' => $now - 900, 'cron_gap' => 900 ], $now );
+        foreach ( [
+            [ [], 'budget', true, 'WP-Cron runs every 15 minutes' ],
+            [ [], 'limit', true, 'The page limit was reached' ],
+            [ [ 'cron_at' => $now - 60, 'cron_gap' => 60 ], 'budget', false, 'WP-Cron runs every minute' ],
+            [ [ 'cron_at' => $now - 60, 'cron_gap' => 150 ], 'budget', false, 'WP-Cron runs every 150 seconds' ],
+            [ [ 'cron_at' => $now - 200, 'cron_gap' => 60 ], 'budget', true, 'WP-Cron stopped running' ],
+            [ [ 'cron_at' => $now - 30, 'cron_gap' => 0 ], 'budget', true, 'Only one WP-Cron run seen so far' ],
+            [ [ 'cron_at' => 0, 'cron_gap' => 0 ], 'budget', true, 'WP-Cron never started preload' ],
+            [ [], 'error', false, 'A server error ends the chain' ],
+            [ [], 'slow', false, 'Slow responses end the chain' ],
+            [ [], 'memory', false, 'Low memory ends the chain' ],
+            [ [], '', false, 'Everything left is waiting for a retry' ],
+            [ [ 'pace' => 2.5 ], 'budget', false, 'The server responds slowly' ],
+            [ [ 'pace' => 2.0 ], 'budget', true, 'An average of 2 seconds is not slow' ],
+            [ [ 'relays' => 120 ], 'budget', false, '120 relays in a row' ],
+            [ [ 'relays' => 119 ], 'budget', true, '119 relays in a row' ],
+            [ [ 'pending' => [] ], 'budget', false, 'Nothing left to do' ],
+        ] as [ $data, $stopped, $expected, $label ] ) {
+            expect_same( $expected, Preload::shouldRelay( $relayState( $data ), [ 'stopped' => $stopped ], $now ), 'Relay: ' . $label );
+        }
+        expect_same( [ 0, 0, 0, 120 ], [ Preload::normalize( [ 'cron_at' => 'x' ], $now )['cron_at'], Preload::normalize( [ 'cron_gap' => -5 ], $now )['cron_gap'],
+            Preload::normalize( [], $now )['relays'], Preload::normalize( [ 'relays' => 500 ], $now )['relays'] ], 'Keep only valid WP-Cron timing and relay counts' );
+        // 實際執行：WP-Cron 每 15 分鐘才跑一次時，WP-Cron 開始的一輪用完頁數就接力，迴路請求開始的下一輪也接力；
+        // WP-Cron 恢復每分鐘執行後不再接力，連續接力的輪數歸零。
+        @unlink( $directory . '/preload.json' );
+        Store::invalidateAll( $directory );
+        $GLOBALS['doing_cron'] = true;
+        $GLOBALS['filters']['ys_cache_preload_paths'] = array_map( static fn ( int $i ): string => '/relay-' . $i . '/', range( 1, 8 ) );
+        YSCache::$settings['preload_pages'] = 2;
+        YSCache::$settings['preload_delay'] = 0;
+        $state = Preload::readState( $directory );
+        $state['cron_at'] = $now - 900;
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        YSCacheCatchUp::$relays = 0;
+        $GLOBALS['remote'] = [];
+        Preload::run();
+        $state = Preload::readState( $directory );
+        expect_same( [ 4, 1, 1, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_gap'] >= 900 ],
+            'A WP-Cron run that used up its pages relays when WP-Cron runs every 15 minutes' );
+        expect_same( true, abs( $state['cron_at'] - time() ) <= 2, 'Record when WP-Cron started preload' );
+        Preload::startedByLoopback();
+        Preload::run();
+        $state = Preload::readState( $directory );
+        expect_same( [ 8, 2, 2 ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'] ], 'The relayed run relays again' );
+        $state['cron_at'] = time() - 60;
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        Preload::run();
+        $state = Preload::readState( $directory );
+        expect_same( [ 12, 2, 0, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_gap'] <= 62 ],
+            'Leave the next run to WP-Cron once it runs every minute' );
+        // 迴路請求開始的一輪與上一輪開始至少隔 60 秒，設定的每分鐘頁數才成立（loopbackWait()）。
+        expect_same( true, abs( $state['run_at'] - time() ) <= 2, 'Record when the run started rendering' );
+        $now = time();
+        $waits = [];
+        foreach ( [ [ $now - 45, 15 ], [ $now - 59, 1 ], [ $now - 60, 0 ], [ $now - 600, 0 ], [ 0, 0 ], [ $now + 100, 0 ] ] as [ $runAt, $expected ] ) {
+            $state['run_at'] = $runAt;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+            $waits[] = [ $runAt === 0 ? 0 : $runAt - $now, Preload::loopbackWait( $now ) ];
+        }
+        expect_same( [ [ -45, 15 ], [ -59, 1 ], [ -60, 0 ], [ -600, 0 ], [ 0, 0 ], [ 100, 0 ] ], $waits,
+            'A loopback run waits until a minute after the previous run started (not for runs long ago or a clock in the future)' );
+        expect_same( [ 0, 0 ], [ Preload::normalize( [ 'run_at' => 'x' ], $now )['run_at'], Preload::normalize( [ 'run_at' => -3 ], $now )['run_at'] ], 'Keep only a valid run start' );
+        unset( $GLOBALS['filters']['ys_cache_preload_paths'], YSCache::$settings['preload_pages'], YSCache::$settings['preload_delay'] );
 
         echo "Preload checks passed.\n";
     } finally {
