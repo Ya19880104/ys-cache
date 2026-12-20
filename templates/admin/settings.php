@@ -516,21 +516,32 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                                 </ul>
                             <?php endif; ?>
                         <?php endif; ?>
-                        <?php if ( is_array( $preloadSchedule ?? null ) && (int) $preloadSchedule['overdue'] > 0 ) : ?>
-                            <div class="notice notice-warning inline" data-preload-overdue>
+                        <?php // 預載與其他背景工作（清除其他頁面、Enhance 重試、防護彙總…）任何一項等 WP-Cron 太久都在這裡提醒。 ?>
+                        <?php if ( is_array( $jobLateness ?? null ) && ! empty( $jobLateness['late'] ) ) : ?>
+                            <div class="notice notice-warning inline" data-preload-overdue data-jobs-overdue>
                                 <p><?php
+                                    $lateJobs = [];
+                                    foreach ( $jobLateness['hooks'] as $lateHook => $lateSeconds ) {
+                                        $lateJobs[] = YangSheep\Cache\YSCacheCatchUp::label( (string) $lateHook ) . ' (' . human_time_diff( time() - (int) $lateSeconds, time() ) . ')';
+                                    }
                                     echo esc_html( YangSheep\Cache\Admin\YSCacheAdmin::sentences( [
                                         sprintf(
-                                            /* translators: %s: how long, such as "2 hours". */
-                                            __( 'Preload has been waiting for WP-Cron for %s.', 'ys-cache' ),
-                                            human_time_diff( (int) $preloadSchedule['next'], time() )
+                                            /* translators: %s: list of background jobs, each with how long it has been waiting, such as "Preload (2 hours)". */
+                                            __( 'Background jobs have been waiting for WP-Cron: %s.', 'ys-cache' ),
+                                            implode( ', ', $lateJobs )
                                         ),
-                                        ! empty( $preloadSchedule['cron_disabled'] )
+                                        ! empty( $jobLateness['cron_disabled'] )
                                             ? __( 'WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php every minute, for example:', 'ys-cache' )
                                             : __( 'WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:', 'ys-cache' ),
                                     ] ) );
                                 ?></p>
                                 <p><code><?php echo esc_html( '* * * * * curl -fsS -o /dev/null ' . site_url( 'wp-cron.php' ) ); ?></code></p>
+                                <p class="description"><?php
+                                    echo esc_html( ! empty( $jobLateness['last'] )
+                                        /* translators: %s: date and time. */
+                                        ? sprintf( __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. Last catch-up: %s.', 'ys-cache' ), wp_date( 'Y-m-d H:i:s', (int) $jobLateness['last'] ) )
+                                        : __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. It has not been needed yet.', 'ys-cache' ) );
+                                ?></p>
                             </div>
                         <?php endif; ?>
                     <?php endif; ?>

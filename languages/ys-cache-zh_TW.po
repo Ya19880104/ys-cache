@@ -2112,3 +2112,112 @@ msgstr "這個使用者讀不到網站的防護資料夾，診斷包裡只有狀
 #, php-format
 msgid "Diagnostics saved to %s."
 msgstr "診斷包已存到 %s。"
+
+msgid "Preload"
+msgstr "預載"
+
+msgid "Clearing other pages that show edited content"
+msgstr "清除顯示已編輯內容的其他頁面"
+
+msgid "Enhance purge retry"
+msgstr "Enhance 清除重試"
+
+msgid "DoS protection hourly summary"
+msgstr "DoS 防護每小時彙總"
+
+msgid "Settings import recovery"
+msgstr "設定匯入復原"
+
+msgid "Expired cache cleanup"
+msgstr "過期快取清理"
+
+msgid "YS CACHE page cache"
+msgstr "YS CACHE 頁面快取"
+
+msgid "YS CACHE background jobs"
+msgstr "YS CACHE 背景工作"
+
+msgid "The page cache is turned off in the YS CACHE settings."
+msgstr "頁面快取在 YS CACHE 設定裡是關閉的。"
+
+msgid "The early cache is turned off, so cached pages are served after WordPress has loaded. Turn it on in the YS CACHE settings."
+msgstr "提前快取是關閉的，快取頁面要等 WordPress 載入後才送出。請在 YS CACHE 設定裡開啟。"
+
+msgid "WP_CACHE is not enabled in wp-config.php, so WordPress does not load the early cache."
+msgstr "wp-config.php 沒有開啟 WP_CACHE，WordPress 不會載入提前快取。"
+
+msgid "wp-content/advanced-cache.php is not the YS CACHE file. Another caching plugin may have replaced it."
+msgstr "wp-content/advanced-cache.php 不是 YS CACHE 的檔案，可能被別的快取外掛取代了。"
+
+msgid "The early cache is not running: the site address may not use HTTPS, or the cache storage folder cannot be used."
+msgstr "提前快取沒有運作：網站位址可能不是 HTTPS，或快取儲存資料夾無法使用。"
+
+msgid "The page cache is running."
+msgstr "頁面快取運作正常。"
+
+#, php-format
+msgid "Background jobs are waiting for WP-Cron: %s."
+msgstr "背景工作正在等 WP-Cron：%s。"
+
+msgid "WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php, for example every minute."
+msgstr "這個網站停用了 WP-Cron（DISABLE_WP_CRON），必須由主機排程呼叫 wp-cron.php，例如每分鐘一次。"
+
+msgid "WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute."
+msgstr "WP-Cron 只在有訪客請求到 WordPress 時才會執行，而快取頁面不會。請新增每分鐘呼叫 wp-cron.php 的主機排程。"
+
+msgid "Background jobs run on time."
+msgstr "背景工作都準時執行。"
+
+msgid "WP-Cron is disabled on this site (DISABLE_WP_CRON), so the server cron job requesting wp-cron.php keeps them running."
+msgstr "這個網站停用了 WP-Cron（DISABLE_WP_CRON），由呼叫 wp-cron.php 的主機排程讓它們持續運作。"
+
+#, php-format
+msgid "When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. Last catch-up: %s."
+msgstr "工作落後時，YS CACHE 會在有人登入後台時代為執行。最近一次補作業：%s。"
+
+msgid "When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. It has not been needed yet."
+msgstr "工作落後時，YS CACHE 會在有人登入後台時代為執行。目前還不需要。"
+
+msgid "Performance"
+msgstr "效能"
+
+#, php-format
+msgid "Background jobs have been waiting for WP-Cron: %s."
+msgstr "背景工作已在等 WP-Cron：%s。"
+
+#, php-format
+msgid "While someone is logged in to the admin area, YS CACHE also runs late jobs itself. Last catch-up: %s."
+msgstr "有人登入後台時，YS CACHE 也會自己補跑遲到的工作。最近一次補作業：%s。"
+
+msgid "While someone is logged in to the admin area, YS CACHE also runs late jobs itself. It has not been needed yet."
+msgstr "有人登入後台時，YS CACHE 也會自己補跑遲到的工作。目前還不需要。"
+
+msgid "This command line cannot use the cache storage of the website (another user, or another temporary folder). Run the command as the user of the website, or see the YS CACHE settings."
+msgstr "這個命令列用不了網站的快取儲存區（使用者不同，或暫存資料夾不同）。請以網站的使用者執行，或參考 YS CACHE 設定頁。"
+
+msgid "This command line cannot use the cache storage of the website (another user, or another temporary folder). Run the command as the user of the website."
+msgstr "這個命令列用不了網站的快取儲存區（使用者不同，或暫存資料夾不同）。請以網站的使用者執行。"
+
+msgid "Give at least one page URL, or use --all to clear the whole cache."
+msgstr "請給至少一個頁面網址，或用 --all 清除整個快取。"
+
+msgid "Whole site"
+msgstr "整個網站"
+
+msgid "Some layers could not be cleared."
+msgstr "有些層級清除失敗。"
+
+msgid "Cache cleared."
+msgstr "快取已清除。"
+
+msgid "Preload is turned off in the YS CACHE settings."
+msgstr "預載在 YS CACHE 設定裡是關閉的。"
+
+msgid "Preload needs the early cache. Turn it on in the YS CACHE settings."
+msgstr "預載需要提前快取。請在 YS CACHE 設定裡開啟。"
+
+msgid "Every public page is queued for preloading. The next preload round starts the full preload."
+msgstr "所有公開頁面都已排入預載，下一輪預載會開始整批預載。"
+
+msgid "One preload round finished."
+msgstr "已跑完一輪預載。"
