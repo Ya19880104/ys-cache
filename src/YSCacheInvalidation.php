@@ -30,14 +30,16 @@ final class YSCacheInvalidation {
      * - SHOWN：圖片、摘要、日期、作者、分類等卡片上的內容，或不知道改了什麼。顯示它的頁面。佈景常直接印出摘要欄位，或有摘要時才印
      *   （has_excerpt()），產生頁面時看不出來，所以摘要不算內文。
      * - CONTENT：內文。顯示它內文或由內文截出的摘要的頁面。
-     * - PRICE：價格、有貨狀態、評價。顯示它價格的頁面，以及依價格決定的清單。
+     * - PRICE：價格、評價。顯示它價格的頁面，以及依價格決定的清單。
      * - LISTED：可能新出現在清單裡，或換了位置。列出這一類內容的頁面。
+     * - STOCK：有貨狀態。按鈕與庫存文字，顯示它價格的頁面；清單不變。
      */
     private const LINK = 1;
     private const SHOWN = 2;
     private const CONTENT = 4;
     private const PRICE = 8;
     private const LISTED = 16;
+    private const STOCK = 32;
     /** 文章欄位改變的種類。沒有列出的（修改時間、留言數、開放留言與否）其他頁面不會顯示。 */
     private const POST_CHANGES = [
         'post_title' => self::LINK, 'post_name' => self::LINK, 'post_password' => self::LINK,
@@ -46,20 +48,20 @@ final class YSCacheInvalidation {
         'post_content' => self::CONTENT, 'post_excerpt' => self::SHOWN,
     ];
     /**
-     * WooCommerce 商品欄位改變的種類；0 是只出現在商品自己的頁面，沒有列出的當成 SHOWN。後台每次儲存有屬性的商品都會把 attributes 算成
-     * 改變，當成內文：卡片上的屬性是分類法的詞彙，改變時另有分類關係（termChange()）。
+     * WooCommerce 商品欄位改變的種類；0 是只出現在商品自己的頁面，沒有列出的當成 SHOWN。attributes（每次儲存都是新的物件）與可變商品的
+     * price（REST API 每次儲存先設成空字串）沒有改也算在改變裡：也是 0，真的改變時由 _product_attributes 與 _price 的寫入得知（metaChange()）。
      */
     private const PRODUCT_CHANGES = [
         'name' => self::LINK, 'slug' => self::LINK, 'status' => self::LINK, 'parent_id' => self::LINK, 'post_password' => self::LINK,
         'featured' => self::SHOWN | self::LISTED, 'catalog_visibility' => self::SHOWN | self::LISTED, 'date_created' => self::SHOWN | self::LISTED,
         'category_ids' => self::SHOWN | self::LISTED, 'tag_ids' => self::SHOWN | self::LISTED, 'brand_ids' => self::SHOWN | self::LISTED,
         'menu_order' => self::LISTED,
-        'description' => self::CONTENT, 'short_description' => self::SHOWN, 'attributes' => self::CONTENT, 'default_attributes' => self::CONTENT,
-        'price' => self::PRICE, 'regular_price' => self::PRICE, 'sale_price' => self::PRICE, 'date_on_sale_from' => self::PRICE,
-        'date_on_sale_to' => self::PRICE, 'tax_status' => self::PRICE, 'tax_class' => self::PRICE, 'manage_stock' => self::PRICE,
-        'stock_status' => self::PRICE, 'backorders' => self::PRICE, 'average_rating' => self::PRICE, 'rating_counts' => self::PRICE,
+        'description' => self::CONTENT, 'short_description' => self::SHOWN, 'default_attributes' => self::CONTENT,
+        'regular_price' => self::PRICE, 'sale_price' => self::PRICE, 'date_on_sale_from' => self::PRICE, 'date_on_sale_to' => self::PRICE,
+        'tax_status' => self::PRICE, 'tax_class' => self::PRICE, 'average_rating' => self::PRICE, 'rating_counts' => self::PRICE,
         'review_count' => self::PRICE,
-        'stock_quantity' => 0, 'low_stock_amount' => 0, 'total_sales' => 0, 'date_modified' => 0, 'upsell_ids' => 0, 'cross_sell_ids' => 0,
+        'manage_stock' => self::STOCK, 'stock_status' => self::STOCK, 'backorders' => self::STOCK,
+        'attributes' => 0, 'price' => 0, 'stock_quantity' => 0, 'low_stock_amount' => 0, 'total_sales' => 0, 'date_modified' => 0, 'upsell_ids' => 0, 'cross_sell_ids' => 0,
         'purchase_note' => 0, 'reviews_allowed' => 0, 'sold_individually' => 0, 'weight' => 0, 'length' => 0, 'width' => 0, 'height' => 0,
         'shipping_class_id' => 0, 'virtual' => 0, 'downloadable' => 0, 'downloads' => 0, 'download_limit' => 0, 'download_expiry' => 0,
     ];
@@ -90,7 +92,7 @@ final class YSCacheInvalidation {
     private const RENDERED_POST_META = [
         '_thumbnail_id', '_wp_page_template', '_wp_attached_file', '_wp_attachment_image_alt',
         '_wp_attachment_metadata', ...self::PRODUCT_PRICES,
-        '_product_image_gallery', '_wc_average_rating', '_wc_review_count',
+        '_product_image_gallery', '_product_attributes', '_wc_average_rating', '_wc_review_count',
         // 共用版面只寫欄位、不儲存文章的設定：範本與浮動按鈕顯示在哪些頁面（Elementor 的「設為全站」、Happy Addons），MetaSlider 的投影片設定與佈景。
         '_elementor_conditions', '_ha_display_cond', 'ml-slider_settings', 'metaslider_slideshow_theme',
     ];
@@ -215,6 +217,8 @@ final class YSCacheInvalidation {
     /** 這次請求儲存過的文章或商品 ID => true，以及改了自訂欄位（名稱不以底線開頭）的文章 ID => true（見 changedTags()）。 */
     private array $edited = [];
     private array $customFields = [];
+    /** 商品 ID => 這次請求第一次刪除 _price 之前的價格（postMetaDeleting()）。 */
+    private array $pricesBefore = [];
     /** 有貨狀態改變的商品 ID => 是不是商品自己的狀態（false 是只有它的變體）。 */
     private array $availability = [];
     /** 關係有變動的 term_taxonomy_id => taxonomy。 */
@@ -287,6 +291,7 @@ final class YSCacheInvalidation {
         add_action( 'attachment_updated', [ $this, 'attachmentUpdated' ], 10, 3 );
         add_action( 'deleted_post', [ $this, 'postDeleting' ], 10, 2 );
 
+        add_action( 'delete_post_meta', [ $this, 'postMetaDeleting' ], 10, 3 );
         add_action( 'added_post_meta', [ $this, 'postMetaAdded' ], 10, 4 );
         foreach ( [ 'updated_post_meta', 'deleted_post_meta' ] as $hook ) {
             add_action( $hook, [ $this, 'postMetaChanged' ], 10, 4 );
@@ -524,11 +529,15 @@ final class YSCacheInvalidation {
      * @return string[]
      */
     private function changedTags(): array {
-        // 有貨狀態：換了按鈕與庫存文字。商店設定隱藏缺貨商品時，商品從清單消失或再出現；變體缺貨只讓價格區間改變（不含缺貨的變體）。
+        // 有貨狀態：換了按鈕與庫存文字。商店設定隱藏缺貨商品時，賣完的商品從顯示它的頁面消失（顧客下單就會發生，不更新其他清單），恢復
+        // 有貨時才可能新出現在清單裡；變體缺貨只讓價格區間改變（不含缺貨的變體）。
         // 庫存數量只更新商品自己的頁面：放了整個商品（[product_page]）的其他頁面也印出數量，但每筆訂單都會變，等到期。
         $hidden = get_option( 'woocommerce_hide_out_of_stock_items' ) === 'yes';
         foreach ( $this->availability as $productId => $own ) {
-            $what = $own ? self::PRICE | ( $hidden ? self::SHOWN | self::LISTED : 0 ) : ( $hidden ? self::PRICE : 0 );
+            $what = $own ? self::STOCK : ( $hidden ? self::PRICE : 0 );
+            if ( $own && $hidden ) {
+                $what = self::SHOWN | ( get_post_meta( $productId, '_stock_status', true ) === 'outofstock' ? 0 : self::LISTED );
+            }
             // Polylang for WooCommerce：翻譯的商品共用庫存。
             $translations = class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::polylangTranslations( $productId ) : [];
             foreach ( [ $productId, ...$translations ] as $id ) {
@@ -538,6 +547,12 @@ final class YSCacheInvalidation {
         // 佈景可能把自訂欄位印在卡片上。只算同一次請求也儲存了那篇內容的：瀏覽計數等外掛在訪客瀏覽時寫入的不算。
         foreach ( array_keys( array_intersect_key( $this->customFields, $this->edited ) ) as $id ) {
             $this->noteChange( $id, self::SHOWN );
+        }
+        foreach ( $this->pricesBefore as $id => $prices ) {
+            $post = self::prices( $id ) === $prices ? null : get_post( $id );
+            if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
+                $this->postChanged( $post, self::PRICE );
+            }
         }
         $posts = [];
         foreach ( array_keys( array_filter( $this->changes ) ) as $id ) {
@@ -550,7 +565,7 @@ final class YSCacheInvalidation {
         // 只有兩種改變要從連結找：標題、網址或公開與否，以及商品卡片的價格與圖片（WooCommerce 的小工具把 HTML 存進物件快取，產生頁面時
         // 看不出顯示了哪些商品，只有連結與價格看得出來）。
         $addresses = self::addresses( array_filter( $posts, fn ( \WP_Post $post ): bool => (bool) ( $this->changes[ (int) $post->ID ]
-            & ( $post->post_type === 'product' ? self::LINK | self::SHOWN | self::PRICE : self::LINK ) ) ) );
+            & ( $post->post_type === 'product' ? self::LINK | self::SHOWN | self::PRICE | self::STOCK : self::LINK ) ) ) );
         $tags = [];
         foreach ( array_filter( $this->changes ) as $id => $what ) {
             if ( $what & ( self::LINK | self::SHOWN ) ) {
@@ -559,7 +574,7 @@ final class YSCacheInvalidation {
             if ( $what & self::CONTENT ) {
                 array_push( $tags, ...YSCacheTags::shownTags( $id, 'c' ) );
             }
-            if ( $what & self::PRICE ) {
+            if ( $what & ( self::PRICE | self::STOCK ) ) {
                 array_push( $tags, ...YSCacheTags::shownTags( $id, 'p' ) );
             }
             $old = $what & self::LINK ? array_map( 'strval', array_keys( $this->oldAddresses[ $id ] ?? [] ) ) : [];
@@ -1524,6 +1539,24 @@ final class YSCacheInvalidation {
         }
     }
 
+    /**
+     * WooCommerce 同步可變與組合商品的價格時，先刪除全部 _price 再逐筆加回，每次儲存商品或它的變體都做一次：記下原本的，changedTags() 再看
+     * 有沒有不同。
+     */
+    public function postMetaDeleting( $metaIds, $postId, $key ): void {
+        $post = $key === '_price' ? get_post( (int) $postId ) : null;
+        if ( $post instanceof \WP_Post && $post->post_type === 'product' ) {
+            $this->pricesBefore[ (int) $post->ID ] ??= self::prices( (int) $post->ID );
+        }
+    }
+
+    /** 商品現在的價格；可變與組合商品有好幾個，順序不一定相同。 */
+    private static function prices( int $productId ): array {
+        $prices = array_map( 'strval', (array) get_post_meta( $productId, '_price' ) );
+        sort( $prices, SORT_STRING );
+        return $prices;
+    }
+
     /** SEO 外掛印在頁首的欄位（SEO_META）。 */
     private static function seoMeta( string $key ): bool {
         return in_array( $key, self::SEO_META, true ) || preg_match( self::SEO_META_PREFIXES, $key ) === 1;
@@ -1541,7 +1574,8 @@ final class YSCacheInvalidation {
             // 第一次寫入檔案與尺寸的是剛上傳的圖片，還沒有地方用到；只是補產生缺少的尺寸時，舊尺寸照常顯示。
             return ( $added && $key !== '_wp_attachment_image_alt' ) || self::generatingSizes() ? 0 : self::CONTENT;
         }
-        return self::SHOWN;
+        // 卡片上的屬性是分類法的詞彙，改變時另有分類關係（termChange()）。
+        return $key === '_product_attributes' ? self::CONTENT : self::SHOWN;
     }
 
     public function postMetaChanged( $metaId, $postId, $key, $value = null, bool $added = false ): void {
@@ -1578,7 +1612,7 @@ final class YSCacheInvalidation {
             $this->customFields[ $postId ] = true;
         }
         if ( apply_filters( 'ys_cache_rendered_post_meta', in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ), $key, $post ) ) {
-            $this->postChanged( $post, self::metaChange( $key, $added ) );
+            $this->postChanged( $post, $key === '_price' && isset( $this->pricesBefore[ $postId ] ) ? 0 : self::metaChange( $key, $added ) );
             // 精選圖片也顯示在前後文章的上一篇／下一篇（Blocksy、Storefront 商品、OceanWP 商品）。
             if ( $key === '_thumbnail_id' && $this->ownAddress( $post ) && ! $this->globalPending() ) {
                 $this->adjacentShown[ $postId ] = true;

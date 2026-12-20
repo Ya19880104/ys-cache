@@ -206,6 +206,12 @@ function get_post( int $id ): ?WP_Post {
     return $GLOBALS['posts'][ $id ] ?? null;
 }
 
+/** 商品的 meta：$GLOBALS['post_meta'][ ID ][ 名稱 ] 是每一列的值。 */
+function get_post_meta( int $id, string $key, bool $single = false ) {
+    $values = $GLOBALS['post_meta'][ $id ][ $key ] ?? [];
+    return $single ? $values[0] ?? '' : $values;
+}
+
 function get_post_type_object( string $type ): object {
     return (object) [ 'public' => in_array( $type, [ 'page', 'post', 'product', 'novel', 'tome' ], true ) ];
 }
@@ -3654,7 +3660,7 @@ $tagSite = static function () use ( $fixturePosts ): void {
     $GLOBALS['posts'] = $fixturePosts;
     $GLOBALS['object_terms'] = [ 12 => [ 5, 6 ], 21 => [ 9, 12 ] ];
     $GLOBALS['options'] = [ 'home' => 'https://store.example.test', 'page_for_posts' => 30 ];
-    $GLOBALS['db'] = $GLOBALS['pll_posts'] = $GLOBALS['pll_groups'] = $GLOBALS['pll_terms'] = [];
+    $GLOBALS['db'] = $GLOBALS['pll_posts'] = $GLOBALS['pll_groups'] = $GLOBALS['pll_terms'] = $GLOBALS['post_meta'] = [];
     unset( $GLOBALS['category_permalinks'], $GLOBALS['date_permalinks'], $GLOBALS['author_permalinks'] );
 };
 /** 一次請求：$prepare 改網站的設定（request() 之前），$steps 觸發掛鉤。 */
@@ -3818,16 +3824,19 @@ $crud = static function ( int $id, ?array $changes ): callable {
     };
 };
 $listed = [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ];
+// 有貨狀態換了卡片上的按鈕，清單的內容與順序不變。
+$button = [ 'price 21', 'cards /product/linen-shirt' ];
 foreach ( [
     [ [ 'name', 'slug', 'status', 'parent_id', 'post_password' ], [ 'shows 21', 'links /product/linen-shirt' ] ],
     [ [ 'image_id', 'gallery_image_ids', 'short_description', 'a field of another plugin' ], [ 'shows 21', 'cards /product/linen-shirt' ] ],
     [ [ 'featured', 'catalog_visibility', 'date_created', 'category_ids', 'tag_ids', 'brand_ids' ], $listed ],
     [ [ 'menu_order' ], [ 'lists 21', 'values' ] ],
-    [ [ 'description', 'attributes', 'default_attributes' ], [ 'content 21' ] ],
-    [ [ 'price', 'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to', 'tax_status', 'tax_class', 'manage_stock', 'stock_status', 'backorders',
-        'average_rating', 'rating_counts', 'review_count' ], $card ],
-    [ [ 'low_stock_amount', 'total_sales', 'date_modified', 'upsell_ids', 'cross_sell_ids', 'purchase_note', 'reviews_allowed', 'sold_individually', 'weight', 'length',
-        'width', 'height', 'shipping_class_id', 'virtual', 'downloadable', 'downloads', 'download_limit', 'download_expiry' ], [] ],
+    [ [ 'description', 'default_attributes' ], [ 'content 21' ] ],
+    [ [ 'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_to', 'tax_status', 'tax_class', 'average_rating', 'rating_counts', 'review_count' ], $card ],
+    [ [ 'manage_stock', 'stock_status', 'backorders' ], $button ],
+    // price 與 attributes 每次儲存可變商品都算改變（REST API 先把價格設成空字串；屬性是物件）：真的改變時有 _price 與 _product_attributes 的寫入。
+    [ [ 'price', 'attributes', 'low_stock_amount', 'total_sales', 'date_modified', 'upsell_ids', 'cross_sell_ids', 'purchase_note', 'reviews_allowed', 'sold_individually',
+        'weight', 'length', 'width', 'height', 'shipping_class_id', 'virtual', 'downloadable', 'downloads', 'download_limit', 'download_expiry' ], [] ],
 ] as [ $fields, $expected ] ) {
     foreach ( $fields as $field ) {
         // 與重量、庫存數量一起改：只有庫存欄位的儲存另外處理（T5）。
@@ -3839,6 +3848,48 @@ $tagCase( 'WooCommerce saves a price and a description', [ ...$card, 'content 21
 $tagCase( 'WooCommerce saves a variation price', $card, $crud( 22, [ 'regular_price' ] ) );
 $tagCase( 'WooCommerce saves a variation description', [ 'content 21' ], $crud( 22, [ 'description' ] ) );
 $tagCase( 'WooCommerce saves a variation weight', [], $crud( 22, [ 'weight' ] ) );
+$tagCase( 'WooCommerce saves the backorders of a variation', [ 'content 21' ], $crud( 22, [ 'backorders' ] ) );
+$tagCase( 'the attributes of a product', [ 'content 21' ], static fn () => fire( 'updated_post_meta', 1, 21, '_product_attributes', [ 'size' => [] ] ) );
+$tagCase( 'a product without attributes', [], static fn () => fire( 'added_post_meta', 1, 21, '_product_attributes', [] ) );
+// 可變與組合商品的價格由子商品算出：WooCommerce 每次儲存都先刪除全部 _price 再逐筆加回，和這次請求開始時不同才算改價。
+$prices = static function ( int $id, string ...$prices ): void {
+    if ( get_post_meta( $id, '_price' ) !== [] ) {
+        fire( 'delete_post_meta', [ '7', '8' ], $id, '_price', '' );
+        $GLOBALS['post_meta'][ $id ]['_price'] = [];
+        fire( 'deleted_post_meta', [ '7', '8' ], $id, '_price', '' );
+    }
+    foreach ( $prices as $price ) {
+        $GLOBALS['post_meta'][ $id ]['_price'][] = $price;
+        fire( 'added_post_meta', 9, $id, '_price', $price );
+    }
+    fire( 'woocommerce_updated_product_price', $id );
+};
+$range = static function (): void {
+    $GLOBALS['post_meta'][21]['_price'] = [ '200', '90' ];
+};
+$tagCase( 'the same prices again', [], static fn () => $prices( 21, '90', '200' ), $range );
+$tagCase( 'another range of prices', $card, static fn () => $prices( 21, '90', '180' ), $range );
+$tagCase( 'the first price', $card, static fn () => $prices( 21, '90' ) );
+$tagCase( 'the last price is gone', $card, static fn () => $prices( 21 ), $range );
+$tagCase( 'another range and back', [], static function () use ( $prices ): void {
+    $prices( 21, '90', '180' );
+    $prices( 21, '90', '200' );
+}, $range );
+$tagCase( 'another range of a product that is not public', [], static fn () => $prices( 21, '90', '180' ), static function () use ( $range, $product ): void {
+    $range();
+    $GLOBALS['posts'][21] = clone $product;
+    $GLOBALS['posts'][21]->post_status = 'draft';
+} );
+$tagCase( 'a variation without a price', $card, static function (): void {
+    fire( 'delete_post_meta', [ '5' ], 22, '_price', '' );
+    fire( 'deleted_post_meta', [ '5' ], 22, '_price', '' );
+} );
+foreach ( [ 'the same prices' => [ '200', [] ], 'another range' => [ '180', $card ] ] as $what => [ $highest, $expected ] ) {
+    $tagCase( $what . ' written at shutdown after a stock write', $expected, static function () use ( $prices, $highest ): void {
+        fire( 'woocommerce_variation_set_stock', new WC_Product( 22 ) );
+        add_action( 'shutdown', static fn () => $prices( 21, '90', $highest ), 10, 0 );
+    }, $range );
+}
 $tagCase( 'a variation is added', [ 'content 21' ], static fn () => fire( 'transition_post_status', 'publish', 'new', $variation ) );
 $tagCase( 'publish a product', [ 'shows 24', 'links /product/coming-soon', 'lists 24', 'values' ], static fn () => $edit( 24, [ 'post_status' => 'publish' ] ) );
 // 組合商品的價格區間由子商品算出。
@@ -3849,6 +3900,10 @@ $grouped = static function (): void {
 };
 $set = [ 'price 50', 'cards /product/gift-set' ];
 $tagCase( 'a price inside a grouped product', [ ...$card, ...$set ], static fn () => fire( 'updated_post_meta', 1, 21, '_price', '5' ), $grouped );
+$tagCase( 'another range inside a grouped product', [ ...$card, ...$set ], static fn () => $prices( 21, '90', '180' ), static function () use ( $grouped, $range ): void {
+    $grouped();
+    $range();
+} );
 $tagCase( 'a name inside a grouped product', [ 'shows 21', 'links /product/linen-shirt' ], static fn () => $edit( 21, [ 'post_title' => 'Shirt' ] ), $grouped );
 $tagCase( 'unpublish a product of a grouped product', [ 'shows 21', 'links /product/linen-shirt', 'values', ...$set ], static fn () => $edit( 21, [ 'post_status' => 'draft' ] ), $grouped );
 $tagCase( 'publish a product of a grouped product', [ 'shows 24', 'links /product/coming-soon', 'lists 24', 'values', ...$set ], static fn () => $edit( 24, [ 'post_status' => 'publish' ] ),
@@ -3858,28 +3913,36 @@ $tagCase( 'publish a product of a grouped product', [ 'shows 24', 'links /produc
     } );
 $tagCase( 'delete a product of a grouped product', [ 'shows 21', 'links /product/linen-shirt', ...$set, 'values' ], static fn () => fire( 'before_delete_post', 21, $product ), $grouped );
 
-// T5 庫存：數量只在商品自己的頁面；有貨狀態換了卡片上的按鈕。隱藏缺貨商品的商店，商品從清單消失或再出現；變體缺貨只改價格區間。
+// T5 庫存：數量只在商品自己的頁面；有貨狀態換了卡片上的按鈕。隱藏缺貨商品的商店，賣完的商品從顯示它的頁面消失（顧客下單就會發生，不必更新
+// 沒有它的清單），恢復有貨時才再出現在清單裡；變體缺貨只改價格區間。
 $hidden = static function (): void {
     $GLOBALS['options']['woocommerce_hide_out_of_stock_items'] = 'yes';
 };
-$status = static fn ( int $id ): callable => static fn () => fire( $id === 22 ? 'woocommerce_variation_set_stock_status' : 'woocommerce_product_set_stock_status', $id, 'outofstock', new WC_Product( $id ) );
+$status = static fn ( int $id, string $to = 'outofstock' ): callable => static function () use ( $id, $to ): void {
+    $GLOBALS['post_meta'][ $id ]['_stock_status'] = [ $to ];
+    fire( $id === 22 ? 'woocommerce_variation_set_stock_status' : 'woocommerce_product_set_stock_status', $id, $to, new WC_Product( $id ) );
+};
 $tagCase( 'a stock quantity', [], static fn () => fire( 'woocommerce_product_set_stock', new WC_Product( 21 ) ) );
-$tagCase( 'out of stock', $card, $status( 21 ) );
-$tagCase( 'out of stock in a shop that hides it', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values' ], $status( 21 ), $hidden );
+$tagCase( 'out of stock', $button, $status( 21 ) );
+$tagCase( 'out of stock in a shop that hides it', [ 'shows 21', 'cards /product/linen-shirt' ], $status( 21 ), $hidden );
+foreach ( [ 'instock', 'onbackorder' ] as $to ) {
+    $tagCase( 'now ' . $to, $button, $status( 21, $to ) );
+    $tagCase( 'now ' . $to . ' in a shop that hides products out of stock', $listed, $status( 21, $to ), $hidden );
+}
 $tagCase( 'a variation out of stock', [], $status( 22 ) );
 $tagCase( 'a variation out of stock in a shop that hides it', $card, $status( 22 ), $hidden );
-$tagCase( 'a variation and then the product', $card, static function () use ( $status ): void {
+$tagCase( 'a variation and then the product', $button, static function () use ( $status ): void {
     $status( 22 )();
     $status( 21 )();
     $status( 22 )();
 } );
-$tagCase( 'out of stock inside a grouped product', $card, $status( 21 ), $grouped );
-$tagCase( 'out of stock inside a grouped product in a shop that hides it', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values', ...$set ], $status( 21 ),
+$tagCase( 'out of stock inside a grouped product', $button, $status( 21 ), $grouped );
+$tagCase( 'out of stock inside a grouped product in a shop that hides it', [ 'shows 21', 'cards /product/linen-shirt', 'values', ...$set ], $status( 21 ),
     static function () use ( $grouped, $hidden ): void {
         $grouped();
         $hidden();
     } );
-$tagCase( 'a grouped product and a product inside it, in a shop that hides them', [ 'shows 21', 'cards /product/linen-shirt', 'lists 21', 'values', 'shows 50', 'cards /product/gift-set', 'lists 50' ],
+$tagCase( 'a grouped product and a product inside it, in a shop that hides them', [ 'shows 21', 'cards /product/linen-shirt', 'shows 50', 'cards /product/gift-set' ],
     static function () use ( $status ): void {
         $status( 50 )();
         $status( 21 )();
@@ -3887,7 +3950,7 @@ $tagCase( 'a grouped product and a product inside it, in a shop that hides them'
         $grouped();
         $hidden();
     } );
-$tagCase( 'a translated product shares the stock', [ ...$card, 'price 121', 'cards /en/product/linen-shirt-en' ], $status( 21 ), static function () use ( $englishProduct ): void {
+$tagCase( 'a translated product shares the stock', [ ...$button, 'price 121', 'cards /en/product/linen-shirt-en' ], $status( 21 ), static function () use ( $englishProduct ): void {
     $GLOBALS['posts'][121] = $englishProduct;
     $GLOBALS['pll_posts'] = [ 21 => 'zh', 121 => 'en' ];
     $GLOBALS['pll_groups'] = [ [ 'zh' => 21, 'en' => 121 ] ];
