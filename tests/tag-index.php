@@ -328,22 +328,29 @@ namespace {
         return $found;
     };
     $plain = '';
+    $encoded = [];
     foreach ( range( 0, 255 ) as $byte ) {
         foreach ( [ chr( $byte ), sprintf( '%%%02X', $byte ), sprintf( '%%%02x', $byte ) ] as $i => $character ) {
             if ( ( $i === 0 && $character === '?' ) || ! $recorded( '/a' . $character . 'b/' ) ) {
                 continue;
             }
             $plain .= $i === 0 ? $character : '';
+            $encoded[ $i ][] = $byte;
             $url = 'https://example.test/a' . $character . 'b/';
             expect_same( '/a' . $character . 'b/', $nginx->invoke( null, $url, [ 'scheme' => 'https', 'host' => 'example.test', 'port' => 443, 'path' => '' ] ), 'Nginx takes ' . $url );
             expect_same( [ 'abc_URL./a' . $character . 'b/' ], $liteSpeed->invoke( null, [ $url ], [ 'scheme' => 'https', 'host' => 'example.test', 'path' => '/' ] ), 'LiteSpeed takes ' . $url );
         }
     }
     expect_same( '-./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~', $plain, 'the characters that are recorded' );
-    foreach ( [ '/%e5%95%86%E5%93%81/', '/index.php/a/', '/', '/a/?product=%2C*;', '/a/page/2/' ] as $page ) {
+    expect_same( [ range( 128, 255 ), range( 128, 255 ) ], [ $encoded[1], $encoded[2] ], 'the bytes that are recorded when they are encoded' );
+    $longest = '/' . str_repeat( 'a', 1699 );
+    foreach ( [ '/%e5%95%86%E5%93%81/', '/index.php/a/', '/', '/a/?product=%2C*;', '/a/page/2/', '/a/.../', '/a/.b/..c/d..', $longest, $longest . '?product=1' ] as $page ) {
         expect_same( true, $recorded( $page ), 'recorded: ' . $page );
+        $path = explode( '?', $page )[0];
+        expect_same( $path, $nginx->invoke( null, 'https://example.test' . $path, [ 'scheme' => 'https', 'host' => 'example.test', 'port' => 443, 'path' => '' ] ), 'Nginx takes ' . $path );
+        expect_same( [ 'abc_URL.' . $path ], $liteSpeed->invoke( null, [ 'https://example.test' . $path ], [ 'scheme' => 'https', 'host' => 'example.test', 'path' => '/' ] ), 'LiteSpeed takes ' . $path );
     }
-    foreach ( [ 'a/', '', '/a/%', '/a/%4', '/a/%zz/', '/a/?b c', '/a#b' ] as $page ) {
+    foreach ( [ 'a/', '', '/a/%', '/a/%4', '/a/%zz/', '/a/?b c', '/a#b', '//a/', '/a//b/', '/a//', '/./a/', '/a/../b/', '/a/..', '/a/.', '/a/..?b=1', $longest . 'a', $longest . 'a?b=1' ] as $page ) {
         expect_same( false, $recorded( $page ), 'not recorded: ' . $page );
     }
 
