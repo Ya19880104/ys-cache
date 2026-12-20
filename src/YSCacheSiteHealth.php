@@ -15,24 +15,45 @@ final class YSCacheSiteHealth {
 
     public static function addTests( $tests ): array {
         $tests = is_array( $tests ) ? $tests : [];
+        // skip_cron：WordPress 每週在 WP-Cron 裡重跑網站健康的檢查，記下的結果顯示在控制台。WP-Cron 可能由命令列（另一個使用者、
+        // 看不到網站的儲存區）或以 http:// 呼叫 wp-cron.php 的主機排程執行，那裡看不到提前快取在運作，會誤報「建議改善」。
         $tests['direct']['ys_cache_page_cache'] = [
-            'label' => __( 'YS CACHE page cache', 'ys-cache' ),
-            'test'  => [ self::class, 'pageCache' ],
+            'label'     => __( 'YS CACHE page cache', 'ys-cache' ),
+            'test'      => [ self::class, 'pageCache' ],
+            'skip_cron' => true,
         ];
         $tests['direct']['ys_cache_background_jobs'] = [
-            'label' => __( 'YS CACHE background jobs', 'ys-cache' ),
-            'test'  => [ self::class, 'backgroundJobs' ],
+            'label'     => __( 'YS CACHE background jobs', 'ys-cache' ),
+            'test'      => [ self::class, 'backgroundJobs' ],
+            'skip_cron' => true,
         ];
         return $tests;
     }
 
-    /** 頁面快取：WP_CACHE、drop-in 是不是我們的、提前快取是否運作。 */
+    /**
+     * 頁面快取：誰在快取 HTML（與設定頁的說明相同：YS CLOUD、Nginx、LiteSpeed 優先於本機快取的開關）；本機快取時有沒有別的頁面
+     * 快取讓它讓開；提前快取該運作時，WP_CACHE、drop-in 是不是我們的、提前快取是否運作。CDN 快取 HTML、TranslatePress 自動偵測語言
+     * 或多站台時提前快取本來就不用（YSCacheEarly::wanted()），本機快取照常運作，不要求開 WP_CACHE 或換掉 drop-in。
+     */
     public static function pageCache(): array {
         $settings = YSCache::settings();
         $problems = [];
-        if ( empty( $settings['enabled'] ) ) {
+        $running = __( 'The page cache is running.', 'ys-cache' );
+        $blocking = YSCache::usesLocalHtml( $settings ) && ! YSCache::hasEdgeHtml( $settings ) ? YSCache::blockingCache( $settings ) : '';
+        if ( YSCache::delegatesToCloud( $settings ) ) {
+            $running = __( 'YS CLOUD manages the HTML cache.', 'ys-cache' );
+        } elseif ( YSCache::usesNginx( $settings ) ) {
+            $running = __( 'Nginx manages the HTML cache.', 'ys-cache' );
+        } elseif ( YSCache::usesLiteSpeed( $settings ) ) {
+            $running = __( 'LiteSpeed Cache manages the HTML cache.', 'ys-cache' );
+        } elseif ( empty( $settings['enabled'] ) ) {
             $problems[] = __( 'The page cache is turned off in the YS CACHE settings.', 'ys-cache' );
-        } elseif ( YSCache::usesLocalHtml( $settings ) ) {
+        } elseif ( $blocking !== '' ) {
+            $problems[] = YSCache::blockingNotice( $blocking );
+        } elseif ( ! empty( $settings['early'] ) && ( ! YSCacheEarly::wanted( $settings ) || ( function_exists( 'is_multisite' ) && is_multisite() ) ) ) {
+            // 提前快取本來就不用（見上），本機快取照常運作。
+            $running = __( 'The page cache is running.', 'ys-cache' );
+        } else {
             if ( empty( $settings['early'] ) ) {
                 $problems[] = __( 'The early cache is turned off, so cached pages are served after WordPress has loaded. Turn it on in the YS CACHE settings.', 'ys-cache' );
             } elseif ( ! defined( 'WP_CACHE' ) || ! WP_CACHE ) {
@@ -44,9 +65,7 @@ final class YSCacheSiteHealth {
             }
         }
         $result = self::result( 'ys_cache_page_cache', __( 'YS CACHE page cache', 'ys-cache' ), $problems === [] );
-        $result['description'] = '<p>' . implode( '</p><p>', array_map( 'esc_html', $problems === []
-            ? [ __( 'The page cache is running.', 'ys-cache' ) ]
-            : $problems ) ) . '</p>';
+        $result['description'] = '<p>' . implode( '</p><p>', array_map( 'esc_html', $problems === [] ? [ $running ] : $problems ) ) . '</p>';
         return $result;
     }
 
@@ -74,13 +93,16 @@ final class YSCacheSiteHealth {
                 $lines[] = __( 'WP-Cron is disabled on this site (DISABLE_WP_CRON), so the server cron job requesting wp-cron.php keeps them running.', 'ys-cache' );
             }
         }
-        $lines[] = $late['last'] !== null
-            ? sprintf(
-                /* translators: %s: date and time. */
-                __( 'When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. Last catch-up: %s.', 'ys-cache' ),
-                wp_date( 'Y-m-d H:i:s', $late['last'] )
-            )
-            : __( 'When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. It has not been needed yet.', 'ys-cache' );
+        // 補作業被常數 YS_CACHE_CATCHUP 或篩選器關掉時不說會自己補跑。
+        if ( $late['catchup'] ?? true ) {
+            $lines[] = $late['last'] !== null
+                ? sprintf(
+                    /* translators: %s: date and time. */
+                    __( 'When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. Last catch-up: %s.', 'ys-cache' ),
+                    wp_date( 'Y-m-d H:i:s', $late['last'] )
+                )
+                : __( 'When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. It has not been needed yet.', 'ys-cache' );
+        }
         $result['description'] = '<p>' . implode( '</p><p>', array_map( 'esc_html', $lines ) ) . '</p>';
         return $result;
     }

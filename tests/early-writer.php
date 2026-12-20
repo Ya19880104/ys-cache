@@ -403,6 +403,15 @@ namespace {
                 'speed' => [ (int) $settings['preload_pages'], (string) $settings['preload_delay'] ] ] );
             return;
         }
+        if ( $path === '/__save-always-purge/' ) {
+            // 只改「永遠清除這些頁面」：不清除 HTML 快取，也不重新預載。
+            $generation = YangSheep\Cache\Database\YSCacheSettingsRepo::generation();
+            $saved = YangSheep\Cache\YSCache::save( [ 'always_purge' => "/promo/\n/特價商品/" ] );
+            header( 'Content-Type: application/json' );
+            echo json_encode( [ 'saved' => $saved, 'kept' => $generation === YangSheep\Cache\Database\YSCacheSettingsRepo::generation(),
+                'list' => YangSheep\Cache\YSCache::settings( true )['always_purge'] ], JSON_UNESCAPED_UNICODE );
+            return;
+        }
         if ( $path === '/__save-preload-unsyncable/' ) {
             // 只改預載設定時，這個程序同步不了 drop-in（例如另一個快取外掛啟用中）：drop-in 的內容不含預載設定，不卸下它。
             $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
@@ -2439,6 +2448,13 @@ namespace {
             'Keep the reader when only the preload settings change and this process cannot sync it' );
         $nextSecond();
         expect_same( 'HIT', $header( $fetch( '/clean/' ), 'x-ys-cache' ), 'Cached pages are still served after that save' );
+        file_put_contents( $root . '/events.log', '' );
+        // 只改「永遠清除這些頁面」：它只決定之後清除時多清哪些網址，已快取的頁面保留，也不重新預載。
+        expect_same( [ 'saved' => true, 'kept' => true, 'list' => "/promo/\n/特價商品/" ], json_decode( $fetch( '/__save-always-purge/' )['body'], true ),
+            'Save the always-purge list without invalidating the HTML cache' );
+        $nextSecond();
+        expect_same( [ 'HIT', '' ], [ $header( $fetch( '/clean/' ), 'x-ys-cache' ), (string) @file_get_contents( $root . '/events.log' ) ],
+            'Cached pages stay after saving only the always-purge list, and no full preload is queued' );
         file_put_contents( $root . '/events.log', '' );
 
         // SiteGround Speed Optimizer（資料夾 sg-cachepress，SiteGround 主機預先安裝）：只在它的快取真的在運作時讓開。檔案快取在任何主機

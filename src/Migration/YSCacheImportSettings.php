@@ -132,10 +132,10 @@ final class YSCacheImportSettings
         }
         if ($alwaysOverflow > 0) {
             $warnings[] = sprintf(
-                /* translators: %d is the number of always-purge URLs that exceeded the 50-line limit. */
+                /* translators: %d is the number of always-purge URLs that did not fit within 50 lines or 12,000 characters. */
                 _n(
-                    '%d always-purge URL exceeded the 50-line limit of “Always purge these pages” and was not imported.',
-                    '%d always-purge URLs exceeded the 50-line limit of “Always purge these pages” and was not imported.',
+                    '%d always-purge URL did not fit in “Always purge these pages” (at most 50 lines and 12,000 characters) and was not imported.',
+                    '%d always-purge URLs did not fit in “Always purge these pages” (at most 50 lines and 12,000 characters) and were not imported.',
                     $alwaysOverflow,
                     'ys-cache'
                 ),

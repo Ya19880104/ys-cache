@@ -250,6 +250,15 @@ $resp = admin_save( [ 'always_purge' => "https://store.example.test/news/\n/prom
 expect_same( [ true, 200, "/news/\n/promo/" ], [ $resp->ok, $resp->status, $resp->data['always_purge'] ?? '' ], 'Admin save stores and returns normalized paths' );
 expect_same( [ '/news/', '/promo/' ], YSCache::alwaysPurgePaths(), 'alwaysPurgePaths reads stored normalized list' );
 
+// 中文路徑：設定照輸入的樣子保留；直接輸入的中文與大小寫不同的百分比編碼是同一頁，只留先寫的那一行；清除時一律用小寫的百分比編碼
+// （提前快取的清除鍵、預載與 CDN 清除 API 都是這個寫法）。
+$spellings = YSCache::alwaysPurgeList( "/特價商品/\n/%E7%89%B9%E5%83%B9%E5%95%86%E5%93%81/\n/%e7%89%b9%e5%83%b9%e5%95%86%e5%93%81/\n/%E6%B4%BB%E5%8B%95/" );
+expect_same( [ [ '/特價商品/', '/%E6%B4%BB%E5%8B%95/' ], [] ], [ $spellings['paths'], $spellings['errors'] ], 'A typed path and its percent-encoded spellings are one entry, kept as first typed' );
+$resp = admin_save( [ 'always_purge' => "/特價商品/\n/%E6%B4%BB%E5%8B%95/" ] );
+expect_same( [ true, "/特價商品/\n/%E6%B4%BB%E5%8B%95/" ], [ $resp->ok, $resp->data['always_purge'] ?? '' ], 'The settings page shows the paths as typed' );
+expect_same( [ '/%e7%89%b9%e5%83%b9%e5%95%86%e5%93%81/', '/%e6%b4%bb%e5%8b%95/' ], YSCache::alwaysPurgePaths(), 'Purging uses the lowercase percent-encoded spelling' );
+expect_same( '/%e7%89%b9%e5%83%b9%e5%95%86%e5%93%81/?', YSCache::encodedPath( '/特價商品/?' ), 'Only bytes above ASCII are encoded' );
+
 // 二、YSCacheInvalidation::pageUrls()：內容變更時加入、純庫存變更不加入、超過 MAX_URLS 改清全站。
 $GLOBALS['posts'] = [
     10 => new WP_Post( 10, 'page', 'publish', 0, 'about' ),

@@ -399,10 +399,12 @@ namespace {
     }
 
     function get_posts( array $args ): array {
-        $GLOBALS['post_queries'][ $args['post_type'] ] = $args;
-        $GLOBALS['post_pages'][ $args['post_type'] ][] = $args['paged'] ?? null;
+        // 「不要快取這個頁面」一次查多種內容類型（陣列）：記在 'any' 底下。
+        $type = is_array( $args['post_type'] ) ? 'any' : $args['post_type'];
+        $GLOBALS['post_queries'][ $type ] = $args;
+        $GLOBALS['post_pages'][ $type ][] = $args['paged'] ?? null;
         $exclude = array_map( 'intval', (array) ( $args['exclude'] ?? [] ) );
-        $all = array_values( array_filter( $GLOBALS['fixture_posts'][ $args['post_type'] ] ?? [], static fn ( object $post ): bool => ! in_array( (int) $post->ID, $exclude, true ) ) );
+        $all = array_values( array_filter( $GLOBALS['fixture_posts'][ $type ] ?? [], static fn ( object $post ): bool => ! in_array( (int) $post->ID, $exclude, true ) ) );
         $size = (int) ( $args['numberposts'] ?? count( $all ) );
         return array_slice( $all, ( max( 1, (int) ( $args['paged'] ?? 1 ) ) - 1 ) * $size, $size );
     }
@@ -1650,14 +1652,24 @@ namespace {
         $state['listed'] = [ '/q2/' ];
         $state['excluded'] = [ '/q1/' ];
         expect_same( true, file_put_contents( $directory . '/preload.json', json_encode( $state ) ) > 0, 'Record the preload lists' );
-        $exclude = static function ( string $item ) use ( &$asked ): bool {
-            $asked[] = $item;
+        $exclude = static function ( string $item, bool $listed = false ) use ( &$asked ): bool {
+            $asked[] = [ $item, $listed ];
             return $item === '/new-post/';
         };
         Preload::process( $directory, $fetch, $fresh, 40.0, PHP_INT_MAX, 0.0, null, $exclude );
         $state = Preload::readState( $directory );
-        expect_same( [ [ '/q2/ d', '/q2/ m', '/new-page/ d', '/new-page/ m' ], [ '/new-post/', '/new-page/' ], [], [] ], [ $calls, $asked, $state['pending'], $state['cooldown'] ],
-            'Skip queued pages of unchecked groups, including new content of an unchecked type' );
+        expect_same( [ [ '/q2/ d', '/q2/ m', '/new-page/ d', '/new-page/ m' ], [ [ '/q2/', true ], [ '/new-post/', false ], [ '/new-page/', false ] ], [], [] ],
+            [ $calls, $asked, $state['pending'], $state['cooldown'] ],
+            'Skip queued pages of unchecked groups, including new content of an unchecked type; tell the check which pages are listed' );
+        // 整批預載之後才勾選「不要快取這個頁面」的文章：在 listed 清單裡也移出佇列，不送請求（送了也不會寫入，只會記成失敗）。
+        $calls = [];
+        $reset( [ '/q2/' ] );
+        $state = Preload::readState( $directory );
+        $state['listed'] = [ '/q2/' ];
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        Preload::process( $directory, $fetch, $fresh, 40.0, PHP_INT_MAX, 0.0, null, static fn ( string $item, bool $listed = false ): bool => $item === '/q2/' );
+        expect_same( [ [], [], [] ], [ $calls, Preload::readState( $directory )['pending'], Preload::readState( $directory )['cooldown'] ],
+            'A listed page marked never-cached afterwards leaves the queue without a request' );
         // 取消全部分組時清單是空的，仍然篩選。
         $calls = [];
         $reset( [ '/q1/', '/q2/' ] );
@@ -2210,6 +2222,16 @@ namespace {
         expect_same( [ 10, 'limit' ], [ count( $calls ), $summary['stopped'] ], 'Render only 5 pages right after a slow run' );
         $summary = $slowRun( 'later', 301 );
         expect_same( [ 16, '' ], [ count( $calls ), $summary['stopped'] ], 'Measure again when the last run is more than 5 minutes old' );
+        // 狀態只帶出 5 分鐘內的平均：更舊的下一輪不會再用，設定頁也不說「正在放慢」。
+        $paceShown = [];
+        foreach ( [ 60, 301 ] as $ago ) {
+            $state = Preload::readState( $directory );
+            $state['pace'] = 10.0;
+            $state['last_run'] = time() - $ago;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+            $paceShown[] = Preload::status()['pace'];
+        }
+        expect_same( [ 10.0, null ], $paceShown, 'Report the average response time only while preload still uses it' );
         // 記憶體用到 memory_limit 的 90%（同 Action Scheduler）：送出下一個請求前結束這一輪，佇列留著。
         $calls = [];
         $reset( [ '/memory-a/', '/memory-b/' ] );
@@ -2275,8 +2297,10 @@ namespace {
         expect_same( [ 1000, true, true, false, false ], [ count( $seen ), isset( $seen['/many-1005/'] ), isset( $seen['/store/?product=12'] ), isset( $seen['/many-7/'] ), isset( $seen['/kept/'] ) ],
             'Keep the 1,000 most recently stored addresses' );
         expect_same( 1000, Preload::status()['seen'], 'Report how many visited addresses preload knows' );
-        expect_same( [ [], [ '/x/' => 5 ] ], [ Preload::normalize( [ 'seen' => 'bad' ], time() )['seen'], Preload::normalize( [ 'seen' => [ '/x/' => 5, 'bad' => 6, '/y/' => 'z', '/z/' => time() + 3600 ] ], time() )['seen'] ],
-            'Keep only valid visited addresses' );
+        $recent = time() - 100;
+        expect_same( [ [], [ '/x/' => $recent ] ], [ Preload::normalize( [ 'seen' => 'bad' ], time() )['seen'],
+            Preload::normalize( [ 'seen' => [ '/x/' => $recent, 'bad' => 6, '/y/' => 'z', '/z/' => time() + 3600, '/old/' => time() - 2592000 - 10 ] ], time() )['seen'] ],
+            'Keep only valid visited addresses, not ones last visited more than 30 days ago' );
         // 預載拿到轉址或不存在：從學到的網址裡刪掉（WP Rocket 遇到 404 刪列），不再排入整批預載。
         $calls = [];
         $reset( [ '/redirect/' ] );
@@ -2311,6 +2335,20 @@ namespace {
         expect_same( [ 3, 3 ], [ $status['total'], $status['coverage']['paths'] ?? null ], 'Count visited addresses in the full list and the coverage' );
         $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/about/', '/never/' ];
         expect_same( [ '/', '/about/' ], Preload::paths(), 'Leave never-cached posts out of the preload list' );
+        // 與文章編輯畫面的方塊相同：公開、可瀏覽的內容類型，不含附件（'any' 會漏掉 exclude_from_search 的公開類型）。
+        expect_same( [ 'post', 'page', 'product', 'portfolio' ], $query['post_type'] ?? null, 'Look up never-cached posts of every public viewable post type' );
+        // TranslatePress：同一篇文章的各語言網址也不排入；「預設語言也使用子目錄」時原網址只會轉址，各語言的網址也一起排除。
+        $neverCache = new ReflectionProperty( Preload::class, 'neverCache' );
+        $GLOBALS['trp_enabled'] = true;
+        $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/en/', '/never/', '/en/never/' ];
+        $neverCache->setValue( null, null );
+        expect_same( [ '/', '/en/' ], Preload::paths(), 'Leave the translations of a never-cached post out of the preload list' );
+        $GLOBALS['trp_default_prefix'] = true;
+        $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/zh/', '/en/', '/zh/never/', '/en/never/' ];
+        $neverCache->setValue( null, null );
+        expect_same( [ '/zh/', '/en/' ], Preload::paths(), 'Leave out every language address of a never-cached post when the default language has its own folder' );
+        unset( $GLOBALS['trp_enabled'], $GLOBALS['trp_default_prefix'] );
+        $neverCache->setValue( null, null );
         YSCache::$settings['exclude_paths'] = '';
         unset( $GLOBALS['filters']['ys_cache_preload_paths'], $GLOBALS['fixture_posts']['any'], $GLOBALS['permalinks'][77] );
 
@@ -2371,6 +2409,13 @@ namespace {
         expect_same( [ 4, 1, 1, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_gap'] >= 900 ],
             'A WP-Cron run that used up its pages relays when WP-Cron runs every 15 minutes' );
         expect_same( true, abs( $state['cron_at'] - time() ) <= 2, 'Record when WP-Cron started preload' );
+        // 迴路請求開始的一輪（開始預載的端點、補作業）拿到鎖後再確認間隔：上一輪開始不到一分鐘就不跑。
+        Preload::startedByLoopback();
+        Preload::run();
+        expect_same( [ 4, 1 ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays ], 'A loopback run within a minute of the previous run start renders nothing' );
+        $state = Preload::readState( $directory );
+        $state['run_at'] = time() - 61;
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
         Preload::startedByLoopback();
         Preload::run();
         $state = Preload::readState( $directory );
@@ -2393,6 +2438,127 @@ namespace {
         expect_same( [ [ -45, 15 ], [ -59, 1 ], [ -60, 0 ], [ -600, 0 ], [ 0, 0 ], [ 100, 0 ] ], $waits,
             'A loopback run waits until a minute after the previous run started (not for runs long ago or a clock in the future)' );
         expect_same( [ 0, 0 ], [ Preload::normalize( [ 'run_at' => 'x' ], $now )['run_at'], Preload::normalize( [ 'run_at' => -3 ], $now )['run_at'] ], 'Keep only a valid run start' );
+
+        // 開始預載的請求（loopbackTurn()）：同一時間只讓一個請求等待；預載正在跑時不等；等待期間別的一輪開始又結束時接著等。
+        // 測試裡的「等待」把上一輪開始的時間往前移，等於時間過去了。
+        $setRunAt = static function ( int $runAt ) use ( $directory, &$state ): void {
+            $state['run_at'] = $runAt;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        };
+        $elapse = static function ( int $seconds ) use ( &$state, $setRunAt ): void {
+            $setRunAt( $state['run_at'] - $seconds );
+        };
+        $setRunAt( time() - 45 );
+        $slept = [];
+        $nested = null;
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept, &$nested, $elapse ): void {
+            $slept[] = $seconds;
+            // 等待中又來一個開始的請求：輪不到它，立即結束。
+            $nested = Preload::loopbackTurn( static function ( int $seconds ): void {} );
+            $elapse( $seconds );
+        } );
+        expect_same( [ true, 1, true, false ], [ $turn, count( $slept ), in_array( $slept[0] ?? -1, [ 14, 15 ], true ), $nested ],
+            'One start request waits out the minute; another one arriving meanwhile ends at once' );
+        $setRunAt( time() - 600 );
+        $slept = [];
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept ): void {
+            $slept[] = $seconds;
+        } );
+        expect_same( [ true, [] ], [ $turn, $slept ], 'The next start request starts at once when the previous run began long ago' );
+        // 預載正在跑（preload-run.lock 有人持有）：不等，那一輪結束時自己決定要不要接力。
+        $running = fopen( $directory . '/preload-run.lock', 'c+b' );
+        flock( $running, LOCK_EX );
+        $slept = [];
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept ): void {
+            $slept[] = $seconds;
+        } );
+        flock( $running, LOCK_UN );
+        fclose( $running );
+        expect_same( [ false, [] ], [ $turn, $slept ], 'No waiting while a preload run is in progress' );
+        // 等待期間別的一輪（WP-Cron、補作業）開始又結束：它派送的下一輪輪不到，由這裡從它開始的時間起再等，預載不會停下。
+        $setRunAt( time() - 30 );
+        $slept = [];
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept, $setRunAt, $elapse ): void {
+            $slept[] = $seconds;
+            if ( count( $slept ) === 1 ) {
+                $setRunAt( time() - 5 );
+                return;
+            }
+            $elapse( $seconds );
+        } );
+        expect_same( [ true, 2, true ], [ $turn, count( $slept ), in_array( $slept[1] ?? -1, [ 54, 55 ], true ) ],
+            'After a run that started and ended during the wait, start a minute after that run began' );
+        // 醒來時另一輪正在跑：交給它。
+        $setRunAt( time() - 30 );
+        $running = null;
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( $directory, &$running ): void {
+            $running = fopen( $directory . '/preload-run.lock', 'c+b' );
+            flock( $running, LOCK_EX );
+        } );
+        flock( $running, LOCK_UN );
+        fclose( $running );
+        expect_same( false, $turn, 'A run in progress when the wait ends takes the turn' );
+        // 一直有別的一輪插進來：最多等 4 次，不讓一個 PHP 程序一直空等。
+        $setRunAt( time() - 30 );
+        $slept = [];
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept, $setRunAt ): void {
+            $slept[] = $seconds;
+            $setRunAt( time() - 5 );
+        } );
+        expect_same( [ false, 4 ], [ $turn, count( $slept ) ], 'Give up after four waits' );
+        // 篩選器 ys_cache_preload_start_wait 縮短兩輪之間的一分鐘，限制在 0 到 60 秒。
+        $setRunAt( time() - 15 );
+        $spacing = [];
+        foreach ( [ 20, -5, 600 ] as $value ) {
+            $GLOBALS['filters']['ys_cache_preload_start_wait'] = $value;
+            $spacing[] = [ Preload::loopbackSpacing(), Preload::loopbackWait( time() ) ];
+        }
+        unset( $GLOBALS['filters']['ys_cache_preload_start_wait'] );
+        expect_same( [ [ 20, 5 ], [ 0, 0 ], [ 60, 45 ] ], $spacing, 'The filter shortens the minute between runs, within 0 to 60 seconds' );
+        $slept = [];
+        $GLOBALS['filters']['ys_cache_preload_start_wait'] = 0;
+        $turn = Preload::loopbackTurn( static function ( int $seconds ) use ( &$slept ): void {
+            $slept[] = $seconds;
+        } );
+        unset( $GLOBALS['filters']['ys_cache_preload_start_wait'] );
+        expect_same( [ true, [] ], [ $turn, $slept ], 'No wait when the filter asks for none' );
+        // 狀態寫不進去（例如磁碟滿了，preload.json 還讀得到）：這一輪照跑，但開始時間與接力次數都記不下來，不接力，
+        // 否則間隔與 120 輪的上限都失效，一輪接一輪不停。
+        Preload::enqueuePaths( [ '/disk-a/', '/disk-b/', '/disk-c/', '/disk-d/' ] );
+        Preload::persist();
+        $state = Preload::readState( $directory );
+        $state['run_at'] = time() - 61;
+        $state['cron_at'] = time() - 900;
+        $state['relays'] = 0;
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        @unlink( $directory . '/preload.lock' );
+        mkdir( $directory . '/preload.lock' );
+        $GLOBALS['remote'] = [];
+        YSCacheCatchUp::$relays = 0;
+        Preload::run();
+        rmdir( $directory . '/preload.lock' );
+        expect_same( [ true, 0 ], [ count( $GLOBALS['remote'] ) > 0, YSCacheCatchUp::$relays ], 'Do not relay when the preload state cannot be saved' );
+        // 寫得進去時同樣的一輪會接力（對照組）。
+        $state = Preload::readState( $directory );
+        $state['run_at'] = time() - 61;
+        $state['cron_at'] = time() - 900;
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        Preload::run();
+        expect_same( 1, YSCacheCatchUp::$relays, 'The same run relays when the state can be saved' );
+
+        // 主機排程以 wp cron event run 執行（WP-CLI 也定義 DOING_CRON）：一樣記下 WP-Cron 的時間，接力才知道 WP-Cron 跟得上；
+        // wp ys-cache preload（沒有 DOING_CRON）不算。放在最後：常數定義了就拿不掉。
+        define( 'WP_CLI', true );
+        $state = Preload::readState( $directory );
+        $state['cron_at'] = 0;
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        $GLOBALS['doing_cron'] = false;
+        Preload::run();
+        $command = Preload::readState( $directory )['cron_at'];
+        $GLOBALS['doing_cron'] = true;
+        Preload::run();
+        $cron = Preload::readState( $directory )['cron_at'];
+        expect_same( [ 0, true ], [ $command, abs( $cron - time() ) <= 2 ], 'A server cron job through WP-CLI counts as WP-Cron; the preload command does not' );
         unset( $GLOBALS['filters']['ys_cache_preload_paths'], YSCache::$settings['preload_pages'], YSCache::$settings['preload_delay'] );
 
         echo "Preload checks passed.\n";

@@ -179,6 +179,9 @@ $htmlPreloadOff = YSCacheAdmin::preloadStatusHtml( [ 'preload' => false ], null,
 expect_same( false, str_contains( $htmlPreloadOff, 'data-preload-now' ), 'Hide Preload now button when preload is disabled' );
 $htmlEarlyOff = YSCacheAdmin::preloadStatusHtml( $baseSettings, $baseStatus, null, null, false );
 expect_same( false, str_contains( $htmlEarlyOff, 'data-preload-now' ), 'Hide Preload now button when early cache is inactive' );
+// PixelYourSite 讓預載暫停：排進去的整批預載也不會開始，不顯示按鈕。
+$htmlPaused = YSCacheAdmin::preloadStatusHtml( $baseSettings, array_replace( $baseStatus, [ 'last_failure' => [ 'reason' => 'pixelyoursite' ] ] ), $earlyStats, null, true );
+expect_same( false, str_contains( $htmlPaused, 'data-preload-now' ), 'Hide Preload now button while preload is paused for PixelYourSite' );
 
 // pace <= 2：只印平均回應時間（一位小數），不印變慢提示。
 $htmlFast = YSCacheAdmin::preloadStatusHtml( $baseSettings, array_replace( $baseStatus, [ 'pace' => 1.24 ] ), $earlyStats, null, true );
@@ -205,6 +208,9 @@ expect_same( true, YSCacheAdmin::preloadStatusActive( array_replace( $baseStatus
 expect_same( false, YSCacheAdmin::preloadStatusActive( $baseStatus ), 'Empty queue with no full preload stops polling' );
 expect_same( false, YSCacheAdmin::preloadStatusActive( array_replace( $baseStatus, [ 'full' => true, 'last_failure' => [ 'reason' => 'pixelyoursite' ] ] ) ), 'PixelYourSite pause stops polling' );
 expect_same( false, YSCacheAdmin::preloadStatusActive( null ), 'Null status stops polling' );
+expect_same( false, YSCacheAdmin::preloadStatusActive( array_replace( $baseStatus, [ 'pending' => 3 ] ), false ), 'No polling while the early cache is not running' );
+expect_same( true, str_contains( YSCacheAdmin::preloadStatusHtml( $baseSettings, array_replace( $baseStatus, [ 'pending' => 3 ] ), null, null, false ), 'data-preload-active="0"' ),
+    'The status box marks polling off while the early cache is not running' );
 
 // 三、wp_ajax_ys_cache_preload_status：權限、nonce、且回傳與 preloadStatusHtml() 完全相同的 HTML。
 $callAjaxStatus = static function (): PreloadAdminJson {

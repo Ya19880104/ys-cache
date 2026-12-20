@@ -3,6 +3,7 @@
 namespace YangSheep\Cache\Admin;
 
 use YangSheep\Cache\YSCache;
+use YangSheep\Cache\YSCacheIntegrations;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -106,7 +107,11 @@ final class YSCachePostAdmin {
             if ( $resolvedPost instanceof \WP_Post && ( ! function_exists( 'is_post_publicly_viewable' ) || is_post_publicly_viewable( $resolvedPost ) ) ) {
                 $url = get_permalink( $resolvedPost );
                 if ( is_string( $url ) && $url !== '' && wp_parse_url( $url, PHP_URL_QUERY ) === null ) {
-                    YSCache::purgePage( $url );
+                    // TranslatePress 各語言的網址是同一篇：一起清除。自動清除關著時，翻譯網址的副本才不會一直送到過期。
+                    $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
+                    foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
+                        YSCache::purgePage( $address );
+                    }
                 }
             }
         } else {

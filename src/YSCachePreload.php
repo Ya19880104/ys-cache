@@ -62,6 +62,9 @@ final class YSCachePreload {
     private const STATE = '/preload.json';
     private const LOCK = '/preload.lock';
     private const RUN_LOCK = '/preload-run.lock';
+    /** 開始預載的迴路請求等待時持有的鎖（loopbackTurn()）：同一時間只讓一個請求等待，最多等 4 次。 */
+    private const START_LOCK = '/preload-start.lock';
+    private const MAX_START_WAITS = 4;
     /**
      * 學到的網址（seen()）：訪客的渲染寫入快取時附加一行到紀錄檔，預載執行時整理進佇列檔（absorbSeen()）。紀錄檔超過 256 KB 就
      * 不再附加；佇列檔裡最多留 1,000 個、30 天沒有再寫入就淘汰（WP Rocket 刪掉一個月沒人看的網址）。
@@ -293,7 +296,8 @@ final class YSCachePreload {
             'coverage'      => $state['coverage'],
             'query'         => $state['query'],
             'sitemap'       => $state['sitemap'],
-            'pace'          => $state['pace'],
+            // 超過 5 分鐘沒有更新的平均，下一輪不會再用（process()），設定頁也不顯示「正在放慢」。
+            'pace'          => $state['last_run'] > 0 && time() - $state['last_run'] <= self::PACE_SECONDS ? $state['pace'] : null,
             'seen'          => count( $state['seen'] ),
         ];
     }
@@ -407,10 +411,13 @@ final class YSCachePreload {
         self::$loopback = true;
     }
 
-    /** WP-Cron 回呼：處理佇列，最多約 40 秒。 */
-    public static function run(): void {
+    /**
+     * WP-Cron 回呼：處理佇列，最多約 40 秒。這一輪有開始處理佇列時回傳 true（佇列是空的也算）；沒有開始時回傳 false：不在 WP-Cron
+     * 或命令列、預載或提前快取沒有運作、另一輪正在跑、迴路請求開始得太早、因 PixelYourSite 暫停。WP-Cron 不看回傳值，命令列據此回報。
+     */
+    public static function run(): bool {
         if ( ! wp_doing_cron() && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
-            return;
+            return false;
         }
         $settings = YSCache::settings();
         // 語言網域（TranslatePress Multiple Domains 存成 http://）觸發的 WP-Cron：home_url() 是語言網域、host() 是空字串，
@@ -426,7 +433,7 @@ final class YSCachePreload {
                     YSCacheStorage::noteCommandLine( false, 'https' );
                 }
                 self::dueNow();
-                return;
+                return false;
             }
             $languageDomain = ! empty( $settings['preload'] ) && YSCacheEarly::activeOnSite( $settings );
             if ( ! $languageDomain ) {
@@ -442,11 +449,11 @@ final class YSCachePreload {
                 if ( $hostCron && ! empty( $settings['preload'] ) && YSCacheEarly::host() === '' && YSCacheEarly::possible( $settings ) ) {
                     YSCacheStorage::noteHttpCron();
                     self::dueNow();
-                    return;
+                    return false;
                 }
                 // 停止每分鐘喚醒；早期快取恢復作用後由 maintainSchedule() 重新排程。
                 wp_clear_scheduled_hook( self::HOOK );
-                return;
+                return false;
             }
         }
         // 命令列能以 HTTPS 預載了：刪掉先前「沒有 HTTPS」的提示。網頁觸發的 WP-Cron 能預載時，也刪掉 10 分鐘以上沒有再記下的
@@ -458,15 +465,17 @@ final class YSCachePreload {
         $directory = YSCacheEarly::directory();
         $host = $languageDomain ? YSCacheEarly::storeHost() : YSCacheEarly::host();
         $commandLine = defined( 'WP_CLI' ) && WP_CLI;
-        // WP-Cron 自己排到的執行記下時間（另一輪正在跑、拿不到鎖時也記）：接力據此判斷 WP-Cron 跟不跟得上。
-        $byCron = ! self::$loopback && ! $commandLine;
+        // WP-Cron 自己排到的執行記下時間（另一輪正在跑、拿不到鎖時也記）：接力據此判斷 WP-Cron 跟不跟得上。主機排程以
+        // wp cron event run 執行時 WP-CLI 也定義 DOING_CRON，一樣是 WP-Cron；wp ys-cache preload 不算。
+        $loopback = self::$loopback;
+        $byCron = ! $loopback && ( ! $commandLine || wp_doing_cron() );
         self::$loopback = false;
         if ( $byCron && self::directoryReady( $directory ) ) {
             self::noteCron( $directory, time() );
         }
         $runLock = self::directoryReady( $directory ) ? self::openLock( $directory . self::RUN_LOCK ) : null;
         if ( $runLock === null ) {
-            return;
+            return false;
         }
         $relay = false;
         // ALTERNATE_WP_CRON 讓 WP-Cron 在訪客的請求裡執行：在 /de/ 這類請求裡 TranslatePress 替 home_url() 加上語言前綴，WordPress
@@ -476,7 +485,12 @@ final class YSCachePreload {
         add_filter( 'trp_skip_add_language_to_home_url', $plainHome, 99 );
         try {
             if ( ! flock( $runLock, LOCK_EX | LOCK_NB ) ) {
-                return;
+                return false;
+            }
+            // 迴路請求開始的一輪（開始預載的端點、補作業）：上一輪開始還不到間隔就不跑。等待結束到拿到鎖之間別人先開始了一輪，
+            // 或補作業在接力等待的期間執行時，維持設定的每分鐘頁數。
+            if ( $loopback && self::loopbackWait( time() ) > 0 ) {
+                return false;
             }
             $started = microtime( true );
             $limit = (int) ini_get( 'max_execution_time' );
@@ -495,7 +509,7 @@ final class YSCachePreload {
                         return $state;
                     } );
                 }
-                return;
+                return false;
             }
             // 「不要快取這個頁面」的網址每次執行重新查一次（neverCached()）；訪客的渲染記下的網址併入佇列檔（seen()）。
             self::$neverCache = null;
@@ -561,17 +575,19 @@ final class YSCachePreload {
             [ $maxPages, $delay ] = self::speed( $settings );
             $skipped = array_flip( self::skipped( $settings ) );
             // 單頁清除排入的網址也要套用排除路徑、「不預載這些頁面」與文章的「不要快取這個頁面」：符合的直接移出佇列，不送請求
-            // （永不快取的頁面送了也不會寫入，只會記成失敗）。勾選的文章等到佇列裡有不在清單上的項目才查（每次執行一次）。
+            // （永不快取的頁面送了也不會寫入，只會記成失敗）。上次整批預載清單（listed）裡的項目已套用規則與對象，只看之後才勾選
+            // 「不要快取這個頁面」的文章（整批預載之後勾選、清除排入的）。勾選的文章每次執行查一次。
             $never = null;
-            $exclude = static function ( string $item ) use ( $rules, $skipped, $host, &$never ): bool {
-                if ( ( $rules !== '' && self::excluded( $rules, self::split( $item )[0] ) ) || ( $skipped !== [] && isset( $skipped[ self::itemGroup( $item, $host ) ] ) ) ) {
+            $exclude = static function ( string $item, bool $listed = false ) use ( $rules, $skipped, $host, &$never ): bool {
+                if ( ! $listed && ( ( $rules !== '' && self::excluded( $rules, self::split( $item )[0] ) ) || ( $skipped !== [] && isset( $skipped[ self::itemGroup( $item, $host ) ] ) ) ) ) {
                     return true;
                 }
                 $never ??= array_flip( self::neverCached( $host ) );
                 return isset( $never[ $item ] );
             };
-            // 這一輪開始渲染的時間：迴路請求開始的下一輪至少隔 60 秒（loopbackWait()）。
-            self::mutate( $directory, static function ( array $state ): array {
+            // 這一輪開始渲染的時間：迴路請求開始的下一輪至少隔 60 秒（loopbackWait()）。記不下來（磁碟滿了）就不接力，
+            // 否則間隔與接力次數都失效，一輪接一輪不停。
+            $recorded = self::mutate( $directory, static function ( array $state ): array {
                 $state['run_at'] = time();
                 return $state;
             } );
@@ -595,12 +611,13 @@ final class YSCachePreload {
             }
             // 接力：還有工作而 WP-Cron 跟不上時，釋放鎖之後直接派送下一輪（先釋放，下一輪才拿得到鎖）。命令列的一輪不接力。
             $state = self::readState( $directory );
-            $relay = ! $commandLine && class_exists( YSCacheCatchUp::class ) && self::shouldRelay( $state, $summary, time() );
+            $relay = $recorded && ! $commandLine && class_exists( YSCacheCatchUp::class ) && self::shouldRelay( $state, $summary, time() );
             if ( $relay || ( $state['pending'] === [] && $state['relays'] > 0 ) ) {
-                self::mutate( $directory, static function ( array $state ) use ( $relay ): array {
+                $counted = self::mutate( $directory, static function ( array $state ) use ( $relay ): array {
                     $state['relays'] = $relay ? min( self::MAX_RELAYS, $state['relays'] + 1 ) : 0;
                     return $state;
                 } );
+                $relay = $relay && $counted;
             }
         } finally {
             remove_filter( 'trp_skip_add_language_to_home_url', $plainHome, 99 );
@@ -610,6 +627,7 @@ final class YSCachePreload {
         if ( $relay ) {
             YSCacheCatchUp::relay();
         }
+        return true;
     }
 
     /**
@@ -630,9 +648,9 @@ final class YSCachePreload {
     }
 
     /**
-     * 迴路請求（排入即開始、接力）開始一輪前要等幾秒：上一輪開始不到 60 秒時等到滿 60 秒。設定的「每分鐘頁數」是每一輪的上限，
-     * 原本靠 WP-Cron 每分鐘一輪維持；這一輪若很快就用完頁數，立刻開始下一輪會超過設定。等待發生在開始預載的端點自己的請求裡，
-     * 不在 wp-cron.php（那裡多等會讓 WP-Cron 的 60 秒鎖過期）。
+     * 迴路請求（排入即開始、接力、補作業）開始一輪前要等幾秒：上一輪開始不到 loopbackSpacing() 秒時等到滿。設定的「每分鐘頁數」
+     * 是每一輪的上限，原本靠 WP-Cron 每分鐘一輪維持；這一輪若很快就用完頁數，立刻開始下一輪會超過設定。等待發生在開始預載的端點
+     * 自己的請求裡，不在 wp-cron.php（那裡多等會讓 WP-Cron 的 60 秒鎖過期）。
      */
     public static function loopbackWait( int $now ): int {
         $directory = YSCacheEarly::directory();
@@ -640,7 +658,62 @@ final class YSCachePreload {
             return 0;
         }
         $runAt = self::readState( $directory )['run_at'];
-        return $runAt > 0 && $runAt <= $now ? max( 0, $runAt + self::RUN_SPACING - $now ) : 0;
+        return $runAt > 0 && $runAt <= $now ? max( 0, $runAt + self::loopbackSpacing() - $now ) : 0;
+    }
+
+    /** 迴路請求開始的一輪與上一輪開始至少相隔幾秒：預設 60 秒，篩選器 ys_cache_preload_start_wait 可以縮短成 0 到 60 秒（例如主機夠強）。 */
+    public static function loopbackSpacing(): int {
+        return max( 0, min( self::RUN_SPACING, (int) apply_filters( 'ys_cache_preload_start_wait', self::RUN_SPACING ) ) );
+    }
+
+    /**
+     * 開始預載的端點（YSCacheCatchUp::handleStart()）能不能開始這一輪。同一時間只讓一個迴路請求等待，其他的立即結束（等待的那個
+     * 會開始下一輪）；預載正在跑時不等，那一輪結束時自己決定要不要接力。上一輪開始不到 loopbackSpacing() 秒時等到滿（$sleep 真的等），
+     * 醒來後重新判斷：期間別的一輪（WP-Cron、補作業、命令列）開始而且已經結束時，它派送的下一輪因為這裡在等而立即結束，所以由這裡
+     * 從它開始的時間起再等，預載不會就此停下；它還在跑就交給它。最多等 MAX_START_WAITS 次，不讓一個 PHP 程序一直空等。
+     * 儲存區或鎖檔用不了時 run() 也跑不了，直接回傳 false。
+     *
+     * @param callable(int):void $sleep 等待幾秒。
+     */
+    public static function loopbackTurn( callable $sleep ): bool {
+        $directory = YSCacheEarly::directory();
+        $start = self::directoryReady( $directory ) ? self::openLock( $directory . self::START_LOCK ) : null;
+        if ( $start === null ) {
+            return false;
+        }
+        try {
+            if ( ! flock( $start, LOCK_EX | LOCK_NB ) ) {
+                return false;
+            }
+            for ( $waits = 0; $waits < self::MAX_START_WAITS; $waits++ ) {
+                if ( self::running( $directory ) ) {
+                    return false;
+                }
+                $seconds = self::loopbackWait( time() );
+                if ( $seconds <= 0 ) {
+                    return true;
+                }
+                $sleep( $seconds );
+            }
+            return false;
+        } finally {
+            flock( $start, LOCK_UN );
+            fclose( $start );
+        }
+    }
+
+    /** 有一輪預載正在跑（preload-run.lock 有人持有）。 */
+    private static function running( string $directory ): bool {
+        $lock = self::openLock( $directory . self::RUN_LOCK );
+        if ( $lock === null ) {
+            return false;
+        }
+        $free = flock( $lock, LOCK_EX | LOCK_NB );
+        if ( $free ) {
+            flock( $lock, LOCK_UN );
+        }
+        fclose( $lock );
+        return ! $free;
     }
 
     /** 記下 WP-Cron 開始的這一輪：與上一次相隔多久（同一分鐘內重複的不算），並重新計算連續接力的輪數。 */
@@ -759,15 +832,16 @@ final class YSCachePreload {
      * @param callable(string,string):array{status:int,error:string,seconds:float,location?:string} $fetch
      * @param callable(string,string):bool                                                          $fresh
      * 預載對象（設定「預載這些頁面」）與排除規則：$exclude 不是 null 表示有取消的對象或排除規則（排除路徑、「不預載這些頁面」）。
-     * 上次整批預載記下的 excluded 清單裡的項目直接移出，listed 清單裡的照常處理（整批清單已套用規則），兩份都沒有的
-     * （單頁清除排入的網址、之後才發布或改了網址的內容）交給 $exclude 依規則與內容類型判斷。
+     * 上次整批預載記下的 excluded 清單裡的項目直接移出，其他的交給 $exclude：listed 清單裡的（第二個參數是 true）整批清單已套用
+     * 規則與對象，只看之後才勾選「不要快取這個頁面」的文章；兩份都沒有的（單頁清除排入的網址、之後才發布或改了網址的內容）依規則、
+     * 內容類型與「不要快取這個頁面」判斷。
      *
      * 依回應時間調速（WP Rocket 的負載保護）：上一輪留下的平均回應時間（pace()，5 分鐘內的才算）換算成這一輪的頁數與時間
      * （pagesFor()、budgetFor()），伺服器越慢做得越少；這一輪每個請求的時間再併入平均。記憶體用到 memory_limit 的 90% 時，
      * 送出下一個請求前結束這一輪（stopped 是 memory），佇列留到下一輪。
      *
      * @param callable(int):void|null                                                               $sleep   等待微秒數，預設 usleep()。
-     * @param callable(string):bool|null                                                            $exclude 不在兩份清單裡的項目是否屬於取消的對象。
+     * @param callable(string,bool):bool|null                                                       $exclude 項目是否要移出佇列（第二個參數：在 listed 清單裡）。
      * @param callable():bool|null                                                                  $memoryFull 記憶體是否快用完，預設 memoryFull()。
      * @return array{checked:int,requests:int,rendered:int,skipped:int,error:string,stopped:string}
      */
@@ -798,7 +872,7 @@ final class YSCachePreload {
             $path = (string) $path;
             $summary['checked']++;
             // 設定取消了這個網址所屬的預載對象：移出佇列，不送請求、也不算失敗。
-            if ( $exclude !== null && ( isset( $excluded[ $path ] ) || ( ! isset( $listed[ $path ] ) && $exclude( $path ) ) ) ) {
+            if ( $exclude !== null && ( isset( $excluded[ $path ] ) || $exclude( $path, isset( $listed[ $path ] ) ) ) ) {
                 $results[] = [ $path, (int) $seq, [ 0, 0 ], true, false, false, null ];
                 continue;
             }
@@ -1142,8 +1216,14 @@ final class YSCachePreload {
         if ( ! function_exists( 'get_posts' ) ) {
             return self::$neverCache = [];
         }
+        // 與文章編輯畫面的方塊相同的內容類型（YSCachePostAdmin）：'any' 會漏掉 exclude_from_search 的公開類型。
+        $types = array_values( array_filter( (array) get_post_types( [ 'public' => true ], 'names' ), static fn ( $type ): bool => is_string( $type )
+            && $type !== 'attachment' && ( ! function_exists( 'is_post_type_viewable' ) || is_post_type_viewable( $type ) ) ) );
+        if ( $types === [] ) {
+            return self::$neverCache = [];
+        }
         $posts = get_posts( [
-            'post_type'              => 'any',
+            'post_type'              => $types,
             'post_status'            => 'publish',
             'meta_key'               => self::NEVER_CACHE_META, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
             'meta_value'             => '1', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
@@ -1163,7 +1243,10 @@ final class YSCachePreload {
                 $urls[] = $link;
             }
         }
-        return self::$neverCache = self::sitePaths( $urls, $host, '', self::MAX_NEVER );
+        $paths = self::sitePaths( $urls, $host, '', self::MAX_NEVER );
+        // TranslatePress 的各語言網址是同一篇文章，寫入端一樣不存：一起排除（清單由 withTranslations() 加入翻譯，「預設語言也使用
+        // 子目錄」時只剩翻譯網址）。Polylang 的翻譯是另一篇文章，有自己的勾選，translatedUrls() 不處理。
+        return self::$neverCache = $paths === [] ? [] : array_values( array_unique( array_merge( $paths, self::withTranslations( $paths, $host, '' ) ) ) );
     }
 
     /**
@@ -2094,7 +2177,8 @@ final class YSCachePreload {
             if ( count( $seen ) >= self::MAX_SEEN ) {
                 break;
             }
-            if ( is_string( $item ) && is_int( $time ) && $time > 0 && $time <= $now + 60 && self::validPath( $item ) ) {
+            // 30 天以上沒有訪客的網址不再預載（visited()），也不算進設定頁的數量。
+            if ( is_string( $item ) && is_int( $time ) && $time > $now - self::SEEN_SECONDS && $time <= $now + 60 && self::validPath( $item ) ) {
                 $seen[ $item ] = $time;
             }
         }

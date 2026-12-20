@@ -4,6 +4,8 @@
 // - 儲存區用不了（別的使用者、另一個暫存目錄）時說出來，不去讀、不去寫。
 // - purge：整站與逐頁，印出各層結果，有層失敗就以錯誤結束；沒有參數時不做任何事。
 // - preload：預設跑一輪；--all 排入整批並馬上寫入佇列；--status 只顯示預載；預載關閉或儲存區用不了時以錯誤結束。
+//   提前快取開著卻不用、沒在運作（WP_CACHE、drop-in、http 的網站位址）、這一輪沒有開始、佇列沒寫進去時說明原因，不回報成功。
+// - status --format=json：以名稱為鍵的清單空的時候也是物件 {}。
 // - 指令只在 WP_CLI 時登記，而且先登記 ys-cache 才登記子指令 guard。
 
 namespace {
@@ -62,10 +64,13 @@ namespace YangSheep\Cache {
     }
     final class YSCacheEarly {
         public static function wanted( array $settings ): bool {
-            return ! empty( $settings['early'] );
+            return ! empty( $settings['early'] ) && empty( $settings['edge'] );
         }
         public static function owned(): bool {
-            return true;
+            return $GLOBALS['owned'] ?? true;
+        }
+        public static function active( array $settings ): bool {
+            return $GLOBALS['active'] ?? true;
         }
         public static function directory(): string {
             return $GLOBALS['storage'];
@@ -81,14 +86,18 @@ namespace YangSheep\Cache {
             $GLOBALS['calls'][] = [ 'status' ];
             return $GLOBALS['preload_status'];
         }
-        public static function run(): void {
+        public static function run(): bool {
             $GLOBALS['calls'][] = [ 'run' ];
+            return $GLOBALS['ran'] ?? true;
         }
         public static function enqueueAll(): void {
             $GLOBALS['calls'][] = [ 'enqueueAll' ];
         }
         public static function persist(): void {
             $GLOBALS['calls'][] = [ 'persist' ];
+        }
+        public static function readState( string $directory ): array {
+            return $GLOBALS['preload_state'] ?? [ 'full' => true, 'last_failure' => null ];
         }
     }
     final class YSCacheCatchUp {
@@ -149,6 +158,8 @@ namespace {
     $json = json_decode( $out[0], true );
     expect_same( [ '9.9.9-test', 38, 220 ], [ $json['version'], $json['preload']['coverage']['cached'], $json['preload']['avg_ms'] ], 'JSON carries the same data' );
     expect_same( true, $json['storage']['available'] && $json['jobs']['cron_disabled'], 'JSON keeps real booleans' );
+    expect_same( [ true, true ], [ str_contains( $out[0], '"overdue_seconds":{"ys_cache_preload":700}' ), str_contains( $out[0], '"notes":{}' ) ],
+        'Lists keyed by name are JSON objects, also when empty' );
 
     // 儲存區用不了：說出來，不讀預載。
     $GLOBALS['storage'] = '';
@@ -189,8 +200,39 @@ namespace {
     [ $failed ] = $run( 'preload' );
     expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'Preload turned off' );
     $GLOBALS['settings'] = [ 'enabled' => true, 'early' => false, 'preload' => true ];
-    [ $failed ] = $run( 'preload' );
-    expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'Preload without the early cache' );
+    [ $failed, $out ] = $run( 'preload' );
+    expect_same( [ true, [], true ], [ $failed, $GLOBALS['calls'], str_contains( end( $out ), 'Turn it on' ) ], 'Preload without the early cache' );
+    // 提前快取開著卻本來就不用（CDN 快取 HTML 等）：不叫使用者再開一次。
+    $GLOBALS['settings'] = [ 'enabled' => true, 'early' => true, 'edge' => true, 'preload' => true ];
+    [ $failed, $out ] = $run( 'preload' );
+    expect_same( [ true, [], false, true ], [ $failed, $GLOBALS['calls'], str_contains( end( $out ), 'Turn it on' ), str_contains( end( $out ), 'CDN layer caches HTML' ) ],
+        'The early cache is on but not used: explain why instead of asking to turn it on' );
+    // 提前快取沒在運作：說明原因，什麼都不做（run() 會直接結束、persist() 寫不進去）。
+    $GLOBALS['settings'] = [ 'enabled' => true, 'early' => true, 'preload' => true ];
+    $GLOBALS['active'] = false;
+    $GLOBALS['owned'] = false;
+    foreach ( [ [], [ 'all' => true ] ] as $options ) {
+        [ $failed, $out ] = $run( 'preload', [], $options );
+        expect_same( [ true, [] ], [ $failed, $GLOBALS['calls'] ], 'Nothing happens while the early cache is not running' . ( $options ? ' (--all)' : '' ) );
+    }
+    // WP_CACHE 在這個測試一開始就定義了：原因是 drop-in。
+    expect_same( true, str_contains( end( $out ), 'advanced-cache.php is not the YS CACHE file' ), 'The drop-in is named as the reason' );
+    $GLOBALS['owned'] = true;
+    [ , $out ] = $run( 'preload' );
+    expect_same( true, str_contains( end( $out ), 'may not use HTTPS' ), 'HTTPS or the storage folder is named as the reason' );
+    $GLOBALS['active'] = true;
+    // 這一輪沒有開始：另一輪正在跑，或因 PixelYourSite 暫停。
+    $GLOBALS['ran'] = false;
+    [ $failed, $out ] = $run( 'preload' );
+    expect_same( [ true, [ [ 'run' ] ], true ], [ $failed, $GLOBALS['calls'], str_contains( end( $out ), 'Another preload round is running' ) ], 'A round that did not start is an error' );
+    $GLOBALS['preload_state'] = [ 'full' => false, 'last_failure' => [ 'reason' => 'pixelyoursite' ] ];
+    [ $failed, $out ] = $run( 'preload' );
+    expect_same( [ true, true ], [ $failed, str_contains( end( $out ), 'Preload is paused: PixelYourSite' ) ], 'A paused preload is explained' );
+    $GLOBALS['ran'] = true;
+    // --all 的佇列沒寫進儲存區。
+    [ $failed, $out ] = $run( 'preload', [], [ 'all' => true ] );
+    expect_same( [ true, [ [ 'enqueueAll' ], [ 'persist' ] ], true ], [ $failed, $GLOBALS['calls'], str_contains( end( $out ), 'could not be saved' ) ], 'An unsaved queue is an error' );
+    unset( $GLOBALS['preload_state'] );
 
     // 登記。
     $main = (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' );
