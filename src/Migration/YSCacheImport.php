@@ -11,7 +11,7 @@ defined('ABSPATH') || exit;
 final class YSCacheImport
 {
     private const COMPANION = 'ys-cache-rocket-import/ys-cache-rocket-import.php';
-    private const RECOVERY_EVENT = 'ys_cache_rocket_import_recover';
+    public const RECOVERY_EVENT = 'ys_cache_rocket_import_recover';
     private const LEGACY_RESTORE = 'ys_cache_rocket_import_restore';
     private static bool $sourceTouched = false;
     private static string $plugin;
