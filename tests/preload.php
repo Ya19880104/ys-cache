@@ -1492,7 +1492,7 @@ namespace {
         $fetch = static function ( string $path, string $device ) use ( &$calls, $store ): array {
             $calls[] = $path . ' ' . $device;
             if ( $path === '/redirect/' ) {
-                return [ 'status' => 301, 'error' => '', 'seconds' => 0.1, 'location' => 'https://jcsohp.org/' ];
+                return [ 'status' => 301, 'error' => '', 'seconds' => 0.1, 'location' => 'https://other.example.test/' ];
             }
             if ( $path === '/uncacheable/' ) {
                 return [ 'status' => 200, 'error' => '', 'seconds' => 0.1 ];
@@ -1519,7 +1519,7 @@ namespace {
         expect_same( [ 1, 4, '/uncacheable/ (phone): HTTP 200, not cached' ], [ $status['pending'], $status['last_rendered'], $status['last_error'] ], 'Record the run result' );
         expect_same( [ 'reason' => 'request', 'path' => '/uncacheable/', 'device' => 'm', 'status' => 200, 'error' => '' ], $status['last_failure'],
             'Record the fields of the last error for the settings page' );
-        expect_same( [ 1, 301, 'https://jcsohp.org/' ], [ $status['skipped'], $status['notes']['/redirect/']['status'] ?? null, $status['notes']['/redirect/']['location'] ?? null ],
+        expect_same( [ 1, 301, 'https://other.example.test/' ], [ $status['skipped'], $status['notes']['/redirect/']['status'] ?? null, $status['notes']['/redirect/']['location'] ?? null ],
             'Show where a skipped page redirects instead of reporting an error' );
         expect_same( true, abs( $status['last_run'] - time() ) <= 2, 'Record the run time' );
         expect_same( true, $fresh( '/render/', 'd' ) && $fresh( '/render/', 'm' ) && $fresh( '/stale/', 'd' ), 'Fill both devices' );
