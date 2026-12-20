@@ -2,7 +2,9 @@
 // 網站健康檢查（YSCacheSiteHealth）的兩項直接檢查。設定、提前快取與逾時資料都是替身。這裡確認：
 // - 篩選器只登記回呼，不計算任何東西；原有的測試不被動到。
 // - 頁面快取：關閉、本機快取沒開提前快取、WP_CACHE 沒開、drop-in 不是我們的、提前快取沒在運作，都標「建議改善」並說明原因；正常標 good。
-//   由外部提供者快取 HTML 時沒有本機的東西可檢查。
+//   YS CLOUD、Nginx、LiteSpeed 快取 HTML 時說明由誰快取（本機快取的開關關著也一樣）。別的頁面快取外掛在運作時說明它讓 YS CACHE 讓開。
+//   CDN 快取 HTML、TranslatePress 自動偵測語言或多站台時提前快取本來就不用：不要求 WP_CACHE 或換掉 drop-in。
+// - 兩項檢查都不在 WP-Cron 裡跑（skip_cron）。
 // - 背景工作：逾時超過門檻標「建議改善」並列出每項工作；說明 DISABLE_WP_CRON、主機排程與最近一次補作業。
 // - 輸出的說明已經跳脫。
 
@@ -14,13 +16,42 @@ namespace YangSheep\Cache {
         }
 
         public static function usesLocalHtml( array $settings ): bool {
-            return ! empty( $settings['enabled'] ) && empty( $settings['delegated'] );
+            return ! empty( $settings['enabled'] ) && empty( $settings['delegated'] ) && empty( $settings['nginx'] ) && empty( $settings['litespeed'] );
+        }
+
+        public static function delegatesToCloud( array $settings ): bool {
+            return ! empty( $settings['delegated'] );
+        }
+
+        public static function usesNginx( array $settings ): bool {
+            return ! empty( $settings['nginx'] );
+        }
+
+        public static function usesLiteSpeed( array $settings ): bool {
+            return ! empty( $settings['litespeed'] );
+        }
+
+        public static function hasEdgeHtml( array $settings ): bool {
+            return ! empty( $settings['edge'] );
+        }
+
+        public static function blockingCache( ?array $settings = null ): string {
+            return $settings['blocking'] ?? '';
+        }
+
+        public static function blockingNotice( string $blocking ): string {
+            return '<' . $blocking . '> is active and has its own page cache.';
         }
     }
 
     final class YSCacheEarly {
         public static function owned(): bool {
             return $GLOBALS['owned'];
+        }
+
+        /** 與真的 wanted() 相同的條件：開了提前快取、本機快取、沒有 CDN 快取 HTML、沒有 TranslatePress 自動偵測語言。 */
+        public static function wanted( array $settings ): bool {
+            return ! empty( $settings['early'] ) && YSCache::usesLocalHtml( $settings ) && ! YSCache::hasEdgeHtml( $settings ) && empty( $settings['auto_language'] );
         }
 
         public static function active( array $settings ): bool {
@@ -74,6 +105,9 @@ namespace {
     function wp_date( string $format, int $time ): string {
         return gmdate( $format, $time );
     }
+    function is_multisite(): bool {
+        return $GLOBALS['multisite'] ?? false;
+    }
 
     require dirname( __DIR__ ) . '/src/YSCacheSiteHealth.php';
     use YangSheep\Cache\YSCacheSiteHealth as Health;
@@ -85,6 +119,8 @@ namespace {
     expect_same( [ 'x' => 1 ], $tests['async'], 'Async tests are untouched' );
     expect_same( 0, $GLOBALS['computed'], 'Nothing is computed when the tests are only registered' );
     expect_same( [ 'YS CACHE page cache', 'YS CACHE background jobs' ], [ $tests['direct']['ys_cache_page_cache']['label'], $tests['direct']['ys_cache_background_jobs']['label'] ], 'The labels' );
+    expect_same( [ true, true ], [ $tests['direct']['ys_cache_page_cache']['skip_cron'] ?? null, $tests['direct']['ys_cache_background_jobs']['skip_cron'] ?? null ],
+        'Neither test runs in the weekly WP-Cron check, where the command line or http:// cannot see the early cache' );
     expect_same( [], array_filter( $tests['direct'], static fn ( $test ): bool => ! is_callable( $test['test'] ) && $test['test'] !== 'php_version' ), 'Our tests are callable' );
     expect_same( [ 'direct' => [ 'ys_cache_page_cache' => $tests['direct']['ys_cache_page_cache'], 'ys_cache_background_jobs' => $tests['direct']['ys_cache_background_jobs'] ] ], array_diff_key( Health::addTests( 'broken' ), [ 'x' => 1 ] ), 'A broken filter value does not break the screen' );
 
@@ -99,6 +135,33 @@ namespace {
     expect_same( [ 'recommended', 'ys_cache_page_cache', 'orange' ], [ $result['status'], $result['test'], $result['badge']['color'] ], 'A page cache that is off is worth a look' );
     expect_contains( 'turned off', $result['description'], 'The reason is explained' );
     expect_same( 'good', $check( [ 'enabled' => true, 'delegated' => true, 'early' => true ] )['status'], 'HTML cached elsewhere has nothing local to check' );
+    // 誰在快取 HTML，與設定頁相同：YS CLOUD、Nginx、LiteSpeed 優先於本機快取的開關。
+    foreach ( [ 'delegated' => 'YS CLOUD', 'nginx' => 'Nginx', 'litespeed' => 'LiteSpeed Cache' ] as $key => $name ) {
+        $result = $check( [ 'enabled' => false, 'early' => true, $key => true ], false, false );
+        expect_same( [ 'good', '<p>' . $name . ' manages the HTML cache.</p>' ], [ $result['status'], $result['description'] ], $name . ' caches HTML even with the local switch off' );
+    }
+    // 別的頁面快取外掛在運作：YS CACHE 不送出也不寫入頁面，也不送出讓 CDN、YS CLOUD、Nginx 或 LiteSpeed 快取的標頭，不論誰快取
+    // HTML 都說明原因（與設定頁頂端的提醒相同）。
+    $result = $check( [ 'enabled' => true, 'early' => true, 'blocking' => 'wp-rocket' ] );
+    expect_same( [ 'recommended', '<p>&lt;wp-rocket&gt; is active and has its own page cache.</p>' ], [ $result['status'], $result['description'] ], 'Another page cache plugin is explained, escaped' );
+    foreach ( [ 'edge' => [ 'enabled' => true, 'edge' => true ], 'delegated' => [ 'delegated' => true ], 'nginx' => [ 'nginx' => true ], 'litespeed' => [ 'litespeed' => true ] ] as $case => $extra ) {
+        $result = $check( [ 'early' => true, 'blocking' => 'wp-rocket' ] + $extra, false, false );
+        expect_same( [ 'recommended', '<p>&lt;wp-rocket&gt; is active and has its own page cache.</p>' ], [ $result['status'], $result['description'] ],
+            'Another page cache plugin stops YS CACHE whoever caches HTML: ' . $case );
+    }
+    // 本機快取關閉、也沒有別人快取 HTML：說關閉就好（別的快取外掛這時不影響 YS CACHE）。
+    $result = $check( [ 'enabled' => false, 'blocking' => 'wp-rocket' ] );
+    expect_contains( 'turned off', $result['description'], 'A page cache that is off is just off' );
+    // 提前快取本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、多站台）：不要求 WP_CACHE（這時還沒定義）或換掉 drop-in，
+    // 提前快取的開關關著也不要求打開（打開了也不會運作）。
+    foreach ( [ 'edge' => [ 'edge' => true ], 'auto_language' => [ 'auto_language' => true ], 'multisite' => [] ] as $case => $extra ) {
+        $GLOBALS['multisite'] = $case === 'multisite';
+        foreach ( [ true, false ] as $early ) {
+            $result = $check( [ 'enabled' => true, 'early' => $early ] + $extra, false, false );
+            expect_same( [ 'good', '<p>The page cache is running.</p>' ], [ $result['status'], $result['description'] ], 'No early cache needed: ' . $case . ( $early ? '' : ', switch off' ) );
+        }
+    }
+    $GLOBALS['multisite'] = false;
     $result = $check( [ 'enabled' => true, 'early' => false ] );
     expect_same( 'recommended', $result['status'], 'Early cache off' );
     expect_contains( 'early cache is turned off', $result['description'], 'Early cache off reason' );
@@ -137,6 +200,11 @@ namespace {
     expect_contains( 'Add a server cron job', $result['description'], 'The advice for a site with WP-Cron' );
     $GLOBALS['lateness']['cron_disabled'] = true;
     expect_contains( 'a server cron job must request wp-cron.php', Health::backgroundJobs()['description'], 'The advice for a site with DISABLE_WP_CRON' );
+    // 補作業被關掉（YS_CACHE_CATCHUP 或篩選器）：不說會自己補跑。
+    $GLOBALS['lateness']['catchup'] = false;
+    expect_same( false, str_contains( Health::backgroundJobs()['description'], 'When jobs fall behind' ), 'No catch-up sentence when the catch-up is off' );
+    $GLOBALS['lateness']['catchup'] = true;
+    expect_contains( 'When jobs fall behind', Health::backgroundJobs()['description'], 'The catch-up sentence when it is on' );
 
     echo "Site Health tests passed.\n";
 }

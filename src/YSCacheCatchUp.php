@@ -47,8 +47,15 @@ final class YSCacheCatchUp {
     public const KICK_LOCK_OPTION = 'ys_cache_preload_kick_lock';
     public const KICK_LOCK_SECONDS = 30;
     private const START_PREFIX = 'ys-cache-preload-start|';
-    /** WP-Cron 的鎖（wp-cron.php 的 doing_cron 暫存）多久算過期，同核心的 WP_CRON_LOCK_TIMEOUT 預設值。 */
+    /** WP-Cron 的鎖（wp-cron.php 的 doing_cron 暫存）多久算過期：沒有定義 WP_CRON_LOCK_TIMEOUT 時同核心的預設值。 */
     private const CRON_LOCK_SECONDS = 60;
+
+    /** 停用外掛時刪掉補作業與開始預載留下的鎖和紀錄（設定在 YSCache 那邊，這裡沒有設定）。 */
+    public static function deactivate(): void {
+        foreach ( [ self::LOCK_OPTION, self::KICK_LOCK_OPTION, self::LAST_OPTION ] as $option ) {
+            delete_option( $option );
+        }
+    }
 
     public static function register(): void {
         add_action( 'wp_ajax_' . self::ACTION, [ self::class, 'handle' ], 10, 0 );
@@ -137,6 +144,8 @@ final class YSCacheCatchUp {
             'late'          => $worst > $threshold,
             'cron_disabled' => $disabled,
             'last'          => is_numeric( $last ) && (int) $last > 0 ? (int) $last : null,
+            // 常數或篩選器關掉補作業時，設定頁與網站健康狀態不說「會自己補跑」。
+            'catchup'       => self::enabled(),
         ];
     }
 
@@ -283,16 +292,18 @@ final class YSCacheCatchUp {
         }
         // 派送端不等回應就斷線：不要因此半途停下。
         ignore_user_abort( true );
-        // 上一輪開始不到 60 秒就等到滿 60 秒，維持設定的每分鐘頁數（YSCachePreload::loopbackWait()）。
-        // 篩選器 ys_cache_preload_start_wait 可以改成 0 到 60 秒（例如主機夠強、想讓預載立刻接著跑）。
-        $wait = max( 0, min( YSCachePreload::RUN_SPACING, (int) apply_filters( 'ys_cache_preload_start_wait', YSCachePreload::loopbackWait( time() ) ) ) );
-        if ( $wait > 0 ) {
+        // 同一時間只讓一個開始預載的請求等待，預載正在跑時不等；上一輪開始不到 60 秒就等到滿 60 秒，維持設定的每分鐘頁數
+        // （YSCachePreload::loopbackTurn()，篩選器 ys_cache_preload_start_wait 可以縮短）。
+        $turn = YSCachePreload::loopbackTurn( static function ( int $seconds ): void {
             // 等待也算進執行時間的主機（例如 Windows）不要因此中止：同 YSCachePreload::run() 的做法，只在上限太短時放寬。
             $limit = (int) ini_get( 'max_execution_time' );
-            if ( $limit > 0 && $limit < 120 + $wait && function_exists( 'set_time_limit' ) ) {
-                set_time_limit( 120 + $wait );
+            if ( $limit > 0 && $limit < 120 + $seconds && function_exists( 'set_time_limit' ) ) {
+                @set_time_limit( 120 + $seconds ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- 主機以 php_admin_value 鎖住時會警告。
             }
-            sleep( $wait );
+            sleep( $seconds );
+        } );
+        if ( ! $turn ) {
+            wp_die();
         }
         if ( ! defined( 'DOING_CRON' ) ) {
             define( 'DOING_CRON', true );
@@ -337,7 +348,8 @@ final class YSCacheCatchUp {
         // WP-Cron（wp-cron.php 或另一個補作業）正在跑：不要同時改排程清單，留給它。
         $gmt = microtime( true );
         $held = self::cronLock();
-        if ( $held !== '' && is_numeric( $held ) && (float) $held + self::CRON_LOCK_SECONDS > $gmt ) {
+        $timeout = defined( 'WP_CRON_LOCK_TIMEOUT' ) && is_numeric( WP_CRON_LOCK_TIMEOUT ) ? (float) WP_CRON_LOCK_TIMEOUT : (float) self::CRON_LOCK_SECONDS;
+        if ( $held !== '' && is_numeric( $held ) && (float) $held + $timeout > $gmt ) {
             return 0;
         }
         $key = sprintf( '%.22F', $gmt );
@@ -386,7 +398,10 @@ final class YSCacheCatchUp {
                 delete_transient( 'doing_cron' );
             }
         }
-        update_option( self::LAST_OPTION, time(), false );
+        // 真的補跑了才記下（WP-Cron 剛好先跑完、事件被別人先移除時，設定頁仍說還沒有需要過）。
+        if ( $ran > 0 ) {
+            update_option( self::LAST_OPTION, time(), false );
+        }
         return $ran;
     }
 }

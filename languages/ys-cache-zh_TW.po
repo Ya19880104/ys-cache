@@ -2279,12 +2279,12 @@ msgid "%1$d always-purge URL was skipped because “Always purge these pages” 
 msgid_plural "%1$d always-purge URLs were skipped because “Always purge these pages” accepts exact site paths without wildcards or query strings: %2$s."
 msgstr[0] "略過 %1$d 筆永遠清除的網址，因為「永遠清除這些頁面」只接受不含萬用字元與查詢字串的精確本站路徑：%2$s。"
 
-#. translators: %d is the number of always-purge URLs that exceeded the 50-line limit.
+#. translators: %d is the number of always-purge URLs that did not fit within 50 lines or 12,000 characters.
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
-msgid "%d always-purge URL exceeded the 50-line limit of “Always purge these pages” and was not imported."
-msgid_plural "%d always-purge URLs exceeded the 50-line limit of “Always purge these pages” and was not imported."
-msgstr[0] "有 %d 筆永遠清除的網址超過「永遠清除這些頁面」的 50 行上限，沒有匯入。"
+msgid "%d always-purge URL did not fit in “Always purge these pages” (at most 50 lines and 12,000 bytes, about 4,000 Chinese characters) and was not imported."
+msgid_plural "%d always-purge URLs did not fit in “Always purge these pages” (at most 50 lines and 12,000 bytes, about 4,000 Chinese characters) and were not imported."
+msgstr[0] "有 %d 筆永遠清除的網址放不進「永遠清除這些頁面」（最多 50 行、12000 位元組，中文約 4000 字），沒有匯入。"
 
 #: src/Admin/YSCachePostAdmin.php
 msgid "Do not cache this page"
@@ -2344,3 +2344,11 @@ msgstr "因為頁面回應較慢，預載已放慢速度。"
 msgid "%s address learned from visitors is preloaded after the listed pages."
 msgid_plural "%s addresses learned from visitors are preloaded after the listed pages."
 msgstr[0] "另有 %s 個訪客看過的網址，會在清單裡的頁面之後預載。"
+
+#: src/YSCacheCli.php
+msgid "The preload queue could not be saved. Check that the cache storage folder can be written."
+msgstr "預載佇列無法儲存。請確認快取儲存資料夾可以寫入。"
+
+#: src/YSCacheCli.php
+msgid "Another preload round is running. Try again in a minute."
+msgstr "另一輪預載正在執行，請一分鐘後再試。"

@@ -11,6 +11,11 @@ defined( 'ABSPATH' ) || exit;
 final class YSCache {
     /** 預載設定的鍵：不影響任何頁面的內容或快取規則。 */
     public const PRELOAD_KEYS = [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip', 'preload_exclude' ];
+    /**
+     * 不改變任何頁面內容或快取規則的設定：預載設定，與「永遠清除這些頁面」（只決定之後清除時多清哪些網址）。只改這些時不清除
+     * HTML 快取（onlyPreloadChanged()），本機快取的鍵也不含它們。
+     */
+    public const KEEP_CACHE_KEYS = [ ...self::PRELOAD_KEYS, 'always_purge' ];
     /** 「永遠清除」網址清單的上限行數。 */
     public const MAX_ALWAYS_PURGE = 50;
     /** 單篇文章不快取的 post meta 鍵（值為 '1' 時停用所有快取層寫入）。 */
@@ -227,16 +232,22 @@ final class YSCache {
             if ( ! YSCacheSettingsRepo::save( $settings ) ) {
                 return false;
             }
-            YSCachePreload::enqueueAll();
+            // 只改「永遠清除這些頁面」時不必重新預載；其他時候（包括沒改任何設定就儲存）照常排入整批預載。
+            $after = self::sanitize( [], $settings );
+            $previous = self::sanitize( [], $before );
+            $purgeList = [ 'always_purge' => true ];
+            if ( $after === $previous || array_diff_key( $after, $purgeList ) !== array_diff_key( $previous, $purgeList ) ) {
+                YSCachePreload::enqueueAll();
+            }
             return true;
         }
         return self::persist( $settings, $before );
     }
 
-    /** 新舊設定只差在預載設定（preload、preload_pages、preload_delay、preload_skip、preload_exclude）。 */
+    /** 新舊設定只差在不影響頁面的設定（KEEP_CACHE_KEYS：預載設定與「永遠清除這些頁面」）。 */
     public static function onlyPreloadChanged( array $settings, array $before ): bool {
-        $preload = array_flip( self::PRELOAD_KEYS );
-        return array_diff_key( self::sanitize( [], $settings ), $preload ) === array_diff_key( self::sanitize( [], $before ), $preload );
+        $kept = array_flip( self::KEEP_CACHE_KEYS );
+        return array_diff_key( self::sanitize( [], $settings ), $kept ) === array_diff_key( self::sanitize( [], $before ), $kept );
     }
 
     private static function persist( array $settings, array $before ): bool {
@@ -498,7 +509,8 @@ final class YSCache {
                 continue;
             }
             $decoded = rawurldecode( $path );
-            if ( strlen( $path ) > 2048 || ! str_starts_with( $path, '/' ) || str_contains( $path, '//' ) ||
+            // 長度以清除時送出的標準寫法計算：中文每個字編碼後是 9 個位元組，清除（pagePurgeTarget()）會略過超過 2048 位元組的路徑。
+            if ( strlen( self::encodedPath( $path ) ) > 2048 || ! str_starts_with( $path, '/' ) || str_contains( $path, '//' ) ||
                 preg_match( '~%(?:2f|5c|25)|%(?![0-9a-f]{2})~i', $path ) ||
                 preg_match( '~[\x00-\x20\x7f?#\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded ) ||
                 wp_strip_all_tags( wp_check_invalid_utf8( $path ) ) !== $path ) {
@@ -509,18 +521,28 @@ final class YSCache {
                 $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'host' ];
                 continue;
             }
-            $paths[ $path ] = true;
+            // 直接輸入的中文路徑與複製來的百分比編碼是同一頁：以標準寫法去重，保留先寫的那一行原樣（設定頁照輸入的樣子顯示）。
+            $paths[ self::encodedPath( $path ) ] ??= $path;
         }
         return [
-            'paths' => array_map( 'strval', array_keys( $paths ) ),
+            'paths' => array_values( array_map( 'strval', $paths ) ),
             'errors' => $errors,
             'overflow' => $overflow,
         ];
     }
 
+    /**
+     * 路徑的標準寫法：非 ASCII 的位元組改成百分比編碼、十六進位一律小寫。與提前快取的清除鍵（YSCacheEarlyStore::canonicalPath()）
+     * 和預載的網址（YSCachePreload::validPath()）相同；CDN 的清除 API 也只收編碼過的網址。
+     */
+    public static function encodedPath( string $path ): string {
+        return YSCacheEarlyStore::canonicalPath( (string) preg_replace_callback( '~[\x80-\xff]~', static fn ( array $byte ): string => sprintf( '%%%02x', ord( $byte[0] ) ), $path ) );
+    }
+
     /** 目前設定的「永遠清除」路徑清單（供 YSCacheInvalidation::pageUrls() 使用）。 */
     public static function alwaysPurgePaths(): array {
-        return self::alwaysPurgeList( self::settings()['always_purge'] ?? '' )['paths'];
+        // 清除時一律用標準寫法：設定裡的中文路徑原樣送出，本機清除鍵比對不到、預載不收、CDN 也不認得。
+        return array_map( [ self::class, 'encodedPath' ], self::alwaysPurgeList( self::settings()['always_purge'] ?? '' )['paths'] );
     }
 
     /**
@@ -1357,15 +1379,35 @@ final class YSCache {
 
     /** 主查詢是單篇且勾選了「不要快取這個頁面」（_ys_cache_never_cache = '1'）。 */
     public static function isNeverCachePost(): bool {
-        if ( ! function_exists( 'is_singular' ) || ! is_singular() || ! function_exists( 'get_post_meta' ) ) {
+        if ( ! function_exists( 'get_post_meta' ) ) {
             return false;
         }
-        $id = function_exists( 'get_queried_object_id' ) ? (int) get_queried_object_id() : 0;
-        if ( $id <= 0 && function_exists( 'get_queried_object' ) ) {
-            $object = get_queried_object();
-            $id = $object instanceof \WP_Post ? (int) $object->ID : 0;
-        }
+        $id = self::shownPostId();
         return $id > 0 && get_post_meta( $id, self::NEVER_CACHE_META, true ) === '1';
+    }
+
+    /**
+     * 這次請求顯示的文章或頁面：單篇；設為「文章頁面」的頁面（is_home()，查詢對象是那個頁面，各分頁都算）；WooCommerce 的商店頁
+     * （商品彙整，查詢對象是商品類型，用設定的商店頁）。這兩種頁面在編輯畫面一樣有「不要快取這個頁面」。其他彙整的查詢 ID
+     * 是分類或作者，不是文章：回傳 0。
+     */
+    private static function shownPostId(): int {
+        if ( function_exists( 'is_singular' ) && is_singular() ) {
+            $id = function_exists( 'get_queried_object_id' ) ? (int) get_queried_object_id() : 0;
+            if ( $id <= 0 && function_exists( 'get_queried_object' ) ) {
+                $object = get_queried_object();
+                $id = $object instanceof \WP_Post ? (int) $object->ID : 0;
+            }
+            return $id;
+        }
+        if ( function_exists( 'is_home' ) && is_home() && function_exists( 'get_queried_object' ) ) {
+            $object = get_queried_object();
+            return $object instanceof \WP_Post ? (int) $object->ID : 0;
+        }
+        if ( function_exists( 'is_shop' ) && function_exists( 'wc_get_page_id' ) && is_shop() ) {
+            return max( 0, (int) wc_get_page_id( 'shop' ) );
+        }
+        return 0;
     }
 
     /** 這次請求被常數 DONOTCACHEPAGE 或單篇 meta 標成不快取。 */
@@ -1795,8 +1837,8 @@ final class YSCache {
         $key = hash( 'sha256', implode( "\n", [
             YS_CACHE_VERSION, home_url(), is_ssl() ? 'https' : 'http', $path, determine_locale(), $language, $nonce,
             self::deviceVariant(),
-            // 預載設定不影響頁面內容：不放進鍵，只改預載設定時本機快取的頁面照常有效。
-            implode( ':', $this->requestPageGenerations ), hash( 'sha256', serialize( array_diff_key( $settings, array_flip( self::PRELOAD_KEYS ) ) ) ),
+            // 預載設定與「永遠清除這些頁面」不影響頁面內容：不放進鍵，只改它們時本機快取的頁面照常有效。
+            implode( ':', $this->requestPageGenerations ), hash( 'sha256', serialize( array_diff_key( $settings, array_flip( self::KEEP_CACHE_KEYS ) ) ) ),
             $localContactForm ? ( ! empty( $settings['public_form_fragments'] ) ? YSCachePublicForms::fingerprint() : 'local-cf7/2:' . WPCF7_VERSION ) : '',
         ] ) );
         $remaining = null;

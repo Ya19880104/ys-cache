@@ -462,13 +462,14 @@ final class YSCacheAdmin {
         $jobLateness = class_exists( YSCacheCatchUp::class ) ? YSCacheCatchUp::lateness() : null;
         wp_send_json_success( [
             'html'   => self::preloadStatusHtml( $settings, $preloadStatus, $earlyStats, $jobLateness, $earlyActive ),
-            'active' => self::preloadStatusActive( $preloadStatus ),
+            'active' => self::preloadStatusActive( $preloadStatus, $earlyActive ),
         ] );
     }
 
     /** 預載佇列是否仍在進行中（有待處理網址或已排入待展開的整批預載，且未因 PixelYourSite 暫停）。 */
-    public static function preloadStatusActive( ?array $preloadStatus ): bool {
-        if ( $preloadStatus === null || self::preloadPaused( $preloadStatus ) ) {
+    public static function preloadStatusActive( ?array $preloadStatus, bool $earlyActive = true ): bool {
+        // 提前快取沒在運作時預載不會前進（YSCachePreload::run() 直接結束）：不必每 15 秒更新。
+        if ( $preloadStatus === null || ! $earlyActive || self::preloadPaused( $preloadStatus ) ) {
             return false;
         }
         return max( 0, (int) ( $preloadStatus['pending'] ?? 0 ) ) > 0 || ! empty( $preloadStatus['full'] );
@@ -499,8 +500,10 @@ final class YSCacheAdmin {
         if ( $preloadStatus === null && $earlyStats === null ) {
             return '';
         }
-        $active = self::preloadStatusActive( $preloadStatus );
-        $showPreloadNow = ! empty( $settings['preload'] ) && $earlyActive && self::preloadSupports( 'enqueueAll' );
+        $active = self::preloadStatusActive( $preloadStatus, $earlyActive );
+        // PixelYourSite 讓預載暫停時，排進去的整批預載也不會開始：不提供這個按鈕（暫停的原因顯示在上面）。
+        $showPreloadNow = ! empty( $settings['preload'] ) && $earlyActive && self::preloadSupports( 'enqueueAll' )
+            && ! ( $preloadStatus !== null && self::preloadPaused( $preloadStatus ) );
         ob_start();
         ?>
         <div id="ys-cache-preload-status" data-preload-status data-preload-active="<?php echo $active ? '1' : '0'; ?>">
@@ -629,12 +632,14 @@ final class YSCacheAdmin {
                             ] ) );
                         ?></p>
                         <p><code><?php echo esc_html( '* * * * * curl -fsS -o /dev/null ' . site_url( 'wp-cron.php' ) ); ?></code></p>
+                        <?php if ( $jobLateness['catchup'] ?? true ) : // 補作業被常數或篩選器關掉時不說會自己補跑。 ?>
                         <p class="description"><?php
                             echo esc_html( ! empty( $jobLateness['last'] )
                                 /* translators: %s: date and time. */
                                 ? sprintf( __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. Last catch-up: %s.', 'ys-cache' ), wp_date( 'Y-m-d H:i:s', (int) $jobLateness['last'] ) )
                                 : __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. It has not been needed yet.', 'ys-cache' ) );
                         ?></p>
+                        <?php endif; ?>
                     </div>
                 <?php endif; ?>
             <?php endif; ?>

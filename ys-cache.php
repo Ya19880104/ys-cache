@@ -3,7 +3,7 @@
  * Plugin Name: YS CACHE
  * Plugin URI: https://yangsheep.com.tw
  * Description: HTML page cache, layered cache purging, and automatic settings import for WordPress.
- * Version: 0.2.0-beta.8
+ * Version: 0.2.0-beta.9
  * Requires at least: 6.4
  * Requires PHP: 8.0
  * Author: YANGSHEEP DESIGN
@@ -16,7 +16,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'YS_CACHE_VERSION', '0.2.0-beta.8' );
+define( 'YS_CACHE_VERSION', '0.2.0-beta.9' );
 define( 'YS_CACHE_FILE', __FILE__ );
 define( 'YS_CACHE_DIR', plugin_dir_path( __FILE__ ) );
 // 外掛載入時的請求網址：之後有外掛會在 plugins_loaded 改寫 REQUEST_URI（例如 TranslatePress SEO Pack 把翻譯後的 slug
@@ -55,6 +55,7 @@ register_deactivation_hook( __FILE__, static function (): void {
     \YangSheep\Cache\YSCacheEnhancePurge::cancel();
     \YangSheep\Cache\YSCacheTagIndex::cancel();
     \YangSheep\Cache\YSCachePrune::cancel();
+    \YangSheep\Cache\YSCacheCatchUp::deactivate();
     // DoS 防護：刪除防護資料夾與執行期的值、取消排程；保留管理員的設定與金鑰。
     \YangSheep\Cache\YSCacheGuard::deactivate();
     // 只移除 YS CACHE 自己加入 wp-config.php 的那一行；別的外掛的 advanced-cache.php 還在時保留（它可能正依賴 WP_CACHE）。

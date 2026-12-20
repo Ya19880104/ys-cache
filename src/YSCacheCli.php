@@ -44,6 +44,11 @@ final class YSCacheCli {
     public function status( $args = [], $assoc_args = [] ): void {
         $report = self::report();
         if ( ( $assoc_args['format'] ?? 'table' ) === 'json' ) {
+            // 以名稱為鍵的清單（逾時的工作、預載的備註）空的時候也輸出成物件 {}：jq '.jobs.overdue_seconds.ys_cache_preload' 才不會因為 [] 失敗。
+            $report['jobs']['overdue_seconds'] = (object) $report['jobs']['overdue_seconds'];
+            if ( isset( $report['preload']['notes'] ) && is_array( $report['preload']['notes'] ) ) {
+                $report['preload']['notes'] = (object) $report['preload']['notes'];
+            }
             \WP_CLI::line( (string) wp_json_encode( $report ) );
             return;
         }
@@ -116,23 +121,60 @@ final class YSCacheCli {
             \WP_CLI::error( __( 'Preload is turned off in the YS CACHE settings.', 'ys-cache' ) );
             return;
         }
-        if ( ! YSCacheEarly::wanted( $settings ) ) {
+        if ( empty( $settings['early'] ) ) {
             \WP_CLI::error( __( 'Preload needs the early cache. Turn it on in the YS CACHE settings.', 'ys-cache' ) );
             return;
         }
-        if ( YSCacheEarly::directory() === '' ) {
+        // 提前快取開著卻本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、HTML 由伺服器快取、多站台）：不要叫使用者再開一次。
+        if ( ! YSCacheEarly::wanted( $settings ) || ( function_exists( 'is_multisite' ) && is_multisite() ) ) {
+            \WP_CLI::error( __( 'The early cache is not running. It requires HTTPS, WP_CACHE enabled in wp-config.php, a single-site installation, and an advanced-cache.php file that YS CACHE can manage. It also stays off while a CDN layer caches HTML or TranslatePress automatic language detection is active.', 'ys-cache' ) );
+            return;
+        }
+        $directory = YSCacheEarly::directory();
+        if ( $directory === '' ) {
             \WP_CLI::error( __( 'This command line cannot use the cache storage of the website (another user, or another temporary folder). Run the command as the user of the website.', 'ys-cache' ) );
+            return;
+        }
+        // 提前快取沒在運作時預載什麼都不做（YSCachePreload::run() 直接結束、persist() 寫不進去）：說明原因，不回報成功。
+        $problem = self::earlyProblem( $settings );
+        if ( $problem !== '' ) {
+            \WP_CLI::error( $problem );
             return;
         }
         if ( ! empty( $assoc_args['all'] ) ) {
             YSCachePreload::enqueueAll();
             // 命令列沒有網頁請求的 shutdown：現在就把佇列寫進儲存區。
             YSCachePreload::persist();
+            if ( empty( YSCachePreload::readState( $directory )['full'] ) ) {
+                \WP_CLI::error( __( 'The preload queue could not be saved. Check that the cache storage folder can be written.', 'ys-cache' ) );
+                return;
+            }
             \WP_CLI::success( __( 'Every public page is queued for preloading. The next preload round starts the full preload.', 'ys-cache' ) );
             return;
         }
-        YSCachePreload::run();
+        if ( ! YSCachePreload::run() ) {
+            // 依現在的設定判斷，不看佇列檔記下的暫停：關掉 PixelYourSite 的伺服器事件之後，舊的暫停紀錄要等下一輪跑完才清掉，
+            // 那之前另一輪正在跑時不該說成暫停。
+            \WP_CLI::error( YSCachePreload::trackingRendersServerEvents()
+                ? __( 'Preload is paused: PixelYourSite sends server events while rendering, so preloading would record fake visits. Pages are still cached when visitors open them.', 'ys-cache' )
+                : __( 'Another preload round is running. Try again in a minute.', 'ys-cache' ) );
+            return;
+        }
         \WP_CLI::success( __( 'One preload round finished.', 'ys-cache' ) );
+    }
+
+    /** 提前快取沒有運作的原因（與網站健康狀態相同的說明）；運作中時回傳空字串。 */
+    private static function earlyProblem( array $settings ): string {
+        if ( YSCacheEarly::active( $settings ) ) {
+            return '';
+        }
+        if ( ! defined( 'WP_CACHE' ) || ! WP_CACHE ) {
+            return __( 'WP_CACHE is not enabled in wp-config.php, so WordPress does not load the early cache.', 'ys-cache' );
+        }
+        if ( ! YSCacheEarly::owned() ) {
+            return __( 'wp-content/advanced-cache.php is not the YS CACHE file. Another caching plugin may have replaced it.', 'ys-cache' );
+        }
+        return __( 'The early cache is not running: the site address may not use HTTPS, or the cache storage folder cannot be used.', 'ys-cache' );
     }
 
     /** status 與 --format=json 共用的內容。預載的欄位照 YSCachePreload::status() 原樣帶出，不在這裡挑選。 */

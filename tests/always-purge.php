@@ -250,6 +250,23 @@ $resp = admin_save( [ 'always_purge' => "https://store.example.test/news/\n/prom
 expect_same( [ true, 200, "/news/\n/promo/" ], [ $resp->ok, $resp->status, $resp->data['always_purge'] ?? '' ], 'Admin save stores and returns normalized paths' );
 expect_same( [ '/news/', '/promo/' ], YSCache::alwaysPurgePaths(), 'alwaysPurgePaths reads stored normalized list' );
 
+// 中文路徑：設定照輸入的樣子保留；直接輸入的中文與大小寫不同的百分比編碼是同一頁，只留先寫的那一行；清除時一律用小寫的百分比編碼
+// （提前快取的清除鍵、預載與 CDN 清除 API 都是這個寫法）。
+$spellings = YSCache::alwaysPurgeList( "/特價商品/\n/%E7%89%B9%E5%83%B9%E5%95%86%E5%93%81/\n/%e7%89%b9%e5%83%b9%e5%95%86%e5%93%81/\n/%E6%B4%BB%E5%8B%95/" );
+expect_same( [ [ '/特價商品/', '/%E6%B4%BB%E5%8B%95/' ], [] ], [ $spellings['paths'], $spellings['errors'] ], 'A typed path and its percent-encoded spellings are one entry, kept as first typed' );
+$resp = admin_save( [ 'always_purge' => "/特價商品/\n/%E6%B4%BB%E5%8B%95/" ] );
+expect_same( [ true, "/特價商品/\n/%E6%B4%BB%E5%8B%95/" ], [ $resp->ok, $resp->data['always_purge'] ?? '' ], 'The settings page shows the paths as typed' );
+expect_same( [ '/%e7%89%b9%e5%83%b9%e5%95%86%e5%93%81/', '/%e6%b4%bb%e5%8b%95/' ], YSCache::alwaysPurgePaths(), 'Purging uses the lowercase percent-encoded spelling' );
+expect_same( '/%e7%89%b9%e5%83%b9%e5%95%86%e5%93%81/?', YSCache::encodedPath( '/特價商品/?' ), 'Only bytes above ASCII are encoded' );
+// 長度以清除時送出的編碼寫法計算：中文每個字編碼後 9 個位元組，227 個字是 2045 位元組，228 個字是 2054 位元組（清除會略過超過
+// 2048 位元組的路徑，存檔時就要擋下，不能默默不清）。
+$longest = '/' . str_repeat( '長', 227 ) . '/';
+$tooLong = '/' . str_repeat( '長', 228 ) . '/';
+$lengths = YSCache::alwaysPurgeList( $tooLong . "\n" . $longest );
+expect_same( [ [ $longest ], [ [ 'line' => 1, 'value' => $tooLong, 'reason' => 'invalid' ] ] ], [ $lengths['paths'], $lengths['errors'] ],
+    'The length counts the encoded spelling that purging sends' );
+expect_same( false, YSCache::save( [ 'always_purge' => $tooLong ] ), 'YSCache::save rejects a path that is too long once encoded' );
+
 // 二、YSCacheInvalidation::pageUrls()：內容變更時加入、純庫存變更不加入、超過 MAX_URLS 改清全站。
 $GLOBALS['posts'] = [
     10 => new WP_Post( 10, 'page', 'publish', 0, 'about' ),
@@ -353,5 +370,17 @@ $capped = YSCacheImportSettings::convert( [
 ], [] );
 expect_same( 50, count( explode( "\n", $capped['settings']['always_purge'] ) ), 'Import caps always_purge at 50 lines' );
 expect_same( 1, count( $capped['warnings'] ), 'Overflowing cache_purge_pages emits one warning' );
+// 上限的說明寫成位元組（中文約 4000 字），與設定頁的說明相同。
+expect_same( true, str_contains( $capped['warnings'][0], '12,000 bytes' ), 'The overflow warning names the byte limit' );
+// 中文路徑與百分比編碼是同一頁：匯入時不重複加入、不佔 50 行的名額；設定本身會擋下的路徑（編碼後太長）列為略過，不默默丟掉。
+$deduped = YSCacheImportSettings::convert( [
+    'purge_cron_interval' => 10,
+    'purge_cron_unit' => 'HOUR_IN_SECONDS',
+    'cache_purge_pages' => [ '/%E7%89%B9%E5%83%B9%E5%95%86%E5%93%81/', '/p49/', $tooLong ],
+], [ 'always_purge' => implode( "\n", [ ...array_map( static fn ( int $i ): string => '/p' . $i . '/', range( 1, 48 ) ), '/特價商品/' ] ) ] );
+$importedLines = explode( "\n", $deduped['settings']['always_purge'] );
+expect_same( [ 50, '/p49/', false ], [ count( $importedLines ), end( $importedLines ), in_array( '/%E7%89%B9%E5%83%B9%E5%95%86%E5%93%81/', $importedLines, true ) ],
+    'Import treats a typed path and its percent-encoded spelling as one entry' );
+expect_same( [ 1, true ], [ count( $deduped['warnings'] ), str_contains( $deduped['warnings'][0], str_repeat( '長', 10 ) ) ], 'A path the setting would refuse is listed as skipped' );
 
 echo "Always-purge checks passed.\n";

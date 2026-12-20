@@ -17,6 +17,15 @@ namespace YangSheep\Cache {
     }
 }
 
+namespace YangSheep\Cache {
+    /** TranslatePress 的各語言網址：$GLOBALS['translations'][原網址] = [ 翻譯網址... ]。 */
+    final class YSCacheIntegrations {
+        public static function translatedUrls( array $urls ): array {
+            return array_intersect_key( $GLOBALS['translations'] ?? [], array_flip( $urls ) );
+        }
+    }
+}
+
 namespace YangSheep\Cache\Admin {
     final class YSCacheAdmin {
         public static function displayPath( string $path ): string {
@@ -259,6 +268,14 @@ namespace {
     // 已經勾選的狀態再存一次 → 沒改就不重複清除。
     YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
     expect_same( [ 'https://store.example.test/hello-world/' ], YSCache::$purgedUrls, 'Saving without changing the checkbox does not purge again' );
+    // TranslatePress：各語言的網址一起清除。
+    delete_post_meta( 10, '_ys_cache_never_cache' );
+    YSCache::$purgedUrls = [];
+    $GLOBALS['translations'] = [ 'https://store.example.test/hello-world/' => [ 'https://store.example.test/en/hello-world/' ] ];
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( [ 'https://store.example.test/hello-world/', 'https://store.example.test/en/hello-world/' ], YSCache::$purgedUrls, 'Checking purges the translated addresses too' );
+    unset( $GLOBALS['translations'] );
+    YSCache::$purgedUrls = [ 'https://store.example.test/hello-world/' ];
 
     // 草稿勾選 → 存 meta，但不送不存在的草稿網址去清除。
     $_POST = [ 'ys_cache_post_options_nonce' => 'nonce:ys_cache_post_options_12', 'ys_cache_never_cache' => '1' ];

@@ -47,6 +47,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     function post_password_required() { return false; }
     function wp_is_mobile() { return isset( $_SERVER['HTTP_X_FIXTURE_PHONE'] ); }
     function is_singular() { return ( $_SERVER['HTTP_X_FIXTURE_SINGULAR'] ?? '1' ) === '1'; }
+    // 「文章頁面」（查詢對象是那個頁面）與 WooCommerce 商店頁（商品彙整，商店頁是 42）。
+    function is_home() { return ( $_SERVER['HTTP_X_FIXTURE_POSTS_PAGE'] ?? '0' ) === '1'; }
+    function is_shop() { return ( $_SERVER['HTTP_X_FIXTURE_SHOP'] ?? '0' ) === '1'; }
+    function wc_get_page_id( $page ) { return $page === 'shop' && is_shop() ? 42 : -1; }
     function get_queried_object_id() { return (int) ( $_SERVER['HTTP_X_FIXTURE_POST_ID'] ?? 0 ); }
     function get_queried_object() {
         $id = get_queried_object_id();
@@ -324,6 +328,13 @@ expect_same( [ 'HIT', 'early' ], [ $h['x-ys-cache'] ?? '', $h['x-ys-cache-engine
 expect_same( 'MISS', $h['x-ys-cache'] ?? '', 'Archive page ignores singular never-cache meta' );
 [ , $h ] = http_get( $address, '/early-archive/', [ 'X-Fixture-Mode: early', 'X-Fixture-Singular: 0', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
 expect_same( 'HIT', $h['x-ys-cache'] ?? '', 'Archive page hits early cache' );
+// 「文章頁面」與 WooCommerce 商店頁是彙整，編輯畫面一樣有這個勾選：勾了就不寫入。
+foreach ( [ 'blog' => [ 'X-Fixture-Posts-Page: 1', 'X-Fixture-Post-Id: 42' ], 'shop' => [ 'X-Fixture-Shop: 1', 'X-Fixture-Post-Id: 0' ] ] as $page => $headers ) {
+    foreach ( [ 1, 2 ] as $attempt ) {
+        [ , $h ] = http_get( $address, '/early-' . $page . '/', [ 'X-Fixture-Mode: early', 'X-Fixture-Singular: 0', 'X-Fixture-Never-Cache: 1', ...$headers ] );
+        expect_same( [ '1', 'BYPASS' ], [ $h['x-fixture-donotcache'] ?? '', $h['x-ys-cache'] ?? '' ], 'Never-cache ' . $page . ' page is not stored (attempt ' . $attempt . ')' );
+    }
+}
 
 // ===== F6 路徑 2：內嵌本機快取（YSCacheStorage）=====
 $inlineBefore = count_files( $root . '/storage', '.html' );
