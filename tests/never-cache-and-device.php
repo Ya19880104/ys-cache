@@ -1,0 +1,392 @@
+<?php
+/**
+ * F6 寫入端四條快取路徑（提前快取、內嵌本機快取、Nginx FastCGI／LiteSpeed、邊緣 HTML 快取）驗證 _ys_cache_never_cache，
+ * F8 內嵌本機快取電腦與手機分鍵驗證，以及 F9 留言者 cookie 縮短為 3 分鐘驗證。
+ */
+
+if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
+    $root = (string) getenv( 'YS_CACHE_F689_ROOT' );
+    define( 'ABSPATH', $root . '/public/' );
+    define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
+    define( 'YS_CACHE_DIR', dirname( __DIR__ ) . '/' );
+    define( 'YS_CACHE_VERSION', 'test' );
+    define( 'YS_CACHE_STORAGE_ROOT', $root . '/storage' );
+    define( 'WP_CACHE', true );
+    define( 'MINUTE_IN_SECONDS', 60 );
+    define( 'HOUR_IN_SECONDS', 3600 );
+    define( 'DAY_IN_SECONDS', 86400 );
+    $_SERVER['DOCUMENT_ROOT'] = ABSPATH;
+
+    $path = (string) parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
+    $mode = (string) ( $_SERVER['HTTP_X_FIXTURE_MODE'] ?? 'local' );
+    if ( $mode === 'litespeed' ) {
+        define( 'LSCWP_V', '7.9.2' );
+    }
+    if ( $mode === 'early' ) {
+        $_SERVER['HTTPS'] = 'on';
+        if ( is_file( WP_CONTENT_DIR . '/advanced-cache.php' ) ) {
+            include WP_CONTENT_DIR . '/advanced-cache.php';
+        }
+    }
+
+    final class WP_Post {
+        public function __construct( public int $ID, public string $post_type = 'post', public string $post_content = '' ) {}
+    }
+
+    function is_admin() { return false; }
+    function is_multisite() { return false; }
+    function is_ssl() { return ( $_SERVER['HTTPS'] ?? '' ) === 'on'; }
+    function is_user_logged_in() { return false; }
+    function is_404() { return false; }
+    function is_search() { return false; }
+    function is_feed() { return false; }
+    function is_preview() { return false; }
+    function is_trackback() { return false; }
+    function is_embed() { return false; }
+    function is_customize_preview() { return false; }
+    function post_password_required() { return false; }
+    function wp_is_mobile() { return isset( $_SERVER['HTTP_X_FIXTURE_PHONE'] ); }
+    function is_singular() { return ( $_SERVER['HTTP_X_FIXTURE_SINGULAR'] ?? '1' ) === '1'; }
+    function get_queried_object_id() { return (int) ( $_SERVER['HTTP_X_FIXTURE_POST_ID'] ?? 0 ); }
+    function get_queried_object() {
+        $id = get_queried_object_id();
+        return $id > 0 ? new WP_Post( $id ) : null;
+    }
+    function get_post_meta( $id, $key, $single = false ) {
+        $marked = ( $_SERVER['HTTP_X_FIXTURE_NEVER_CACHE'] ?? '0' ) === '1' && $key === '_ys_cache_never_cache' && (int) $id === 42;
+        return $single ? ( $marked ? '1' : '' ) : ( $marked ? [ '1' ] : [] );
+    }
+    function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_actions'][ $hook ][ $prio ][] = $cb; }
+    function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_filters'][ $hook ][ $prio ][] = $cb; }
+    function remove_filter( ...$args ) { return true; }
+    function remove_action( ...$args ) { return true; }
+    function has_filter( ...$args ) { return false; }
+    function has_action( $hook, $cb = false ) { return $hook === 'litespeed_control_set_nocache'; }
+    function did_filter( $hook ) { return 0; }
+    function apply_filters( $hook, $value, ...$args ) {
+        if ( $hook === 'nonce_life' ) {
+            return YangSheep\Cache\YSCacheIntegrations::sawNonce( DAY_IN_SECONDS, $args[0] ?? -1 );
+        }
+        if ( $hook === 'ys_cache_comment_cookie_lifetime' && isset( $_SERVER['HTTP_X_FIXTURE_COMMENT_TTL'] ) ) {
+            return (int) $_SERVER['HTTP_X_FIXTURE_COMMENT_TTL'];
+        }
+        return $value;
+    }
+    function do_action( $hook, ...$args ) {
+        if ( $hook === 'litespeed_control_set_nocache' ) {
+            header( 'X-Fixture-LS-NoCache: yes' );
+        }
+    }
+    function get_option( $name, $default = false ) {
+        if ( $name === 'active_plugins' ) {
+            return isset( $_SERVER['HTTP_X_FIXTURE_BLOCKING'] ) ? [ 'wp-rocket/wp-rocket.php' ] : [];
+        }
+        if ( $name === 'home' ) {
+            return home_url();
+        }
+        return $default;
+    }
+    function get_site_option( $name, $default = false ) { return $default; }
+    function wp_parse_url( $url, $component = -1 ) { return parse_url( $url, $component ); }
+    function wp_normalize_path( $path ) { return str_replace( '\\', '/', $path ); }
+    function wp_unslash( $value ) { return is_string( $value ) ? stripslashes( $value ) : $value; }
+    function wp_salt( $scope = 'auth' ) { return 'f689-local-salt'; }
+    function get_current_blog_id() { return 1; }
+    function determine_locale() { return 'en_US'; }
+    function wp_nonce_tick( $action = -1 ) { return 1234; }
+    function home_url( $sub = '' ) {
+        $scheme = is_ssl() ? 'https' : 'http';
+        return $scheme . '://store.example.test' . $sub;
+    }
+    function wp_get_upload_dir() { return [ 'baseurl' => home_url( '/wp-content/uploads' ) ]; }
+    function wp_generate_uuid4() { return bin2hex( random_bytes( 16 ) ); }
+    function wp_json_encode( $value ) { return json_encode( $value ); }
+    function wp_check_invalid_utf8( $value ) { return (string) $value; }
+    function wp_strip_all_tags( $value ) { return strip_tags( (string) $value ); }
+    function sanitize_text_field( $value ) { return trim( strip_tags( (string) $value ) ); }
+    function __( $text, $domain = '' ) { return $text; }
+
+    final class FixtureLiteSpeed {
+        public static function cls( string $name ): self { return new self(); }
+        public function get_ttl(): int { return 300; }
+        public static function set_custom_ttl( int $ttl, string $reason ): void {}
+    }
+    class_alias( FixtureLiteSpeed::class, 'LiteSpeed\Root' );
+    class_alias( FixtureLiteSpeed::class, 'LiteSpeed\Control' );
+
+    final class FixtureNginx {
+        public static function configured(): bool { return true; }
+    }
+    class_alias( FixtureNginx::class, 'YangSheep\Cache\YSCacheNginx' );
+
+    final class FixturePreload {
+        public const TARGETS = [ 'home', 'pages', 'posts' ];
+        public static function register(): void {}
+        public static function speed( array $settings ): array { return [ 45, 0.5 ]; }
+        public static function skipped( array $settings ): array { return []; }
+        public static function isPreloadRequest(): bool { return false; }
+    }
+    class_alias( FixturePreload::class, 'YangSheep\Cache\YSCachePreload' );
+
+    $settingsPayload = [
+        'enabled' => $mode !== 'disabled',
+        'ttl_seconds' => 3600,
+        'auto_purge' => true,
+        'early' => $mode === 'early',
+        'providers' => [
+            'nginx' => [ 'enabled' => $mode === 'nginx', 'rules_verified' => true ],
+            'litespeed' => [ 'enabled' => $mode === 'litespeed', 'rules_verified' => true ],
+            'enhance' => [ 'enabled' => $mode === 'enhance', 'delegate_html' => $mode === 'enhance', 'rules_verified' => true ],
+            'cdn' => $mode === 'edge' ? [ [ 'provider' => 'cloudflare', 'enabled' => true, 'scope' => 'html', 'html_cache_verified' => true, 'hostname' => '' ] ] : [],
+            'opcache' => [ 'enabled' => false ],
+        ],
+    ];
+
+    $wpdb = new class( $settingsPayload ) {
+        public string $prefix = 'wp_';
+        public function __construct( private array $settings ) {}
+        public function get_var( $query ) {
+            if ( str_contains( (string) $query, "setting_name = 'generation'" ) ) { return 'g1'; }
+            if ( str_contains( (string) $query, "setting_name = 'settings'" ) ) { return json_encode( $this->settings ); }
+            return null;
+        }
+        public function prepare( $query, ...$args ) { return $query; }
+        public function get_results( $query ) { return [ (object) [ 'setting_name' => 'generation', 'setting_value' => 'g1' ] ]; }
+        public function replace( $table, $row ) { return 1; }
+        public function query( $query ) { return 0; }
+    };
+
+    spl_autoload_register( static function ( string $class ): void {
+        $prefix = 'YangSheep\\Cache\\';
+        $file = YS_CACHE_DIR . 'src/' . str_replace( '\\', '/', substr( $class, strlen( $prefix ) ) ) . '.php';
+        if ( str_starts_with( $class, $prefix ) && is_file( $file ) ) {
+            require_once $file;
+        }
+    } );
+
+    if ( $path === '/__sync-early/' ) {
+        $ok = YangSheep\Cache\YSCacheEarly::sync( YangSheep\Cache\YSCache::settings() );
+        echo json_encode( [ 'synced' => $ok, 'dir' => YangSheep\Cache\YSCacheEarly::directory() ] );
+        return;
+    }
+
+    if ( $path === '/__comment-cookie/' ) {
+        $cache = YangSheep\Cache\YSCache::instance();
+        $cb = $GLOBALS['fixture_filters']['comment_cookie_lifetime'][10][0] ?? null;
+        $lifetime = is_callable( $cb ) ? $cb( 30000000 ) : -1;
+        echo json_encode( [ 'lifetime' => $lifetime ] );
+        return;
+    }
+
+    register_shutdown_function( static function (): void {
+        for ( $levels = ob_get_level(); $levels > 0; $levels-- ) {
+            ob_end_flush();
+        }
+    } );
+    $cache = YangSheep\Cache\YSCache::instance();
+    if ( $mode === 'litespeed' ) {
+        header( 'X-LiteSpeed-Cache-Control: public,max-age=300' );
+        ob_start( static fn ( string $html ): string => $cache->protectLiteSpeedBody( $html ) );
+    }
+    header( 'Content-Type: text/html; charset=UTF-8' );
+    $cache->holdExternalHtml();
+    $cache->captureGeneration();
+    $cache->reviewSharedRender();
+    // 模擬 WordPress 依序觸發 template_redirect（含優先序 0 的 applyNeverCachePost 與 PHP_INT_MAX 的 protectPrivateResponse）。
+    $redirects = $GLOBALS['fixture_actions']['template_redirect'] ?? [];
+    ksort( $redirects );
+    foreach ( $redirects as $group ) {
+        foreach ( $group as $cb ) {
+            $cb();
+        }
+    }
+    header( 'X-Fixture-Donotcache: ' . ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ? '1' : '0' ) );
+    $template = $cache->serveOrCapture( 'fixture-template' );
+    if ( $template !== 'fixture-template' ) {
+        include $template;
+        return;
+    }
+    $device = wp_is_mobile() ? 'PHONE-VIEW' : 'DESKTOP-VIEW';
+    echo '<!doctype html><html><head><title>F689</title></head><body><main>' . $device . ':' . $path . '</main></body></html>';
+    return;
+}
+
+if ( PHP_SAPI !== 'cli' ) {
+    exit;
+}
+
+$root = sys_get_temp_dir() . '/ys-cache-f689-' . bin2hex( random_bytes( 6 ) );
+mkdir( $root . '/public/wp-content', 0700, true );
+mkdir( $root . '/storage', 0700, true );
+
+function delete_tree( string $dir ): void {
+    if ( ! is_dir( $dir ) ) { return; }
+    $items = scandir( $dir ) ?: [];
+    foreach ( $items as $item ) {
+        if ( $item === '.' || $item === '..' ) { continue; }
+        $path = $dir . '/' . $item;
+        is_dir( $path ) ? delete_tree( $path ) : @unlink( $path );
+    }
+    @rmdir( $dir );
+}
+
+$socket = @stream_socket_server( 'tcp://127.0.0.1:0', $errno, $errstr );
+if ( ! $socket ) {
+    throw new RuntimeException( "Could not reserve port: $errstr" );
+}
+$address = stream_socket_get_name( $socket, false );
+fclose( $socket );
+
+$env = array_merge( $_ENV, getenv(), [ 'YS_CACHE_F689_ROOT' => $root ] );
+$process = proc_open(
+    [ PHP_BINARY, '-S', $address, __FILE__ ],
+    [ 0 => [ 'pipe', 'r' ], 1 => [ 'pipe', 'w' ], 2 => [ 'pipe', 'w' ] ],
+    $pipes,
+    dirname( __DIR__ ),
+    $env
+);
+register_shutdown_function( static function () use ( $process, $pipes, $root ): void {
+    foreach ( $pipes as $pipe ) { @fclose( $pipe ); }
+    if ( is_resource( $process ) ) { @proc_terminate( $process ); @proc_close( $process ); }
+    delete_tree( $root );
+} );
+
+// 等待伺服器就緒。
+$ready = false;
+for ( $i = 0; $i < 50; $i++ ) {
+    $probe = @fsockopen( '127.0.0.1', (int) explode( ':', $address )[1], $e, $s, 0.1 );
+    if ( $probe ) { fclose( $probe ); $ready = true; break; }
+    usleep( 50000 );
+}
+if ( ! $ready ) {
+    throw new RuntimeException( 'Fixture PHP server did not start.' );
+}
+
+function http_get( string $address, string $path, array $headers = [] ): array {
+    $headerText = implode( "\r\n", array_merge( [ 'Host: store.example.test', 'Connection: close' ], $headers ) ) . "\r\n";
+    $ctx = stream_context_create( [ 'http' => [ 'method' => 'GET', 'header' => $headerText, 'ignore_errors' => true, 'timeout' => 5 ] ] );
+    $body = (string) file_get_contents( 'http://' . $address . $path, false, $ctx );
+    $parsed = [];
+    foreach ( $http_response_header ?? [] as $line ) {
+        if ( str_contains( $line, ':' ) ) {
+            [ $name, $value ] = explode( ':', $line, 2 );
+            $parsed[ strtolower( trim( $name ) ) ] = trim( $value );
+        }
+    }
+    return [ $body, $parsed ];
+}
+
+function expect_same( $expected, $actual, string $label ): void {
+    if ( $expected !== $actual ) {
+        throw new RuntimeException( $label . "\nexpected: " . var_export( $expected, true ) . "\nactual:   " . var_export( $actual, true ) );
+    }
+}
+
+function count_files( string $dir, string $ext ): int {
+    if ( ! is_dir( $dir ) ) { return 0; }
+    $count = 0;
+    $it = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $dir, FilesystemIterator::SKIP_DOTS ) );
+    foreach ( $it as $file ) {
+        if ( $file->isFile() && str_ends_with( $file->getFilename(), $ext ) ) {
+            $count++;
+        }
+    }
+    return $count;
+}
+
+// ===== F6 路徑 1：提前快取寫入（finishEarly / storeEarly）=====
+[ $syncBody ] = http_get( $address, '/__sync-early/', [ 'X-Fixture-Mode: early' ] );
+$sync = json_decode( $syncBody, true );
+expect_same( true, ! empty( $sync['synced'] ), 'Early drop-in synced for test' );
+$earlyDir = (string) $sync['dir'];
+// 讓 .epoch 的修改時間早於後續測試請求，避免同秒內被 changedSince() 判定為剛清除而略過寫入。
+@touch( $earlyDir . '/.epoch', time() - 2 );
+
+// 單篇標記 _ys_cache_never_cache = '1'：不寫入提前快取，連送兩次皆 BYPASS。
+foreach ( [ 1, 2 ] as $attempt ) {
+    [ , $h ] = http_get( $address, '/early-never/', [ 'X-Fixture-Mode: early', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
+    expect_same( '1', $h['x-fixture-donotcache'] ?? '', 'Early never-cache post defines DONOTCACHEPAGE (attempt ' . $attempt . ')' );
+    expect_same( 'BYPASS', $h['x-ys-cache'] ?? '', 'Early never-cache post returns BYPASS (attempt ' . $attempt . ')' );
+    expect_same( true, str_contains( $h['cache-control'] ?? '', 'no-store' ), 'Early never-cache post sends no-store (attempt ' . $attempt . ')' );
+}
+expect_same( 0, count_files( $earlyDir, '.page' ), 'Early store has zero cached files for never-cache post' );
+
+// 一般文章與彙整頁照常寫入並命中提前快取。
+[ , $h ] = http_get( $address, '/early-normal/', [ 'X-Fixture-Mode: early', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Never-Cache: 0' ] );
+expect_same( 'MISS', $h['x-ys-cache'] ?? '', 'Normal post is early MISS first' );
+[ , $h ] = http_get( $address, '/early-normal/', [ 'X-Fixture-Mode: early', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Never-Cache: 0' ] );
+expect_same( [ 'HIT', 'early' ], [ $h['x-ys-cache'] ?? '', $h['x-ys-cache-engine'] ?? '' ], 'Normal post hits early cache' );
+
+// 非單篇（is_singular = false）即使主查詢 ID 為 42 也不受影響。
+[ , $h ] = http_get( $address, '/early-archive/', [ 'X-Fixture-Mode: early', 'X-Fixture-Singular: 0', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
+expect_same( 'MISS', $h['x-ys-cache'] ?? '', 'Archive page ignores singular never-cache meta' );
+[ , $h ] = http_get( $address, '/early-archive/', [ 'X-Fixture-Mode: early', 'X-Fixture-Singular: 0', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
+expect_same( 'HIT', $h['x-ys-cache'] ?? '', 'Archive page hits early cache' );
+
+// ===== F6 路徑 2：內嵌本機快取（YSCacheStorage）=====
+$inlineBefore = count_files( $root . '/storage', '.html' );
+[ , $h ] = http_get( $address, '/local-never/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
+expect_same( '1', $h['x-fixture-donotcache'] ?? '', 'Inline never-cache post defines DONOTCACHEPAGE' );
+expect_same( 'BYPASS', $h['x-ys-cache'] ?? '', 'Inline never-cache post returns BYPASS' );
+expect_same( $inlineBefore, count_files( $root . '/storage', '.html' ), 'Inline storage writes no file for never-cache post' );
+
+// ===== F6 路徑 3：Nginx FastCGI 與 LiteSpeed 回應標頭 =====
+[ , $h ] = http_get( $address, '/nginx-never/', [ 'X-Fixture-Mode: nginx', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
+expect_same( '0', $h['x-accel-expires'] ?? '', 'Nginx FastCGI keeps X-Accel-Expires: 0 on never-cache post' );
+expect_same( 'BYPASS', $h['x-ys-cache'] ?? '', 'Nginx FastCGI returns BYPASS (not DELEGATED) on never-cache post' );
+expect_same( true, str_contains( $h['cache-control'] ?? '', 'no-store' ), 'Nginx FastCGI keeps no-store on never-cache post' );
+
+[ , $h ] = http_get( $address, '/nginx-normal/', [ 'X-Fixture-Mode: nginx', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Never-Cache: 0' ] );
+expect_same( 'DELEGATED', $h['x-ys-cache'] ?? '', 'Nginx FastCGI still delegates normal post' );
+expect_same( true, str_starts_with( $h['x-accel-expires'] ?? '', '@' ), 'Nginx FastCGI sets expiry on normal post' );
+
+[ , $h ] = http_get( $address, '/ls-never/', [ 'X-Fixture-Mode: litespeed', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
+expect_same( 'no-cache', $h['x-litespeed-cache-control'] ?? '', 'LiteSpeed sends X-LiteSpeed-Cache-Control: no-cache on never-cache post' );
+expect_same( 'yes', $h['x-fixture-ls-nocache'] ?? '', 'LiteSpeed triggers litespeed_control_set_nocache on never-cache post' );
+expect_same( true, str_contains( $h['cache-control'] ?? '', 'no-store' ), 'LiteSpeed keeps no-store on never-cache post' );
+
+[ , $h ] = http_get( $address, '/ls-normal/', [ 'X-Fixture-Mode: litespeed', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Never-Cache: 0' ] );
+expect_same( 'public,max-age=300', $h['x-litespeed-cache-control'] ?? '', 'LiteSpeed still allows normal post' );
+
+// ===== F6 路徑 4：邊緣 HTML 快取（Edge CDN HTML）=====
+$edgeFilesBefore = count_files( $root . '/storage', '.html' );
+[ , $h ] = http_get( $address, '/edge-never/', [ 'X-Fixture-Mode: edge', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] );
+expect_same( 'BYPASS', $h['x-ys-cache'] ?? '', 'Edge HTML returns BYPASS on never-cache post' );
+expect_same( true, str_contains( $h['cache-control'] ?? '', 'no-store' ) && ! str_contains( $h['cache-control'] ?? '', 's-maxage' ),
+    'Edge HTML never emits public/s-maxage on never-cache post' );
+expect_same( $edgeFilesBefore, count_files( $root . '/storage', '.html' ), 'Edge HTML writes no local copy on never-cache post' );
+
+[ , $h ] = http_get( $address, '/edge-normal/', [ 'X-Fixture-Mode: edge', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Never-Cache: 0' ] );
+expect_same( true, str_contains( $h['cache-control'] ?? '', 'public, max-age=0, s-maxage=' ), 'Edge HTML still releases s-maxage on normal post' );
+
+// ===== F8：內嵌本機快取分電腦與手機 =====
+[ $d1, $hd1 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
+expect_same( [ 'MISS', true ], [ $hd1['x-ys-cache'] ?? '', str_contains( $d1, 'DESKTOP-VIEW:/local-device/' ) ], 'Desktop inline first load is MISS with desktop markup' );
+
+[ $d2, $hd2 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
+expect_same( [ 'HIT', true ], [ $hd2['x-ys-cache'] ?? '', str_contains( $d2, 'DESKTOP-VIEW:/local-device/' ) ], 'Desktop inline second load is HIT with desktop markup' );
+
+[ $m1, $hm1 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Phone: 1' ] );
+expect_same( [ 'MISS', true ], [ $hm1['x-ys-cache'] ?? '', str_contains( $m1, 'PHONE-VIEW:/local-device/' ) ], 'Phone inline first load misses desktop key and renders phone markup' );
+
+[ $m2, $hm2 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Phone: 1' ] );
+expect_same( [ 'HIT', true ], [ $hm2['x-ys-cache'] ?? '', str_contains( $m2, 'PHONE-VIEW:/local-device/' ) ], 'Phone inline second load hits phone cache' );
+
+[ $d3, $hd3 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
+expect_same( [ 'HIT', true ], [ $hd3['x-ys-cache'] ?? '', str_contains( $d3, 'DESKTOP-VIEW:/local-device/' ) ], 'Desktop cache remains separate from phone cache' );
+
+// ===== F9：留言者 cookie 縮短為 3 分鐘 =====
+$cookie = static function ( array $headers ) use ( $address ): int {
+    [ $body ] = http_get( $address, '/__comment-cookie/', $headers );
+    return (int) ( json_decode( $body, true )['lifetime'] ?? -1 );
+};
+expect_same( 180, $cookie( [ 'X-Fixture-Mode: local' ] ), 'Local cache shortens comment cookie lifetime to 180 seconds' );
+expect_same( 180, $cookie( [ 'X-Fixture-Mode: early' ] ), 'Early cache shortens comment cookie lifetime to 180 seconds' );
+expect_same( 300, $cookie( [ 'X-Fixture-Mode: local', 'X-Fixture-Comment-Ttl: 300' ] ), 'ys_cache_comment_cookie_lifetime filter overrides 180 seconds' );
+expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: disabled' ] ), 'Disabled cache leaves comment cookie lifetime unchanged' );
+expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: nginx' ] ), 'Delegated Nginx mode leaves comment cookie lifetime unchanged' );
+expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: litespeed' ] ), 'LiteSpeed mode leaves comment cookie lifetime unchanged' );
+expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: enhance' ] ), 'Delegated YS CLOUD mode leaves comment cookie lifetime unchanged' );
+expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: local', 'X-Fixture-Blocking: 1' ] ), 'Yielding to another cache plugin leaves comment cookie lifetime unchanged' );
+
+echo "Never-cache, inline device variant, and comment cookie checks passed.\n";

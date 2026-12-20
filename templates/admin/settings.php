@@ -595,6 +595,12 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <?php esc_html_e( 'Purge caches when published content changes', 'ys-cache' ); ?>
             </label>
             <p class="description"><?php esc_html_e( 'Server and CDN clearing runs in the background. CDN layers set to Manual only follow manual purge actions.', 'ys-cache' ); ?></p>
+            <div class="ys-cache-grid ys-cache-asset-exclusions">
+                <label for="ys-cache-always-purge"><?php esc_html_e( 'Always purge these pages', 'ys-cache' ); ?>
+                    <textarea id="ys-cache-always-purge" name="always_purge" rows="4" data-max-bytes="12000" placeholder="/news/" aria-describedby="ys-cache-always-purge-help"><?php echo esc_textarea( (string) ( $settings['always_purge'] ?? '' ) ); ?></textarea>
+                </label>
+            </div>
+            <p class="description" id="ys-cache-always-purge-help"><?php esc_html_e( 'Enter one path on this site per line (or a full URL on this site, which is saved as a path). Wildcards are not supported, and at most 50 lines are allowed. These pages are purged whenever published content changes (inventory-only updates do not purge them).', 'ys-cache' ); ?></p>
             <?php if ( ! empty( $lastAutoPurge['time'] ) ) : ?>
                 <?php
                 $purgeState = [

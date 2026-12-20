@@ -12,6 +12,8 @@ final class YSCacheImportSettings
 {
     /** 與 YS CACHE 的壽命上限一致：快取頁裡的訪客 nonce 至少有效 12 小時。 */
     private const MAX_LIFETIME_SECONDS = YSCacheSettingsRepo::MAX_TTL_SECONDS;
+    /** 「永遠清除」的網址上限（與 YSCache::MAX_ALWAYS_PURGE 一致）。 */
+    private const MAX_ALWAYS_PURGE = 50;
 
     public static function convert(array $source, array $current): array
     {
@@ -90,6 +92,54 @@ final class YSCacheImportSettings
                     'ys-cache'
                 ),
                 $overflow
+            );
+        }
+
+        // WP Rocket 的「永遠清除的網址」（cache_purge_pages）：只收不含 (.*) 或萬用字元的精確本站路徑，最多 50 行。
+        // 含萬用字元、外站、查詢字串或超出上限的只略過並提醒，不阻擋整個匯入。
+        $alwaysPurge = self::lines($current['always_purge'] ?? '');
+        $skippedAlways = [];
+        $alwaysOverflow = 0;
+        foreach (self::lines($source['cache_purge_pages'] ?? []) as $line) {
+            $path = self::alwaysPurgePath($line);
+            if ($path === null) {
+                $skippedAlways[$line] = true;
+                continue;
+            }
+            if (in_array($path, $alwaysPurge, true)) {
+                continue;
+            }
+            if (count($alwaysPurge) >= self::MAX_ALWAYS_PURGE || strlen(implode("\n", [...$alwaysPurge, $path])) > 12000) {
+                $alwaysOverflow++;
+                continue;
+            }
+            $alwaysPurge[] = $path;
+        }
+        $current['always_purge'] = implode("\n", $alwaysPurge);
+        if ($skippedAlways !== []) {
+            $skipped = array_map('strval', array_keys($skippedAlways));
+            $warnings[] = sprintf(
+                /* translators: 1: number of always-purge entries that were skipped, 2: list of those entries (at most five). */
+                _n(
+                    '%1$d always-purge URL was skipped because “Always purge these pages” accepts exact site paths without wildcards or query strings: %2$s.',
+                    '%1$d always-purge URLs were skipped because “Always purge these pages” accepts exact site paths without wildcards or query strings: %2$s.',
+                    count($skipped),
+                    'ys-cache'
+                ),
+                count($skipped),
+                implode(wp_get_list_item_separator(), array_slice($skipped, 0, 5)) . (count($skipped) > 5 ? '…' : '')
+            );
+        }
+        if ($alwaysOverflow > 0) {
+            $warnings[] = sprintf(
+                /* translators: %d is the number of always-purge URLs that exceeded the 50-line limit. */
+                _n(
+                    '%d always-purge URL exceeded the 50-line limit of “Always purge these pages” and was not imported.',
+                    '%d always-purge URLs exceeded the 50-line limit of “Always purge these pages” and was not imported.',
+                    $alwaysOverflow,
+                    'ys-cache'
+                ),
+                $alwaysOverflow
             );
         }
 
@@ -173,6 +223,50 @@ final class YSCacheImportSettings
 
         $line = trim(str_replace('\\ ', ' ', $line), ' *');
         return preg_match('#^[a-zA-Z0-9 _./-]+$#D', $line) ? $line : null;
+    }
+
+    /**
+     * 轉換 WP Rocket 的 cache_purge_pages 單行項目：排除 (.*) 與任何萬用字元、查詢字串、錨點與外站網址，保留精確本站路徑。
+     */
+    private static function alwaysPurgePath(string $line): ?string
+    {
+        if (strlen($line) > 2300 || preg_match('/[\x00-\x20\x7f\\\\]/', $line) ||
+            str_contains($line, '(.*)') || str_contains($line, '(.+)') || str_contains($line, '(*)') ||
+            str_contains($line, '.*') || str_contains($line, '*') ||
+            str_contains($line, '?') || str_contains($line, '#')) {
+            return null;
+        }
+        $home = function_exists('get_option') ? get_option('home') : '';
+        $site = is_string($home) && $home !== '' ? wp_parse_url(rtrim($home, '/') . '/', -1) : null;
+        $siteHost = is_array($site) && isset($site['host']) ? strtolower((string) $site['host']) : '';
+        $sitePath = is_array($site) ? rtrim(rawurldecode((string) ($site['path'] ?? '/')), '/') : '';
+        $path = $line;
+        if (preg_match('#^https?://#i', $line)) {
+            $parts = wp_parse_url($line, -1);
+            if (!is_array($parts) || empty($parts['host']) || isset($parts['user']) || isset($parts['pass'])) {
+                return null;
+            }
+            if ($siteHost !== '' && strtolower((string) $parts['host']) !== $siteHost) {
+                return null;
+            }
+            $path = (string) ($parts['path'] ?? '/');
+            if ($path === '') {
+                $path = '/';
+            }
+        } elseif (str_starts_with($line, '//') || preg_match('#^[a-z][a-z0-9+.-]*:#i', $line)) {
+            return null;
+        }
+        $decoded = rawurldecode($path);
+        if (strlen($path) > 2048 || !str_starts_with($path, '/') || str_contains($path, '//') ||
+            preg_match('~%(?:2f|5c|25)|%(?![0-9a-f]{2})~i', $path) ||
+            preg_match('~[\x00-\x20\x7f?#\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded) ||
+            preg_match('/[\[\]{}()|^$+<>]/', $decoded)) {
+            return null;
+        }
+        if ($sitePath !== '' && $decoded !== $sitePath && !str_starts_with($decoded, $sitePath . '/')) {
+            return null;
+        }
+        return $path;
     }
 
     private static function lines($value): array

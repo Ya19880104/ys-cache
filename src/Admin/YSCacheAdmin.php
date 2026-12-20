@@ -21,6 +21,7 @@ defined( 'ABSPATH' ) || exit;
 final class YSCacheAdmin {
     public static function register(): void {
         YSCacheWpConfig::register();
+        YSCachePostAdmin::register();
         add_action( 'admin_menu', [ self::class, 'menu' ], 25 );
         add_action( 'admin_enqueue_scripts', [ self::class, 'enqueue' ] );
         add_action( 'wp_ajax_ys_cache_save', [ self::class, 'save' ] );
@@ -164,11 +165,40 @@ final class YSCacheAdmin {
 
     public static function save(): void {
         self::authorize();
-        // 整份設定的上限要大於各欄位上限的總和：11 個規則欄位各 12000 位元組，經 JSON 與 wp_magic_quotes() 跳脫後最多約四倍，
+        // 整份設定的上限要大於各欄位上限的總和：12 個規則欄位各 12000 位元組，經 JSON 與 wp_magic_quotes() 跳脫後最多約四倍，
         // 再加上其他設定。上限太小時，每個欄位都合法的設定會被當成格式錯誤而整份存不進去。
-        $settings = self::postedObject( 'settings', 600000 );
+        $settings = self::postedObject( 'settings', 650000 );
         if ( YSCache::oversizedRules( $settings ) ) {
             wp_send_json_error( [ 'message' => __( 'A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again.', 'ys-cache' ) ], 400 );
+        }
+        $wholeSiteExclude = YSCache::wholeSiteRule( $settings['exclude_paths'] ?? '', false );
+        if ( $wholeSiteExclude !== null ) {
+            wp_send_json_error( [ 'message' => sprintf(
+                /* translators: 1: 1-based line number in Paths, 2: the rule on that line. */
+                __( 'Line %1$d of “Paths” (%2$s) matches the entire site, so the settings were not saved. Remove or narrow that rule and save again.', 'ys-cache' ),
+                $wholeSiteExclude['line'],
+                $wholeSiteExclude['rule']
+            ) ], 400 );
+        }
+        $wholeSitePreload = YSCache::wholeSiteRule( $settings['preload_exclude'] ?? '', true );
+        if ( $wholeSitePreload !== null ) {
+            wp_send_json_error( [ 'message' => sprintf(
+                /* translators: 1: 1-based line number in "Do not preload these pages", 2: the rule on that line. */
+                __( 'Line %1$d of “Do not preload these pages” (%2$s) matches the entire site, so the settings were not saved. Remove or narrow that rule and save again.', 'ys-cache' ),
+                $wholeSitePreload['line'],
+                $wholeSitePreload['rule']
+            ) ], 400 );
+        }
+        $alwaysPurge = YSCache::alwaysPurgeList( $settings['always_purge'] ?? '' );
+        if ( $alwaysPurge['overflow'] ) {
+            wp_send_json_error( [ 'message' => sprintf(
+                /* translators: %d: maximum number of lines in "Always purge these pages". */
+                __( '“Always purge these pages” accepts at most %d lines, so the settings were not saved.', 'ys-cache' ),
+                YSCache::MAX_ALWAYS_PURGE
+            ) ], 400 );
+        }
+        if ( $alwaysPurge['errors'] !== [] ) {
+            wp_send_json_error( [ 'message' => self::alwaysPurgeError( $alwaysPurge['errors'][0] ) ], 400 );
         }
         $before = YSCache::settings();
         $candidate = YSCacheProviders::sanitize( (array) ( $settings['providers'] ?? $before['providers'] ), $before['providers'] );
@@ -287,6 +317,7 @@ final class YSCacheAdmin {
         wp_send_json_success( [
             'message' => self::sentences( $messages ),
             'preload_exclude' => (string) ( $saved['preload_exclude'] ?? '' ),
+            'always_purge' => (string) ( $saved['always_purge'] ?? '' ),
             'delegated' => $delegated,
             'nginx_enabled' => $usesNginx,
             'litespeed_enabled' => $usesLiteSpeed,
@@ -311,6 +342,26 @@ final class YSCacheAdmin {
             $text = sprintf( _x( '%1$s %2$s', 'join two sentences', 'ys-cache' ), $text, $sentence );
         }
         return $text;
+    }
+
+    /** 「永遠清除」欄位單行驗證錯誤訊息（附 1-based 行號與原因）。 */
+    private static function alwaysPurgeError( array $error ): string {
+        $line = (int) ( $error['line'] ?? 0 );
+        $value = (string) ( $error['value'] ?? '' );
+        switch ( (string) ( $error['reason'] ?? '' ) ) {
+            case 'host':
+                /* translators: 1: 1-based line number, 2: invalid entry. */
+                return sprintf( __( 'Line %1$d of “Always purge these pages” (%2$s) is not on this site, so the settings were not saved.', 'ys-cache' ), $line, $value );
+            case 'query':
+                /* translators: 1: 1-based line number, 2: invalid entry. */
+                return sprintf( __( 'Line %1$d of “Always purge these pages” (%2$s) contains a query string, which is not supported, so the settings were not saved.', 'ys-cache' ), $line, $value );
+            case 'wildcard':
+                /* translators: 1: 1-based line number, 2: invalid entry. */
+                return sprintf( __( 'Line %1$d of “Always purge these pages” (%2$s) contains a wildcard (*), which is not supported, so the settings were not saved.', 'ys-cache' ), $line, $value );
+            default:
+                /* translators: 1: 1-based line number, 2: invalid entry. */
+                return sprintf( __( 'Line %1$d of “Always purge these pages” (%2$s) is not a valid path on this site, so the settings were not saved.', 'ys-cache' ), $line, $value );
+        }
     }
 
     /** 訊息裡列出的規則：最多五條，以 WordPress 的清單分隔符號接起來，更多時以 … 結尾。 */

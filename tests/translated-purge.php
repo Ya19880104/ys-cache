@@ -322,7 +322,7 @@ namespace {
     expect_same( 0, substr_count( $template, 'maxlength' ), 'Rule fields have no maxlength that silently cuts a long paste' );
     // 比對整個元素：屬性裡的 PHP 結束標記也有 >。
     preg_match_all( '~<textarea\b.*?</textarea>~s', $template, $areas );
-    expect_same( 10, count( $areas[0] ), 'Find every textarea on the settings page' );
+    expect_same( 11, count( $areas[0] ), 'Find every textarea on the settings page' );
     $unlimited = array_values( array_filter( $areas[0], static fn ( string $tag ): bool => ! str_contains( $tag, 'data-max-bytes="12000"' ) ) );
     expect_same( 1, count( $unlimited ), 'Every rule field carries the 12000-byte limit' );
     expect_same( true, str_contains( $unlimited[0] ?? '', 'name="alias_hosts"' ), 'Only the alias host list has no byte limit' );
@@ -343,10 +343,10 @@ namespace {
         $fullRules .= '/商品/"引號"\\反斜線/' . "\n";
     }
     $fullRules = substr( $fullRules, 0, 11990 );
-    $posted = addslashes( (string) json_encode( array_fill_keys( [ 'ignore_params', 'cache_query_params', 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'ttl_paths',
+    $posted = addslashes( (string) json_encode( array_fill_keys( [ 'always_purge', 'ignore_params', 'cache_query_params', 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'ttl_paths',
         'public_cf7_paths', 'preload_exclude' ], $fullRules ) + [ 'assets' => array_fill_keys( [ 'css_excludes', 'js_excludes', 'js_defer_include' ], $fullRules ) ],
         JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) );
-    expect_same( true, strlen( $posted ) + 50000 < $limit && 11 * 12000 * 4 < $limit, 'The settings request limit fits every rule field at its byte limit' );
+    expect_same( true, strlen( $posted ) + 50000 < $limit && 12 * 12000 * 4 < $limit, 'The settings request limit fits every rule field at its byte limit' );
 
     // 設定頁顯示預載存下的網址：例子截在 300 位元組，可能切在百分比編碼或中文字的位元組中間，去掉殘缺的部分再解碼顯示；
     // 中間有無效的位元組時顯示原本的編碼。結果一定是有效的 UTF-8，整段說明才不會被 esc_html() 換成空白。

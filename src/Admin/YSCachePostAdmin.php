@@ -1,0 +1,254 @@
+<?php
+
+namespace YangSheep\Cache\Admin;
+
+use YangSheep\Cache\YSCache;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * 文章編輯頁「YS CACHE」側欄中繼方塊（不要快取這個頁面）與文章／分類列表的「清除快取」列動作。
+ * 兩者都需要 manage_options 權限，並於表單存檔與 admin-post.php 請求時驗證 nonce。
+ */
+final class YSCachePostAdmin {
+    public const META_KEY = YSCache::NEVER_CACHE_META;
+    private const METABOX_ID = 'ys-cache-post-options';
+    private const METABOX_NONCE = 'ys_cache_post_options';
+    private const METABOX_NONCE_FIELD = 'ys_cache_post_options_nonce';
+    private const ROW_ACTION = 'ys_cache_row_purge';
+    private const RESULT = 'ys_cache_purged';
+    private const NOTICE_PREFIX = 'ys_cache_row_purge_notice_';
+
+    public static function register(): void {
+        add_action( 'add_meta_boxes', [ self::class, 'addMetaBox' ], 10, 2 );
+        add_action( 'save_post', [ self::class, 'saveMetaBox' ], 10, 2 );
+        add_filter( 'post_row_actions', [ self::class, 'postRowAction' ], 10, 2 );
+        add_filter( 'page_row_actions', [ self::class, 'postRowAction' ], 10, 2 );
+        add_action( 'admin_init', [ self::class, 'registerTaxonomyRowActions' ] );
+        add_action( 'admin_post_' . self::ROW_ACTION, [ self::class, 'handleRowPurge' ] );
+        add_action( 'admin_notices', [ self::class, 'renderNotice' ] );
+        add_filter( 'removable_query_args', static fn ( array $names ): array => array_merge( $names, [ self::RESULT ] ) );
+    }
+
+    /** 只對公開、可瀏覽且非媒體附件的文章類型顯示中繼方塊與列動作。 */
+    private static function isPublicPostType( string $postType ): bool {
+        if ( $postType === '' || $postType === 'attachment' ) {
+            return false;
+        }
+        $object = get_post_type_object( $postType );
+        return is_object( $object ) && ! empty( $object->public )
+            && ( ! function_exists( 'is_post_type_viewable' ) || is_post_type_viewable( $object ) );
+    }
+
+    /** 公開且可瀏覽的分類法列表都加上「清除快取」列動作。 */
+    public static function registerTaxonomyRowActions(): void {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            return;
+        }
+        foreach ( (array) get_taxonomies( [ 'public' => true ], 'objects' ) as $taxonomy ) {
+            if ( is_object( $taxonomy ) && ! empty( $taxonomy->name ) && is_string( $taxonomy->name )
+                && ( ! function_exists( 'is_taxonomy_viewable' ) || is_taxonomy_viewable( $taxonomy ) ) ) {
+                add_filter( $taxonomy->name . '_row_actions', [ self::class, 'termRowAction' ], 10, 2 );
+            }
+        }
+    }
+
+    public static function addMetaBox( string $postType, $post = null ): void {
+        if ( ! current_user_can( 'manage_options' ) || ! self::isPublicPostType( $postType ) ) {
+            return;
+        }
+        add_meta_box( self::METABOX_ID, 'YS CACHE', [ self::class, 'renderMetaBox' ], $postType, 'side', 'default' );
+    }
+
+    public static function renderMetaBox( \WP_Post $post ): void {
+        $checked = get_post_meta( (int) $post->ID, self::META_KEY, true ) === '1';
+        wp_nonce_field( self::METABOX_NONCE . '_' . (int) $post->ID, self::METABOX_NONCE_FIELD );
+        ?>
+        <p>
+            <label for="ys-cache-never-cache">
+                <input id="ys-cache-never-cache" type="checkbox" name="ys_cache_never_cache" value="1" <?php checked( $checked ); ?>>
+                <?php esc_html_e( 'Do not cache this page', 'ys-cache' ); ?>
+            </label>
+        </p>
+        <?php
+    }
+
+    /**
+     * 儲存編輯頁「不要快取這個頁面」設定。
+     * 只在表單送出有效 nonce（避免快速編輯或批次編輯誤刪既有設定）、非自動儲存／修訂版且具備權限時處理；
+     * 數值真的改變才寫入或刪除 meta，勾選時立刻清除這一頁的快取。
+     */
+    public static function saveMetaBox( int $postId, $post = null ): void {
+        if ( $postId <= 0 || ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) ||
+            ( function_exists( 'wp_is_post_revision' ) && wp_is_post_revision( $postId ) ) ||
+            ( function_exists( 'wp_is_post_autosave' ) && wp_is_post_autosave( $postId ) ) ) {
+            return;
+        }
+        $nonce = $_POST[ self::METABOX_NONCE_FIELD ] ?? null;
+        if ( ! is_string( $nonce ) || ! wp_verify_nonce( wp_unslash( $nonce ), self::METABOX_NONCE . '_' . $postId ) ) {
+            return;
+        }
+        if ( ! current_user_can( 'manage_options' ) || ! current_user_can( 'edit_post', $postId ) ) {
+            return;
+        }
+        $resolvedPost = $post instanceof \WP_Post ? $post : get_post( $postId );
+        $postType = $resolvedPost instanceof \WP_Post ? (string) $resolvedPost->post_type : ( function_exists( 'get_post_type' ) ? (string) get_post_type( $postId ) : '' );
+        if ( ! self::isPublicPostType( $postType ) ) {
+            return;
+        }
+        $want = ! empty( $_POST['ys_cache_never_cache'] );
+        $before = get_post_meta( $postId, self::META_KEY, true ) === '1';
+        if ( $want === $before ) {
+            return;
+        }
+        if ( $want ) {
+            update_post_meta( $postId, self::META_KEY, '1' );
+            if ( $resolvedPost instanceof \WP_Post && ( ! function_exists( 'is_post_publicly_viewable' ) || is_post_publicly_viewable( $resolvedPost ) ) ) {
+                $url = get_permalink( $resolvedPost );
+                if ( is_string( $url ) && $url !== '' && wp_parse_url( $url, PHP_URL_QUERY ) === null ) {
+                    YSCache::purgePage( $url );
+                }
+            }
+        } else {
+            delete_post_meta( $postId, self::META_KEY );
+        }
+    }
+
+    /** 文章、頁面與公開 CPT 列表列動作：僅對已發布的公開內容加上「清除快取」。 */
+    public static function postRowAction( array $actions, $post ): array {
+        if ( ! current_user_can( 'manage_options' ) || ! $post instanceof \WP_Post ||
+            $post->post_status !== 'publish' || ! self::isPublicPostType( (string) $post->post_type ) ||
+            ( function_exists( 'is_post_publicly_viewable' ) && ! is_post_publicly_viewable( $post ) ) ) {
+            return $actions;
+        }
+        $url = get_permalink( $post );
+        if ( ! is_string( $url ) || $url === '' || wp_parse_url( $url, PHP_URL_QUERY ) !== null ) {
+            return $actions;
+        }
+        $id = (int) $post->ID;
+        $link = self::rowPurgeUrl( [ 'target' => 'post', 'id' => $id ], self::ROW_ACTION . '_post_' . $id );
+        $actions['ys_cache_purge'] = '<a href="' . esc_url( $link ) . '">' . esc_html__( 'Purge cache', 'ys-cache' ) . '</a>';
+        return $actions;
+    }
+
+    /** 公開分類法列表列動作：加上「清除快取」。 */
+    public static function termRowAction( array $actions, $term ): array {
+        if ( ! current_user_can( 'manage_options' ) || ! $term instanceof \WP_Term ||
+            ( function_exists( 'is_taxonomy_viewable' ) && ! is_taxonomy_viewable( $term->taxonomy ) ) ) {
+            return $actions;
+        }
+        $url = get_term_link( $term );
+        if ( ( function_exists( 'is_wp_error' ) && is_wp_error( $url ) ) || ! is_string( $url ) || $url === '' ||
+            wp_parse_url( $url, PHP_URL_QUERY ) !== null ) {
+            return $actions;
+        }
+        $id = (int) $term->term_id;
+        $taxonomy = (string) $term->taxonomy;
+        $link = self::rowPurgeUrl( [ 'target' => 'term', 'id' => $id, 'taxonomy' => $taxonomy ], self::ROW_ACTION . '_term_' . $taxonomy . '_' . $id );
+        $actions['ys_cache_purge'] = '<a href="' . esc_url( $link ) . '">' . esc_html__( 'Purge cache', 'ys-cache' ) . '</a>';
+        return $actions;
+    }
+
+    private static function rowPurgeUrl( array $params, string $nonceAction ): string {
+        $params = array_merge( [ 'action' => self::ROW_ACTION ], $params, [ '_wpnonce' => wp_create_nonce( $nonceAction ) ] );
+        return add_query_arg( $params, admin_url( 'admin-post.php' ) );
+    }
+
+    /** 處理列表「清除快取」動作：驗證權限與 nonce，呼叫 YSCache::purgePage()，寫入通知後導回原列表頁。 */
+    public static function handleRowPurge(): void {
+        if ( ! current_user_can( 'manage_options' ) ) {
+            wp_die( esc_html__( 'You do not have permission to purge the cache.', 'ys-cache' ), '', [ 'response' => 403 ] );
+        }
+        $target = isset( $_GET['target'] ) && is_string( $_GET['target'] ) ? sanitize_key( wp_unslash( $_GET['target'] ) ) : '';
+        $id = isset( $_GET['id'] ) ? absint( $_GET['id'] ) : 0;
+        $nonce = isset( $_GET['_wpnonce'] ) && is_string( $_GET['_wpnonce'] ) ? wp_unslash( $_GET['_wpnonce'] ) : '';
+        $url = '';
+        $fallback = admin_url( 'edit.php' );
+
+        if ( $target === 'post' ) {
+            if ( $id <= 0 || ! wp_verify_nonce( $nonce, self::ROW_ACTION . '_post_' . $id ) ) {
+                wp_die( esc_html__( 'Verification failed. Reload the page and try again.', 'ys-cache' ), '', [ 'response' => 403 ] );
+            }
+            $post = get_post( $id );
+            if ( $post instanceof \WP_Post && $post->post_type !== 'post' ) {
+                $fallback = admin_url( 'edit.php?post_type=' . rawurlencode( (string) $post->post_type ) );
+            }
+            if ( $post instanceof \WP_Post && $post->post_status === 'publish' && self::isPublicPostType( (string) $post->post_type ) &&
+                ( ! function_exists( 'is_post_publicly_viewable' ) || is_post_publicly_viewable( $post ) ) ) {
+                $permalink = get_permalink( $post );
+                if ( is_string( $permalink ) ) {
+                    $url = $permalink;
+                }
+            }
+        } elseif ( $target === 'term' ) {
+            $taxonomy = isset( $_GET['taxonomy'] ) && is_string( $_GET['taxonomy'] ) ? sanitize_key( wp_unslash( $_GET['taxonomy'] ) ) : '';
+            if ( $id <= 0 || $taxonomy === '' || ! wp_verify_nonce( $nonce, self::ROW_ACTION . '_term_' . $taxonomy . '_' . $id ) ) {
+                wp_die( esc_html__( 'Verification failed. Reload the page and try again.', 'ys-cache' ), '', [ 'response' => 403 ] );
+            }
+            $fallback = admin_url( 'edit-tags.php?taxonomy=' . rawurlencode( $taxonomy ) );
+            if ( ! function_exists( 'is_taxonomy_viewable' ) || is_taxonomy_viewable( $taxonomy ) ) {
+                $term = get_term( $id, $taxonomy );
+                if ( $term instanceof \WP_Term ) {
+                    $termLink = get_term_link( $term );
+                    if ( is_string( $termLink ) && ( ! function_exists( 'is_wp_error' ) || ! is_wp_error( $termLink ) ) ) {
+                        $url = $termLink;
+                    }
+                }
+            }
+        } else {
+            wp_die( esc_html__( 'Invalid purge target.', 'ys-cache' ), '', [ 'response' => 400 ] );
+        }
+
+        $results = $url !== ''
+            ? YSCache::purgePage( $url )
+            : [ [ 'layer' => 'YS CACHE', 'status' => 'error', 'message' => __( 'The target page URL could not be resolved.', 'ys-cache' ), 'http' => 0 ] ];
+
+        $userId = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+        set_transient( self::NOTICE_PREFIX . $userId, [ 'url' => $url, 'results' => $results ], 60 );
+
+        $referer = wp_get_referer();
+        $redirect = is_string( $referer ) && $referer !== '' ? $referer : $fallback;
+        wp_safe_redirect( add_query_arg( self::RESULT, '1', $redirect ) );
+        exit;
+    }
+
+    /** 導回列表頁後顯示這一次各快取層的清除結果（讀完即刪除 transient）。 */
+    public static function renderNotice(): void {
+        if ( ! current_user_can( 'manage_options' ) || ! isset( $_GET[ self::RESULT ] ) ) {
+            return;
+        }
+        $userId = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
+        $key = self::NOTICE_PREFIX . $userId;
+        $payload = get_transient( $key );
+        delete_transient( $key );
+        if ( ! is_array( $payload ) || ! is_array( $payload['results'] ?? null ) || $payload['results'] === [] ) {
+            return;
+        }
+        $results = $payload['results'];
+        $statuses = array_column( $results, 'status' );
+        $class = in_array( 'error', $statuses, true ) ? 'notice-error'
+            : ( in_array( 'ok', $statuses, true ) ? 'notice-success' : 'notice-info' );
+        $url = is_string( $payload['url'] ?? null ) ? $payload['url'] : '';
+        $path = $url !== '' ? (string) ( wp_parse_url( $url, PHP_URL_PATH ) ?? $url ) : '';
+        ?>
+        <div class="notice <?php echo esc_attr( $class ); ?> is-dismissible">
+            <p><strong>YS CACHE:</strong> <?php
+                echo $path !== ''
+                    ? esc_html( sprintf(
+                        /* translators: %s: path of the purged page. */
+                        __( 'Cache purge finished for %s.', 'ys-cache' ),
+                        YSCacheAdmin::displayPath( $path )
+                    ) )
+                    : esc_html__( 'Cache purge finished.', 'ys-cache' );
+            ?></p>
+            <ul>
+                <?php foreach ( $results as $layer ) : ?>
+                    <?php if ( is_array( $layer ) ) : ?>
+                        <li><?php echo esc_html( trim( (string) ( $layer['layer'] ?? '' ) . ' — ' . (string) ( $layer['message'] ?? '' ) ) ); ?></li>
+                    <?php endif; ?>
+                <?php endforeach; ?>
+            </ul>
+        </div>
+        <?php
+    }
+}

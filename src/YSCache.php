@@ -11,6 +11,12 @@ defined( 'ABSPATH' ) || exit;
 final class YSCache {
     /** 預載設定的鍵：不影響任何頁面的內容或快取規則。 */
     public const PRELOAD_KEYS = [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip', 'preload_exclude' ];
+    /** 「永遠清除」網址清單的上限行數。 */
+    public const MAX_ALWAYS_PURGE = 50;
+    /** 單篇文章不快取的 post meta 鍵（值為 '1' 時停用所有快取層寫入）。 */
+    public const NEVER_CACHE_META = '_ys_cache_never_cache';
+    /** 檢查排除規則是否會涵蓋整個網站的探測路徑（三個都符合代表整站被排除）。 */
+    private const WHOLE_SITE_PROBES = [ '/', '/ys-cache-probe/', '/a/b/c/' ];
     /** 啟用時 YS CACHE 讓開的頁面快取外掛（外掛資料夾 => 名稱，設定頁的說明指名用）。 */
     private const CACHE_PLUGINS = [
         'wp-rocket'              => 'WP Rocket',
@@ -86,8 +92,11 @@ final class YSCache {
         add_action( 'parse_request', [ $this, 'captureGeneration' ], 0, 0 );
         add_action( 'wp', [ $this, 'reviewSharedRender' ], 0, 0 );
         add_action( 'wp', [ $this, 'protectCartHeaders' ], PHP_INT_MAX );
+        add_action( 'template_redirect', [ $this, 'applyNeverCachePost' ], 0, 0 );
         add_action( 'template_redirect', [ $this, 'protectPrivateResponse' ], PHP_INT_MAX );
         add_filter( 'template_include', [ $this, 'serveOrCapture' ], PHP_INT_MAX );
+        // 提前快取或本機快取在用時，縮短留言者 cookie 壽命讓留過言或商品評價的訪客很快恢復命中快取。
+        add_filter( 'comment_cookie_lifetime', [ self::class, 'commentCookieLifetime' ] );
         // 購物車、結帳、帳戶頁與其他不快取的網址：預取可能建立 WooCommerce session 或多一次未快取的渲染（見 YSCachePrefetch）。
         add_filter( 'wp_speculation_rules_href_exclude_paths', [ YSCachePrefetch::class, 'excludeUncached' ] );
         add_filter( 'wp_speculation_rules_configuration', [ $this, 'speculationConfiguration' ] );
@@ -100,7 +109,7 @@ final class YSCache {
         add_filter( 'litespeed_buffer_finalize', [ $this, 'protectLiteSpeedBody' ], PHP_INT_MAX );
         add_action( 'litespeed_control_finalize', [ $this, 'limitLiteSpeedTtl' ], PHP_INT_MAX, 0 );
 
-        ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ] ) )->register();
+        ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ] ) )->register();
         YSCacheEnhancePurge::register();
         YSCacheTagIndex::register();
         // 排程的清理、遲到時由後台補跑的作業，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。
@@ -189,6 +198,16 @@ final class YSCache {
     }
 
     public static function save( array $input ): bool {
+        if ( ( array_key_exists( 'exclude_paths', $input ) && self::wholeSiteRule( $input['exclude_paths'], false ) !== null ) ||
+            ( array_key_exists( 'preload_exclude', $input ) && self::wholeSiteRule( $input['preload_exclude'], true ) !== null ) ) {
+            return false;
+        }
+        if ( array_key_exists( 'always_purge', $input ) ) {
+            $always = self::alwaysPurgeList( $input['always_purge'] );
+            if ( $always['overflow'] || $always['errors'] !== [] ) {
+                return false;
+            }
+        }
         $before = self::settings();
         $settings = self::sanitize( $input, $before );
         if ( self::usesLocalHtml( $settings ) && ! self::usesLocalHtml( $before ) &&
@@ -265,6 +284,7 @@ final class YSCache {
             'ttl_seconds'     => max( 1, min( YSCacheSettingsRepo::MAX_TTL_SECONDS, $ttl ) ),
             'ttl_unit'        => in_array( $settings['ttl_unit'], [ 's', 'min', 'hr', 'day' ], true ) ? $settings['ttl_unit'] : 's',
             'auto_purge'      => ! empty( $settings['auto_purge'] ),
+            'always_purge'    => implode( "\n", self::alwaysPurgeList( $settings['always_purge'] ?? '' )['paths'] ),
             'auto_detect'     => ! empty( $settings['auto_detect'] ),
             'early'           => ! empty( $settings['early'] ),
             'serve_cart_visitors' => ! empty( $settings['serve_cart_visitors'] ),
@@ -366,7 +386,7 @@ final class YSCache {
     public static function oversizedRules( array $input ): bool {
         $assets = is_array( $input['assets'] ?? null ) ? $input['assets'] : [];
         foreach ( [
-            $input['ignore_params'] ?? '', $input['cache_query_params'] ?? '', $input['exclude_paths'] ?? '', $input['exclude_cookies'] ?? '',
+            $input['ignore_params'] ?? '', $input['cache_query_params'] ?? '', $input['always_purge'] ?? '', $input['exclude_paths'] ?? '', $input['exclude_cookies'] ?? '',
             $input['exclude_agents'] ?? '', $input['ttl_paths'] ?? '', $input['public_cf7_paths'] ?? '', $input['preload_exclude'] ?? '',
             $assets['css_excludes'] ?? '', $assets['js_excludes'] ?? '', $assets['js_defer_include'] ?? '',
         ] as $value ) {
@@ -376,6 +396,188 @@ final class YSCache {
             }
         }
         return false;
+    }
+
+    /**
+     * 提前快取或本機快取在用時，把留言者 cookie（comment_author_*）壽命縮短為 3 分鐘（同 WP Rocket）。
+     * 留言者 cookie 會讓請求繞過快取；快取未啟用、交給伺服器管理或由其他快取外掛接手時保留原本壽命。
+     */
+    public static function commentCookieLifetime( $lifetime ) {
+        $settings = self::settings();
+        if ( ! self::usesLocalHtml( $settings ) || self::blockingCache( $settings ) !== '' ) {
+            return $lifetime;
+        }
+        return max( 0, (int) apply_filters( 'ys_cache_comment_cookie_lifetime', 180 ) );
+    }
+
+    /**
+     * 「永遠清除」的網址清單：一行一個本站路徑或本站完整網址（正規化為本站路徑），不支援萬用字元、查詢字串、錨點與外站網址，
+     * 最多 MAX_ALWAYS_PURGE 行。保留行號供設定頁回報錯誤。
+     *
+     * @return array{paths:string[],errors:array<int,array{line:int,value:string,reason:string}>,overflow:bool}
+     */
+    public static function alwaysPurgeList( $value ): array {
+        if ( is_array( $value ) ) {
+            $value = implode( "\n", array_filter( $value, 'is_string' ) );
+        }
+        if ( ! is_string( $value ) ) {
+            return [ 'paths' => [], 'errors' => [], 'overflow' => false ];
+        }
+        $site = self::siteBase();
+        $siteHost = isset( $site['host'] ) && is_string( $site['host'] ) ? strtolower( $site['host'] ) : '';
+        $siteScheme = isset( $site['scheme'] ) && is_string( $site['scheme'] ) ? strtolower( $site['scheme'] ) : '';
+        $siteDefaultPort = $siteScheme === 'https' ? 443 : 80;
+        $sitePort = isset( $site['port'] ) ? (int) $site['port'] : null;
+        $sitePath = rtrim( rawurldecode( (string) ( $site['path'] ?? '/' ) ), '/' );
+
+        $paths = [];
+        $errors = [];
+        $entries = 0;
+        $overflow = false;
+        foreach ( preg_split( '/\r\n?|\n/', $value ) ?: [] as $index => $raw ) {
+            $lineNumber = $index + 1;
+            $line = trim( $raw );
+            if ( $line === '' ) {
+                continue;
+            }
+            $entries++;
+            if ( $entries > self::MAX_ALWAYS_PURGE ) {
+                $overflow = true;
+                continue;
+            }
+            if ( strlen( $line ) > 2300 || preg_match( '/[\x00-\x20\x7f\\\\]/', $line ) ) {
+                $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'invalid' ];
+                continue;
+            }
+            $path = $line;
+            if ( preg_match( '~\A[a-z][a-z0-9+.-]*://~i', $line ) ) {
+                $parts = wp_parse_url( $line );
+                $scheme = is_array( $parts ) ? strtolower( (string) ( $parts['scheme'] ?? '' ) ) : '';
+                $host = is_array( $parts ) ? strtolower( (string) ( $parts['host'] ?? '' ) ) : '';
+                if ( ! is_array( $parts ) || ! in_array( $scheme, [ 'http', 'https' ], true ) || $host === '' ||
+                    isset( $parts['user'] ) || isset( $parts['pass'] ) ) {
+                    $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'invalid' ];
+                    continue;
+                }
+                $targetDefaultPort = $scheme === 'https' ? 443 : 80;
+                $targetPort = isset( $parts['port'] ) ? (int) $parts['port'] : null;
+                $samePort = ( $sitePort === null && $targetPort === null ) ||
+                    ( ( $sitePort ?? $siteDefaultPort ) === ( $targetPort ?? $targetDefaultPort ) );
+                if ( $siteHost !== '' && ( $host !== $siteHost || ! $samePort ) ) {
+                    $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'host' ];
+                    continue;
+                }
+                if ( isset( $parts['query'] ) || str_contains( $line, '?' ) ) {
+                    $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'query' ];
+                    continue;
+                }
+                if ( isset( $parts['fragment'] ) || str_contains( $line, '#' ) ) {
+                    $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'invalid' ];
+                    continue;
+                }
+                $path = (string) ( $parts['path'] ?? '/' );
+                if ( $path === '' ) {
+                    $path = '/';
+                }
+            } else {
+                if ( str_starts_with( $line, '//' ) ) {
+                    $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'host' ];
+                    continue;
+                }
+                if ( str_contains( $line, '?' ) ) {
+                    $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'query' ];
+                    continue;
+                }
+                if ( str_contains( $line, '#' ) ) {
+                    $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'invalid' ];
+                    continue;
+                }
+            }
+            if ( str_contains( $path, '*' ) ) {
+                $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'wildcard' ];
+                continue;
+            }
+            $decoded = rawurldecode( $path );
+            if ( strlen( $path ) > 2048 || ! str_starts_with( $path, '/' ) || str_contains( $path, '//' ) ||
+                preg_match( '~%(?:2f|5c|25)|%(?![0-9a-f]{2})~i', $path ) ||
+                preg_match( '~[\x00-\x20\x7f?#\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded ) ||
+                wp_strip_all_tags( wp_check_invalid_utf8( $path ) ) !== $path ) {
+                $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'invalid' ];
+                continue;
+            }
+            if ( $sitePath !== '' && $decoded !== $sitePath && ! str_starts_with( $decoded, $sitePath . '/' ) ) {
+                $errors[] = [ 'line' => $lineNumber, 'value' => $line, 'reason' => 'host' ];
+                continue;
+            }
+            $paths[ $path ] = true;
+        }
+        return [
+            'paths' => array_map( 'strval', array_keys( $paths ) ),
+            'errors' => $errors,
+            'overflow' => $overflow,
+        ];
+    }
+
+    /** 目前設定的「永遠清除」路徑清單（供 YSCacheInvalidation::pageUrls() 使用）。 */
+    public static function alwaysPurgePaths(): array {
+        return self::alwaysPurgeList( self::settings()['always_purge'] ?? '' )['paths'];
+    }
+
+    /**
+     * 檢查「不快取的路徑」（exclude_paths）或「不預載的路徑」（preload_exclude）是否含符合整個網站的規則。
+     * 同時符合 /、/ys-cache-probe/、/a/b/c/ 三個探測路徑即視為涵蓋全站，回傳第一條違規規則的 1-based 行號與原文。
+     *
+     * @return array{line:int,rule:string}|null
+     */
+    public static function wholeSiteRule( $value, bool $preload = false ): ?array {
+        if ( is_array( $value ) ) {
+            $value = implode( "\n", array_filter( $value, 'is_string' ) );
+        }
+        if ( ! is_string( $value ) ) {
+            return null;
+        }
+        foreach ( preg_split( '/\r\n?|\n/', $value ) ?: [] as $index => $raw ) {
+            $line = self::lines( $raw );
+            if ( $line === '' ) {
+                continue;
+            }
+            $candidate = $line;
+            if ( $preload ) {
+                [ $kind, $rule ] = YSCachePreloadRules::convert( $line );
+                if ( $kind === 'empty' || $kind === 'query' || ( $kind === 'syntax' && wp_strip_all_tags( $rule ) !== $rule ) ) {
+                    continue;
+                }
+                $candidate = $rule;
+            }
+            $allMatched = true;
+            foreach ( self::WHOLE_SITE_PROBES as $probe ) {
+                if ( ! self::pathRuleMatches( $candidate, $probe, $preload ) ) {
+                    $allMatched = false;
+                    break;
+                }
+            }
+            if ( $allMatched ) {
+                return [ 'line' => $index + 1, 'rule' => trim( $raw ) ];
+            }
+        }
+        return null;
+    }
+
+    /** 單條路徑規則是否符合目標路徑；$allowSlashed 為 true 時比照預載規則處理結尾含斜線的萬用字元寫法。 */
+    private static function pathRuleMatches( string $rule, string $subject, bool $allowSlashed = false ): bool {
+        $rule = trim( $rule );
+        if ( $rule === '' ) {
+            return false;
+        }
+        if ( str_ends_with( $rule, '/*' ) && strcasecmp( substr( $rule, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) {
+            return true;
+        }
+        $pattern = '~\A' . str_replace( '\*', '.*', preg_quote( $rule, '~' ) ) . '/?\z~iD';
+        if ( preg_match( $pattern, $subject ) === 1 ) {
+            return true;
+        }
+        return $allowSlashed && str_ends_with( $rule, '/' ) && str_contains( $rule, '*' )
+            && ! str_ends_with( $subject, '/' ) && preg_match( $pattern, $subject . '/' ) === 1;
     }
 
     private static function lines( $value ): string {
@@ -1153,7 +1355,43 @@ final class YSCache {
         }
     }
 
+    /** 主查詢是單篇且勾選了「不要快取這個頁面」（_ys_cache_never_cache = '1'）。 */
+    public static function isNeverCachePost(): bool {
+        if ( ! function_exists( 'is_singular' ) || ! is_singular() || ! function_exists( 'get_post_meta' ) ) {
+            return false;
+        }
+        $id = function_exists( 'get_queried_object_id' ) ? (int) get_queried_object_id() : 0;
+        if ( $id <= 0 && function_exists( 'get_queried_object' ) ) {
+            $object = get_queried_object();
+            $id = $object instanceof \WP_Post ? (int) $object->ID : 0;
+        }
+        return $id > 0 && get_post_meta( $id, self::NEVER_CACHE_META, true ) === '1';
+    }
+
+    /** 這次請求被常數 DONOTCACHEPAGE 或單篇 meta 標成不快取。 */
+    private static function doNotCache(): bool {
+        return ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || self::isNeverCachePost();
+    }
+
+    /**
+     * template_redirect 時把勾選「不要快取這個頁面」的單篇標成不可快取：定義 DONOTCACHEPAGE 讓既有的四條快取路徑與其他外掛一致遵守，
+     * 同時標記 privateResponse 與 LiteSpeed no-cache。
+     */
+    public function applyNeverCachePost(): void {
+        if ( ! self::isNeverCachePost() ) {
+            return;
+        }
+        $this->privateResponse = true;
+        if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+            define( 'DONOTCACHEPAGE', true );
+        }
+        if ( self::usesLiteSpeed( self::settings() ) ) {
+            YSCacheLiteSpeed::noCache();
+        }
+    }
+
     public function protectPrivateResponse(): void {
+        $this->applyNeverCachePost();
         $settings = self::settings();
         // 語言網域（TranslatePress Multiple Domains）的頁面清除時不送 CDN：不以 edge HTML 釋出，CDN 不會留著清不到的副本。
         $this->edgeHtml = self::hasEdgeHtml( $settings ) && ! self::languageHostRequest();
@@ -1226,7 +1464,7 @@ final class YSCache {
                 YSCacheEarlyStore::responseNonce( $html ) || ! self::headersAllowCache( $headers, true ) ||
                 self::headersProhibitSharedCache( $headers ) || ! $this->requestGenerationUnchanged() ||
                 $this->liteSpeedExpiry <= time() || $this->liteSpeedNonce !== YSCacheIntegrations::nonceVariant() ||
-                ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ! apply_filters( 'ys_cache_allow_html', true, $html );
+                self::doNotCache() || ! apply_filters( 'ys_cache_allow_html', true, $html );
         } catch ( \Throwable $failure ) {
             self::logFailure( $failure );
             $refused = true;
@@ -1317,7 +1555,7 @@ final class YSCache {
             ! empty( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) || isset( $_SERVER['PHP_AUTH_USER'] ) ||
             ! empty( $_SERVER['HTTP_RANGE'] ) || ! empty( $_SERVER['HTTP_ORIGIN'] ) ||
             ! empty( $_SERVER['HTTP_X_REQUESTED_WITH'] ) || ! empty( $_SERVER['HTTP_X_WP_NONCE'] ) ||
-            ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
+            self::doNotCache() ) {
             return null;
         }
         $decoded = rawurldecode( $uri );
@@ -1556,6 +1794,7 @@ final class YSCache {
         $this->requestPageGenerations ??= YSCacheSettingsRepo::pageGenerations( $path );
         $key = hash( 'sha256', implode( "\n", [
             YS_CACHE_VERSION, home_url(), is_ssl() ? 'https' : 'http', $path, determine_locale(), $language, $nonce,
+            self::deviceVariant(),
             // 預載設定不影響頁面內容：不放進鍵，只改預載設定時本機快取的頁面照常有效。
             implode( ':', $this->requestPageGenerations ), hash( 'sha256', serialize( array_diff_key( $settings, array_flip( self::PRELOAD_KEYS ) ) ) ),
             $localContactForm ? ( ! empty( $settings['public_form_fragments'] ) ? YSCachePublicForms::fingerprint() : 'local-cf7/2:' . WPCF7_VERSION ) : '',
@@ -1569,7 +1808,7 @@ final class YSCache {
             } catch ( \Throwable $failure ) {
                 $html = null;
             }
-            if ( $beforeForm !== $this->htmlResponseHeaders() || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
+            if ( $beforeForm !== $this->htmlResponseHeaders() || self::doNotCache() ) {
                 $html = null;
             }
             if ( $html === null ) {
@@ -1596,12 +1835,21 @@ final class YSCache {
         return $template;
     }
 
+    /** 內嵌本機快取的裝置變體：與 WordPress 的 wp_is_mobile() 一致；外掛掛在該篩選器上的回呼出錯時退回請求標頭判斷，不影響頁面輸出。 */
+    private static function deviceVariant(): string {
+        try {
+            return wp_is_mobile() ? 'm' : 'd';
+        } catch ( \Throwable $failure ) {
+            return class_exists( YSCacheEarlyRequest::class ) && YSCacheEarlyRequest::isMobile( $_SERVER ) ? 'm' : 'd';
+        }
+    }
+
     /**
      * 這次渲染能否寫入早期快取。請求本身已由 YSCacheEarlyRequest::writerPath() 確認是乾淨請求，這裡檢查只有 WordPress 才知道的
      * 條件：earlyRequestEligible() 的請求條件，加上回應已送出的標頭（protectPrivateResponse() 的判斷）、通知與購物車。
      */
     private function earlyEligible( array $settings ): bool {
-        if ( $this->originCacheControl === null || $this->privateResponse || ! $this->earlyRequestEligible( $settings ) ) {
+        if ( $this->originCacheControl === null || $this->privateResponse || self::doNotCache() || ! $this->earlyRequestEligible( $settings ) ) {
             return false;
         }
         $woocommerce = function_exists( 'WC' ) ? WC() : null;
@@ -1623,7 +1871,7 @@ final class YSCache {
      */
     private function earlyRequestEligible( array $settings ): bool {
         if ( $this->earlyRequest === null || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' || is_user_logged_in() || is_404() || is_search() ||
-            ( is_singular() && post_password_required() ) ) {
+            ( is_singular() && post_password_required() ) || self::doNotCache() ) {
             return false;
         }
         $path = $this->earlyRequest['path'];
@@ -1749,7 +1997,7 @@ final class YSCache {
         $status = http_response_code();
         $shared = $html === null ? null : $this->earlyHeaders( $baseline, $headers, $html, $settings );
         if ( $shared === null || ( $status !== false && $status !== 200 ) || did_filter( 'wp_die_handler' ) > 0 ||
-            ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || ! $this->earlyHtmlAllowed( $html ) ) {
+            self::doNotCache() || ! $this->earlyHtmlAllowed( $html ) ) {
             $this->abandonEarly();
             return;
         }
@@ -1858,7 +2106,10 @@ final class YSCache {
 
     /** 寫入早期儲存區。$headers 是 earlyHeaders() 整理過的最後清單。 */
     private function storeEarly( array $settings, string $html, array $headers ): void {
-        if ( $this->earlyRequest === null || $this->earlySnapshot === null || $this->originCacheControl === null ) {
+        if ( $this->earlyRequest === null || $this->earlySnapshot === null || $this->originCacheControl === null || self::doNotCache() ) {
+            if ( self::doNotCache() ) {
+                $this->abandonEarly();
+            }
             return;
         }
         // 只能忽略自己送出的 hold 標頭；外掛另外送出的 private、no-cache 或 no-store 一律不寫入。
@@ -1927,7 +2178,7 @@ final class YSCache {
             // nonce：與提前快取、LiteSpeed、共用 HTML 的寫入端相同，輸出時再查一次，不寫入。
             try {
                 $refused = $ttl <= 0 || ! $complete || headers_sent() || ( $status !== false && $status !== 200 ) || YSCacheIntegrations::nonceVariant() !== $nonce ||
-                    ! self::lateHeadersAllowCache( $baseline, $this->htmlResponseHeaders() ) || ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ||
+                    ! self::lateHeadersAllowCache( $baseline, $this->htmlResponseHeaders() ) || self::doNotCache() ||
                     ! self::isCompleteHtml( $html ) ||
                     YSCacheEarlyStore::responseNonce( $html ) ||
                     $record === null || ( ! $fragments && ! YSCacheIntegrations::cacheableHtml( $html, $localContactForm ) ) ||
@@ -1981,7 +2232,7 @@ final class YSCache {
         if ( $remaining <= 0 || headers_sent() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders(), true ) ||
             ! YSCacheIntegrations::cacheableHtml( $html ) || YSCacheIntegrations::requesterSpecific( $html ) ||
             YSCacheEarlyStore::responseNonce( $html ) ||
-            ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) || $state['nonce'] !== YSCacheIntegrations::nonceVariant() ) {
+            self::doNotCache() || $state['nonce'] !== YSCacheIntegrations::nonceVariant() ) {
             return;
         }
         if ( ! $this->requestGenerationUnchanged() || ! self::lateHeadersAllowCache( $state['headers'], $this->htmlResponseHeaders(), true ) ) {

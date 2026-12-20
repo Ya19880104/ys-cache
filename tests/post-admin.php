@@ -1,0 +1,352 @@
+<?php
+/** F6 後台介面：編輯頁「不要快取這個頁面」中繼方塊（meta 存取、權限、nonce、改了才動作）與文章／分類列表「清除快取」列動作。 */
+
+namespace YangSheep\Cache {
+    final class YSCache {
+        public const NEVER_CACHE_META = '_ys_cache_never_cache';
+        public static array $purgedUrls = [];
+        public static array $purgeResults = [
+            [ 'layer' => 'YS CACHE', 'status' => 'ok', 'message' => 'This page’s HTML cache was cleared.', 'http' => 0 ],
+            [ 'layer' => 'Cloudflare', 'status' => 'ok', 'message' => 'Purged 1 URL.', 'http' => 200 ],
+        ];
+
+        public static function purgePage( string $url ): array {
+            self::$purgedUrls[] = $url;
+            return self::$purgeResults;
+        }
+    }
+}
+
+namespace YangSheep\Cache\Admin {
+    final class YSCacheAdmin {
+        public static function displayPath( string $path ): string {
+            return rawurldecode( $path );
+        }
+    }
+}
+
+namespace {
+    use YangSheep\Cache\Admin\YSCachePostAdmin;
+    use YangSheep\Cache\YSCache;
+
+    if ( PHP_SAPI !== 'cli' ) {
+        exit;
+    }
+
+    define( 'ABSPATH', __DIR__ . '/' );
+
+    final class WP_Post {
+        public function __construct(
+            public int $ID,
+            public string $post_type,
+            public string $post_status = 'publish',
+            public string $post_name = 'sample'
+        ) {}
+    }
+
+    final class WP_Term {
+        public function __construct(
+            public int $term_id,
+            public string $taxonomy,
+            public string $slug = 'news'
+        ) {}
+    }
+
+    final class WP_Error {}
+
+    final class DieSignal extends RuntimeException {
+        public function __construct( string $message, public int $status ) { parent::__construct( $message ); }
+    }
+
+    final class RedirectSignal extends RuntimeException {
+        public function __construct( public string $location ) { parent::__construct( $location ); }
+    }
+
+    function __( $text, $domain = '' ) { return $text; }
+    function esc_html__( $text, $domain = '' ) { return $text; }
+    function esc_html_e( $text, $domain = '' ) { echo esc_html( $text ); }
+    function esc_html( $text ) { return htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' ); }
+    function esc_attr( $text ) { return htmlspecialchars( (string) $text, ENT_QUOTES, 'UTF-8' ); }
+    function esc_url( $url ) { return htmlspecialchars( (string) $url, ENT_QUOTES, 'UTF-8' ); }
+    function checked( $checked, $current = true, $display = true ) {
+        $out = (bool) $checked === (bool) $current ? " checked='checked'" : '';
+        if ( $display ) { echo $out; }
+        return $out;
+    }
+    function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['actions'][ $hook ][] = $cb; }
+    function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['filters'][ $hook ][] = $cb; }
+    function add_meta_box( $id, $title, $cb, $screen, $context, $priority ) {
+        $GLOBALS['metaboxes'][] = compact( 'id', 'title', 'screen', 'context', 'priority' );
+    }
+    function wp_nonce_field( $action, $name ) {
+        echo '<input type="hidden" name="' . esc_attr( $name ) . '" value="' . esc_attr( wp_create_nonce( $action ) ) . '">';
+    }
+    function wp_create_nonce( $action ) { return 'nonce:' . $action; }
+    function wp_verify_nonce( $nonce, $action ) { return $nonce === 'nonce:' . $action ? 1 : false; }
+    function wp_unslash( $value ) { return is_string( $value ) ? stripslashes( $value ) : $value; }
+    function sanitize_key( $value ) { return preg_replace( '/[^a-z0-9_-]/', '', strtolower( (string) $value ) ); }
+    function absint( $value ) { return abs( (int) $value ); }
+    function wp_parse_url( $url, $component = -1 ) { return parse_url( $url, $component ); }
+    function admin_url( $path = '' ) { return 'https://store.example.test/wp-admin/' . ltrim( $path, '/' ); }
+    function add_query_arg( $key, $value = null, $url = null ) {
+        if ( is_array( $key ) ) {
+            $params = $key;
+            $base = (string) $value;
+        } else {
+            $params = [ $key => $value ];
+            $base = (string) $url;
+        }
+        $parts = parse_url( $base );
+        $query = [];
+        if ( isset( $parts['query'] ) ) {
+            parse_str( $parts['query'], $query );
+        }
+        $query = array_merge( $query, $params );
+        $prefix = ( $parts['scheme'] ?? 'https' ) . '://' . ( $parts['host'] ?? 'store.example.test' ) . ( $parts['path'] ?? '' );
+        return $prefix . '?' . http_build_query( $query );
+    }
+    function current_user_can( $cap, ...$args ) {
+        if ( $cap === 'manage_options' ) { return ! empty( $GLOBALS['can_manage'] ); }
+        if ( $cap === 'edit_post' ) { return ! empty( $GLOBALS['can_edit'] ); }
+        return false;
+    }
+    function get_current_user_id() { return 7; }
+    function get_post_type_object( $type ) {
+        return in_array( $type, [ 'post', 'page', 'product', 'attachment' ], true )
+            ? (object) [ 'public' => true, 'name' => $type ]
+            : (object) [ 'public' => false, 'name' => $type ];
+    }
+    function is_post_type_viewable( $obj ) { return is_object( $obj ) && ! empty( $obj->public ); }
+    function is_post_publicly_viewable( $post ) { return $post instanceof WP_Post && $post->post_status === 'publish' && $post->post_type !== 'private_cpt'; }
+    function get_taxonomies( $args, $output ) {
+        return [
+            'category' => (object) [ 'name' => 'category', 'public' => true ],
+            'product_cat' => (object) [ 'name' => 'product_cat', 'public' => true ],
+            'hidden_tax' => (object) [ 'name' => 'hidden_tax', 'public' => false ],
+        ];
+    }
+    function is_taxonomy_viewable( $tax ) {
+        $name = is_object( $tax ) ? $tax->name : (string) $tax;
+        return in_array( $name, [ 'category', 'product_cat' ], true );
+    }
+    function get_post( $id ) { return $GLOBALS['posts'][ (int) $id ] ?? null; }
+    function get_post_type( $id ) { return isset( $GLOBALS['posts'][ (int) $id ] ) ? $GLOBALS['posts'][ (int) $id ]->post_type : false; }
+    function get_permalink( $post ) {
+        $post = $post instanceof WP_Post ? $post : ( $GLOBALS['posts'][ (int) $post ] ?? null );
+        if ( ! $post ) { return false; }
+        if ( $post->post_name === 'plain-query' ) { return 'https://store.example.test/?p=' . $post->ID; }
+        return 'https://store.example.test/' . $post->post_name . '/';
+    }
+    function get_term( $id, $tax ) {
+        $term = $GLOBALS['terms'][ (int) $id ] ?? null;
+        return $term && $term->taxonomy === $tax ? $term : null;
+    }
+    function get_term_link( $term ) {
+        if ( $term->slug === 'broken' ) { return new WP_Error(); }
+        return 'https://store.example.test/' . $term->taxonomy . '/' . $term->slug . '/';
+    }
+    function is_wp_error( $thing ) { return $thing instanceof WP_Error; }
+    function get_post_meta( $id, $key, $single = false ) {
+        $val = $GLOBALS['meta'][ $id ][ $key ] ?? '';
+        return $single ? $val : ( $val === '' ? [] : [ $val ] );
+    }
+    function update_post_meta( $id, $key, $value ) { $GLOBALS['meta'][ $id ][ $key ] = (string) $value; return true; }
+    function delete_post_meta( $id, $key ) { unset( $GLOBALS['meta'][ $id ][ $key ] ); return true; }
+    function wp_is_post_revision( $id ) { return ! empty( $GLOBALS['is_revision'] ); }
+    function wp_is_post_autosave( $id ) { return ! empty( $GLOBALS['is_autosave'] ); }
+    function set_transient( $key, $value, $ttl ) { $GLOBALS['transients'][ $key ] = $value; return true; }
+    function get_transient( $key ) { return $GLOBALS['transients'][ $key ] ?? false; }
+    function delete_transient( $key ) { unset( $GLOBALS['transients'][ $key ] ); return true; }
+    function wp_get_referer() { return $GLOBALS['referer'] ?? false; }
+    function wp_safe_redirect( $location ) { throw new RedirectSignal( (string) $location ); }
+    function wp_die( $message, $title = '', $args = [] ) { throw new DieSignal( (string) $message, (int) ( $args['response'] ?? 500 ) ); }
+
+    require dirname( __DIR__ ) . '/src/Admin/YSCachePostAdmin.php';
+
+    function expect_same( $expected, $actual, string $label ): void {
+        if ( $expected !== $actual ) {
+            throw new RuntimeException( $label . "\nexpected: " . var_export( $expected, true ) . "\nactual:   " . var_export( $actual, true ) );
+        }
+    }
+
+    YSCachePostAdmin::register();
+    expect_same( true, isset( $GLOBALS['hooks']['actions']['add_meta_boxes'], $GLOBALS['hooks']['actions']['save_post'],
+        $GLOBALS['hooks']['actions']['admin_init'], $GLOBALS['hooks']['actions']['admin_post_ys_cache_row_purge'],
+        $GLOBALS['hooks']['actions']['admin_notices'], $GLOBALS['hooks']['filters']['post_row_actions'],
+        $GLOBALS['hooks']['filters']['page_row_actions'], $GLOBALS['hooks']['filters']['removable_query_args'] ),
+        'All metabox, row action, handler, and notice hooks are registered' );
+
+    $GLOBALS['posts'] = [
+        10 => new WP_Post( 10, 'post', 'publish', 'hello-world' ),
+        11 => new WP_Post( 11, 'page', 'publish', 'landing' ),
+        12 => new WP_Post( 12, 'post', 'draft', 'draft-post' ),
+        13 => new WP_Post( 13, 'private_cpt', 'publish', 'internal' ),
+        14 => new WP_Post( 14, 'attachment', 'inherit', 'photo' ),
+        15 => new WP_Post( 15, 'post', 'publish', 'plain-query' ),
+    ];
+    $GLOBALS['terms'] = [
+        20 => new WP_Term( 20, 'category', 'news' ),
+        21 => new WP_Term( 21, 'product_cat', 'gifts' ),
+        22 => new WP_Term( 22, 'category', 'broken' ),
+    ];
+
+    // 一、中繼方塊註冊與輸出。
+    $GLOBALS['can_manage'] = false;
+    $GLOBALS['metaboxes'] = [];
+    YSCachePostAdmin::addMetaBox( 'post' );
+    expect_same( [], $GLOBALS['metaboxes'], 'Non-admins do not see the metabox' );
+
+    $GLOBALS['can_manage'] = true;
+    YSCachePostAdmin::addMetaBox( 'attachment' );
+    YSCachePostAdmin::addMetaBox( 'private_cpt' );
+    expect_same( [], $GLOBALS['metaboxes'], 'Attachment and non-public post types get no metabox' );
+
+    YSCachePostAdmin::addMetaBox( 'post' );
+    YSCachePostAdmin::addMetaBox( 'product' );
+    expect_same( [ 'post', 'product' ], array_column( $GLOBALS['metaboxes'], 'screen' ), 'Public post types register the sidebar YS CACHE metabox' );
+    expect_same( [ 'YS CACHE', 'side' ], [ $GLOBALS['metaboxes'][0]['title'], $GLOBALS['metaboxes'][0]['context'] ], 'Metabox title and side placement match design' );
+
+    ob_start();
+    YSCachePostAdmin::renderMetaBox( $GLOBALS['posts'][10] );
+    $uncheckedHtml = (string) ob_get_clean();
+    expect_same( true, str_contains( $uncheckedHtml, 'ys_cache_never_cache' ) && ! str_contains( $uncheckedHtml, "checked='checked'" ), 'Unchecked post renders unchecked box' );
+
+    // 二、中繼方塊存檔：權限、nonce、修訂版、改了才動作與清除快取。
+    $GLOBALS['can_edit'] = true;
+    $GLOBALS['meta'] = [];
+    YSCache::$purgedUrls = [];
+
+    // 沒有 nonce（例如快速編輯）不會改動既有 meta。
+    $GLOBALS['meta'][10]['_ys_cache_never_cache'] = '1';
+    $_POST = [];
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( '1', $GLOBALS['meta'][10]['_ys_cache_never_cache'] ?? '', 'Missing nonce (e.g. Quick Edit) leaves meta untouched' );
+
+    // 錯誤 nonce 拒絕。
+    $_POST = [ 'ys_cache_post_options_nonce' => 'wrong', 'ys_cache_never_cache' => '' ];
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( '1', $GLOBALS['meta'][10]['_ys_cache_never_cache'] ?? '', 'Invalid nonce leaves meta untouched' );
+
+    // 沒有 manage_options 權限拒絕。
+    $GLOBALS['can_manage'] = false;
+    $_POST = [ 'ys_cache_post_options_nonce' => 'nonce:ys_cache_post_options_10' ];
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( '1', $GLOBALS['meta'][10]['_ys_cache_never_cache'] ?? '', 'Non-admin cannot change meta' );
+
+    // 修訂版與自動儲存忽略。
+    $GLOBALS['can_manage'] = true;
+    $GLOBALS['is_revision'] = true;
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( '1', $GLOBALS['meta'][10]['_ys_cache_never_cache'] ?? '', 'Revisions are ignored' );
+    $GLOBALS['is_revision'] = false;
+    $GLOBALS['is_autosave'] = true;
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( '1', $GLOBALS['meta'][10]['_ys_cache_never_cache'] ?? '', 'Autosaves are ignored' );
+    $GLOBALS['is_autosave'] = false;
+
+    // 取消勾選 → 刪除 meta，不清除快取。
+    $_POST = [ 'ys_cache_post_options_nonce' => 'nonce:ys_cache_post_options_10' ];
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( false, isset( $GLOBALS['meta'][10]['_ys_cache_never_cache'] ), 'Unchecking deletes _ys_cache_never_cache meta' );
+    expect_same( [], YSCache::$purgedUrls, 'Unchecking does not purge' );
+
+    // 勾選 → 存成 '1' 並立即呼叫 YSCache::purgePage()。
+    $_POST = [ 'ys_cache_post_options_nonce' => 'nonce:ys_cache_post_options_10', 'ys_cache_never_cache' => '1' ];
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( '1', $GLOBALS['meta'][10]['_ys_cache_never_cache'] ?? '', 'Checking saves _ys_cache_never_cache = 1' );
+    expect_same( [ 'https://store.example.test/hello-world/' ], YSCache::$purgedUrls, 'Checking purges that post URL' );
+
+    // 已經勾選的狀態再存一次 → 沒改就不重複清除。
+    YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
+    expect_same( [ 'https://store.example.test/hello-world/' ], YSCache::$purgedUrls, 'Saving without changing the checkbox does not purge again' );
+
+    // 草稿勾選 → 存 meta，但不送不存在的草稿網址去清除。
+    $_POST = [ 'ys_cache_post_options_nonce' => 'nonce:ys_cache_post_options_12', 'ys_cache_never_cache' => '1' ];
+    YSCachePostAdmin::saveMetaBox( 12, $GLOBALS['posts'][12] );
+    expect_same( '1', $GLOBALS['meta'][12]['_ys_cache_never_cache'] ?? '', 'Draft can store never-cache meta' );
+    expect_same( 1, count( YSCache::$purgedUrls ), 'Draft check does not call purgePage' );
+
+    // 確認渲染出已勾選的核取方塊。
+    ob_start();
+    YSCachePostAdmin::renderMetaBox( $GLOBALS['posts'][10] );
+    $checkedHtml = (string) ob_get_clean();
+    expect_same( true, str_contains( $checkedHtml, "checked='checked'" ), 'Checked post renders checked box' );
+
+    // 三、文章與分類列表列動作。
+    $GLOBALS['can_manage'] = false;
+    expect_same( [], YSCachePostAdmin::postRowAction( [], $GLOBALS['posts'][10] ), 'Non-admin sees no post row action' );
+
+    $GLOBALS['can_manage'] = true;
+    $postActions = YSCachePostAdmin::postRowAction( [], $GLOBALS['posts'][10] );
+    expect_same( true, isset( $postActions['ys_cache_purge'] ) && str_contains( $postActions['ys_cache_purge'], 'action=ys_cache_row_purge' )
+        && str_contains( $postActions['ys_cache_purge'], 'target=post' ) && str_contains( $postActions['ys_cache_purge'], 'id=10' ), 'Published post gets row purge link' );
+    expect_same( [], YSCachePostAdmin::postRowAction( [], $GLOBALS['posts'][12] ), 'Draft gets no row action' );
+    expect_same( [], YSCachePostAdmin::postRowAction( [], $GLOBALS['posts'][13] ), 'Non-public CPT gets no row action' );
+    expect_same( [], YSCachePostAdmin::postRowAction( [], $GLOBALS['posts'][14] ), 'Attachment gets no row action' );
+    expect_same( [], YSCachePostAdmin::postRowAction( [], $GLOBALS['posts'][15] ), 'Query-string permalink gets no row action' );
+
+    YSCachePostAdmin::registerTaxonomyRowActions();
+    expect_same( true, isset( $GLOBALS['hooks']['filters']['category_row_actions'], $GLOBALS['hooks']['filters']['product_cat_row_actions'] )
+        && ! isset( $GLOBALS['hooks']['filters']['hidden_tax_row_actions'] ), 'Only viewable public taxonomies register row actions' );
+
+    $termActions = YSCachePostAdmin::termRowAction( [], $GLOBALS['terms'][20] );
+    expect_same( true, isset( $termActions['ys_cache_purge'] ) && str_contains( $termActions['ys_cache_purge'], 'target=term' )
+        && str_contains( $termActions['ys_cache_purge'], 'taxonomy=category' ) && str_contains( $termActions['ys_cache_purge'], 'id=20' ), 'Public term gets row purge link' );
+    expect_same( [], YSCachePostAdmin::termRowAction( [], $GLOBALS['terms'][22] ), 'Term with WP_Error link gets no row action' );
+
+    // 四、admin-post.php 處理器：權限、nonce、清除、導回原頁與結果通知。
+    function run_row_purge( array $get ): array {
+        $_GET = $get;
+        try {
+            YSCachePostAdmin::handleRowPurge();
+        } catch ( DieSignal $die ) {
+            return [ 'die', $die->status, $die->getMessage() ];
+        } catch ( RedirectSignal $redir ) {
+            return [ 'redirect', 302, $redir->location ];
+        }
+        throw new RuntimeException( 'Expected wp_die or redirect' );
+    }
+
+    $GLOBALS['can_manage'] = false;
+    expect_same( 403, run_row_purge( [ 'target' => 'post', 'id' => '10', '_wpnonce' => 'nonce:ys_cache_row_purge_post_10' ] )[1], 'Non-admin denied on row purge' );
+
+    $GLOBALS['can_manage'] = true;
+    expect_same( 403, run_row_purge( [ 'target' => 'post', 'id' => '10', '_wpnonce' => 'bad' ] )[1], 'Bad post nonce returns 403' );
+    expect_same( 403, run_row_purge( [ 'target' => 'term', 'id' => '20', 'taxonomy' => 'category', '_wpnonce' => 'bad' ] )[1], 'Bad term nonce returns 403' );
+    expect_same( 400, run_row_purge( [ 'target' => 'unknown', 'id' => '1', '_wpnonce' => 'x' ] )[1], 'Unknown target returns 400' );
+
+    YSCache::$purgedUrls = [];
+    $GLOBALS['referer'] = 'https://store.example.test/wp-admin/edit.php?paged=2';
+    $res = run_row_purge( [ 'target' => 'post', 'id' => '10', '_wpnonce' => 'nonce:ys_cache_row_purge_post_10' ] );
+    expect_same( [ 'redirect', 'https://store.example.test/wp-admin/edit.php?paged=2&ys_cache_purged=1' ], [ $res[0], $res[2] ], 'Post row purge redirects back to original list page' );
+    expect_same( [ 'https://store.example.test/hello-world/' ], YSCache::$purgedUrls, 'Post row purge calls YSCache::purgePage()' );
+
+    // 導回後顯示一次各層清除結果並刪除 transient。
+    $_GET = [ 'ys_cache_purged' => '1' ];
+    ob_start();
+    YSCachePostAdmin::renderNotice();
+    $notice = (string) ob_get_clean();
+    expect_same( true, str_contains( $notice, 'notice-success' ) && str_contains( $notice, '/hello-world/' )
+        && str_contains( $notice, 'YS CACHE' ) && str_contains( $notice, 'Cloudflare' ), 'Notice displays purged path and every layer result' );
+    ob_start();
+    YSCachePostAdmin::renderNotice();
+    expect_same( '', (string) ob_get_clean(), 'Notice transient is consumed on first render' );
+
+    // 分類清除（無 referer 時退回 edit-tags.php）。
+    YSCache::$purgedUrls = [];
+    $GLOBALS['referer'] = false;
+    $resTerm = run_row_purge( [ 'target' => 'term', 'id' => '21', 'taxonomy' => 'product_cat', '_wpnonce' => 'nonce:ys_cache_row_purge_term_product_cat_21' ] );
+    expect_same( [ 'redirect', 'https://store.example.test/wp-admin/edit-tags.php?taxonomy=product_cat&ys_cache_purged=1' ], [ $resTerm[0], $resTerm[2] ], 'Term row purge falls back to edit-tags.php' );
+    expect_same( [ 'https://store.example.test/product_cat/gifts/' ], YSCache::$purgedUrls, 'Term row purge calls YSCache::purgePage() with term link' );
+
+    // 錯誤層級通知樣式。
+    YSCache::$purgeResults = [ [ 'layer' => 'YS CLOUD', 'status' => 'error', 'message' => 'YS CLOUD uses entire-site purges.', 'http' => 0 ] ];
+    run_row_purge( [ 'target' => 'post', 'id' => '11', '_wpnonce' => 'nonce:ys_cache_row_purge_post_11' ] );
+    $_GET = [ 'ys_cache_purged' => '1' ];
+    ob_start();
+    YSCachePostAdmin::renderNotice();
+    $errNotice = (string) ob_get_clean();
+    expect_same( true, str_contains( $errNotice, 'notice-error' ) && str_contains( $errNotice, 'YS CLOUD' ), 'Error layer result uses notice-error' );
+
+    echo "Post admin metabox and row action checks passed.\n";
+}
