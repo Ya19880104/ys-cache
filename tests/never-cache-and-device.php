@@ -125,6 +125,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         public static function speed( array $settings ): array { return [ 45, 0.5 ]; }
         public static function skipped( array $settings ): array { return []; }
         public static function isPreloadRequest(): bool { return false; }
+        // 寫入端在副本寫入成功後把網址記給預載（tests/early-writer.php 驗證這個呼叫）。
+        public static function seen( string $path, string $query = '' ): void {}
     }
     class_alias( FixturePreload::class, 'YangSheep\Cache\YSCachePreload' );
 
