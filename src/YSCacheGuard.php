@@ -2,10 +2,12 @@
 
 namespace YangSheep\Cache;
 
+use YangSheep\Cache\Admin\YSCacheGuardAdmin;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
- * DoS 防護的 WordPress 端（設計 9.6 第 4、8、9 步）。
+ * DoS 防護的 WordPress 端（設計 9.6 第 4、8～11 步）。
  *
  * - 防護資料夾（directory()）：快取儲存區旁的「<儲存區名稱>-guard」，與 drop-in 端用同一條路徑規則（3.4 節）。只由網頁請求建立
  *   （命令列可能是 root 或部署帳號，會建出網頁使用者用不了的資料夾）；權限 0700、擁有者是這個程序的使用者、不可以是 symlink。
@@ -19,6 +21,8 @@ defined( 'ABSPATH' ) || exit;
  *   YSCacheEarly::observeChanges() 與 YSCacheInvalidation::optionChanged() 的清除規則，儲存它們不會清除快取。
  *   寫入 ys_cache_guard、_runtime、_learned、_secret 而改變 configPayload() 結果的程式都要遞增 rev（bumpRev() 或 touch()）：ensure() 的
  *   快路徑只比 rev 與檔案，不比內容。
+ * - 每小時彙總（hourly()，觀察開啟時由 WP-Cron 執行）：重新偵測工作程序上限 W、學內部排程來源，統計交給 YSCacheGuardStats。
+ * - 狀態（status()）：設定頁的「DoS 防護」分頁（YSCacheGuardAdmin）、診斷包與 WP-CLI（YSCacheGuardCli）共用。
  * - 清除紀錄（setTrigger()、notePurge()）：防護資料夾的 purges.tsv，在 purges.lock 的鎖裡輪替與寫入。
  * - 讀取器失敗（readerError()、notices()）：drop-in 在網頁請求載入讀取器失敗時在快取儲存區留下 early-reader-error.json（記下 drop-in
  *   的編號），所有網站的後台都提示。
@@ -42,7 +46,7 @@ final class YSCacheGuard {
     public const RUNTIME_OPTION = 'ys_cache_guard_runtime';
     /** 學到的內部排程來源：['<IP>' => 最近一次看到的 Unix 秒]（由每小時彙總寫入）。 */
     public const LEARNED_OPTION = 'ys_cache_guard_learned';
-    /** 每日統計（由每小時彙總寫入）。 */
+    /** 每日統計（由每小時彙總寫入，見 YSCacheGuardStats）。 */
     public const STATS_OPTION = 'ys_cache_guard_stats';
     public const HOURLY_HOOK = 'ys_cache_guard_hourly';
     public const CONFIG_VERSION = 1;
@@ -51,8 +55,14 @@ final class YSCacheGuard {
     public const PURGE_FILE = 'purges.tsv';
     /** 清除紀錄的鎖：量大小、輪替與寫入都在它的鎖裡。 */
     public const PURGE_LOCK = 'purges.lock';
+    /** 每小時彙總的鎖：同一時間只有一個程序在彙總。 */
+    private const HOURLY_LOCK = 'hourly.lock';
+    /** drop-in 看到的最大忙碌數（YSCacheEarlyGuard::noteSeen()）。 */
+    private const SEEN_FILE = 'w.seen';
     /** 讀取器失敗標記：放在快取儲存區（YSCacheStorage::directory()），不在防護資料夾。 */
     public const READER_ERROR_FILE = 'early-reader-error.json';
+    /** drop-in 端的防護自己的錯誤（YSCacheEarlyGuard::fail()）。 */
+    private const GUARD_ERROR_FILE = 'guard-error.json';
     public const MAX_CONFIG_BYTES = 8192;
     /** 一小時內成功的自動改寫（auto、repair）上限。 */
     public const AUTO_WRITES_PER_HOUR = 6;
@@ -61,13 +71,17 @@ final class YSCacheGuard {
     /** paths 的種類。 */
     private const KINDS = [ 'cart', 'checkout', 'thankyou', 'account', 'shop', 'product', 'category', 'tag' ];
     private const SALT_PROBE = 'ys-cache-guard-salt-probe|v1';
-    private const MIN_WORKERS = 2;
-    private const MAX_WORKERS = 256;
+    /** 手動的工作程序上限 W 可以填的範圍。 */
+    public const MIN_WORKERS = 2;
+    public const MAX_WORKERS = 256;
     /** W 已知時池大小是 W 加這個數；W 未知時池大小是 UNKNOWN_SLOTS。 */
     private const SLOT_MARGIN = 4;
     private const UNKNOWN_SLOTS = 32;
     /** 內部排程來源最多 4 個（3.8 節）：手動的優先，其餘取學到的、最近看到的來源。 */
     private const MAX_CRON_SOURCES = 4;
+    /** 24 小時內呼叫 wp-cron.php 這麼多次才算內部排程來源；這麼多天沒再出現就不算。 */
+    private const CRON_REQUESTS = 30;
+    private const CRON_DAYS = 30;
     /** cron_exclude、cf_ranges、tele_routes、tele_actions 各自的上限。 */
     private const MAX_LIST = 16;
     private const MAX_ROUTE_LENGTH = 96;
@@ -81,7 +95,11 @@ final class YSCacheGuard {
     private const PURGE_COLLAPSE = 1.0;
     /** 一個請求最多記得這麼多個清除範圍，超過時只留最近的一半。 */
     private const NOTED_LIMIT = 256;
-    private const READER_ERROR_AGE = 86400;
+    /** 錯誤標記（讀取器與防護自己的）留多久（秒）。 */
+    private const ERROR_AGE = 86400;
+    /** 打開防護分頁時，上次彙總超過這麼多秒才先彙總一次；併計數檔最多花這麼多秒，沒併完的留給下一次。 */
+    private const REFRESH_AGE = 600;
+    private const REFRESH_SECONDS = 2.0;
     /** 改寫上限的提示紀錄（state 的 blocked）最多每隔這麼多秒更新一次。 */
     private const BLOCKED_REFRESH = 300;
     /** ensure() 寫入失敗之後，這段時間（秒）內的請求不再收集、不再嘗試。 */
@@ -90,8 +108,6 @@ final class YSCacheGuard {
     private const CLOCK_SKEW = 60;
     /** 測試用：取代 DIRECTORY_SEPARATOR（'/' 時檢查權限位元；'\\' 是 Windows，rename 失敗時退避重試）。 */
     private static ?string $separator = null;
-    /** 測試用：取代 fpm_get_status()。 */
-    private static ?\Closure $fpm = null;
     /** 這個請求最近一次由選項觸發的清除（setTrigger()）：記在它之後的第一筆全站清除。 */
     private static string $trigger = '';
     /** 這個請求記過的清除範圍與時間（microtime）。 */
@@ -104,6 +120,10 @@ final class YSCacheGuard {
             return;
         }
         add_action( 'init', [ self::class, 'ensure' ], 1, 0 );
+        add_action( self::HOURLY_HOOK, [ self::class, 'hourly' ], 10, 0 );
+        if ( is_admin() ) {
+            YSCacheGuardAdmin::register();
+        }
     }
 
     /** wp-config.php 把 YS_CACHE_GUARD 定義為 false：防護完全關閉。 */
@@ -140,8 +160,10 @@ final class YSCacheGuard {
             }
             if ( $next['mode'] !== 'observe' ) {
                 self::removeConfig();
+                self::unschedule();
                 return true;
             }
+            self::schedule();
             if ( $changed ) {
                 self::collect( true );
                 self::writeConfig( $source );
@@ -182,19 +204,55 @@ final class YSCacheGuard {
      */
     public static function directory( bool $create = false ): string {
         $path = self::path();
-        if ( $path === '' ) {
-            return '';
+        $problem = self::problem( $path );
+        if ( $problem === 'missing' && $create && ! YSCacheStorage::commandLine() && ( @mkdir( $path, 0700 ) || is_dir( $path ) ) ) {
+            $problem = self::problem( $path );
         }
-        clearstatcache( true, $path );
-        if ( ! is_dir( $path ) && ! is_link( $path ) ) {
-            if ( ! $create || YSCacheStorage::commandLine() || file_exists( $path ) ) {
-                return '';
-            }
-            if ( ! @mkdir( $path, 0700 ) && ! is_dir( $path ) ) {
-                return '';
-            }
-        }
-        return self::usable( $path ) ? $path : '';
+        return $problem === '' ? $path : '';
+    }
+
+    /**
+     * 防護分頁、診斷包與 wp ys-cache guard status 顯示的狀態。只讀：不建立資料夾、不寫任何東西。不含金鑰與指紋：診斷包會交給別人看。
+     *
+     * - mode：observe 或 off。stopped：guard.off 在（立即停用過，重新開啟才會刪除）。early：WordPress 會載入 YS CACHE 的 drop-in，沒有的話
+     *   防護不會動作。recording：drop-in 現在會不會記錄（以它自己的 readConfig() 判斷）；命令列的使用者不是資料夾的擁有者時看不出來，是 null。
+     * - directory、problem：防護資料夾與不能用的原因（見 problem()）。free：它所在的磁碟剩餘多少 bytes，查不到時是 null。
+     * - rev、written：config.json 的版本與寫入時間；沒有合格的檔案時都是 0。
+     * - workers、source：實際使用的 W 與來源（見 configPayload()）；manual、reported、seen：手動值、PHP-FPM 回報的、drop-in 看到的最大忙碌數。
+     * - fpm：PHP-FPM 現在的狀態（YSCacheEarlyGuard::fpmStatus()，不含程序清單），問不到時是 null。cron：內部排程來源。
+     * - stats：每日統計（YSCacheGuardStats::load()）。error：防護自己最近 24 小時內的錯誤；reader：讀取器載入失敗（readerError()）。
+     */
+    public static function status(): array {
+        $settings = self::settings();
+        $runtime = self::runtime();
+        $payload = self::configPayload();
+        $path = self::path();
+        $problem = self::problem( $path );
+        $config = $problem === '' ? YSCacheEarlyGuard::readConfig( $path ) : null;
+        $early = defined( 'WP_CACHE' ) && WP_CACHE && YSCacheEarly::owned();
+        $fpm = YSCacheEarlyGuard::fpmStatus();
+        $free = $problem === '' && function_exists( 'disk_free_space' ) ? @disk_free_space( $path ) : false;
+        return [
+            'mode'      => $settings['mode'],
+            'stopped'   => $path !== '' && ( file_exists( $path . '/' . self::OFF_FILE ) || is_link( $path . '/' . self::OFF_FILE ) ),
+            'early'     => $early,
+            'recording' => $problem === 'owner' && YSCacheStorage::commandLine() ? null : $early && $config !== null && $config['mode'] === 'observe',
+            'directory' => $path,
+            'problem'   => $problem,
+            'free'      => $free === false ? null : (int) $free,
+            'rev'       => $config['rev'] ?? 0,
+            'written'   => $config === null ? 0 : (int) @filemtime( $path . '/' . self::CONFIG_FILE ),
+            'workers'   => $payload['workers'],
+            'source'    => $payload['workers_src'],
+            'manual'    => $settings['workers'],
+            'reported'  => $runtime['w_fpm'],
+            'seen'      => $runtime['w_seen'],
+            'fpm'       => $fpm === null ? null : array_diff_key( $fpm, [ 'procs' => true ] ),
+            'cron'      => $payload['cron_sources'],
+            'stats'     => YSCacheGuardStats::load(),
+            'error'     => $problem === '' ? self::errorRecord( $path . '/' . self::GUARD_ERROR_FILE ) : null,
+            'reader'    => self::readerError(),
+        ];
     }
 
     /**
@@ -335,7 +393,7 @@ final class YSCacheGuard {
      * 觀察關閉（或設定不在自動載入的清單：被刪除、資料庫還原、其他工具關掉了自動載入）時刪除 config.json，不再寫回；沒有 config.json
      * 時只看它在不在（removeConfig()），不查選項、不建立任何目錄，drop-in 不是 YS CACHE 的網站也不為此建立快取儲存區。rev 在這個請求
      * 開始之後才遞增時（stale()），這個請求的 alloptions 可能是舊的：不改寫也不刪除，交給下一個請求。寫入失敗後 60 秒內的請求不再收集、
-     * 不再嘗試。永遠不碰 guard.off。
+     * 不再嘗試。要重寫時順便確認每小時彙總已經排定。永遠不碰 guard.off。
      */
     public static function ensure(): void {
         if ( self::disabled() || YSCacheStorage::commandLine() ) {
@@ -365,6 +423,7 @@ final class YSCacheGuard {
             if ( self::stale( $revision, $now ) || ( $state['failed'] > $now - self::FAILURE_BACKOFF && $state['failed'] <= $now ) ) {
                 return;
             }
+            self::schedule();
             $source = $state['rev'] === $rev ? 'repair' : ( $revision['admin'] ? 'admin' : 'auto' );
             $capped = $source !== 'admin' && count( self::recent( $state['auto'], $now ) ) >= self::AUTO_WRITES_PER_HOUR;
             if ( $capped && $source === 'auto' ) {
@@ -433,6 +492,7 @@ final class YSCacheGuard {
                 update_option( self::OPTION, array_replace( $settings, [ 'mode' => 'off' ] ), true );
                 self::bumpRev( true );
             }
+            self::unschedule();
             $directory = self::directory( ! YSCacheStorage::commandLine() );
             if ( $directory === '' ) {
                 return false;
@@ -480,10 +540,11 @@ final class YSCacheGuard {
      * 執行期的值（觀察開啟時；啟用、儲存設定與 rev 改變後的改寫前各收集一次）：WooCommerce 的 session cookie 名稱與 handler、
      * 登入 cookie 名稱、鹽指紋、網站語言、TranslatePress 的網址語言前綴、商店頁的路徑前綴、付款完成與付款頁的端點名稱，以及 FPM 回報的
      * 工作程序上限 W_fpm。只取已存的資料（未經篩選的外掛清單、頁面 ID 與 post_name 鏈、固定網址與端點的原值、trp_settings）；
-     * WooCommerce 的 cookie 與 handler 取它自己也用的篩選器結果。值有變才寫入 ys_cache_guard_runtime 並遞增 rev；$admin 由呼叫端
-     * 指定，是 rev 的 admin（下一次改寫算不算管理員的寫入）：saveSettings() 是 true；ensure() 在改寫前收集時，rev 的 admin 是 true
-     * （管理員或命令列的動作遞增的）才是 true，這次儲存之後收集到的改變一起算管理員的寫入；之後批次的每小時彙總（設計 3.10 節）是
-     * false：自動來源，計入改寫上限，不會因為上一次遞增來自管理員就繞過上限。
+     * WooCommerce 的 cookie 與 handler 取它自己也用的篩選器結果。值有變才寫入 ys_cache_guard_runtime，configPayload() 的結果也變了才遞增
+     * rev（見 change()）；$admin 由呼叫端指定，是 rev 的 admin（下一次改寫算不算管理員的寫入）：saveSettings() 是 true；ensure() 在改寫前
+     * 收集時，rev 的 admin 是 true（管理員或命令列的動作遞增的）才是 true，這次儲存之後收集到的改變一起算管理員的寫入；每小時彙總
+     * （hourly()）是 false：自動來源，計入改寫上限，不會因為上一次遞增來自管理員就繞過上限。
+     * drop-in 看到的最大忙碌數（w.seen）也在這裡併入 W，併完刪除。
      */
     public static function collect( bool $admin ): array {
         $current = self::runtime();
@@ -493,6 +554,9 @@ final class YSCacheGuard {
         $woo = YSCacheEarly::pluginListed( '~(?:\A|/)woocommerce\.php\z~' );
         $cookie = $woo && defined( 'COOKIEHASH' ) && function_exists( 'apply_filters' ) ? apply_filters( 'woocommerce_cookie', 'wp_woocommerce_session_' . COOKIEHASH ) : '';
         $handler = $woo && function_exists( 'apply_filters' ) ? apply_filters( 'woocommerce_session_handler', 'WC_Session_Handler' ) : '';
+        $status = YSCacheEarlyGuard::fpmStatus();
+        $directory = self::directory();
+        $seen = $directory === '' ? '' : $directory . '/' . self::SEEN_FILE;
         $next = self::cleanRuntime( [
             'woo_cookie'    => is_string( $cookie ) ? $cookie : '',
             'woo_handler'   => is_string( $handler ) ? $handler : '',
@@ -505,31 +569,61 @@ final class YSCacheGuard {
                 'order_received' => self::endpoint( 'woocommerce_checkout_order_received_endpoint' ),
                 'order_pay'      => self::endpoint( 'woocommerce_checkout_pay_endpoint' ),
             ],
-        ] + self::workers( $current, self::fpmStatus(), self::settings()['workers'] ) );
+        ] + self::workers( $current, $status, self::settings()['workers'], self::seenWorkers( $seen, $status ) ) );
         if ( $next !== $current ) {
-            update_option( self::RUNTIME_OPTION, $next, false );
-            self::bumpRev( $admin );
+            self::change( self::RUNTIME_OPTION, $next, $admin );
+        }
+        if ( is_file( $seen ) ) {
+            @unlink( $seen );
         }
         return $next;
     }
 
-    /** fpm_get_status() 的結果，鍵改成小寫、空白改成連字號（不同 PHP 版本的寫法不同），不含 procs；不是 FPM 或失敗時是 null。 */
-    public static function fpmStatus(): ?array {
-        if ( self::$fpm !== null ) {
-            $status = ( self::$fpm )();
-        } else {
-            $status = function_exists( 'fpm_get_status' ) ? @fpm_get_status() : false;
+    /**
+     * 每小時彙總（設計 4.2 節）：WP-Cron 的 HOURLY_HOOK 呼叫，設定頁的防護分頁在上次彙總太久以前時也先呼叫一次。重新收集執行期的值與 W
+     * （collect()），彙總統計（YSCacheGuardStats::roll()），學內部排程來源（learnCronSources()）。都是自動來源：config.json 的內容有變才
+     * 遞增 rev，由下一個網頁請求的 ensure() 重寫，計入改寫上限。另一個程序正在彙總時不做；觀察關閉時取消排程；這個程序用不了防護資料夾時
+     * （排程以別的使用者從命令列跑）不做，留給防護分頁。$seconds 是併計數檔最多花的時間。
+     */
+    public static function hourly( float $seconds = INF ): void {
+        if ( self::disabled() ) {
+            return;
         }
-        if ( ! is_array( $status ) ) {
-            return null;
-        }
-        $normal = [];
-        foreach ( $status as $key => $value ) {
-            if ( is_string( $key ) && $key !== 'procs' ) {
-                $normal[ str_replace( ' ', '-', self::lower( $key ) ) ] = $value;
+        try {
+            if ( ! self::observing() ) {
+                self::unschedule();
+                return;
             }
+            $directory = self::directory();
+            if ( $directory === '' ) {
+                return;
+            }
+            self::locked( $directory, self::HOURLY_LOCK, LOCK_EX | LOCK_NB, static function () use ( $directory, $seconds ): void {
+                $now = time();
+                self::collect( false );
+                self::learnCronSources( YSCacheGuardStats::roll( $directory, YSCacheEarlyGuard::fpmStatus(), $now, microtime( true ) + $seconds ), $now );
+            } );
+        } catch ( \Throwable $error ) {
         }
-        return $normal;
+    }
+
+    /** 打開防護分頁、匯出診斷包之前（觀察開啟時）：確認每小時彙總已經排定；上次彙總太久以前（或時間在未來）時先彙總一次。 */
+    public static function refresh(): void {
+        self::schedule();
+        if ( ! self::disabled() && self::observing() && abs( time() - YSCacheGuardStats::load()['t'] ) >= self::REFRESH_AGE ) {
+            self::hourly( self::REFRESH_SECONDS );
+        }
+    }
+
+    /** 排定每小時彙總（觀察開啟、還沒排定時）：整點後 3～15 分鐘，上一個小時的計數檔都寫完了。 */
+    public static function schedule(): void {
+        if ( ! self::disabled() && self::observing() && wp_next_scheduled( self::HOURLY_HOOK ) === false ) {
+            wp_schedule_event( ( intdiv( time(), 3600 ) + 1 ) * 3600 + random_int( 180, 900 ), 'hourly', self::HOURLY_HOOK );
+        }
+    }
+
+    private static function unschedule(): void {
+        wp_clear_scheduled_hook( self::HOURLY_HOOK );
     }
 
     /** 由選項觸發的清除：記下選項名稱，作為下一筆全站清除的觸發來源，並開始新的一筆（之後同一範圍的清除不再合併）。 */
@@ -585,26 +679,12 @@ final class YSCacheGuard {
     /**
      * 在 purges.lock 的鎖裡把一行加到 purges.tsv：拿到鎖之後才量大小，達到 1 MB 時改名成 purges.tsv.1。量大小、改名與寫入都在鎖裡，
      * 另一個程序剛輪替完時不會再輪替一次（把它剛寫的新檔改名、蓋掉 1 MB 的 .1）。鎖檔或紀錄檔是 symlink、拿不到鎖時不寫。
-     * 這個程序建立的檔案不屬於資料夾的擁有者時（沒有 posix 擴充、以 root 執行的命令列，usable() 無從比對使用者）刪掉，不留給網頁
+     * 這個程序建立的檔案不屬於資料夾的擁有者時（沒有 posix 擴充、以 root 執行的命令列，problem() 無從比對使用者）刪掉，不留給網頁
      * 使用者寫不進去的檔案；不屬於資料夾擁有者的鎖檔也刪掉，這一行不記。
      */
     private static function appendPurge( string $directory, string $line ): void {
-        $lock = $directory . '/' . self::PURGE_LOCK;
-        $file = $directory . '/' . self::PURGE_FILE;
-        clearstatcache( true, $lock );
-        $fresh = ! is_file( $lock );
-        $handle = is_link( $lock ) ? false : @fopen( $lock, 'c' );
-        if ( $handle === false ) {
-            return;
-        }
-        $owned = self::ownedBy( $lock, $directory );
-        try {
-            if ( ! $owned || ! flock( $handle, LOCK_EX ) ) {
-                return;
-            }
-            if ( $fresh ) {
-                @chmod( $lock, 0600 );
-            }
+        self::locked( $directory, self::PURGE_LOCK, LOCK_EX, static function () use ( $directory, $line ): void {
+            $file = $directory . '/' . self::PURGE_FILE;
             clearstatcache( true, $file );
             if ( is_link( $file ) ) {
                 return;
@@ -623,6 +703,30 @@ final class YSCacheGuard {
             } else {
                 @unlink( $file );
             }
+        } );
+    }
+
+    /**
+     * 拿到防護資料夾裡 $name 的鎖（$operation 是 LOCK_EX，加上 LOCK_NB 時不等）才執行 $work。鎖檔是 symlink 或打不開時不執行；不屬於資料夾
+     * 擁有者的鎖檔（沒有 posix 擴充、以 root 執行的命令列建立的，problem() 無從比對使用者）刪掉，不留給網頁使用者寫不進去的檔案，也不執行。
+     */
+    private static function locked( string $directory, string $name, int $operation, \Closure $work ): void {
+        $lock = $directory . '/' . $name;
+        clearstatcache( true, $lock );
+        $fresh = ! is_file( $lock );
+        $handle = is_link( $lock ) ? false : @fopen( $lock, 'c' );
+        if ( $handle === false ) {
+            return;
+        }
+        $owned = self::ownedBy( $lock, $directory );
+        try {
+            if ( ! $owned || ! flock( $handle, $operation ) ) {
+                return;
+            }
+            if ( $fresh ) {
+                @chmod( $lock, 0600 );
+            }
+            $work();
         } finally {
             // 關閉檔案同時放開鎖。
             fclose( $handle );
@@ -653,45 +757,64 @@ final class YSCacheGuard {
             if ( $early === '' ) {
                 return null;
             }
-            $file = dirname( $early ) . '/' . self::READER_ERROR_FILE;
-            clearstatcache( true, $file );
-            if ( is_link( $file ) || ! is_file( $file ) ) {
+            $record = self::errorRecord( dirname( $early ) . '/' . self::READER_ERROR_FILE );
+            if ( $record === null || ( $record['php'] !== '' && $record['php'] !== PHP_VERSION ) ) {
                 return null;
             }
-            $raw = @file_get_contents( $file, false, null, 0, 4096 );
-            $record = is_string( $raw ) ? json_decode( $raw, true ) : null;
-            $record = is_array( $record ) ? $record : [];
-            $time = is_int( $record['t'] ?? null ) ? $record['t'] : (int) @filemtime( $file );
-            $id = is_string( $record['dropin'] ?? null ) ? $record['dropin'] : '';
             $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
             $changed = (int) @filemtime( $dropin );
-            if ( $time <= time() - self::READER_ERROR_AGE ) {
-                return null;
-            }
-            if ( $id !== '' ) {
+            if ( $record['dropin'] !== '' ) {
                 $code = @file_get_contents( $dropin, false, null, 0, 1048576 );
-                if ( $time < $changed || $id !== YSCacheEarly::dropinId( is_string( $code ) ? $code : '' ) ) {
+                if ( $record['t'] < $changed || $record['dropin'] !== YSCacheEarly::dropinId( is_string( $code ) ? $code : '' ) ) {
                     return null;
                 }
-            } elseif ( $time <= $changed ) {
+            } elseif ( $record['t'] <= $changed ) {
                 return null;
             }
-            $text = static fn ( $value ): string => is_string( $value ) && strlen( $value ) <= 1200 ? $value : '';
-            $php = $text( $record['php'] ?? '' );
-            if ( $php !== '' && $php !== PHP_VERSION ) {
-                return null;
-            }
-            return [
-                't'       => $time,
-                'class'   => $text( $record['class'] ?? '' ),
-                'message' => $text( $record['message'] ?? '' ),
-                'file'    => $text( $record['file'] ?? '' ),
-                'line'    => is_int( $record['line'] ?? null ) ? $record['line'] : 0,
-                'php'     => $php,
-            ];
+            unset( $record['dropin'] );
+            return $record;
         } catch ( \Throwable $error ) {
             return null;
         }
+    }
+
+    /**
+     * 錯誤標記的內容（讀取器的 early-reader-error.json、防護自己的 guard-error.json）：24 小時內的才算。內容讀不懂時仍算失敗：時間是檔案的
+     * 修改時間，沒有細節。沒有、太久以前或是 symlink 時是 null。
+     */
+    private static function errorRecord( string $file ): ?array {
+        clearstatcache( true, $file );
+        if ( is_link( $file ) || ! is_file( $file ) ) {
+            return null;
+        }
+        $record = json_decode( (string) @file_get_contents( $file, false, null, 0, 4096 ), true );
+        $record = is_array( $record ) ? $record : [];
+        $time = is_int( $record['t'] ?? null ) ? $record['t'] : (int) @filemtime( $file );
+        if ( $time <= time() - self::ERROR_AGE ) {
+            return null;
+        }
+        $text = static fn ( $value ): string => is_string( $value ) && strlen( $value ) <= 1200 ? $value : '';
+        return [
+            't'       => $time,
+            'class'   => $text( $record['class'] ?? '' ),
+            'message' => $text( $record['message'] ?? '' ),
+            'file'    => $text( $record['file'] ?? '' ),
+            'line'    => is_int( $record['line'] ?? null ) ? $record['line'] : 0,
+            'php'     => $text( $record['php'] ?? '' ),
+            'dropin'  => $text( $record['dropin'] ?? '' ),
+        ];
+    }
+
+    /** 錯誤標記的細節（readerError() 與 status() 的 error）寫成一句話；沒有細節時是空字串。 */
+    public static function errorDetail( array $error ): string {
+        return $error['class'] === '' ? '' : sprintf(
+            /* translators: 1: PHP error class and message, 2: file name, 3: line number, 4: PHP version. */
+            __( 'Error: %1$s (%2$s line %3$d, PHP %4$s).', 'ys-cache' ),
+            $error['message'] !== '' ? $error['class'] . ': ' . $error['message'] : $error['class'],
+            $error['file'],
+            $error['line'],
+            $error['php']
+        );
     }
 
     /**
@@ -709,15 +832,8 @@ final class YSCacheGuard {
             $error = self::readerError();
             if ( $error !== null ) {
                 $sentences = [ esc_html__( 'The early cache reader failed to load, so WordPress is generating every page.', 'ys-cache' ) ];
-                if ( $error['class'] !== '' ) {
-                    $sentences[] = esc_html( sprintf(
-                        /* translators: 1: PHP error class and message, 2: file name, 3: line number, 4: PHP version. */
-                        __( 'Error: %1$s (%2$s line %3$d, PHP %4$s).', 'ys-cache' ),
-                        $error['message'] !== '' ? $error['class'] . ': ' . $error['message'] : $error['class'],
-                        $error['file'],
-                        $error['line'],
-                        $error['php']
-                    ) );
+                if ( self::errorDetail( $error ) !== '' ) {
+                    $sentences[] = esc_html( self::errorDetail( $error ) );
                 }
                 self::printNotice( 'notice-error', $sentences, $link );
             }
@@ -738,9 +854,7 @@ final class YSCacheGuard {
      */
     public static function deactivate(): void {
         try {
-            if ( function_exists( 'wp_clear_scheduled_hook' ) ) {
-                wp_clear_scheduled_hook( self::HOURLY_HOOK );
-            }
+            self::unschedule();
             $directory = self::directory();
             if ( $directory !== '' ) {
                 self::removeTree( $directory, 3 );
@@ -765,16 +879,29 @@ final class YSCacheGuard {
         return $store === '' ? '' : dirname( $store ) . '/' . basename( $store ) . '-guard';
     }
 
-    private static function usable( string $path ): bool {
+    /**
+     * 防護資料夾不能用的原因，能用時是空字串：location（儲存根目錄不能用，沒有路徑）、link（是 symlink）、missing（不存在）、file（不是資料夾）、
+     * owner（屬於別的使用者）、mode（POSIX 上群組或其他人有權限）、write（不能寫入）。
+     */
+    private static function problem( string $path ): string {
+        if ( $path === '' ) {
+            return 'location';
+        }
         clearstatcache( true, $path );
-        if ( is_link( $path ) || ! is_dir( $path ) || ! is_writable( $path ) ) {
-            return false;
+        if ( is_link( $path ) ) {
+            return 'link';
+        }
+        if ( ! is_dir( $path ) ) {
+            return file_exists( $path ) ? 'file' : 'missing';
+        }
+        if ( function_exists( 'posix_geteuid' ) && fileowner( $path ) !== posix_geteuid() ) {
+            return 'owner';
         }
         $perms = fileperms( $path );
         if ( $perms === false || ( self::posix() && ( $perms & 0077 ) !== 0 ) ) {
-            return false;
+            return 'mode';
         }
-        return ! function_exists( 'posix_geteuid' ) || fileowner( $path ) === posix_geteuid();
+        return is_writable( $path ) ? '' : 'write';
     }
 
     /** 權限位元有意義的系統（Windows 一律回報 0777）。 */
@@ -784,7 +911,7 @@ final class YSCacheGuard {
 
     /**
      * 先寫同一個資料夾裡的暫存檔再改名；Windows 上改名失敗時退避重試 3 次。暫存檔不屬於資料夾的擁有者時（沒有 posix 擴充、以 root
-     * 執行的命令列，usable() 無從比對使用者）不用：drop-in 端不接受這樣的 config.json（3.4 節）。暫存檔一定刪除。
+     * 執行的命令列，problem() 無從比對使用者）不用：drop-in 端不接受這樣的 config.json（3.4 節）。暫存檔一定刪除。
      */
     private static function replace( string $directory, string $file, string $bytes ): bool {
         $tmp = @tempnam( $directory, '.config-' );
@@ -851,7 +978,7 @@ final class YSCacheGuard {
         return $started > 0 && $revision['time'] >= $started && $revision['time'] <= $now + self::CLOCK_SKEW;
     }
 
-    /** 檔案屬於資料夾的擁有者（沒有 posix 擴充時 usable() 無從比對使用者，以這個確認這個程序建立的檔案）。 */
+    /** 檔案屬於資料夾的擁有者（沒有 posix 擴充時 problem() 無從比對使用者，以這個確認這個程序建立的檔案）。 */
     private static function ownedBy( string $file, string $directory ): bool {
         clearstatcache( true, $file );
         $owner = @fileowner( $file );
@@ -1173,16 +1300,27 @@ final class YSCacheGuard {
     }
 
     /**
-     * W 的偵測（3.5 節）：static 池取 total processes；碰過上限（max children reached > 0）時 max active processes 就是上限；
-     * W 已知時 total processes 比它大也取。FPM 重新啟動（start time 改變）時 W_fpm 與 W_seen 歸零重新偵測。上限 256。
-     * 沒有 FPM 狀態時不變。
+     * drop-in 看到的最大忙碌數（w.seen；W 已知、同時處理中的請求比 W 多時才有）。PHP-FPM 在那之後重新啟動過時不算：工作程序上限可能也改了。
      */
-    private static function workers( array $runtime, ?array $status, int $manual ): array {
+    private static function seenWorkers( string $file, ?array $status ): int {
+        clearstatcache( true, $file );
+        if ( ! is_file( $file ) || (int) @filemtime( $file ) < (int) ( $status['start-time'] ?? 0 ) ) {
+            return 0;
+        }
+        return (int) @file_get_contents( $file );
+    }
+
+    /**
+     * W 的偵測（3.5 節）：static 池取 total processes；碰過上限（max children reached > 0）時 max active processes 就是上限；
+     * W 已知時 total processes 比它大也取。FPM 重新啟動（start time 改變）時 W_fpm 與 W_seen 歸零重新偵測。$noted 是 drop-in 看到的最大
+     * 忙碌數（seenWorkers()），比 W_seen 大時取它。上限 256。沒有 FPM 狀態時 W_fpm 不變。
+     */
+    private static function workers( array $runtime, ?array $status, int $manual, int $noted ): array {
         $fpm = $runtime['w_fpm'];
         $start = $runtime['fpm_start'];
         $seen = $runtime['w_seen'];
         if ( $status !== null ) {
-            $restart = is_numeric( $status['start-time'] ?? null ) ? (int) $status['start-time'] : 0;
+            $restart = $status['start-time'];
             if ( $restart > 0 && $restart !== $start ) {
                 if ( $start > 0 ) {
                     $fpm = 0;
@@ -1190,21 +1328,19 @@ final class YSCacheGuard {
                 }
                 $start = $restart;
             }
-            $total = is_numeric( $status['total-processes'] ?? null ) ? (int) $status['total-processes'] : 0;
-            $active = is_numeric( $status['max-active-processes'] ?? null ) ? (int) $status['max-active-processes'] : 0;
-            $reached = is_numeric( $status['max-children-reached'] ?? null ) ? (int) $status['max-children-reached'] : 0;
-            if ( self::lower( (string) ( $status['process-manager'] ?? '' ) ) === 'static' && $total > 0 ) {
+            $total = $status['total-processes'];
+            if ( $status['process-manager'] === 'static' && $total > 0 ) {
                 $fpm = $total;
-            } elseif ( $reached > 0 && $active > 0 ) {
-                $fpm = max( $fpm, $active );
+            } elseif ( $status['max-children-reached'] > 0 ) {
+                $fpm = max( $fpm, $status['max-active-processes'] );
             }
-            $known = max( $manual, $fpm, $seen );
+            $known = max( $manual, $fpm, $seen, $noted );
             if ( $known > 0 && $total > $known ) {
                 $fpm = $total;
             }
             $fpm = min( self::MAX_WORKERS, max( 0, $fpm ) );
         }
-        return [ 'w_fpm' => $fpm, 'fpm_start' => $start, 'w_seen' => $seen ];
+        return [ 'w_fpm' => $fpm, 'fpm_start' => $start, 'w_seen' => min( self::MAX_WORKERS, max( $seen, $noted ) ) ];
     }
 
     /**
@@ -1212,7 +1348,7 @@ final class YSCacheGuard {
      */
     private static function cronSources( array $settings ): array {
         $sources = $settings['cron_sources'];
-        foreach ( self::learned( $settings['cron_exclude'] ) as $ip ) {
+        foreach ( array_keys( self::learned( $settings['cron_exclude'] ) ) as $ip ) {
             if ( count( $sources ) >= self::MAX_CRON_SOURCES ) {
                 break;
             }
@@ -1224,22 +1360,41 @@ final class YSCacheGuard {
         return $sources;
     }
 
-    /** 學到的內部排程來源：最近看到的 4 個（同時間依 IP 排序），不合格的與 $exclude 列出的略過。 */
-    private static function learned( array $exclude ): array {
+    /**
+     * 學到的內部排程來源（[ IP => 最近一次看到的 Unix 秒 ]）加上 $more：最近看到的 4 個，同時間依 IP 排序；不合格的與 $exclude 列出的略過。
+     *
+     * @return array<string,int>
+     */
+    private static function learned( array $exclude, array $more = [] ): array {
         $value = YSCacheEarly::storedOption( self::LEARNED_OPTION );
-        $rows = [];
-        foreach ( is_array( $value ) ? $value : [] as $ip => $seen ) {
-            $ip = self::canonicalIp( (string) $ip );
-            if ( $ip !== '' && is_int( $seen ) && $seen > 0 && ! in_array( $ip, $exclude, true ) ) {
-                $rows[ $ip ] = max( $seen, $rows[ $ip ] ?? 0 );
+        $sources = [];
+        foreach ( [ is_array( $value ) ? $value : [], $more ] as $list ) {
+            foreach ( $list as $ip => $seen ) {
+                $ip = self::canonicalIp( (string) $ip );
+                if ( $ip !== '' && is_int( $seen ) && $seen > 0 && ! in_array( $ip, $exclude, true ) ) {
+                    $sources[ $ip ] = max( $seen, $sources[ $ip ] ?? 0 );
+                }
             }
         }
-        $sorted = [];
-        foreach ( $rows as $ip => $seen ) {
-            $sorted[] = [ (string) $ip, $seen ];
+        // 排序是穩定的：先依 IP，再依時間由新到舊。
+        ksort( $sources, SORT_STRING );
+        arsort( $sources, SORT_NUMERIC );
+        return array_slice( $sources, 0, self::MAX_CRON_SOURCES, true );
+    }
+
+    /**
+     * 學內部排程來源（3.8 節）：$seen 是最近 24 小時從本機或內部網段直接呼叫 wp-cron.php、沒有帶 cookie 的位址（YSCacheGuardStats::scanLogs()）。
+     * 呼叫 30 次以上的算，30 天沒再出現的移除；管理員排除的不記。drop-in 以它分辨系統排程（cron:int）與其他呼叫 wp-cron.php 的來源。
+     *
+     * @param array<string,array{0:int,1:int}> $seen [ IP => [ 次數, 最近一次的時間 ] ]
+     */
+    private static function learnCronSources( array $seen, int $now ): void {
+        $regular = array_filter( $seen, static fn ( array $row ): bool => $row[0] >= self::CRON_REQUESTS );
+        $sources = array_filter( self::learned( self::settings()['cron_exclude'], array_map( static fn ( array $row ): int => $row[1], $regular ) ),
+            static fn ( int $time ): bool => $time > $now - self::CRON_DAYS * 86400 );
+        if ( $sources !== ( YSCacheEarly::storedOption( self::LEARNED_OPTION ) ?? [] ) ) {
+            self::change( self::LEARNED_OPTION, $sources, false );
         }
-        usort( $sorted, static fn ( array $a, array $b ): int => $b[1] <=> $a[1] ?: strcmp( $a[0], $b[0] ) );
-        return array_column( array_slice( $sorted, 0, self::MAX_CRON_SOURCES ), 0 );
     }
 
     /** @return array{rev:int,time:int,admin:bool} */
@@ -1251,6 +1406,15 @@ final class YSCacheGuard {
             'time'  => is_int( $value['time'] ?? null ) && $value['time'] >= 0 ? $value['time'] : 0,
             'admin' => ( $value['admin'] ?? false ) === true,
         ];
+    }
+
+    /** 寫入 configPayload() 用到的選項；結果有變才遞增 rev（例如 PHP-FPM 只是重新啟動、W 沒變時，不必重寫 config.json）。 */
+    private static function change( string $option, array $value, bool $admin ): void {
+        $before = self::configPayload();
+        update_option( $option, $value, false );
+        if ( self::configPayload() !== $before ) {
+            self::bumpRev( $admin );
+        }
     }
 
     /** 遞增 rev；$admin 是這次改變是否來自管理員或命令列的動作（下一次改寫算 admin，不計入、不受一小時 6 次的上限）。 */

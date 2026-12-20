@@ -1,5 +1,5 @@
 <?php
-// DoS 防護的 WordPress 端（YSCacheGuard，設計 9.6 第 4、8、9 步）。這裡確認：
+// DoS 防護的 WordPress 端（YSCacheGuard，設計 9.6 第 4、8～11 步）。這裡確認：
 // - 防護資料夾：路徑規則、只在網頁請求建立（命令列不建立）、symlink、權限與擁有者檢查（3.4 節）；沒有觀察、也還沒算過快取儲存區的
 //   請求（ensure()、後台提示、停用外掛）不建立儲存區、不碰任何選項。
 // - config.json：結構與鍵的順序（configPayload() 的說明）、hash、同樣的設定寫兩次逐位元組相同、ensure() 只在不一致時重寫、
@@ -15,6 +15,10 @@
 //   不建立資料夾，頁面照常交給 WordPress；儲存區是 symlink 或 junction、標記是 symlink、儲存區屬於別的使用者或 POSIX 上群組與其他人
 //   有權限時不寫；錯誤處理器把 @ 壓下的警告變成例外也照常交給 WordPress；命令列不寫標記；設定頁與全站後台的提示（每個欄位都經過
 //   跳脫；別的 PHP 版本留下的標記不算）。
+// - 每小時彙總：只在觀察開啟時排程、同一時間只有一個程序在做、drop-in 看到的忙碌數併入 W、學內部排程來源，config.json 的內容有變才遞增
+//   rev（統計本身見 tests/guard-stats.php）。
+// - 狀態：只讀、不含金鑰；資料夾不能用的原因、drop-in 現在會不會記錄、防護自己的錯誤標記。打開分頁時的彙總：間隔與時間上限
+//   （分頁、WP-CLI 見 tests/guard-admin.php）。
 // - 停用外掛的清理；YS_CACHE_GUARD 為 false 時（子程序）完全不動作，讀取器失敗提示照常顯示。
 // Windows 沒有 posix 擴充：以 posix_geteuid() 替身，以及 YangSheep\Cache 命名空間裡的 is_link()、fileperms()、fileowner()、rename()、
 // chmod() 替身模擬 symlink、權限、擁有者與 rename 失敗，並記下設定的權限。真的連結在 Windows 以 mklink 建立（PHP 的 symlink() 要權限）。
@@ -86,6 +90,65 @@ namespace YangSheep\Cache {
         return \rename( $from, $to );
     }
 
+    /**
+     * 測試替身：防護資料夾不能用時（directory() 是空字串），程式不可以把檔名接在空字串後面去動磁碟根目錄的檔案。$GLOBALS['fake_files']
+     * 列出的根目錄檔案看起來存在，刪除與開啟只記在 root_files，不真的去碰。
+     */
+    function guard_test_root( string $path ): bool {
+        return preg_match( '~\A/[^/]*\z~', guard_test_key( $path ) ) === 1;
+    }
+
+    function is_file( $path ): bool {
+        return isset( $GLOBALS['fake_files'][ guard_test_key( (string) $path ) ] ) || \is_file( $path );
+    }
+
+    function unlink( string $path ): bool {
+        if ( guard_test_root( $path ) ) {
+            $GLOBALS['root_files'][] = $path;
+            return false;
+        }
+        return \unlink( $path );
+    }
+
+    function fopen( string $path, string $mode ) {
+        if ( guard_test_root( $path ) ) {
+            $GLOBALS['root_files'][] = $path;
+            return false;
+        }
+        return \fopen( $path, $mode );
+    }
+
+    /** 測試替身：$GLOBALS['fake_readonly'] 列出的路徑不能寫入。 */
+    function is_writable( string $path ): bool {
+        return ! isset( $GLOBALS['fake_readonly'][ guard_test_key( $path ) ] ) && \is_writable( $path );
+    }
+
+    /** 測試替身：$GLOBALS['fake_free'] 是磁碟剩餘的 bytes（false 是查不到）；記下查的路徑。 */
+    function disk_free_space( string $path ) {
+        $GLOBALS['free_paths'][] = guard_test_key( $path );
+        return $GLOBALS['fake_free'] ?? \disk_free_space( $path );
+    }
+
+    /** 測試替身：$GLOBALS['fake_now'] 是現在的 Unix 秒。 */
+    function time(): int {
+        return $GLOBALS['fake_now'] ?? \time();
+    }
+
+    /** 測試替身：$GLOBALS['clock_step'] 有值時，每讀一次時間就再快這麼多秒。 */
+    function microtime( bool $float = false ) {
+        if ( empty( $GLOBALS['clock_step'] ) ) {
+            return \microtime( $float );
+        }
+        $GLOBALS['clock_ahead'] = ( $GLOBALS['clock_ahead'] ?? 0.0 ) + $GLOBALS['clock_step'];
+        return \microtime( true ) + $GLOBALS['clock_ahead'];
+    }
+
+    /** 測試替身：記下 random_int() 的範圍，再照常執行。 */
+    function random_int( int $min, int $max ): int {
+        $GLOBALS['random_ranges'][] = [ $min, $max ];
+        return \random_int( $min, $max );
+    }
+
     /** 測試替身：記下 chmod() 設定的權限（$GLOBALS['chmods']，以路徑為鍵），再照常執行。 */
     function chmod( string $path, int $mode ): bool {
         $GLOBALS['chmods'][ guard_test_key( $path ) ] = $mode;
@@ -105,6 +168,7 @@ namespace YangSheep\Cache\Admin {
 namespace {
     use YangSheep\Cache\Database\YSCacheSettingsRepo as Repo;
     use YangSheep\Cache\YSCacheEarly as Early;
+    use YangSheep\Cache\YSCacheEarlyGuard as EarlyGuard;
     use YangSheep\Cache\YSCacheGuard as Guard;
     use YangSheep\Cache\YSCacheInvalidation as Invalidation;
     use YangSheep\Cache\YSCacheStorage as Storage;
@@ -352,6 +416,10 @@ namespace {
         return $GLOBALS['did_actions'][ $hook ] ?? 0;
     }
 
+    function is_admin(): bool {
+        return false;
+    }
+
     function current_user_can( string $capability ): bool {
         return $GLOBALS['can'] ?? true;
     }
@@ -394,9 +462,25 @@ namespace {
         return $text;
     }
 
+    /** 排程：$GLOBALS['cron'] 是 [ 掛勾 => [ 時間, 週期 ] ]；cron_reads 是查了幾次。 */
+    function wp_next_scheduled( string $hook ) {
+        $GLOBALS['cron_reads'] = ( $GLOBALS['cron_reads'] ?? 0 ) + 1;
+        return $GLOBALS['cron'][ $hook ][0] ?? false;
+    }
+
+    function wp_schedule_event( int $time, string $recurrence, string $hook ): bool {
+        $GLOBALS['cron'][ $hook ] = [ $time, $recurrence ];
+        return true;
+    }
+
     function wp_clear_scheduled_hook( string $hook ): int {
         $GLOBALS['cleared_hooks'][] = $hook;
+        unset( $GLOBALS['cron'][ $hook ] );
         return 0;
+    }
+
+    function wp_date( string $format, ?int $timestamp = null ) {
+        return gmdate( $format, $timestamp ?? time() );
     }
 
     function wp_json_encode( $data ) {
@@ -644,12 +728,12 @@ namespace {
 
     try {
         foreach ( [ 'YSCacheStorage', 'YSCacheEarlyStore', 'YSCacheEarlyRequest', 'YSCacheEarly', 'YSCacheInvalidation', 'YSCacheEmptyCart',
-            'YSCacheIntegrations', 'YSCacheAliases', 'Database/YSCacheSettingsRepo', 'YSCacheGuard' ] as $file ) {
+            'YSCacheIntegrations', 'YSCacheAliases', 'Database/YSCacheSettingsRepo', 'YSCacheEarlyGuard', 'YSCacheGuard', 'YSCacheGuardStats' ] as $file ) {
             require $repository . 'src/' . $file . '.php';
         }
         // 這支測試在命令列執行，但模擬網頁請求（命令列的部分另外切換）。
         set_static( Storage::class, 'sapi', 'fpm-fcgi' );
-        set_static( Guard::class, 'fpm', static function () {
+        set_static( EarlyGuard::class, 'fpm', static function () {
             return $GLOBALS['fpm_status'] ?? false;
         } );
         $early = Early::directory();
@@ -673,6 +757,11 @@ namespace {
             Guard::ensure();
             Guard::notePurge( 'site', 'settings' );
             Guard::touch();
+            Guard::schedule();
+            mkdir( $guardDir );
+            Guard::hourly();
+            expect_same( [ [], [], [ '.', '..' ] ], [ $GLOBALS['cron'] ?? [], $GLOBALS['cleared_hooks'] ?? [], scandir( $guardDir ) ], 'No hourly rollup' );
+            rmdir( $guardDir );
             expect_same( [ false, false, false ], [ Guard::saveSettings( [ 'mode' => 'observe' ], 'admin' ), Guard::writeConfig( 'admin' ), Guard::rescueOn() ],
                 'Nothing can turn the guard on' );
             expect_same( [ false, [] ], [ file_exists( $guardDir ), $GLOBALS['option_writes'] ], 'No folder and no option write' );
@@ -692,6 +781,7 @@ namespace {
         $invalidation->register();
         Guard::register();
         expect_same( [ [ [ Guard::class, 'ensure' ], 0, 1 ] ], $GLOBALS['hooks']['init'] ?? null, 'ensure() runs on init priority 1' );
+        expect_same( [ [ [ Guard::class, 'hourly' ], 0, 10 ] ], $GLOBALS['hooks'][ Guard::HOURLY_HOOK ] ?? null, 'hourly() runs on its own event' );
         expect_same( true, in_array( [ [ Guard::class, 'notices' ], 1, 10 ], $GLOBALS['hooks']['admin_notices'] ?? [], true ), 'The notices are registered' );
 
         // 一、沒有設定：觀察模式關閉，網頁請求的 ensure() 不建立資料夾、不查詢也不寫入任何選項；清除紀錄與 touch() 也不動作。
@@ -937,7 +1027,7 @@ namespace {
         set_static( Guard::class, 'separator', null );
         expect_same( [ 7, $written ], [ $GLOBALS['config_renames'], (string) file_get_contents( $config ) ],
             'So is a config.json that the group or others may read or write on POSIX hosts; a private one is left alone' );
-        // 這個程序建立的暫存檔不屬於資料夾的擁有者（沒有 posix 擴充，usable() 無從比對）：不用它，刪掉，寫入失敗。
+        // 這個程序建立的暫存檔不屬於資料夾的擁有者（沒有 posix 擴充，problem() 無從比對）：不用它，刪掉，寫入失敗。
         $GLOBALS['fake_owner_inside'][ key_of( $guardDir ) ] = posix_geteuid() + 1;
         expect_same( false, Guard::writeConfig( 'admin' ), 'A temporary file that belongs to another user is not used' );
         unset( $GLOBALS['fake_owner_inside'] );
@@ -1716,13 +1806,305 @@ namespace {
         }
         expect_same( [ 'victim.json' ], array_values( array_diff( scandir( $outside ) ?: [], [ '.', '..' ] ) ), 'Nothing was written outside the storage area' );
 
-        // 十四、YS_CACHE_GUARD 為 false（子程序）。
+        // 十四、每小時彙總。排程：觀察開啟時才有，已經排定時不動；ensure() 只在要重寫時確認。
+        $GLOBALS['fpm_status'] = false;
+        $GLOBALS['cron'] = [];
+        $quiet = [ 'workers' => 8, 'cron_sources' => [], 'cron_exclude' => [ '10.0.0.7' ], 'cf_ranges' => [], 'tele_routes' => [], 'tele_actions' => [] ];
+        guard_store( Guard::LEARNED_OPTION, [] );
+        guard_set_auto( [] );
+        Guard::saveSettings( [ 'mode' => 'off' ] + $quiet, 'admin' );
+        Guard::schedule();
+        expect_same( [], $GLOBALS['cron'], 'Nothing is scheduled with observation off' );
+        $GLOBALS['random_ranges'] = [];
+        expect_same( true, Guard::saveSettings( [ 'mode' => 'observe' ], 'admin' ), 'Turn observation on' );
+        expect_same( true, in_array( [ 180, 900 ], $GLOBALS['random_ranges'], true ), 'Spread the event over 3 to 15 minutes' );
+        [ $first, $recurrence ] = $GLOBALS['cron'][ Guard::HOURLY_HOOK ];
+        expect_same( [ 'hourly', true, true ], [ $recurrence, $first % 3600 >= 180 && $first % 3600 <= 900, $first > time() && $first <= time() + 3600 + 900 ],
+            'The rollup runs every hour, a few minutes after the hour' );
+        $GLOBALS['cron'][ Guard::HOURLY_HOOK ] = [ 123, 'hourly' ];
+        Guard::saveSettings( [ 'mode' => 'observe' ], 'admin' );
+        expect_same( 123, $GLOBALS['cron'][ Guard::HOURLY_HOOK ][0], 'An event that is already scheduled stays' );
+        guard_request();
+        $GLOBALS['cron'] = [];
+        $GLOBALS['cron_reads'] = 0;
+        guard_request();
+        expect_same( [ [], 0 ], [ $GLOBALS['cron'], $GLOBALS['cron_reads'] ], 'A request with a current config.json does not look at the schedule' );
+        Guard::touch( true );
+        guard_request();
+        expect_same( [ Guard::HOURLY_HOOK ], array_keys( $GLOBALS['cron'] ), 'Rewriting config.json puts a lost event back' );
+        expect_same( [ true, [] ], [ Guard::rescueOff( 'admin' ), $GLOBALS['cron'] ], 'Turning the guard off at once removes the event' );
+        expect_same( [ true, [ Guard::HOURLY_HOOK ] ], [ Guard::rescueOn(), array_keys( $GLOBALS['cron'] ) ], 'and turning it on again adds it' );
+        expect_same( [ true, [] ], [ Guard::saveSettings( [ 'mode' => 'off' ], 'admin' ), $GLOBALS['cron'] ], 'Turning observation off removes the event' );
+        $GLOBALS['cron'][ Guard::HOURLY_HOOK ] = [ 123, 'hourly' ];
+        Guard::hourly();
+        expect_same( [], $GLOBALS['cron'], 'An event left behind removes itself' );
+
+        // 彙總：計數檔併進統計；另一個程序正在做時不做；資料夾不能用時（排程以別的使用者從命令列跑）不做。
+        expect_same( true, Guard::saveSettings( [ 'mode' => 'observe' ], 'admin' ), 'Turn observation on again' );
+        unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
+        $hourAgo = time() - 10800;
+        $counts = $guardDir . '/cnt/' . gmdate( 'YmdH', $hourAgo ) . '-g0.json';
+        is_dir( $guardDir . '/cnt' ) || mkdir( $guardDir . '/cnt', 0700 );
+        file_put_contents( $counts, '{"n":{"anon|miss|2xx|admit":[5,50,40,20]}}' );
+        // 以共用鎖佔住：彙總要拿獨佔鎖才進不去（拿共用鎖的話兩者會同時進行）。
+        $busy = fopen( $guardDir . '/hourly.lock', 'c' );
+        flock( $busy, LOCK_SH );
+        Guard::hourly();
+        expect_same( [ true, false ], [ is_file( $counts ), isset( $GLOBALS['options'][ Guard::STATS_OPTION ] ) ], 'One rollup at a time' );
+        fclose( $busy );
+        $GLOBALS['fake_owner'] = [ key_of( $guardDir ) => 4242 ];
+        $GLOBALS['fake_files'] = [ '/w.seen' => true ];
+        $GLOBALS['root_files'] = [];
+        Guard::hourly();
+        Guard::collect( false );
+        unset( $GLOBALS['fake_owner'], $GLOBALS['fake_files'] );
+        expect_same( [ true, false, [] ], [ is_file( $counts ), isset( $GLOBALS['options'][ Guard::STATS_OPTION ] ), $GLOBALS['root_files'] ], 'No rollup without a usable folder' );
+        unlink( $guardDir . '/hourly.lock' );
+        Guard::hourly();
+        $rolled = json_decode( (string) $GLOBALS['options'][ Guard::STATS_OPTION ], true );
+        expect_same( [ false, [ 5, 50, 40, 20 ], 0600 ], [ is_file( $counts ), $rolled['days'][ gmdate( 'Y-m-d', $hourAgo ) ]['n']['anon|miss|2xx|admit'] ?? null,
+            $GLOBALS['chmods'][ key_of( $guardDir . '/hourly.lock' ) ] ?? null ], 'Roll up the counters' );
+        // WordPress 以掛勾執行這個事件：丟出例外會中斷同一次 wp-cron.php 裡其他外掛的排程。
+        unset( $GLOBALS['options'][ Guard::STATS_OPTION ] );
+        $GLOBALS['hooks']['added_option']['guard-test'] = [ static function (): void {
+            $GLOBALS['thrown'] = true;
+            throw new \RuntimeException( 'The database went away.' );
+        }, 0, 10 ];
+        Guard::hourly();
+        unset( $GLOBALS['hooks']['added_option']['guard-test'] );
+        expect_same( true, $GLOBALS['thrown'] ?? false, 'An error in the rollup stays inside' );
+
+        // W：drop-in 看到的忙碌數（w.seen）併進 W_seen，併完刪除；FPM 在那之後重新啟動過時不算。沒有改變 config.json 的內容時 rev 不變。
+        $noted = $guardDir . '/w.seen';
+        $revision = static fn (): array => [ $GLOBALS['options'][ Guard::REV_OPTION ]['rev'], $GLOBALS['options'][ Guard::REV_OPTION ]['admin'] ];
+        $workers = static fn (): array => [ Guard::configPayload()['workers'], Guard::configPayload()['workers_src'] ];
+        $hour = static function ( ?string $seen, int $age = 0 ) use ( $noted ): void {
+            if ( $seen !== null ) {
+                file_put_contents( $noted, $seen );
+                touch( $noted, time() - $age );
+            }
+            Guard::hourly();
+            expect_same( false, is_file( $noted ), 'w.seen is used once' );
+        };
+        guard_store( Guard::RUNTIME_OPTION, array_replace( $GLOBALS['options'][ Guard::RUNTIME_OPTION ], [ 'w_fpm' => 0, 'w_seen' => 0, 'fpm_start' => 0 ] ) );
+        [ $rev ] = $revision();
+        $hour( '12' );
+        expect_same( [ [ 12, 'seen' ], [ $rev + 1, false ] ], [ $workers(), $revision() ], 'More requests at once than the manual W raise it' );
+        $hour( '9' );
+        expect_same( [ [ 12, 'seen' ], [ $rev + 1, false ] ], [ $workers(), $revision() ], 'A smaller number changes nothing' );
+        foreach ( [ '999' => 256, 'x' => 8, '-5' => 8, '' => 8 ] as $seen => $expected ) {
+            guard_store( Guard::RUNTIME_OPTION, array_replace( $GLOBALS['options'][ Guard::RUNTIME_OPTION ], [ 'w_seen' => 0 ] ) );
+            $hour( (string) $seen );
+            expect_same( $expected, $workers()[0], 'w.seen is "' . $seen . '"' );
+        }
+        guard_store( Guard::RUNTIME_OPTION, array_replace( $GLOBALS['options'][ Guard::RUNTIME_OPTION ], [ 'w_seen' => 12, 'fpm_start' => 100 ] ) );
+        $started = time() - 100;
+        $GLOBALS['fpm_status'] = [ 'process-manager' => 'ondemand', 'start-time' => $started, 'total-processes' => 2, 'max-active-processes' => 2, 'max-children-reached' => 0 ];
+        $hour( '14', 101 );
+        expect_same( [ 8, 'manual' ], $workers(), 'After a restart of PHP-FPM the earlier numbers do not count' );
+        $hour( '14', 100 );
+        expect_same( [ 14, 'seen' ], $workers(), 'A number from the second of the restart counts' );
+        // W_seen 14 已知時，FPM 回報的 total processes 15 比它大也取（W_fpm）。
+        guard_store( Guard::RUNTIME_OPTION, array_replace( $GLOBALS['options'][ Guard::RUNTIME_OPTION ], [ 'w_seen' => 0 ] ) );
+        $GLOBALS['fpm_status']['total-processes'] = 13;
+        $hour( '14', 50 );
+        expect_same( [ [ 14, 'seen' ], 0 ], [ $workers(), $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['w_fpm'] ], 'Compare the total processes with the number seen' );
+        guard_store( Guard::RUNTIME_OPTION, array_replace( $GLOBALS['options'][ Guard::RUNTIME_OPTION ], [ 'w_seen' => 0, 'w_fpm' => 0 ] ) );
+        [ $rev ] = $revision();
+        $GLOBALS['fpm_status']['start-time'] = $started + 50;
+        $GLOBALS['fpm_status']['total-processes'] = 2;
+        $hour( null );
+        expect_same( [ $started + 50, $rev ], [ $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['fpm_start'], $revision()[0] ], 'A restart that leaves W alone does not rewrite config.json' );
+        $GLOBALS['fpm_status']['max-children-reached'] = 3;
+        $GLOBALS['fpm_status']['max-active-processes'] = 8;
+        Guard::hourly();
+        $rolled = json_decode( $GLOBALS['options'][ Guard::STATS_OPTION ], true );
+        expect_same( [ $rolled['t'], 3 ], $rolled['fpm'], 'The rollup keeps the reading of PHP-FPM' );
+
+        // 內部排程來源：24 小時內從內部網段呼叫 wp-cron.php 30 次以上；管理員排除的不記；30 天沒再出現的移除；最多 4 個。
+        $now = time();
+        $calls = static function ( array $counts ) use ( $guardDir, $now ): void {
+            $lines = '';
+            foreach ( $counts as $ip => [ $count, $last ] ) {
+                $row = array_replace( array_fill_keys( \YangSheep\Cache\YSCacheEarlyGuard::LOG_COLUMNS, '-' ), [ 't' => ( $now - $last ) * 1000, 'r' => 'cron', 'st' => 'priv', 'ip' => $ip ] );
+                $lines .= str_repeat( implode( "\t", $row ) . "\n", $count );
+            }
+            file_put_contents( $guardDir . '/log-0.tsv', $lines );
+            Guard::hourly();
+        };
+        $learned = static fn (): ?array => $GLOBALS['options'][ Guard::LEARNED_OPTION ] ?? null;
+        [ $rev ] = $revision();
+        unset( $GLOBALS['options'][ Guard::LEARNED_OPTION ] );
+        $GLOBALS['option_writes'] = [];
+        $calls( [ '10.0.0.5' => [ 29, 60 ], '10.0.0.7' => [ 40, 60 ] ] );
+        expect_same( [ null, $rev ], [ $learned(), $revision()[0] ], 'Too few calls, and an excluded address' );
+        $calls( [ '10.0.0.5' => [ 30, 60 ], '10.0.0.6' => [ 29, 60 ] ] );
+        expect_same( [ [ '10.0.0.5' => $now - 60 ], false, [ '10.0.0.5' ], [ $rev + 1, false ] ], [ $learned(), $GLOBALS['autoload'][ Guard::LEARNED_OPTION ], Guard::configPayload()['cron_sources'],
+            $revision() ], 'Learn the source of the system schedule' );
+        $calls( [ '10.0.0.5' => [ 30, 5 ] ] );
+        expect_same( [ [ '10.0.0.5' => $now - 5 ], [ $rev + 1, false ] ], [ $learned(), $revision() ], 'Seeing it again keeps config.json' );
+        $calls( [ '10.0.0.5' => [ 30, 90 ] ] );
+        expect_same( [ '10.0.0.5' => $now - 5 ], $learned(), 'The latest time never goes back' );
+        guard_store( Guard::LEARNED_OPTION, [ '10.0.0.8' => $now - 2592000 + 60, '10.0.0.9' => $now - 2592000, '10.0.0.5' => $now - 5 ] );
+        $calls( [] );
+        expect_same( [ '10.0.0.5' => $now - 5, '10.0.0.8' => $now - 2592000 + 60 ], $learned(), 'Forget a source after 30 days' );
+        $calls( [ '10.0.0.4' => [ 30, 20 ], '10.0.0.3' => [ 30, 20 ], '10.0.0.2' => [ 30, 30 ], '10.0.0.1' => [ 30, 40 ] ] );
+        expect_same( [ '10.0.0.5' => $now - 5, '10.0.0.3' => $now - 20, '10.0.0.4' => $now - 20, '10.0.0.2' => $now - 30 ], $learned(), 'Keep the four latest sources' );
+        guard_store( Guard::LEARNED_OPTION, 'broken' );
+        $calls( [] );
+        expect_same( [], $learned(), 'Replace a broken list' );
+        $GLOBALS['fpm_status'] = false;
+
+        // 十五、狀態（設定頁的分頁、診斷包與 WP-CLI 共用）：只讀。drop-in 是 YS CACHE 的，觀察開啟。
+        guard_set_auto( [] );
+        expect_same( true, Guard::saveSettings( [ 'mode' => 'observe' ] + $quiet, 'admin' ), 'Turn observation on' );
+        $dropin = WP_CONTENT_DIR . '/advanced-cache.php';
+        expect_same( true, Early::sync( $GLOBALS['ys_settings'] ), 'Attach the drop-in' );
+        guard_store( Guard::RUNTIME_OPTION, array_replace( $GLOBALS['options'][ Guard::RUNTIME_OPTION ], [ 'w_fpm' => 5, 'w_seen' => 11 ] ) );
+        guard_store( Guard::LEARNED_OPTION, [ '10.0.0.5' => time() ] );
+        guard_store( Guard::STATS_OPTION, '{"v":1,"t":7}' );
+        Guard::touch( true );
+        guard_request();
+        file_put_contents( $marker, json_encode( [ 't' => time() + 5, 'dropin' => Early::dropinId( (string) file_get_contents( $dropin ) ), 'class' => 'ParseError', 'message' => 'syntax error',
+            'file' => 'early-cache.php', 'line' => 12, 'php' => PHP_VERSION ] ) );
+        $GLOBALS['fpm_status'] = [ 'pool' => 'www', 'process manager' => 'ondemand', 'start time' => 1765000000, 'active processes' => 2, 'total processes' => 5, 'max active processes' => 6,
+            'max children reached' => 1, 'procs' => [ [ 'pid' => 7, 'request uri' => '/private/' ] ] ];
+        $GLOBALS['fake_free'] = 1234.0;
+        $GLOBALS['free_paths'] = [];
+        $GLOBALS['option_writes'] = [];
+        $listing = scandir( $guardDir );
+        $status = Guard::status();
+        expect_same( [ [], $listing, [ key_of( $guardDir ) ] ], [ $GLOBALS['option_writes'], scandir( $guardDir ), $GLOBALS['free_paths'] ], 'The status changes nothing' );
+        expect_same( [ 'mode' => 'observe', 'stopped' => false, 'early' => true, 'recording' => true, 'directory' => $guardDir, 'problem' => '', 'free' => 1234, 'rev' => $revision()[0],
+            'written' => filemtime( $config ), 'workers' => 11, 'source' => 'seen', 'manual' => 8, 'reported' => 5, 'seen' => 11 ], array_slice( $status, 0, 14, true ), 'The status' );
+        expect_same( [ 'fpm', 'cron', 'stats', 'error', 'reader' ], array_keys( array_slice( $status, 14, null, true ) ), 'The rest of the status' );
+        expect_same( [ 2, 1, false ], [ $status['fpm']['active-processes'], $status['fpm']['max-children-reached'], isset( $status['fpm']['procs'] ) ], 'PHP-FPM, without the list of requests' );
+        expect_same( [ [ '10.0.0.5' ], 7, null, 'ParseError', 12 ], [ $status['cron'], $status['stats']['t'], $status['error'], $status['reader']['class'], $status['reader']['line'] ], 'Sources, statistics and errors' );
+        $text = serialize( $status );
+        expect_same( [ false, false, 64, 64 ], [ str_contains( $text, $GLOBALS['options'][ Guard::SECRET_OPTION ] ), str_contains( $text, $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['salt_fp'] ),
+            strlen( $GLOBALS['options'][ Guard::SECRET_OPTION ] ), strlen( $GLOBALS['options'][ Guard::RUNTIME_OPTION ]['salt_fp'] ) ], 'No secret and no fingerprint of the salt' );
+        $GLOBALS['fpm_status'] = false;
+        $GLOBALS['fake_free'] = false;
+        expect_same( [ null, null ], [ Guard::status()['fpm'], Guard::status()['free'] ], 'No PHP-FPM status, and an unknown disk' );
+        unset( $GLOBALS['fake_free'] );
+        guard_unlink( $marker );
+        // 記錄與否以 drop-in 自己的讀法判斷：別的外掛的 drop-in、沒有 config.json、內容壞掉、寫著關閉。
+        $facts = static fn (): array => array_values( array_intersect_key( Guard::status(), [ 'early' => 1, 'recording' => 1, 'rev' => 1, 'written' => 1 ] ) );
+        $written = filemtime( $config );
+        $bytes = (string) file_get_contents( $config );
+        $ours = (string) file_get_contents( $dropin );
+        file_put_contents( $dropin, '<?php // another plugin' );
+        expect_same( [ false, false, $revision()[0], $written ], $facts(), 'The drop-in of another plugin' );
+        file_put_contents( $dropin, $ours );
+        $idle = substr( str_replace( '"mode":"observe"', '"mode":"off"', $bytes ), 0, - strlen( ',"hash":"' . str_repeat( 'x', 64 ) . '"}' ) );
+        file_put_contents( $config, $idle . ',"hash":"' . hash( 'sha256', $idle . '}' ) . '"}' );
+        touch( $config, $written );
+        expect_same( [ true, false, $revision()[0], $written ], $facts(), 'A config.json that says off' );
+        file_put_contents( $config, $bytes . ' ' );
+        expect_same( [ true, false, 0, 0 ], $facts(), 'A broken config.json' );
+        unlink( $config );
+        expect_same( [ true, false, 0, 0 ], $facts(), 'No config.json' );
+        // 立即停用：標記在就算，是 symlink 也一樣。
+        file_put_contents( $off, '' );
+        expect_same( [ true, 'observe' ], [ Guard::status()['stopped'], Guard::status()['mode'] ], 'guard.off is there' );
+        unlink( $off );
+        $GLOBALS['fake_links'][ key_of( $off ) ] = true;
+        expect_same( true, Guard::status()['stopped'], 'guard.off is a symlink' );
+        unset( $GLOBALS['fake_links'] );
+        file_put_contents( $config, $bytes );
+        // 資料夾不能用的原因：原因不是空的時候不看裡面的檔案，也不查磁碟。
+        $error = $guardDir . '/guard-error.json';
+        file_put_contents( $error, json_encode( [ 't' => time(), 'class' => 'TypeError', 'message' => 'Broken', 'file' => 'x.php', 'line' => 3, 'php' => '8.1.2' ] ) );
+        $reason = static function (): array {
+            $GLOBALS['free_paths'] = [];
+            $status = Guard::status();
+            return [ $status['problem'], $status['recording'], $status['written'], $status['free'], $status['error'] === null, $GLOBALS['free_paths'] ];
+        };
+        $blind = [ false, 0, null, true, [] ];
+        $GLOBALS['fake_links'][ key_of( $guardDir ) ] = true;
+        expect_same( array_merge( [ 'link' ], $blind ), $reason(), 'A symlinked folder' );
+        unset( $GLOBALS['fake_links'] );
+        $GLOBALS['fake_owner'][ key_of( $guardDir ) ] = posix_geteuid() + 1;
+        expect_same( array_merge( [ 'owner' ], $blind ), $reason(), 'The folder of another user' );
+        set_static( Storage::class, 'sapi', 'cli' );
+        expect_same( [ 'owner', null ], array_slice( $reason(), 0, 2 ), 'On the command line, another user cannot tell' );
+        unset( $GLOBALS['fake_owner'] );
+        $GLOBALS['fake_readonly'][ key_of( $guardDir ) ] = true;
+        expect_same( array_merge( [ 'write' ], $blind ), $reason(), 'A read-only folder' );
+        set_static( Storage::class, 'sapi', 'fpm-fcgi' );
+        unset( $GLOBALS['fake_readonly'] );
+        set_static( Guard::class, 'separator', '/' );
+        $GLOBALS['fake_perms'][ key_of( $guardDir ) ] = 040750;
+        expect_same( array_merge( [ 'mode' ], $blind ), $reason(), 'A folder that others may read' );
+        unset( $GLOBALS['fake_perms'] );
+        set_static( Guard::class, 'separator', null );
+        rename( $guardDir, $guardDir . '-away' );
+        expect_same( array_merge( [ 'missing' ], $blind ), $reason(), 'No folder' );
+        file_put_contents( $guardDir, '' );
+        expect_same( array_merge( [ 'file' ], $blind ), $reason(), 'A file instead of the folder' );
+        unlink( $guardDir );
+        rename( $guardDir . '-away', $guardDir );
+        $problem = new ReflectionMethod( Guard::class, 'problem' );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $problem->setAccessible( true );
+        }
+        expect_same( 'location', $problem->invoke( null, '' ), 'No usable storage root' );
+        // 防護自己的錯誤標記：24 小時內的才算；讀不懂時只有檔案的時間。
+        $GLOBALS['fake_now'] = time();
+        $record = [ 't' => $GLOBALS['fake_now'] - 86399, 'class' => 'TypeError', 'message' => str_repeat( 'm', 1200 ), 'file' => 'x.php', 'line' => 3, 'php' => '8.1.2' ];
+        $marked = static function ( $content ) use ( $error ): ?array {
+            file_put_contents( $error, is_string( $content ) ? $content : json_encode( $content ) );
+            touch( $error, $GLOBALS['fake_now'] - 50 );
+            return Guard::status()['error'];
+        };
+        $blank = [ 'class' => '', 'message' => '', 'file' => '', 'line' => 0, 'php' => '', 'dropin' => '' ];
+        expect_same( $record + [ 'dropin' => '' ], $marked( $record ), 'An error within 24 hours' );
+        expect_same( null, $marked( [ 't' => $GLOBALS['fake_now'] - 86400 ] + $record ), 'An error 24 hours ago' );
+        expect_same( [ 't' => $GLOBALS['fake_now'] - 50 ] + $blank, $marked( 'broken' ), 'A record that cannot be read' );
+        expect_same( [ 't' => $GLOBALS['fake_now'] - 50 ] + $blank, $marked( [ 't' => 'now', 'class' => [], 'message' => str_repeat( 'm', 1201 ), 'line' => '3' ] ), 'Values of the wrong type or too long' );
+        $GLOBALS['fake_links'][ key_of( $error ) ] = true;
+        expect_same( null, Guard::status()['error'], 'A symlink is not a record' );
+        unset( $GLOBALS['fake_links'] );
+        unlink( $error );
+        expect_same( null, Guard::status()['error'], 'No error' );
+        expect_same( [ 'Error: TypeError: Broken (x.php line 3, PHP 8.1.2).', 'Error: TypeError (x.php line 3, PHP 8.1.2).', '' ], [ Guard::errorDetail( [ 'message' => 'Broken' ] + $record ),
+            Guard::errorDetail( [ 'message' => '' ] + $record ), Guard::errorDetail( $blank ) ], 'The details of an error' );
+
+        // 打開分頁時先彙總一次：上次彙總是 10 分鐘以前（或時間在未來）時；併計數檔最多花 2 秒，沒併完的留給下一次。
+        foreach ( [ [ 0, false ], [ -599, false ], [ -600, true ], [ 599, false ], [ 600, true ] ] as [ $offset, $expected ] ) {
+            guard_store( Guard::STATS_OPTION, json_encode( [ 'v' => 1, 't' => $GLOBALS['fake_now'] + $offset ] ) );
+            $GLOBALS['option_writes'] = [];
+            $GLOBALS['cron'] = [];
+            Guard::refresh();
+            expect_same( [ $expected, [ Guard::HOURLY_HOOK ] ], [ in_array( Guard::STATS_OPTION, $GLOBALS['option_writes'], true ), array_keys( $GLOBALS['cron'] ) ], 'Opening the tab, last rollup ' . $offset . ' s away' );
+        }
+        $write = static function () use ( $guardDir ): void {
+            foreach ( [ 3, 4, 5 ] as $ago ) {
+                file_put_contents( $guardDir . '/cnt/' . gmdate( 'YmdH', $GLOBALS['fake_now'] - $ago * 3600 ) . '-g0.json', '{"n":{"anon|miss|2xx|admit":[1,1,1,1]}}' );
+            }
+        };
+        $write();
+        guard_store( Guard::STATS_OPTION, '' );
+        $GLOBALS['clock_step'] = 0.7;
+        Guard::refresh();
+        expect_same( 1, count( glob( $guardDir . '/cnt/*' ) ), 'Merging stops after two seconds' );
+        $write();
+        Guard::hourly();
+        expect_same( [], glob( $guardDir . '/cnt/*' ), 'The hourly event merges everything' );
+        unset( $GLOBALS['clock_step'], $GLOBALS['fake_now'] );
+        Guard::saveSettings( [ 'mode' => 'off' ], 'admin' );
+        guard_store( Guard::STATS_OPTION, '' );
+        $GLOBALS['option_writes'] = [];
+        Guard::refresh();
+        expect_same( [ [], [] ], [ $GLOBALS['option_writes'], $GLOBALS['cron'] ], 'Nothing happens with observation off' );
+
+        // 十六、YS_CACHE_GUARD 為 false（子程序）。
         [ $disabledCode, $disabledOutput ] = run_php( [ __FILE__, '--disabled' ] );
         expect_same( 0, $disabledCode, "YS_CACHE_GUARD false:\n" . $disabledOutput );
 
-        // 十五、停用外掛：刪除防護資料夾、取消排程、刪除 runtime 與 stats；保留管理員的設定與金鑰。
+        // 十七、停用外掛：刪除防護資料夾、取消排程、刪除 runtime 與 stats；保留管理員的設定與金鑰。
         expect_same( true, Guard::saveSettings( [ 'mode' => 'observe' ], 'admin' ), 'Turn observation on' );
-        mkdir( $guardDir . '/slots' );
+        is_dir( $guardDir . '/slots' ) || mkdir( $guardDir . '/slots' );
         file_put_contents( $guardDir . '/slots/g0', '' );
         file_put_contents( $off, '' );
         guard_store( Guard::STATS_OPTION, [ '20261216' => [] ] );
@@ -1732,11 +2114,15 @@ namespace {
         expect_same( [ false, false, true, true ], [ isset( $GLOBALS['options'][ Guard::RUNTIME_OPTION ] ), isset( $GLOBALS['options'][ Guard::STATS_OPTION ] ),
             isset( $GLOBALS['options'][ Guard::OPTION ] ), isset( $GLOBALS['options'][ Guard::SECRET_OPTION ] ) ], 'and the runtime values and statistics, not the settings or the secret' );
 
-        // 十六、翻譯：提示的中文與設計相同，.mo 已重新編譯。
+        // 十八、翻譯：提示的中文與設計相同，.mo 已重新編譯。
         $po = (string) file_get_contents( $repository . 'languages/ys-cache-zh_TW.po' );
         $mo = (string) file_get_contents( $repository . 'languages/ys-cache-zh_TW.mo' );
         foreach ( [
             'The early cache reader failed to load, so WordPress is generating every page.' => '提前快取的讀取器載入失敗，目前所有頁面都由 WordPress 產生。',
+            'Observation mode' => '觀察模式',
+            'Stop now' => '立即停用',
+            'Download diagnostics' => '下載診斷包',
+            'The number of PHP workers is not known yet. Enter pm.max_children from the PHP-FPM settings, or ask your host for it.' => '還不知道這個網站有多少個 PHP 工作程序。請填入 PHP-FPM 設定的 pm.max_children，或詢問主機商。',
         ] as $english => $chinese ) {
             expect_same( true, str_contains( $po, 'msgid "' . $english . "\"\nmsgstr \"" . $chinese . '"' ), 'The translation of: ' . $english );
             expect_same( true, str_contains( $mo, $english ) && str_contains( $mo, $chinese ), 'The compiled translation of: ' . $english );

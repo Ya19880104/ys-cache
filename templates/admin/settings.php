@@ -65,6 +65,7 @@ $sections = [
         'html' => __( 'HTML cache', 'ys-cache' ),
         'exclusions' => __( 'Exclusions', 'ys-cache' ),
         'opcache' => 'OPcache',
+        'guard' => __( 'DoS protection', 'ys-cache' ),
     ] ],
     'optimization' => [ __( 'Asset optimization', 'ys-cache' ), 'performance', [
         'css' => 'CSS',
@@ -918,6 +919,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
         </section>
         <div class="ys-cache-form-footer"><button type="submit" class="button button-primary"><?php esc_html_e( 'Save settings', 'ys-cache' ); ?></button></div>
     </form>
+    <?php \YangSheep\Cache\Admin\YSCacheGuardAdmin::render(); ?>
     </div>
     </div>
 </div>

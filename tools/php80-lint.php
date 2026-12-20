@@ -45,6 +45,7 @@ final class YSCachePhp80Lint {
         'src/YSCacheEarlyStore.php',
         'src/YSCacheEarlyOutput.php',
         'src/YSCachePreloadToken.php',
+        'src/YSCacheEarlyGuard.php',
     ];
 
     /**

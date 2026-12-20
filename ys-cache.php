@@ -59,6 +59,10 @@ register_deactivation_hook( __FILE__, static function (): void {
     \YangSheep\Cache\YSCacheWpConfig::restore();
 } );
 
+if ( defined( 'WP_CLI' ) && WP_CLI ) {
+    \WP_CLI::add_command( 'ys-cache guard', \YangSheep\Cache\YSCacheGuardCli::class );
+}
+
 \YangSheep\Cache\Migration\YSCacheImport::register( __FILE__ );
 if ( is_admin() ) {
     \YangSheep\Cache\Admin\YSCacheImportAdmin::register( __FILE__ );

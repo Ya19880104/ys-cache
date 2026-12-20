@@ -314,6 +314,43 @@ Keep WordPress Cron running to process queued changes. Content edits use a 15-se
 
 WooCommerce inventory updates clear the affected product and its published languages (with Weglot or ConveyThis, the translated copies show the old stock until they expire). A stock availability change also clears the shop, the product's category, tag, brand and attribute archives, and the front page. Grouped products that contain the product are cleared with it. The local HTML copies are cleared in the same request and preload renders them again. Server and CDN purges wait for the background window. Add pages that embed stock-sensitive content with the `ys_cache_stock_purge_urls` filter. Origin integrations that only support site-wide clearing leave automatic inventory purges to existing expiration and manual site-wide clearing.
 
+## DoS protection
+
+When more requests reach WordPress than there are PHP workers, the rest wait in line and the site slows down or shows errors. Observation mode records which requests keep the workers busy. It never blocks, delays or changes a request, and it is off by default.
+
+Observation mode needs the early cache. Pages that the early cache serves never reach WordPress and are not recorded. Every request passed on to WordPress is, including `admin-ajax.php`, the REST API and `wp-cron.php`.
+
+### Turn on observation mode
+
+1. Open **Cache settings → DoS protection**, turn on **Observation mode** and save. This tab has its own save button, and saving it does not clear the cache.
+2. If you know the site's PHP worker limit, enter it. It is `pm.max_children` in the PHP-FPM settings, and your host can tell you the number. Leave the field blank to detect the limit. YS CACHE uses the highest of three numbers: the one you entered, the limit PHP-FPM reports, and the most requests seen at the same time.
+3. Check that **Status** shows **On, recording requests**. If it does not, the notice at the top of the tab gives the reason.
+
+### What is recorded
+
+- **Requests.** One line for each request: time, duration, CPU time, memory, status code, the type of request, why it was not served from the cache, and roughly how many requests were running.
+- **Snapshots.** When the workers are nearly or completely busy, YS CACHE saves what is running at that moment, at most once a minute.
+- **Cache purges.** When a purge happened, how much it cleared and what started it. A purge of the whole site often explains a sudden load, because every page has to be rendered again.
+- **Daily totals.** Requests by type, duration and result. These are kept for 30 days in the WordPress database.
+
+Visitor IP addresses, cookies and query values are not stored. A visitor's address becomes a code made with a secret key of the site. In page paths, email addresses and long numbers are replaced with placeholders. Query strings are reduced to the names of their parameters.
+
+The records are in a folder next to the cache storage, outside the website folder. Purging the cache does not delete them. The folder usually stays below 20 MB, because new records replace the oldest ones. Deactivating YS CACHE deletes the folder and the daily totals.
+
+### Read the results
+
+**Status** shows the worker limit in use, how often PHP-FPM reached it, and what observation costs per request. **Download diagnostics** saves all records in one text file, which you can give to your host or developer. It names pages of the site and the internal servers that call `wp-cron.php`.
+
+PHP-FPM gives the most reliable numbers. If the tab says that PHP-FPM does not give its status, YS CACHE only has its own count of running requests.
+
+### Stop it
+
+**Stop now** ends recording with the next request. It stays off until you select **Turn on again**. If you cannot open the admin, use one of these:
+
+- With WP-CLI, run `wp ys-cache guard off` as the user that owns the website files. `wp ys-cache guard status`, `on` and `export --file=<file>` are also available.
+- Create an empty file named `guard.off` in the guard folder. The **Status** list shows where that folder is.
+- Add `define( 'YS_CACHE_GUARD', false );` to `wp-config.php`. This also hides the controls in the tab.
+
 ## 繁體中文
 
 ### LiteSpeed Cache（Beta）
@@ -627,3 +664,40 @@ YS CACHE 和 WP Rocket 一樣，把含 PixelYourSite 輸出的頁面當成一般
 請保持 WordPress Cron 運作，以處理排入佇列的變更。內容編輯先合併 15 秒，庫存變更先合併 60 秒，再由背景工作處理。連線中斷、限流和伺服器暫時錯誤會在 24 小時內逐步拉長重試間隔。若 Cron 錯過最後排定的時間，下一次執行會補做最後一次嘗試。停用訪客觸發 WP-Cron 的網站需要主機排程。提前命中 HTML 時，請求會在 WordPress 啟動排程前結束，因此多數造訪都命中快取的網站，也需要主機排程來執行預載。本機 HTML 每次讀取都會檢查到期時間。可在「快取設定 → HTML 快取」查看上次結果與下次嘗試時間。LiteSpeed 透過 HTTP 請求 `wp-cron.php`，讓背景工作能偵測伺服器快取。
 
 WooCommerce 庫存更新會清除受影響的商品頁及已發布的語系版本（使用 Weglot 或 ConveyThis 時，翻譯頁會顯示舊庫存，直到快取到期）。可售狀態改變時，也會清除商店、相關分類、標籤、品牌與商品屬性彙整頁，以及首頁。包含該商品的組合商品也一起清除。本機 HTML 快取會在同一個請求中清除，並由預載重新產生；伺服器與 CDN 清除則等背景合併時間後執行。若其他頁面嵌入會顯示庫存的內容，可以用 `ys_cache_stock_purge_urls` 加入清除範圍。若來源整合只支援整站清除，這些庫存變更會依原有快取效期更新，也可手動清除整站。
+
+### DoS 防護
+
+到達 WordPress 的請求比 PHP 工作程序多時，其餘的請求要排隊，網站會變慢或出現錯誤。觀察模式會記錄是哪些請求占用工作程序。它不會擋下、延後或改變任何請求，預設關閉。
+
+觀察模式需要提前快取。提前快取送出的頁面不會到達 WordPress，所以不記錄；交給 WordPress 的每個請求都會記錄，包括 `admin-ajax.php`、REST API 與 `wp-cron.php`。
+
+#### 開啟觀察模式
+
+1. 開啟「快取設定 → DoS 防護」，開啟「觀察模式」並儲存。這個分頁有自己的儲存按鈕，儲存時不會清除快取。
+2. 知道網站的 PHP 工作程序上限時，請填進去。它是 PHP-FPM 設定的 `pm.max_children`，可以詢問主機商。留空代表自動偵測。YS CACHE 使用這三個數字裡最大的：你填入的、PHP-FPM 回報的，以及同時看到的最大請求數。
+3. 確認「狀態」顯示「開啟，正在記錄請求」。若不是，分頁上方的提示會說明原因。
+
+#### 記錄的內容
+
+- **請求。** 每個請求一行：時間、耗時、CPU 時間、記憶體、狀態碼、請求的種類、沒有由快取送出的原因，以及當時大約有多少請求在執行。
+- **快照。** 工作程序快要用完或全部忙碌時，記下當時正在執行的請求，每分鐘最多一次。
+- **快取清除。** 清除的時間、範圍與觸發來源。清除全站之後，所有頁面都要重新產生，負載突然升高常常是這個原因。
+- **每日統計。** 依種類、耗時與結果統計的請求數，在 WordPress 資料庫保留 30 天。
+
+不會存下訪客的 IP、Cookie 與網址參數的值。訪客的位址只留下用網站金鑰算出的代碼；頁面路徑裡的電子郵件與長數字會換成代號；查詢字串只留參數名稱。
+
+紀錄放在快取儲存區旁邊的資料夾，位於網站資料夾之外，清除快取時不會刪除。新紀錄會取代最舊的，資料夾通常不到 20 MB。停用 YS CACHE 時會刪除這個資料夾與每日統計。
+
+#### 查看結果
+
+「狀態」列出目前使用的工作程序上限、PHP-FPM 碰到上限的次數，以及觀察每個請求的成本。「下載診斷包」把所有紀錄存成一個文字檔，可以交給主機商或工程師。檔案裡看得到網站的頁面，以及呼叫 `wp-cron.php` 的內部伺服器位址。
+
+PHP-FPM 提供的數字最可靠。分頁提示無法取得 PHP-FPM 的狀態時，YS CACHE 只有自己的請求計數可用。
+
+#### 停用
+
+「立即停用」從下一個請求起停止記錄，直到按下「重新開啟」。進不了後台時，可以用下列任一種方式：
+
+- 使用 WP-CLI，以網站檔案擁有者的身分執行 `wp ys-cache guard off`。另有 `wp ys-cache guard status`、`on` 與 `export --file=<檔案>`。
+- 在防護資料夾建立名為 `guard.off` 的空檔案。資料夾的位置列在「狀態」。
+- 在 `wp-config.php` 加上 `define( 'YS_CACHE_GUARD', false );`，分頁裡的控制項也會隱藏。

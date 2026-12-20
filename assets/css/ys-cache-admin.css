@@ -218,6 +218,14 @@
 .ys-cache-actions, .ys-cache-options { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
 .ys-cache-cdn .ys-cache-actions { margin-block-start: 12px; }
 .ys-cache-form-footer { margin-block-start: 16px; }
+.ys-cache-guard-workers { margin-block: 16px 4px; }
+.ys-cache-guard-workers label { display: block; margin-block-end: 5px; font-weight: 500; }
+.ys-cache-guard-workers input { width: 8rem; margin: 0; }
+.ys-cache-guard-status { margin: 0; border: 1px solid var(--ys-cache-border); border-radius: 6px; background: #fff; }
+.ys-cache-guard-status > div { display: grid; grid-template-columns: minmax(0, 13rem) minmax(0, 1fr); gap: 4px 16px; padding: 9px 12px; }
+.ys-cache-guard-status > div + div { border-block-start: 1px solid var(--ys-cache-border); }
+.ys-cache-guard-status dt { font-weight: 600; color: var(--ys-cache-accent-dark); }
+.ys-cache-guard-status dd { margin: 0; overflow-wrap: anywhere; }
 
 .ys-cache-switch {
     position: relative;
@@ -287,4 +295,5 @@
     .ys-cache-form { padding: 11px; }
     .ys-cache-card, .ys-cache-cdn { padding: 13px; }
     .ys-cache-cdn { padding-block-start: 27px; }
+    .ys-cache-guard-status > div { grid-template-columns: minmax(0, 1fr); }
 }
