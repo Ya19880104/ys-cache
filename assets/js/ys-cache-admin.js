@@ -375,6 +375,7 @@
             form.elements.enhance_clear_token.checked = false;
             refreshServerActions();
             refreshCdnRows();
+            startPreloadPolling();
         });
     });
 
@@ -495,9 +496,97 @@
                 output.replaceChildren();
                 const data = await request('ys_cache_purge', { scope: button.dataset.purge });
                 showResults(data.results, output);
+                startPreloadPolling();
             }, feedback);
         }
     });
+    // 預載狀態自動更新：至少間隔 15 秒，只在分頁可見時更新；佇列清空且沒有待展開的整批預載時停止。
+    const PRELOAD_POLL_MS = 15000;
+    let preloadTimer = null;
+    let preloadPolling = false;
+    let preloadInFlight = false;
+    let preloadWaitingVisible = false;
+    let preloadLastPollAt = Date.now();
+    let preloadFailures = 0;
+
+    const preloadStatusBox = () => document.getElementById('ys-cache-preload-status');
+
+    const stopPreloadPolling = () => {
+        preloadPolling = false;
+        preloadWaitingVisible = false;
+        if (preloadTimer !== null) {
+            clearTimeout(preloadTimer);
+            preloadTimer = null;
+        }
+    };
+
+    const schedulePreloadPoll = (delay = PRELOAD_POLL_MS) => {
+        if (!preloadPolling || preloadInFlight) return;
+        if (preloadTimer !== null) clearTimeout(preloadTimer);
+        preloadTimer = setTimeout(pollPreloadStatus, Math.max(PRELOAD_POLL_MS, delay));
+    };
+
+    const pollPreloadStatus = async () => {
+        preloadTimer = null;
+        if (!preloadPolling || preloadInFlight) return;
+        if (document.visibilityState !== 'visible') {
+            preloadWaitingVisible = true;
+            return;
+        }
+        const current = preloadStatusBox();
+        if (!current) {
+            stopPreloadPolling();
+            return;
+        }
+        preloadInFlight = true;
+        preloadLastPollAt = Date.now();
+        try {
+            const data = await request('ys_cache_preload_status', {});
+            preloadFailures = 0;
+            const target = preloadStatusBox();
+            if (target && typeof data.html === 'string') {
+                if (data.html.trim() === '') {
+                    target.remove();
+                    stopPreloadPolling();
+                    return;
+                }
+                const holder = document.createElement('template');
+                holder.innerHTML = data.html.trim();
+                const replacement = holder.content.firstElementChild;
+                if (replacement) target.replaceWith(replacement);
+            }
+            if (!data.active || !preloadStatusBox()) {
+                stopPreloadPolling();
+            }
+        } catch {
+            if (++preloadFailures >= 3) stopPreloadPolling();
+        } finally {
+            preloadInFlight = false;
+            if (preloadPolling) schedulePreloadPoll(PRELOAD_POLL_MS);
+        }
+    };
+
+    const startPreloadPolling = () => {
+        if (preloadPolling || !preloadStatusBox()) return;
+        preloadPolling = true;
+        preloadFailures = 0;
+        preloadWaitingVisible = false;
+        preloadLastPollAt = Date.now();
+        schedulePreloadPoll(PRELOAD_POLL_MS);
+    };
+
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible' || !preloadPolling || !preloadWaitingVisible || preloadInFlight) return;
+        preloadWaitingVisible = false;
+        const remaining = PRELOAD_POLL_MS - (Date.now() - preloadLastPollAt);
+        if (remaining <= 0) {
+            pollPreloadStatus();
+        } else {
+            if (preloadTimer !== null) clearTimeout(preloadTimer);
+            preloadTimer = setTimeout(pollPreloadStatus, remaining);
+        }
+    });
+
     const activeTab = window.location.hash.replace(/^#ys-cache-panel-/, '');
     selectTab(activeTab === 'enhance' ? 'ys-cloud' : activeTab || 'html', false);
     validateLifetime();
@@ -506,6 +595,9 @@
     });
     refreshServerActions();
     refreshCdnRows();
+    if (preloadStatusBox()?.dataset.preloadActive === '1') {
+        startPreloadPolling();
+    }
     if (admin.dataset.hasEnhance === '1') {
         const check = admin.querySelector('[data-enhance="status"]');
         run(check, () => checkEnhance('status'), enhanceStatus);

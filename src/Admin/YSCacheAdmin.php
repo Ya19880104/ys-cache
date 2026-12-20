@@ -3,6 +3,7 @@
 namespace YangSheep\Cache\Admin;
 
 use YangSheep\Cache\YSCache;
+use YangSheep\Cache\YSCacheCatchUp;
 use YangSheep\Cache\YSCacheCdnDiscovery;
 use YangSheep\Cache\YSCacheEarly;
 use YangSheep\Cache\YSCacheEarlyStore;
@@ -19,6 +20,9 @@ use YangSheep\Cache\YSCacheWpConfig;
 defined( 'ABSPATH' ) || exit;
 
 final class YSCacheAdmin {
+    public const PRELOAD_NOW = 'ys_cache_preload_now';
+    public const PRELOAD_RESULT = 'ys-cache-preload';
+
     public static function register(): void {
         YSCacheWpConfig::register();
         YSCachePostAdmin::register();
@@ -28,6 +32,9 @@ final class YSCacheAdmin {
         add_action( 'wp_ajax_ys_cache_purge', [ self::class, 'purge' ] );
         add_action( 'wp_ajax_ys_cache_enhance', [ self::class, 'enhance' ] );
         add_action( 'wp_ajax_ys_cache_cdn_discover', [ self::class, 'discoverCdn' ] );
+        add_action( 'wp_ajax_ys_cache_preload_status', [ self::class, 'preloadStatus' ] );
+        add_action( 'admin_post_' . self::PRELOAD_NOW, [ self::class, 'handlePreloadNow' ] );
+        add_filter( 'removable_query_args', static fn ( array $names ): array => array_merge( $names, [ self::PRELOAD_RESULT ] ) );
         add_filter( 'plugin_action_links_' . plugin_basename( YS_CACHE_FILE ), static function ( array $links ): array {
             array_unshift( $links, '<a href="' . esc_url( self::url() ) . '">' . esc_html__( 'Settings', 'ys-cache' ) . '</a>' );
             return $links;
@@ -71,7 +78,7 @@ final class YSCacheAdmin {
         $earlyActive = YSCacheEarly::active( $settings );
         $earlyStats = $earlyActive ? YSCacheEarlyStore::stats( YSCacheEarly::directory() ) : null;
         $preloadStatus = ! empty( $settings['preload'] ) && self::preloadSupports( 'status' ) ? YSCachePreload::status() : null;
-        $jobLateness = YSCacheCatchUp::lateness();
+        $jobLateness = class_exists( YSCacheCatchUp::class ) ? YSCacheCatchUp::lateness() : null;
         $preloadSchedule = $preloadStatus !== null && $earlyActive && self::preloadSupports( 'schedule' ) ? YSCachePreload::schedule() : null;
         // 這個頁面載入時（admin_init）已經試過在 wp-config.php 開啟 WP_CACHE：結果與要自己修改的檔案。
         $wpConfigStatus = YSCacheWpConfig::status();
@@ -424,5 +431,229 @@ final class YSCacheAdmin {
             wp_send_json_error( [ 'message' => __( 'Invalid purge scope.', 'ys-cache' ) ], 400 );
         }
         wp_send_json_success( [ 'results' => YSCache::purge( $scope ) ] );
+    }
+
+    /**
+     * 設定頁「立即預載」表單動作：只排入整批預載（enqueueAll() 會在 shutdown 寫入佇列），不直接執行預載也不送迴路請求。
+     */
+    public static function handlePreloadNow(): void {
+        if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'POST' || ! current_user_can( 'manage_options' ) ) {
+            wp_die( esc_html__( 'You do not have permission to start preloading.', 'ys-cache' ), '', [ 'response' => 403 ] );
+        }
+        check_admin_referer( self::PRELOAD_NOW );
+        $settings = YSCache::settings();
+        if ( ! empty( $settings['preload'] ) && YSCacheEarly::active( $settings ) && self::preloadSupports( 'enqueueAll' ) ) {
+            YSCachePreload::enqueueAll();
+            $result = 'queued';
+        } else {
+            $result = 'unavailable';
+        }
+        wp_safe_redirect( add_query_arg( self::PRELOAD_RESULT, $result, self::url() ) );
+        exit;
+    }
+
+    /** 設定頁預載狀態自動更新端點（只給登入的管理員，驗證 nonce，回傳與初次載入完全相同的 HTML）。 */
+    public static function preloadStatus(): void {
+        self::authorize();
+        $settings = YSCache::settings();
+        $earlyActive = YSCacheEarly::active( $settings );
+        $earlyStats = $earlyActive ? YSCacheEarlyStore::stats( YSCacheEarly::directory() ) : null;
+        $preloadStatus = ! empty( $settings['preload'] ) && self::preloadSupports( 'status' ) ? YSCachePreload::status() : null;
+        $jobLateness = class_exists( YSCacheCatchUp::class ) ? YSCacheCatchUp::lateness() : null;
+        wp_send_json_success( [
+            'html'   => self::preloadStatusHtml( $settings, $preloadStatus, $earlyStats, $jobLateness, $earlyActive ),
+            'active' => self::preloadStatusActive( $preloadStatus ),
+        ] );
+    }
+
+    /** 預載佇列是否仍在進行中（有待處理網址或已排入待展開的整批預載，且未因 PixelYourSite 暫停）。 */
+    public static function preloadStatusActive( ?array $preloadStatus ): bool {
+        if ( $preloadStatus === null || self::preloadPaused( $preloadStatus ) ) {
+            return false;
+        }
+        return max( 0, (int) ( $preloadStatus['pending'] ?? 0 ) ) > 0 || ! empty( $preloadStatus['full'] );
+    }
+
+    /** 「立即預載」導回設定頁後顯示一次性的結果通知。 */
+    public static function preloadNotice(): void {
+        $result = $_GET[ self::PRELOAD_RESULT ] ?? '';
+        if ( ! is_string( $result ) ) {
+            return;
+        }
+        if ( $result === 'queued' ) {
+            echo '<div class="notice notice-success is-dismissible" data-preload-notice="queued"><p>'
+                . esc_html__( 'A full preload of all public pages has been queued and will start on the next run.', 'ys-cache' )
+                . '</p></div>';
+        } elseif ( $result === 'unavailable' ) {
+            echo '<div class="notice notice-warning is-dismissible" data-preload-notice="unavailable"><p>'
+                . esc_html__( 'Preload could not be queued because preloading or the early cache is not active.', 'ys-cache' )
+                . '</p></div>';
+        }
+    }
+
+    /**
+     * 產生設定頁的預載狀態區塊 HTML：初次載入（templates/admin/settings.php）與自動更新（wp_ajax_ys_cache_preload_status）共用，
+     * 確保兩條路輸出完全相同的標記。
+     */
+    public static function preloadStatusHtml( array $settings, ?array $preloadStatus, ?array $earlyStats, ?array $jobLateness, bool $earlyActive ): string {
+        if ( $preloadStatus === null && $earlyStats === null ) {
+            return '';
+        }
+        $active = self::preloadStatusActive( $preloadStatus );
+        $showPreloadNow = ! empty( $settings['preload'] ) && $earlyActive && self::preloadSupports( 'enqueueAll' );
+        ob_start();
+        ?>
+        <div id="ys-cache-preload-status" data-preload-status data-preload-active="<?php echo $active ? '1' : '0'; ?>">
+            <?php if ( $preloadStatus !== null ) : ?>
+                <?php
+                $preloadPending = number_format_i18n( max( 0, (int) ( $preloadStatus['pending'] ?? 0 ) ) );
+                $preloadLastRun = (int) ( $preloadStatus['last_run'] ?? 0 );
+                $preloadRendered = max( 0, (int) ( $preloadStatus['last_rendered'] ?? 0 ) );
+                // 上次預載錯誤：路徑解碼、裝置與原因翻譯後的說明（舊版只記下英文說明時照原樣顯示）。
+                $preloadError = self::preloadError( $preloadStatus );
+                $preloadPace = isset( $preloadStatus['pace'] ) && is_numeric( $preloadStatus['pace'] ) ? (float) $preloadStatus['pace'] : null;
+                $preloadSeen = max( 0, (int) ( $preloadStatus['seen'] ?? 0 ) );
+                ?>
+                <p class="description"><?php
+                    if ( $preloadLastRun > 0 ) {
+                        echo esc_html( sprintf(
+                            /* translators: 1: number of pages waiting to preload, 2: date and time, 3: number of pages rendered. */
+                            _n( 'Preload queue: %1$s pending. Last run: %2$s, %3$s page rendered.', 'Preload queue: %1$s pending. Last run: %2$s, %3$s pages rendered.', $preloadRendered, 'ys-cache' ),
+                            $preloadPending,
+                            wp_date( 'Y-m-d H:i:s', $preloadLastRun ),
+                            number_format_i18n( $preloadRendered )
+                        ) );
+                    } else {
+                        /* translators: %s: number of pages waiting to preload. */
+                        echo esc_html( sprintf( __( 'Preload queue: %s pending. Preload has not run yet.', 'ys-cache' ), $preloadPending ) );
+                    }
+                ?></p>
+                <?php // PixelYourSite 讓預載暫停時，完整預載的旗標會留著但不會執行，只顯示暫停的說明。 ?>
+                <?php if ( ! empty( $preloadStatus['full'] ) && ! self::preloadPaused( $preloadStatus ) ) : ?>
+                    <p class="description"><?php esc_html_e( 'A full preload of all public pages starts on the next run.', 'ys-cache' ); ?></p>
+                <?php endif; ?>
+                <?php if ( $preloadPace !== null ) : ?>
+                    <?php
+                    $paceSentences = [
+                        sprintf(
+                            /* translators: %s: average preload response time in seconds, formatted to one decimal place. */
+                            __( 'Average preload response time: %s seconds.', 'ys-cache' ),
+                            number_format_i18n( $preloadPace, 1 )
+                        ),
+                    ];
+                    if ( $preloadPace > 2.0 ) {
+                        $paceSentences[] = __( 'Preload is running slower because pages respond slowly.', 'ys-cache' );
+                    }
+                    ?>
+                    <p class="description" data-preload-pace><?php echo esc_html( self::sentences( $paceSentences ) ); ?></p>
+                <?php endif; ?>
+                <?php if ( $preloadSeen > 0 ) : ?>
+                    <p class="description" data-preload-seen><?php
+                        echo esc_html( sprintf(
+                            /* translators: %s: number of addresses learned from visitors. */
+                            _n( '%s address learned from visitors is preloaded after the listed pages.', '%s addresses learned from visitors are preloaded after the listed pages.', $preloadSeen, 'ys-cache' ),
+                            number_format_i18n( $preloadSeen )
+                        ) );
+                    ?></p>
+                <?php endif; ?>
+                <?php if ( $preloadError !== '' ) : ?>
+                    <p class="description" data-preload-error><?php echo esc_html( $preloadError ); ?></p>
+                <?php endif; ?>
+                <?php
+                $preloadCoverage = is_array( $preloadStatus['coverage'] ?? null ) ? $preloadStatus['coverage'] : null;
+                $preloadSkipped = max( 0, (int) ( $preloadStatus['skipped'] ?? 0 ) );
+                $preloadNotes = is_array( $preloadStatus['notes'] ?? null ) ? $preloadStatus['notes'] : [];
+                ?>
+                <?php if ( $preloadCoverage !== null && (int) $preloadCoverage['paths'] > 0 ) : ?>
+                    <p class="description" data-preload-coverage><?php
+                        echo esc_html( sprintf(
+                            /* translators: 1: date and time, 2: number of preload addresses, 3: addresses cached for desktop, 4: addresses cached for phones. */
+                            _n( 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload address.', 'Coverage after the full preload (%1$s): desktop %3$s and phone %4$s of %2$s preload addresses.', (int) $preloadCoverage['paths'], 'ys-cache' ),
+                            wp_date( 'Y-m-d H:i', (int) $preloadCoverage['at'] ),
+                            number_format_i18n( (int) $preloadCoverage['paths'] ),
+                            number_format_i18n( (int) $preloadCoverage['desktop'] ),
+                            number_format_i18n( (int) $preloadCoverage['phone'] )
+                        ) );
+                    ?></p>
+                <?php endif; ?>
+                <?php
+                $preloadQuery = is_array( $preloadStatus['query'] ?? null ) ? $preloadStatus['query'] : null;
+                $preloadQueryCount = $preloadQuery !== null ? max( 0, (int) $preloadQuery['count'] ) : 0;
+                $preloadQueryExample = $preloadQueryCount > 0 && is_string( $preloadQuery['examples'][0] ?? null ) ? $preloadQuery['examples'][0] : '';
+                ?>
+                <?php if ( $preloadQueryCount > 0 && $preloadQueryExample !== '' ) : ?>
+                    <p class="description" data-preload-query><?php
+                        echo esc_html( sprintf(
+                            /* translators: 1: number of addresses, 2: an example address with a query string. */
+                            _n( '%1$s public address has a query string that is not cached separately, for example %2$s, so WordPress renders it on every visit and preload skips it.', '%1$s public addresses have a query string that is not cached separately, for example %2$s, so WordPress renders them on every visit and preload skips them.', $preloadQueryCount, 'ys-cache' ),
+                            number_format_i18n( $preloadQueryCount ),
+                            // 例子截在 300 位元組，可能切在百分比編碼的中文字中間：解碼後去掉殘缺的位元組，不讓整段說明變成空白。
+                            self::displayPath( $preloadQueryExample )
+                        ) );
+                    ?></p>
+                <?php endif; ?>
+                <?php if ( $preloadSkipped > 0 ) : ?>
+                    <p class="description" data-preload-skipped><?php
+                        echo esc_html( sprintf(
+                            /* translators: %s: number of pages. */
+                            _n( '%s page redirects, no longer exists or cannot be cached. Preload checks it again after 6 hours or when it is purged.', '%s pages redirect, no longer exist or cannot be cached. Preload checks them again after 6 hours or when they are purged.', $preloadSkipped, 'ys-cache' ),
+                            number_format_i18n( $preloadSkipped )
+                        ) );
+                    ?></p>
+                    <?php if ( $preloadNotes ) : ?>
+                        <ul class="ys-cache-preload-notes">
+                            <?php foreach ( $preloadNotes as $notePath => $note ) : ?>
+                                <li><code><?php echo esc_html( self::displayPath( (string) $notePath ) ); ?></code> <?php echo esc_html( is_array( $note ) ? self::preloadNote( $note ) : '' ); ?></li>
+                            <?php endforeach; ?>
+                        </ul>
+                    <?php endif; ?>
+                <?php endif; ?>
+                <?php // 預載與其他背景工作（清除其他頁面、Enhance 重試、防護彙總…）任何一項等 WP-Cron 太久都在這裡提醒。 ?>
+                <?php if ( is_array( $jobLateness ) && ! empty( $jobLateness['late'] ) ) : ?>
+                    <div class="notice notice-warning inline" data-preload-overdue data-jobs-overdue>
+                        <p><?php
+                            $lateJobs = [];
+                            foreach ( $jobLateness['hooks'] as $lateHook => $lateSeconds ) {
+                                $label = class_exists( YSCacheCatchUp::class ) ? YSCacheCatchUp::label( (string) $lateHook ) : (string) $lateHook;
+                                $lateJobs[] = $label . ' (' . human_time_diff( time() - (int) $lateSeconds, time() ) . ')';
+                            }
+                            echo esc_html( self::sentences( [
+                                sprintf(
+                                    /* translators: %s: list of background jobs, each with how long it has been waiting, such as "Preload (2 hours)". */
+                                    __( 'Background jobs have been waiting for WP-Cron: %s.', 'ys-cache' ),
+                                    implode( ', ', $lateJobs )
+                                ),
+                                ! empty( $jobLateness['cron_disabled'] )
+                                    ? __( 'WP-Cron is disabled on this site (DISABLE_WP_CRON), so a server cron job must request wp-cron.php every minute, for example:', 'ys-cache' )
+                                    : __( 'WP-Cron only runs when a visit reaches WordPress, and cached pages never do. Add a server cron job that requests wp-cron.php every minute, for example:', 'ys-cache' ),
+                            ] ) );
+                        ?></p>
+                        <p><code><?php echo esc_html( '* * * * * curl -fsS -o /dev/null ' . site_url( 'wp-cron.php' ) ); ?></code></p>
+                        <p class="description"><?php
+                            echo esc_html( ! empty( $jobLateness['last'] )
+                                /* translators: %s: date and time. */
+                                ? sprintf( __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. Last catch-up: %s.', 'ys-cache' ), wp_date( 'Y-m-d H:i:s', (int) $jobLateness['last'] ) )
+                                : __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. It has not been needed yet.', 'ys-cache' ) );
+                        ?></p>
+                    </div>
+                <?php endif; ?>
+            <?php endif; ?>
+            <?php if ( $earlyStats !== null ) : ?>
+                <?php $earlyEntries = max( 0, (int) ( $earlyStats['entries'] ?? 0 ) ); ?>
+                <p class="description"><?php
+                    echo esc_html( sprintf(
+                        /* translators: 1: number of cached page entries, 2: storage size such as 2 MB. */
+                        _n( 'Early cache storage: %1$s entry, %2$s.', 'Early cache storage: %1$s entries, %2$s.', $earlyEntries, 'ys-cache' ),
+                        number_format_i18n( $earlyEntries ),
+                        size_format( max( 0, (int) ( $earlyStats['bytes'] ?? 0 ) ), 1 )
+                    ) );
+                ?></p>
+            <?php endif; ?>
+            <?php if ( $showPreloadNow ) : ?>
+                <p class="ys-cache-actions"><button type="submit" class="button" form="ys-cache-preload-now" data-preload-now><?php esc_html_e( 'Preload now', 'ys-cache' ); ?></button></p>
+            <?php endif; ?>
+        </div>
+        <?php
+        return (string) ob_get_clean();
     }
 }
