@@ -1,7 +1,8 @@
 <?php
 // 排程遲到補作業（YSCacheCatchUp）。WordPress 函式、資料庫與排程清單都是替身。這裡確認：
 // - 到期判斷：超過 60 秒才補、只認 YS CACHE 自己的事件、排程清單裡的 version 鍵不影響。
-// - 觸發：只有已登入的後台請求；訪客、WP-Cron、補作業請求本身、WP-CLI 都不掛；常數與篩選器能關閉。
+// - 觸發：每個載入 WordPress 的網頁請求都掛 shutdown；已登入的後台請求看所有自有事件，其他請求（訪客、REST）只看單次事件；
+//   WP-Cron、補作業請求本身、預載抓頁面的請求、WP-CLI 都不掛；停用 WP-Cron 時逾時 10 秒就補；常數與篩選器能關閉。
 // - 鎖：INSERT IGNORE 加「值相同才更新」；同時兩個請求只有一個派送，鎖到期後可以再搶，被別人先接手時放棄。
 // - token：時間格式、前後 120 秒、竄改。
 // - 端點：只跑到期的自有事件，週期事件先重新排程再刪除再執行，單次事件刪除；別的程序先接手的事件略過。
@@ -23,6 +24,12 @@ namespace YangSheep\Cache {
         public static int $wait = 0;
         /** 輪不輪得到這個請求（真的類別看開始鎖與 preload-run.lock，tests/preload.php 驗證）。 */
         public static bool $turn = true;
+        /** 這次請求是預載抓頁面的請求（真的類別驗證簽章標頭）。 */
+        public static bool $preloadRequest = false;
+
+        public static function isPreloadRequest(): bool {
+            return self::$preloadRequest;
+        }
 
         public static function loopbackWait( int $now ): int {
             return self::$wait;
@@ -267,13 +274,49 @@ namespace {
     CatchUp::maybeDispatch();
     expect_same( 1, count( $GLOBALS['posts'] ), 'The lock allows one dispatch a minute' );
 
-    // 訪客不觸發。
+    // 訪客只補單次事件（有變更等著處理才會排入的工作），週期事件留給 WP-Cron、主機排程與後台。
+    $reset();
+    $GLOBALS['cron'] = [ time() - 600 => $event( 'ys_cache_preload', 'ys_cache_every_minute' ), time() - 900 => $event( 'ys_cache_prune', 'hourly' ) ];
+    $GLOBALS['logged_in'] = false;
+    $GLOBALS['admin'] = false;
+    CatchUp::maybeDispatch();
+    expect_same( [], $GLOBALS['posts'], 'A visitor does not dispatch for late recurring jobs (preload, cleanup)' );
+    expect_same( [], $GLOBALS['wpdb']->rows, 'And does not even take the lock' );
+    $GLOBALS['cron'][ time() - 61 ] = $event( 'ys_cache_tagged_pages' );
+    CatchUp::maybeDispatch();
+    expect_same( 1, count( $GLOBALS['posts'] ), 'A visitor dispatches when a job left by a change is late (clearing other pages)' );
+    expect_same( 'ys_cache_catchup', $GLOBALS['posts'][0][1]['body']['action'], 'The same catch-up request as from the admin area' );
+    CatchUp::maybeDispatch();
+    expect_same( 1, count( $GLOBALS['posts'] ), 'The lock still allows one dispatch a minute' );
+    // 單次與週期事件排在同一個時間：有單次的就算。
+    $reset();
+    $GLOBALS['logged_in'] = false;
+    $GLOBALS['admin'] = false;
+    $GLOBALS['cron'] = [ time() - 120 => $event( 'ys_cache_retry_enhance_purge', 'ys_cache_purge_recovery', [ 'ys_cache_purge_recovery' ] ) ];
+    $GLOBALS['cron'][ time() - 120 ]['ys_cache_retry_enhance_purge'][ md5( 'retry' ) ] = [ 'schedule' => false, 'args' => [ 'retry' ] ];
+    CatchUp::maybeDispatch();
+    expect_same( 1, count( $GLOBALS['posts'] ), 'A single retry next to the recurring recovery event counts' );
+    expect_same( [ 'ys_cache_retry_enhance_purge' => 120 ], CatchUp::overdue( $GLOBALS['cron'], time(), true ), 'overdue() with singleOnly lists it' );
+    expect_same( [], CatchUp::overdue( [ time() - 120 => $event( 'ys_cache_prune', 'hourly' ) ], time(), true ), 'overdue() with singleOnly skips recurring events' );
+    // 已登入、不在後台（區塊編輯器或 MCP 走的 REST、前台）：同訪客，只看單次事件；後台的已登入請求看全部。
+    $reset();
+    $GLOBALS['admin'] = false;
+    $GLOBALS['cron'] = [ time() - 600 => $event( 'ys_cache_preload', 'ys_cache_every_minute' ) ];
+    CatchUp::maybeDispatch();
+    expect_same( [], $GLOBALS['posts'], 'A logged-in REST or front-end request does not dispatch for recurring jobs' );
+    $GLOBALS['cron'][ time() - 70 ] = $event( 'ys_cache_tagged_pages' );
+    CatchUp::maybeDispatch();
+    expect_same( 1, count( $GLOBALS['posts'] ), 'But it does for a job left by a change' );
     $reset();
     $GLOBALS['cron'] = [ time() - 600 => $event( 'ys_cache_preload', 'ys_cache_every_minute' ) ];
-    $GLOBALS['logged_in'] = false;
     CatchUp::maybeDispatch();
-    expect_same( [], $GLOBALS['posts'], 'A visitor never dispatches a catch-up' );
-    expect_same( [], $GLOBALS['wpdb']->rows, 'A visitor does not even take the lock' );
+    expect_same( 1, count( $GLOBALS['posts'] ), 'A logged-in admin request dispatches for recurring jobs too' );
+    // 未登入的 admin-ajax（前台外掛替訪客送的 AJAX）：is_admin() 是 true，但仍然只看單次事件。
+    $reset();
+    $GLOBALS['logged_in'] = false;
+    $GLOBALS['cron'] = [ time() - 600 => $event( 'ys_cache_preload', 'ys_cache_every_minute' ) ];
+    CatchUp::maybeDispatch();
+    expect_same( [], $GLOBALS['posts'], 'A visitor admin-ajax request does not dispatch for recurring jobs' );
 
     // 掛鉤：只有後台請求掛 shutdown。
     $reset();
@@ -285,7 +328,12 @@ namespace {
     $GLOBALS['actions'] = [];
     $GLOBALS['admin'] = false;
     CatchUp::register();
-    expect_same( false, isset( $GLOBALS['actions']['shutdown'] ), 'A front-end request adds nothing at shutdown' );
+    expect_same( [ [ CatchUp::class, 'maybeDispatch' ] ], $GLOBALS['actions']['shutdown'], 'A front-end request that reaches WordPress checks at shutdown too' );
+    $GLOBALS['actions'] = [];
+    YangSheep\Cache\YSCachePreload::$preloadRequest = true;
+    CatchUp::register();
+    expect_same( false, isset( $GLOBALS['actions']['shutdown'] ), 'A page fetch by preload does not trigger a catch-up' );
+    YangSheep\Cache\YSCachePreload::$preloadRequest = false;
     $GLOBALS['admin'] = true;
     $GLOBALS['actions'] = [];
     $GLOBALS['cron_request'] = true;
@@ -551,11 +599,24 @@ namespace {
     $GLOBALS['wpdb']->rows['_transient_doing_cron'] = sprintf( '%.22F', microtime( true ) - 301 );
     expect_same( 1, CatchUp::execute( $now ), 'The lock expires after WP_CRON_LOCK_TIMEOUT' );
 
+    // 停用 WP-Cron 之前：60 秒門檻。
+    expect_same( 60, CatchUp::lateSeconds(), 'With WP-Cron on, a job is caught up after 60 seconds' );
     define( 'DISABLE_WP_CRON', true );
     $disabled = CatchUp::lateness( $now );
     expect_same( [ 3600, true, false ], [ $disabled['threshold'], $disabled['cron_disabled'], $disabled['late'] ], 'With DISABLE_WP_CRON the threshold is one hour' );
     $GLOBALS['cron'] = [ $now - 3601 => $event( 'ys_cache_preload', 'ys_cache_every_minute' ) ];
     expect_same( true, CatchUp::lateness( $now )['late'], 'Late after an hour' );
+    // 停用 WP-Cron：只剩主機排程（常見每 15 分鐘），逾時 10 秒就補，訪客的請求也算。
+    expect_same( 10, CatchUp::lateSeconds(), 'With DISABLE_WP_CRON, a job is caught up after 10 seconds' );
+    $reset();
+    $GLOBALS['logged_in'] = false;
+    $GLOBALS['admin'] = false;
+    $GLOBALS['cron'] = [ time() - 9 => $event( 'ys_cache_tagged_pages' ) ];
+    CatchUp::maybeDispatch();
+    expect_same( [], $GLOBALS['posts'], 'Late by 9 seconds is not caught up yet' );
+    $GLOBALS['cron'] = [ time() - 11 => $event( 'ys_cache_tagged_pages' ) ];
+    CatchUp::maybeDispatch();
+    expect_same( 1, count( $GLOBALS['posts'] ), 'Late by 11 seconds: a visitor request starts the job instead of waiting for the server cron' );
 
     $reset();
     $GLOBALS['actions'] = [];

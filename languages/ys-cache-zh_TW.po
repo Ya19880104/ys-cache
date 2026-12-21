@@ -2172,11 +2172,11 @@ msgid "WP-Cron is disabled on this site (DISABLE_WP_CRON), so the server cron jo
 msgstr "這個網站停用了 WP-Cron（DISABLE_WP_CRON），由呼叫 wp-cron.php 的主機排程讓它們持續運作。"
 
 #, php-format
-msgid "When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. Last catch-up: %s."
-msgstr "工作落後時，YS CACHE 會在有人登入後台時代為執行。最近一次補作業：%s。"
+msgid "When jobs fall behind, YS CACHE runs them itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. Last catch-up: %s."
+msgstr "工作落後時，YS CACHE 會自己代為執行：變更留下的工作，任何請求進到 WordPress 時就執行；所有工作在有人登入後台時執行。最近一次補作業：%s。"
 
-msgid "When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. It has not been needed yet."
-msgstr "工作落後時，YS CACHE 會在有人登入後台時代為執行。目前還不需要。"
+msgid "When jobs fall behind, YS CACHE runs them itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. It has not been needed yet."
+msgstr "工作落後時，YS CACHE 會自己代為執行：變更留下的工作，任何請求進到 WordPress 時就執行；所有工作在有人登入後台時執行。目前還不需要。"
 
 msgid "Performance"
 msgstr "效能"
@@ -2186,11 +2186,11 @@ msgid "Background jobs have been waiting for WP-Cron: %s."
 msgstr "背景工作已在等 WP-Cron：%s。"
 
 #, php-format
-msgid "While someone is logged in to the admin area, YS CACHE also runs late jobs itself. Last catch-up: %s."
-msgstr "有人登入後台時，YS CACHE 也會自己補跑遲到的工作。最近一次補作業：%s。"
+msgid "YS CACHE also runs late jobs itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. Last catch-up: %s."
+msgstr "YS CACHE 也會自己補跑遲到的工作：變更留下的工作，任何請求進到 WordPress 時就補；所有工作在有人登入後台時補。最近一次補作業：%s。"
 
-msgid "While someone is logged in to the admin area, YS CACHE also runs late jobs itself. It has not been needed yet."
-msgstr "有人登入後台時，YS CACHE 也會自己補跑遲到的工作。目前還不需要。"
+msgid "YS CACHE also runs late jobs itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. It has not been needed yet."
+msgstr "YS CACHE 也會自己補跑遲到的工作：變更留下的工作，任何請求進到 WordPress 時就補；所有工作在有人登入後台時補。目前還不需要。"
 
 msgid "This command line cannot use the cache storage of the website (another user, or another temporary folder). Run the command as the user of the website, or see the YS CACHE settings."
 msgstr "這個命令列用不了網站的快取儲存區（使用者不同，或暫存資料夾不同）。請以網站的使用者執行，或參考 YS CACHE 設定頁。"

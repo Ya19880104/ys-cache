@@ -636,8 +636,8 @@ final class YSCacheAdmin {
                         <p class="description"><?php
                             echo esc_html( ! empty( $jobLateness['last'] )
                                 /* translators: %s: date and time. */
-                                ? sprintf( __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. Last catch-up: %s.', 'ys-cache' ), wp_date( 'Y-m-d H:i:s', (int) $jobLateness['last'] ) )
-                                : __( 'While someone is logged in to the admin area, YS CACHE also runs late jobs itself. It has not been needed yet.', 'ys-cache' ) );
+                                ? sprintf( __( 'YS CACHE also runs late jobs itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. Last catch-up: %s.', 'ys-cache' ), wp_date( 'Y-m-d H:i:s', (int) $jobLateness['last'] ) )
+                                : __( 'YS CACHE also runs late jobs itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. It has not been needed yet.', 'ys-cache' ) );
                         ?></p>
                         <?php endif; ?>
                     </div>

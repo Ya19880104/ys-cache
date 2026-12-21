@@ -104,10 +104,10 @@ final class YSCacheSiteHealth {
             $lines[] = $late['last'] !== null
                 ? sprintf(
                     /* translators: %s: date and time. */
-                    __( 'When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. Last catch-up: %s.', 'ys-cache' ),
+                    __( 'When jobs fall behind, YS CACHE runs them itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. Last catch-up: %s.', 'ys-cache' ),
                     wp_date( 'Y-m-d H:i:s', $late['last'] )
                 )
-                : __( 'When jobs fall behind, YS CACHE runs them while someone is logged in to the admin area. It has not been needed yet.', 'ys-cache' );
+                : __( 'When jobs fall behind, YS CACHE runs them itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. It has not been needed yet.', 'ys-cache' );
         }
         $result['description'] = '<p>' . implode( '</p><p>', array_map( 'esc_html', $lines ) ) . '</p>';
         return $result;

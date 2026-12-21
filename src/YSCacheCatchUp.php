@@ -12,10 +12,20 @@ defined( 'ABSPATH' ) || exit;
  * YS CACHE 的背景工作全靠 WP-Cron，而快取命中不會執行 PHP，WP-Cron 也就不會被訪客喚醒；網站停用 WP-Cron（DISABLE_WP_CRON）時
  * 又只剩主機排程。主機排程每 15 分鐘才跑、或壞掉時，編輯內容後其他頁面的清除、預載、Enhance 重試都停擺。
  *
- * 做法：已登入的使用者在後台（含 admin-ajax，例如 Heartbeat）的請求結束時，只看 YS CACHE 自己的事件有沒有到期超過 60 秒；有的話，
+ * 做法：每個載入 WordPress 的網頁請求（沒有命中快取的頁面、AJAX、REST、後台）結束時，只看 YS CACHE 自己的事件有沒有逾時；有的話，
  * 搶到 60 秒的鎖就送一個不等待的請求給 admin-ajax.php?action=ys_cache_catchup，由那個請求照 wp-cron.php 的做法執行到期的事件。
- * 不由訪客觸發（停用 WP-Cron 的網站本來就不想在訪客請求裡跑背景工作），不連鎖：每次後台請求最多觸發一次，鎖讓每分鐘最多派送一次。
- * 各工作有自己的鎖，主機排程同時跑也不會重複。
+ * 提前快取命中不載入 WordPress，不增加成本；沒有逾時的請求只多走一次已經在記憶體裡的排程清單。
+ *
+ * 誰能觸發哪些事件：
+ * - 已登入的使用者在後台（含 admin-ajax，例如 Heartbeat）：所有自有事件（同 beta.9）。
+ * - 其他請求（訪客的頁面、AJAX、REST，包括區塊編輯器與 MCP 走的 REST）：只看單次事件，也就是有變更等著處理才會排入的工作
+ *   （清除其他顯示了變更內容的頁面、Enhance 清除重試、設定匯入的復原）。每分鐘的預載、每小時的清理這類週期事件不由訪客觸發，
+ *   留給 WP-Cron、主機排程、後台與預載自己的接力。
+ * 停用 WP-Cron 的網站只剩主機排程（常見每 15 分鐘），事件逾時 10 秒就補；WP-Cron 開著時下一個請求本來就會叫起 WP-Cron，逾時 60 秒才補，
+ * 避免和它搶同一次。不連鎖：每次請求最多觸發一次，鎖讓每分鐘最多派送一次。各工作有自己的鎖，主機排程同時跑也不會重複。
+ *
+ * WP Rocket 的做法（3.24）只在後台請求補跑（Action Scheduler 的 maybe_dispatch_async_request），背景程序排入時派送迴路請求、
+ * 再由每 5 分鐘的 WP-Cron 健康檢查重新叫起；這裡另外讓訪客的請求補變更造成的工作，主機排程每 15 分鐘也不必等它。
  *
  * 執行時照 wp-cron.php 取得 WP-Cron 的鎖（doing_cron 暫存，60 秒）：WP-Cron 正在跑時不補，補的期間 WP-Cron 也不會同時開始，
  * 兩邊不會同時改排程清單（週期事件被重新排程兩次、別人剛刪掉的事件又被寫回去）。
@@ -31,6 +41,8 @@ final class YSCacheCatchUp {
     public const LAST_OPTION = 'ys_cache_catchup_last';
     /** 事件到期超過這麼多秒才補（避免和正常的 WP-Cron 搶同一次）。 */
     public const LATE_SECONDS = 60;
+    /** 停用 WP-Cron 的網站沒有別人會搶，逾時這麼多秒就補。 */
+    public const LATE_SECONDS_NO_CRON = 10;
     /** 派送鎖的秒數：每分鐘最多派送一次。 */
     public const LOCK_SECONDS = 60;
     /** 端點接受的時間誤差（秒）。 */
@@ -63,8 +75,10 @@ final class YSCacheCatchUp {
         add_action( 'wp_ajax_nopriv_' . self::ACTION, [ self::class, 'handle' ], 10, 0 );
         add_action( 'wp_ajax_' . self::START_ACTION, [ self::class, 'handleStart' ], 10, 0 );
         add_action( 'wp_ajax_nopriv_' . self::START_ACTION, [ self::class, 'handleStart' ], 10, 0 );
-        // 只有後台請求才掛 shutdown：前台命中與訪客請求完全不增加成本。補作業請求本身、WP-Cron、WP-CLI 都不觸發。
-        if ( is_admin() && ! self::ownRequest() && ! ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() ) && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
+        // 每個載入 WordPress 的網頁請求都在結束時檢查（提前快取命中不載入 WordPress）。補作業與開始預載的請求本身、預載抓取頁面的請求、
+        // WP-Cron、WP-CLI 都不觸發。
+        if ( ! self::ownRequest() && ! YSCachePreload::isPreloadRequest() && ! ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() )
+            && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
             add_action( 'shutdown', [ self::class, 'maybeDispatch' ], 100, 0 );
         }
     }
@@ -101,10 +115,11 @@ final class YSCacheCatchUp {
     /**
      * 自己的事件各自最早一筆已經逾時幾秒（只列有逾時的）。
      *
-     * @param array|false|null $cron _get_cron_array() 的內容
+     * @param array|false|null $cron       _get_cron_array() 的內容
+     * @param bool             $singleOnly 只看單次事件（有變更等著處理才會排入的工作），略過週期事件
      * @return array<string,int> 事件名稱 => 逾時秒數
      */
-    public static function overdue( $cron, int $now ): array {
+    public static function overdue( $cron, int $now, bool $singleOnly = false ): array {
         $late = [];
         if ( ! is_array( $cron ) ) {
             return $late;
@@ -116,12 +131,32 @@ final class YSCacheCatchUp {
                 continue;
             }
             foreach ( array_intersect_key( $events, $ours ) as $hook => $keys ) {
-                if ( is_array( $keys ) && $keys !== [] ) {
-                    $late[ $hook ] = max( $late[ $hook ] ?? 0, $now - $timestamp );
+                if ( ! is_array( $keys ) || $keys === [] ) {
+                    continue;
                 }
+                if ( $singleOnly && ! self::hasSingle( $keys ) ) {
+                    continue;
+                }
+                $late[ $hook ] = max( $late[ $hook ] ?? 0, $now - $timestamp );
             }
         }
         return $late;
+    }
+
+    /** 同一個時間的這些事件裡有沒有單次事件（schedule 是 false）。 */
+    private static function hasSingle( array $keys ): bool {
+        foreach ( $keys as $event ) {
+            $schedule = is_array( $event ) ? ( $event['schedule'] ?? false ) : false;
+            if ( ! is_string( $schedule ) || $schedule === '' ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 逾時多少秒才補：停用 WP-Cron 時只剩主機排程，不必讓給 WP-Cron。 */
+    public static function lateSeconds(): int {
+        return defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ? self::LATE_SECONDS_NO_CRON : self::LATE_SECONDS;
     }
 
     /**
@@ -168,14 +203,18 @@ final class YSCacheCatchUp {
         return $hook;
     }
 
-    /** shutdown：到期的事件有逾時、搶到鎖就派送。任何失敗都不影響後台頁面。 */
+    /**
+     * shutdown：自有事件有逾時、搶到鎖就派送。已登入的使用者在後台看所有自有事件；其他請求只看單次事件（見類別說明）。
+     * 沒有逾時就不碰資料庫。任何失敗都不影響這次請求。
+     */
     public static function maybeDispatch(): void {
         try {
-            if ( ! self::enabled() || ! is_user_logged_in() ) {
+            if ( ! self::enabled() ) {
                 return;
             }
             $now = time();
-            if ( self::overdue( _get_cron_array(), $now - self::LATE_SECONDS ) === [] || ! self::acquire( $now ) ) {
+            $singleOnly = ! ( is_admin() && is_user_logged_in() );
+            if ( self::overdue( _get_cron_array(), $now - self::lateSeconds(), $singleOnly ) === [] || ! self::acquire( $now ) ) {
                 return;
             }
             self::dispatch( $now );
