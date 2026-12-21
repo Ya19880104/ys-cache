@@ -121,6 +121,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             return [];
         }
         public static function seen( string $path, string $query = '' ): void {}
+        // 補作業（YSCacheCatchUp::register()）不在預載請求登記：這裡都是訪客請求。
+        public static function isPreloadRequest(): bool {
+            return false;
+        }
     }
     class_alias( FixturePreload::class, 'YangSheep\Cache\YSCachePreload' );
     $wpdb = new class( $path ) {

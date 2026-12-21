@@ -2352,3 +2352,73 @@ msgstr "預載佇列無法儲存。請確認快取儲存資料夾可以寫入。
 #: src/YSCacheCli.php
 msgid "Another preload round is running. Try again in a minute."
 msgstr "另一輪預載正在執行，請一分鐘後再試。"
+
+#: src/Migration/YSCacheImport.php
+msgid "Exclude Pages from Cache"
+msgstr "Exclude Pages from Cache"
+
+#: src/Migration/YSCacheImport.php
+msgid "Bypass Cache for Cookies"
+msgstr "Bypass Cache for Cookies"
+
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "Some FlyingPress exclusion rules could not be converted (%s). Use plain text without query strings, anchors, wildcards or regular expressions, and do not exclude the whole site. Then try again."
+msgstr "部分 FlyingPress 排除規則無法轉換（%s）。請改用一般文字，不含查詢字串、錨點、萬用字元或正規表示式，也不要排除整個網站，然後重試。"
+
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "FlyingPress “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from FlyingPress), over the %6$s-byte limit (about %7$s Chinese characters)."
+msgstr "FlyingPress「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組（YS CACHE 已有 %4$s 位元組，FlyingPress 加入 %5$s 位元組），超過 %6$s 位元組的上限（中文約 %7$s 字）。"
+
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: %s."
+msgstr "YS CACHE 從名稱開頭比對 Cookie，FlyingPress 則比對名稱的任何位置。請檢查這些 Cookie 規則：%s。"
+
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "Some FlyingPress query parameters were not imported: %s. YS CACHE caches separate copies only for parameter names made of lowercase letters, digits, - and _."
+msgstr "部分 FlyingPress 查詢參數沒有匯入：%s。YS CACHE 只為小寫英文字母、數字、- 與 _ 組成的參數名稱另存一份快取。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "FlyingCDN cannot be imported. Files are served from the site until you set up a CDN in YS CACHE."
+msgstr "FlyingCDN 無法匯入。在 YS CACHE 設定 CDN 之前，檔案都由網站本身提供。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "FlyingPress cached pages for signed-in users. YS CACHE never caches pages for signed-in users."
+msgstr "FlyingPress 原本會快取登入使用者看到的頁面。YS CACHE 一律不快取登入使用者的頁面。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "The FlyingPress object cache stopped with FlyingPress. YS CACHE does not include an object cache."
+msgstr "FlyingPress 的物件快取隨著 FlyingPress 停用而停止。YS CACHE 不含物件快取。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "No compatible CDN hostname was found in the FlyingPress settings."
+msgstr "FlyingPress 的設定裡沒有可用的 CDN 網域。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "YS CACHE already serves files from a CDN. Its settings were kept."
+msgstr "YS CACHE 已經讓檔案走 CDN，並保留現有設定。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "YS CACHE reached its CDN layer limit. The FlyingPress CDN was skipped."
+msgstr "YS CACHE 的 CDN 層數已達上限，因此略過 FlyingPress 的 CDN。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "FlyingPress also served fonts from the CDN. YS CACHE serves CSS and JavaScript from it, and fonts from the site."
+msgstr "FlyingPress 也讓字型走 CDN。YS CACHE 只讓 CSS 與 JavaScript 走 CDN，字型由網站本身提供。"
+
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "The Bunny CDN credential on this site could not be confirmed for %s. Files are served from the CDN, but YS CACHE cannot purge it until you add the credential in the CDN settings."
+msgstr "無法確認這個網站的 Bunny CDN 金鑰適用於 %s。檔案已改由 CDN 提供，但要先在 CDN 設定加上金鑰，YS CACHE 才能清除它的快取。"
+
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "Files are served from %s, but YS CACHE cannot purge it until you add the CDN credential in the CDN settings."
+msgstr "檔案已改由 %s 提供，但要先在 CDN 設定加上金鑰，YS CACHE 才能清除它的快取。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "FlyingPress let Cloudflare cache pages. YS CACHE purges Cloudflare after changes but does not turn on page caching there."
+msgstr "FlyingPress 原本讓 Cloudflare 快取頁面。YS CACHE 會在內容變更後清除 Cloudflare，但不會在 Cloudflare 開啟頁面快取。"

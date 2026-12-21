@@ -187,6 +187,245 @@ final class YSCacheImportSettings
         return ['settings' => $current, 'warnings' => $warnings, 'unsupported' => array_keys($unsupported), 'oversized' => $oversized];
     }
 
+    /**
+     * FlyingPress 的設定（FLYING_PRESS_CONFIG）轉成 YS CACHE 的設定，回傳格式同 convert()。
+     *
+     * - 「Exclude Pages from Cache」（cache_bypass_urls）：FlyingPress 以「網址含有這段文字」比對，不分大小寫。轉成 *文字*；網域開頭的
+     *   寫法只取路徑，轉成「路徑*」（見 flyingPressPath()）。轉不了的（查詢字串、萬用字元或正規式符號、會排除整個網站的、跨過網域的）
+     *   列為不支援：少排除會把 FlyingPress 不快取的頁面快取起來，所以整個匯入停下。
+     * - 「Bypass Cache for Cookies」（cache_bypass_cookies）：FlyingPress 以正規式比對 cookie 名稱的任何位置；YS CACHE 比對名稱開頭。
+     *   只轉一般的名稱（可帶開頭的 ^、結尾的 .* 或 $），其他列為不支援；轉了的規則另外提醒比對方式不同。
+     * - 另外快取的查詢參數（cache_include_queries）→ cache_query_params；YS CACHE 只收小寫英數字、- 與 _，其他略過並提醒。
+     * - 預先載入連結（cache_link_prefetch）→ prefetch。
+     * - CDN：自訂網域（cdn_type custom）依 cdn_file_types 建一層改寫網址的 CDN。網站上有 Cache Purger for BunnyCDN 的金鑰與拉取區、
+     *   而且 Bunny API 確認那個拉取區有這個網域（$verifyBunny）時建 Bunny 層，內容變更時可以清除；否則只建 CNAME 層並提醒。
+     *   FlyingCDN 不能轉。
+     * - Cloudflare（cf_zone_id、cf_api_key、cf_email）→ Cloudflare 層。
+     * - 登入者快取、物件快取：YS CACHE 沒有，提醒。手機另存一份（cache_mobile）不必轉：YS CACHE 一律分開手機與電腦的快取。
+     * - FlyingPress 沒有快取壽命（cache_refresh 是定期整站重建），保留 YS CACHE 現有的壽命。
+     *
+     * @param array{api_key?:string,pull_zone?:string} $bunny       Cache Purger for BunnyCDN 的金鑰與拉取區 ID
+     * @param callable|null                            $verifyBunny fn(string $key, string $zone, string $host): bool
+     */
+    public static function convertFlyingPress(array $source, array $current, array $bunny = [], ?callable $verifyBunny = null): array
+    {
+        $warnings = [];
+        $unsupported = [];
+        $oversized = [];
+
+        $paths = self::lines($current['exclude_paths'] ?? '');
+        $existing = strlen(implode("\n", $paths));
+        foreach (self::lines($source['cache_bypass_urls'] ?? []) as $keyword) {
+            $rule = self::flyingPressPath($keyword);
+            if ($rule === null) {
+                $unsupported['cache_bypass_urls'] = true;
+                continue;
+            }
+            $paths[] = $rule;
+        }
+        $current['exclude_paths'] = implode("\n", array_unique($paths));
+        if (strlen($current['exclude_paths']) > 12000) {
+            $oversized['cache_bypass_urls'] = ['bytes' => strlen($current['exclude_paths']), 'existing' => $existing];
+        }
+
+        $cookies = self::lines($current['exclude_cookies'] ?? '');
+        $existing = strlen(implode("\n", $cookies));
+        $imported = [];
+        foreach (self::lines($source['cache_bypass_cookies'] ?? []) as $pattern) {
+            // 開頭的 ^ 與 YS CACHE 的比對相同；結尾的 .*、(.*) 不影響結果；結尾的 $（整個名稱）換成比對開頭，只會排除得更多。
+            $name = preg_replace('/(?:\.\*|\(\.\*\)|\$)$/', '', (string) preg_replace('/^\^/', '', $pattern));
+            if (!is_string($name) || !preg_match('/^[a-zA-Z0-9_-]+$/D', $name)) {
+                $unsupported['cache_bypass_cookies'] = true;
+                continue;
+            }
+            $cookies[] = $name;
+            $imported[] = $name;
+        }
+        $current['exclude_cookies'] = implode("\n", array_unique($cookies));
+        if (strlen($current['exclude_cookies']) > 12000) {
+            $oversized['cache_bypass_cookies'] = ['bytes' => strlen($current['exclude_cookies']), 'existing' => $existing];
+        }
+        if ($imported !== []) {
+            $warnings[] = sprintf(
+                /* translators: %s: list of cookie names. */
+                __('YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: %s.', 'ys-cache'),
+                implode(wp_get_list_item_separator(), array_unique($imported))
+            );
+        }
+
+        $params = self::lines($current['cache_query_params'] ?? '');
+        $skippedParams = [];
+        foreach (self::lines($source['cache_include_queries'] ?? []) as $param) {
+            if (preg_match('/^[a-z0-9_-]{1,64}$/D', $param)) {
+                $params[] = $param;
+            } else {
+                $skippedParams[] = $param;
+            }
+        }
+        $current['cache_query_params'] = implode("\n", array_unique($params));
+        if ($skippedParams !== []) {
+            $warnings[] = sprintf(
+                /* translators: %s: list of query parameter names. */
+                __('Some FlyingPress query parameters were not imported: %s. YS CACHE caches separate copies only for parameter names made of lowercase letters, digits, - and _.', 'ys-cache'),
+                implode(wp_get_list_item_separator(), array_slice($skippedParams, 0, 5)) . (count($skippedParams) > 5 ? '…' : '')
+            );
+        }
+
+        if (array_key_exists('cache_link_prefetch', $source)) {
+            $current['prefetch'] = !empty($source['cache_link_prefetch']);
+        }
+        if (!isset($current['ttl_seconds']) && is_numeric($current['ttl'] ?? null)) {
+            $current['ttl_seconds'] = self::lifetime((float) $current['ttl'] * 60);
+        }
+        unset($current['ttl']);
+
+        $providers = is_array($current['providers'] ?? null) ? $current['providers'] : [];
+        $cdn = is_array($providers['cdn'] ?? null) ? $providers['cdn'] : [];
+        $type = self::text($source['cdn_type'] ?? 'custom');
+        if (!empty($source['cdn']) && $type === 'flying_cdn') {
+            $warnings[] = __('FlyingCDN cannot be imported. Files are served from the site until you set up a CDN in YS CACHE.', 'ys-cache');
+        } elseif (!empty($source['cdn']) && $type === 'custom') {
+            self::flyingPressCdn($source, $bunny, $verifyBunny, $cdn, $warnings);
+        }
+        self::flyingPressCloudflare($source, $cdn, $warnings);
+        $providers['cdn'] = array_values($cdn);
+        $current['providers'] = $providers;
+
+        if (!empty($source['cache_logged_in'])) {
+            $warnings[] = __('FlyingPress cached pages for signed-in users. YS CACHE never caches pages for signed-in users.', 'ys-cache');
+        }
+        if (!empty($source['object_cache'])) {
+            $warnings[] = __('The FlyingPress object cache stopped with FlyingPress. YS CACHE does not include an object cache.', 'ys-cache');
+        }
+        return ['settings' => $current, 'warnings' => $warnings, 'unsupported' => array_keys($unsupported), 'oversized' => $oversized];
+    }
+
+    /**
+     * FlyingPress 的一條「Exclude Pages from Cache」轉成 YS CACHE 的排除路徑；轉不了時回傳 null（見 convertFlyingPress()）。
+     *
+     * FlyingPress 以 stripos() 在 site_url($_SERVER['REQUEST_URI']) 裡找這段文字：比對的是含網域、查詢字串、仍是百分比編碼的完整網址。
+     * YS CACHE 比對解碼後的路徑，所以先解碼；網址前段（https://網域/）就含有的文字會讓 FlyingPress 不快取整個網站，跨過網域與路徑的
+     * （例如 test/shop）、含查詢字串符號的，YS CACHE 都比對不到，列為轉不了。網域開頭的寫法（https://網域/路徑、網域/路徑）只取路徑，
+     * 比對路徑開頭。
+     */
+    private static function flyingPressPath(string $keyword): ?string
+    {
+        $keyword = rawurldecode($keyword);
+        if ($keyword === '' || strlen($keyword) > 2048 || preg_match('/[\x00-\x20\x7f\\\\?#&=*\[\]{}()|^$+<>]/', $keyword)) {
+            return null;
+        }
+        $siteurl = get_option('siteurl');
+        $host = is_string($siteurl) ? strtolower((string) wp_parse_url($siteurl, PHP_URL_HOST)) : '';
+        if ($host === '') {
+            return null;
+        }
+        $scheme = strtolower((string) wp_parse_url($siteurl, PHP_URL_SCHEME)) ?: 'https';
+        $lower = strtolower($keyword);
+        if (str_contains($scheme . '://' . $host . '/', $lower)) {
+            return null;
+        }
+        $rest = (string) preg_replace('#^(?:https?:)?//#', '', $lower);
+        if (str_starts_with($rest, $host . '/')) {
+            $path = substr($keyword, strlen($keyword) - strlen($rest) + strlen($host));
+            $rule = $path . '*';
+        } else {
+            $slash = strpos($lower, '/');
+            if ($rest !== $lower || str_contains($lower, $host) || preg_match('#^[a-z][a-z0-9+.-]*:#', $lower)
+                || ($slash !== false && $slash > 0 && str_ends_with($host, substr($lower, 0, $slash)))) {
+                return null;
+            }
+            $rule = '*' . $keyword . '*';
+        }
+        // 與設定頁存檔相同的檢查：會排除整個網站的規則不匯入。
+        return in_array($rule, ['/*', '*/*'], true) || YSCache::wholeSiteRule($rule) !== null ? null : $rule;
+    }
+
+    private static function flyingPressCdn(array $source, array $bunny, ?callable $verifyBunny, array &$cdn, array &$warnings): void
+    {
+        $host = strtolower(self::text($source['cdn_url'] ?? ''));
+        $host = rtrim((string) preg_replace('#^(https?:)?//#i', '', $host), '/');
+        if (!preg_match('/^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/D', $host) || strpos($host, '.') === false) {
+            $warnings[] = __('No compatible CDN hostname was found in the FlyingPress settings.', 'ys-cache');
+            return;
+        }
+        foreach ($cdn as $row) {
+            if (!empty($row['rewrite_images']) || !empty($row['rewrite_urls'])) {
+                $warnings[] = __('YS CACHE already serves files from a CDN. Its settings were kept.', 'ys-cache');
+                return;
+            }
+        }
+        if (count($cdn) >= YSCacheProviders::MAX_CDN_LAYERS) {
+            $warnings[] = __('YS CACHE reached its CDN layer limit. The FlyingPress CDN was skipped.', 'ys-cache');
+            return;
+        }
+        // FlyingPress 的檔案類型：image 只有圖片；css_js_font 是 CSS、JavaScript 與字型；all 是全部靜態檔。
+        $types = self::text($source['cdn_file_types'] ?? 'all');
+        [$scope, $images, $urls] = match ($types) {
+            'image' => ['static', true, false],
+            'css_js_font' => ['code', false, true],
+            default => ['static', true, true],
+        };
+        if ($types === 'css_js_font') {
+            $warnings[] = __('FlyingPress also served fonts from the CDN. YS CACHE serves CSS and JavaScript from it, and fonts from the site.', 'ys-cache');
+        }
+        $layer = ['role' => 'images', 'enabled' => true, 'hostname' => $host, 'scope' => $scope, 'rewrite_images' => $images, 'rewrite_urls' => $urls];
+        $key = self::text($bunny['api_key'] ?? '');
+        $zone = self::text($bunny['pull_zone'] ?? '');
+        if ($key !== '' && preg_match('/^[1-9][0-9]{0,18}$/D', $zone) && $verifyBunny !== null && $verifyBunny($key, $zone, $host) === true) {
+            $cdn[] = ['provider' => 'bunny', 'auto_purge' => 'inherit', 'zone_id' => $zone, 'token' => $key] + $layer;
+            return;
+        }
+        $cdn[] = ['provider' => 'cname'] + $layer;
+        $warnings[] = $key !== ''
+            /* translators: %s: CDN hostname. */
+            ? sprintf(__('The Bunny CDN credential on this site could not be confirmed for %s. Files are served from the CDN, but YS CACHE cannot purge it until you add the credential in the CDN settings.', 'ys-cache'), $host)
+            /* translators: %s: CDN hostname. */
+            : sprintf(__('Files are served from %s, but YS CACHE cannot purge it until you add the CDN credential in the CDN settings.', 'ys-cache'), $host);
+    }
+
+    private static function flyingPressCloudflare(array $source, array &$cdn, array &$warnings): void
+    {
+        $zone = strtolower(self::text($source['cf_zone_id'] ?? ''));
+        $token = self::text($source['cf_api_key'] ?? '');
+        $rawEmail = self::text($source['cf_email'] ?? '');
+        if ($zone === '' && $token === '') {
+            return;
+        }
+        // 與 FlyingPress（Cloudflare::is_api_token()）相同，看金鑰的格式：cfut_、cfat_ 開頭是 API 權杖，cfk_ 開頭或 37～45 個小寫十六進位字元
+        // 是 Global API Key，要搭配帳號 email；其他格式都當成 API 權杖（不用 email）。
+        $globalKey = !str_starts_with($token, 'cfut_') && !str_starts_with($token, 'cfat_')
+            && (str_starts_with($token, 'cfk_') || preg_match('/^[a-f0-9]{37,45}$/D', $token) === 1);
+        $email = $globalKey ? sanitize_email($rawEmail) : '';
+        if (!preg_match('/^[0-9a-f]{32}$/D', $zone) || $token === '' || ($globalKey && $email === '')) {
+            $warnings[] = __('The source Cloudflare zone or credentials were incomplete. Configure the integration in YS CACHE to enable purging.', 'ys-cache');
+            return;
+        }
+        foreach ($cdn as $row) {
+            if (($row['provider'] ?? '') === 'cloudflare' && ($row['zone_id'] ?? '') === $zone) {
+                $warnings[] = __('This Cloudflare zone is already configured. The existing YS CACHE settings were kept.', 'ys-cache');
+                return;
+            }
+        }
+        if (count($cdn) >= YSCacheProviders::MAX_CDN_LAYERS) {
+            $warnings[] = __('YS CACHE reached its CDN layer limit. The source Cloudflare zone was skipped.', 'ys-cache');
+            return;
+        }
+        $cdn[] = [
+            'provider' => 'cloudflare',
+            'role' => 'site',
+            'enabled' => true,
+            'zone_id' => $zone,
+            'token' => $token,
+            'auth_type' => $globalKey ? 'global_key' : 'token',
+            'auth_email' => $email,
+            'hostname' => '',
+            'rewrite_images' => false,
+        ];
+        if (!empty($source['cf_page_caching'])) {
+            $warnings[] = __('FlyingPress let Cloudflare cache pages. YS CACHE purges Cloudflare after changes but does not turn on page caching there.', 'ys-cache');
+        }
+    }
+
     private static function lifetime(float $seconds): int
     {
         return (int) max(1, min(self::MAX_LIFETIME_SECONDS, $seconds));

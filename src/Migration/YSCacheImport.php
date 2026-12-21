@@ -5,12 +5,19 @@ namespace YangSheep\Cache\Migration;
 use Throwable;
 use WP_Error;
 use YangSheep\Cache\YSCache;
+use YangSheep\Cache\YSCacheCdnDiscovery;
+use YangSheep\Cache\YSCacheWpConfig;
 
 defined('ABSPATH') || exit;
 
 final class YSCacheImport
 {
     private const COMPANION = 'ys-cache-rocket-import/ys-cache-rocket-import.php';
+    /** 能自動移轉的快取外掛：外掛標頭的名稱 => [代號, 設定所在的選項]。 */
+    private const SOURCES = [
+        'WP Rocket' => ['rocket', 'wp_rocket_settings'],
+        'FlyingPress' => ['flyingpress', 'FLYING_PRESS_CONFIG'],
+    ];
     public const RECOVERY_EVENT = 'ys_cache_rocket_import_recover';
     private const LEGACY_RESTORE = 'ys_cache_rocket_import_restore';
     private static bool $sourceTouched = false;
@@ -47,7 +54,7 @@ final class YSCacheImport
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
         $first = '';
         foreach (get_plugins() as $file => $headers) {
-            if (strcasecmp($headers['Name'] ?? '', 'WP Rocket') === 0) {
+            if (self::kind($headers['Name'] ?? '') !== '') {
                 if (is_plugin_active($file)) {
                     return $file;
                 }
@@ -55,6 +62,13 @@ final class YSCacheImport
             }
         }
         return $first;
+    }
+
+    /** 網站上有啟用中、能自動移轉的快取外掛（WP Rocket 或 FlyingPress）。 */
+    public static function sourceActive(): bool
+    {
+        $source = self::findSourcePlugin();
+        return $source !== '' && is_plugin_active($source);
     }
 
     public static function migrate(bool $activeSourceOnly = false): array|WP_Error
@@ -102,7 +116,55 @@ final class YSCacheImport
 
     private static function authorized(): bool
     {
-        return current_user_can('manage_options') && current_user_can('activate_plugins');
+        // 命令列（wp plugin activate）本來就能啟用、停用任何外掛：以 WP-CLI 啟用 YS CACHE 時同樣自動移轉。
+        return (defined('WP_CLI') && WP_CLI) || (current_user_can('manage_options') && current_user_can('activate_plugins'));
+    }
+
+    /** 外掛標頭的名稱是哪一種能移轉的快取外掛（rocket、flyingpress），都不是時為空字串。 */
+    private static function kind(string $name): string
+    {
+        foreach (self::SOURCES as $label => [$kind]) {
+            if (strcasecmp($name, $label) === 0) {
+                return $kind;
+            }
+        }
+        return '';
+    }
+
+    private static function sourceKind(string $plugin): string
+    {
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        return self::kind((string) ((get_plugins()[$plugin] ?? [])['Name'] ?? ''));
+    }
+
+    /** Cache Purger for BunnyCDN 的金鑰與拉取區 ID（FlyingPress 的 CDN 是 Bunny 時用來建立能清除的 Bunny 層）。 */
+    private static function bunnyCredentials(): array
+    {
+        $key = get_option('bunnycdn_api_key');
+        $zone = get_option('bunnycdn_pull_zone');
+        return [
+            'api_key' => is_string($key) ? trim($key) : '',
+            'pull_zone' => is_string($zone) || is_int($zone) ? trim((string) $zone) : '',
+        ];
+    }
+
+    /** 以 Bunny API 確認這把金鑰讀得到這個拉取區、而且拉取區有這個網域（唯讀查詢，YSCacheCdnDiscovery）。 */
+    public static function verifyBunny(string $key, string $zone, string $host): bool
+    {
+        if (!class_exists(YSCacheCdnDiscovery::class)) {
+            return false;
+        }
+        $found = YSCacheCdnDiscovery::discover([
+            'provider' => 'bunny',
+            'enabled' => true,
+            'token' => $key,
+            'zone_id' => $zone,
+            'hostname' => $host,
+            'role' => 'images',
+            'scope' => 'static',
+            'rewrite_images' => true,
+        ]);
+        return ($found['status'] ?? '') === 'ok' && (string) ($found['resource']['id'] ?? '') === $zone;
     }
 
     private static function retireCompanion(): void
@@ -211,19 +273,27 @@ final class YSCacheImport
             return new WP_Error('core', __('Could not load YS CACHE. Check the plugin version and installation.', 'ys-cache'));
         }
 
+        $kind = self::sourceKind($sourcePlugin);
         $active = is_plugin_active($sourcePlugin);
-        if ($active && !current_user_can('deactivate_plugin', $sourcePlugin)) {
+        if ($active && !(defined('WP_CLI') && WP_CLI) && !current_user_can('deactivate_plugin', $sourcePlugin)) {
             return self::permissionError();
         }
-        if ($active && !self::canDeactivate()) {
+        if ($active && !self::canDeactivate($kind)) {
             return new WP_Error('dropin', __('Could not verify which plugin owns advanced-cache.php. Check your site\'s active cache plugin.', 'ys-cache'));
         }
 
-        $source = get_option('wp_rocket_settings');
+        $source = get_option($kind === 'flyingpress' ? self::SOURCES['FlyingPress'][1] : self::SOURCES['WP Rocket'][1]);
         if (!is_array($source) || !$source) {
             return new WP_Error('settings', __('No compatible cache settings were found to import.', 'ys-cache'));
         }
-        $migration = YSCacheImportSettings::convert($source, YSCache::settings(true));
+        if ($kind === 'flyingpress') {
+            $migration = YSCacheImportSettings::convertFlyingPress($source, YSCache::settings(true), self::bunnyCredentials(), [self::class, 'verifyBunny']);
+            if ($migration['unsupported'] || $migration['oversized']) {
+                return self::flyingPressRefusal($migration);
+            }
+        } else {
+            $migration = YSCacheImportSettings::convert($source, YSCache::settings(true));
+        }
         if ($migration['unsupported'] || $migration['oversized']) {
             $names = self::ruleFields();
             $messages = [];
@@ -269,8 +339,10 @@ final class YSCacheImport
             return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', self::sentences($messages));
         }
 
+        // rocket_active 是舊的鍵名，意思是「移轉前來源外掛是啟用的」，FlyingPress 也用它（還原時看）。
         $record = [
             'plugin' => $sourcePlugin,
+            'source' => $kind,
             'rocket_active' => $active,
             'core_active' => true,
             'migration_id' => wp_generate_uuid4(),
@@ -286,13 +358,18 @@ final class YSCacheImport
         if ($active) {
             self::$sourceTouched = true;
             // Preserve the on-disk flag so a fresh request can reactivate the source plugin.
-            add_filter('rocket_set_wp_cache_constant', '__return_false', PHP_INT_MAX);
+            // FlyingPress 沒有這個篩選器：它停用時自己移除 advanced-cache.php、wp-config.php 的 WP_CACHE 與 .htaccess 規則。
+            if ($kind === 'rocket') {
+                add_filter('rocket_set_wp_cache_constant', '__return_false', PHP_INT_MAX);
+            }
             try {
                 deactivate_plugins($sourcePlugin, false, false);
             } catch (Throwable $error) {
                 return new WP_Error('restore', __('Deactivation of the previous cache plugin was interrupted. Checking rollback status.', 'ys-cache'));
             } finally {
-                remove_filter('rocket_set_wp_cache_constant', '__return_false', PHP_INT_MAX);
+                if ($kind === 'rocket') {
+                    remove_filter('rocket_set_wp_cache_constant', '__return_false', PHP_INT_MAX);
+                }
             }
             if (is_plugin_active($sourcePlugin)) {
                 return new WP_Error('restore', __('Could not verify that the previous cache plugin was deactivated. Checking rollback status.', 'ys-cache'));
@@ -302,9 +379,18 @@ final class YSCacheImport
 
         try {
             if (YSCache::enable($migration['settings'], $record['migration_id'])) {
+                $warnings = $migration['warnings'];
+                // FlyingPress 剛從 wp-config.php 拿掉 WP_CACHE，這個請求的常數卻還是 true：照檔案內容加上 YS CACHE 自己的那一行，
+                // 下一個請求就接上提前快取（不必等有人進後台時的檢查）。
+                if ($kind === 'flyingpress' && class_exists(YSCacheWpConfig::class)) {
+                    $wpConfig = YSCacheWpConfig::ensure(YSCache::settings(true), true);
+                    if (!in_array($wpConfig, ['written', 'on', 'attach', 'present', 'skipped'], true) && YSCacheWpConfig::message($wpConfig) !== '') {
+                        $warnings[] = YSCacheWpConfig::message($wpConfig);
+                    }
+                }
                 return [
                     'message' => __('Settings imported. YS CACHE HTML caching is enabled.', 'ys-cache'),
-                    'warnings' => $migration['warnings'],
+                    'warnings' => $warnings,
                 ];
             }
         } catch (Throwable $error) {
@@ -333,6 +419,41 @@ final class YSCacheImport
         ];
     }
 
+    /** FlyingPress 的排除規則轉不了或太長：整個匯入停下，以 FlyingPress 介面上的欄位名稱說明。 */
+    private static function flyingPressRefusal(array $migration): WP_Error
+    {
+        $exclusions = __('Exclusions', 'ys-cache');
+        $names = [
+            'cache_bypass_urls' => [__('Exclude Pages from Cache', 'ys-cache'), $exclusions . ' → ' . __('Paths', 'ys-cache')],
+            'cache_bypass_cookies' => [__('Bypass Cache for Cookies', 'ys-cache'), $exclusions . ' → Cookie'],
+        ];
+        $messages = [];
+        if ($migration['unsupported']) {
+            $messages[] = sprintf(
+                /* translators: %s is a list of FlyingPress field names. */
+                __('Some FlyingPress exclusion rules could not be converted (%s). Use plain text without query strings, anchors, wildcards or regular expressions, and do not exclude the whole site. Then try again.', 'ys-cache'),
+                implode(wp_get_list_item_separator(), array_map(static fn (string $field): string => $names[$field][0] ?? $field, $migration['unsupported']))
+            );
+        }
+        foreach ($migration['oversized'] as $field => $size) {
+            $messages[] = sprintf(
+                /* translators: 1: FlyingPress field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from FlyingPress, 6: the limit in bytes, 7: the limit in Chinese characters. */
+                __('FlyingPress “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from FlyingPress), over the %6$s-byte limit (about %7$s Chinese characters).', 'ys-cache'),
+                $names[$field][0] ?? $field,
+                $names[$field][1] ?? $field,
+                number_format_i18n($size['bytes']),
+                number_format_i18n($size['existing']),
+                number_format_i18n(max(0, $size['bytes'] - $size['existing'])),
+                number_format_i18n(12000),
+                number_format_i18n(4000)
+            );
+        }
+        if ($migration['oversized']) {
+            $messages[] = __('Nothing was imported. Shorten the longer list, then try again.', 'ys-cache');
+        }
+        return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', self::sentences($messages));
+    }
+
     /** 把幾句話接成一段：句子之間的分隔可翻譯（英文是空白，中文的句號後面不加空白）。 */
     private static function sentences(array $sentences): string
     {
@@ -356,7 +477,8 @@ final class YSCacheImport
         $record = YSCacheMigrationState::read('restore');
         $sourcePlugin = $record['plugin'] ?? '';
         $headers = is_string($sourcePlugin) && $sourcePlugin !== '' ? (get_plugins()[$sourcePlugin] ?? []) : [];
-        if (strcasecmp($headers['Name'] ?? '', 'WP Rocket') !== 0) {
+        $kind = self::kind((string) ($headers['Name'] ?? ''));
+        if ($kind === '') {
             return new WP_Error('restore_failed', __('Could not find the previous cache plugin. Check the Plugins screen and try again.', 'ys-cache'));
         }
         $settings = is_plugin_active(self::$plugin) ? YSCache::settings(true) : [];
@@ -368,7 +490,7 @@ final class YSCacheImport
         }
 
         $restoreSource = !empty($record['rocket_active']) && !is_plugin_active($sourcePlugin);
-        if ($restoreSource && !self::canDeactivate()) {
+        if ($restoreSource && !self::canDeactivate($kind)) {
             return new WP_Error('dropin', __('Could not verify which plugin owns advanced-cache.php. Check your site\'s active cache plugin.', 'ys-cache'));
         }
         try {
@@ -382,7 +504,8 @@ final class YSCacheImport
         return ['message' => __('The import did not finish. The previous plugin state has been restored.', 'ys-cache')];
     }
 
-    private static function canDeactivate(): bool
+    /** advanced-cache.php 不存在、是空檔案，或確實是來源外掛的（WP Rocket 或 FlyingPress，依 $kind）。 */
+    private static function canDeactivate(string $kind = 'rocket'): bool
     {
         $dropIn = WP_CONTENT_DIR . '/advanced-cache.php';
         if (is_link($dropIn)) {
@@ -396,9 +519,17 @@ final class YSCacheImport
         }
 
         $prefix = file_get_contents($dropIn, false, null, 0, 8192);
-        return $prefix !== false && (trim($prefix) === '' || (
-            strpos($prefix, 'WP_ROCKET_ADVANCED_CACHE') !== false &&
-            strpos($prefix, 'WP_Rocket\Buffer\Cache') !== false
-        ));
+        if ($prefix === false) {
+            return false;
+        }
+        if (trim($prefix) === '') {
+            return true;
+        }
+        if ($kind === 'flyingpress') {
+            // FlyingPress 的 drop-in（assets/advanced-cache.php）：開頭的註解，加上它送出的快取標頭。
+            return preg_match('~\A<\?php\s*// FlyingPress\s~', $prefix) === 1 && strpos($prefix, 'x-flying-press-cache') !== false;
+        }
+        return strpos($prefix, 'WP_ROCKET_ADVANCED_CACHE') !== false &&
+            strpos($prefix, 'WP_Rocket\Buffer\Cache') !== false;
     }
 }

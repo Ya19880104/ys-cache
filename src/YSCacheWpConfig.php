@@ -67,19 +67,22 @@ final class YSCacheWpConfig {
      * 回傳 on（已經開啟）、attach（已經開啟、drop-in 卻不在：交給下一個請求接上）、skipped（用不到提前快取或交給篩選器關閉）、
      * written（剛寫入，下一個請求生效）、
      * present（檔案裡已經開啟，這個請求卻仍是關閉的），或其他說明原因的結果（見 message()）。
+     *
+     * $fromFile：不看這個請求的 WP_CACHE 常數，直接看檔案。自動移轉時用：FlyingPress 停用時從 wp-config.php 拿掉了 WP_CACHE，
+     * 這個請求的常數卻還是 true，照常數判斷會以為已經開啟，要等下一次有人進後台才補上。
      */
-    public static function ensure( array $settings ): string {
+    public static function ensure( array $settings, bool $fromFile = false ): string {
         self::$kind = null;
         try {
-            self::$status = self::run( $settings );
+            self::$status = self::run( $settings, $fromFile );
         } catch ( \Throwable $error ) {
             self::$status = 'error';
         }
         return self::$status;
     }
 
-    private static function run( array $settings ): string {
-        if ( defined( 'WP_CACHE' ) && WP_CACHE ) {
+    private static function run( array $settings, bool $fromFile ): string {
+        if ( ! $fromFile && defined( 'WP_CACHE' ) && WP_CACHE ) {
             // drop-in 卻不在、也沒有接回紀錄（網站管理員照設定頁的說明自己開啟了 WP_CACHE，或刪掉了別的外掛留下的
             // advanced-cache.php）：與剛寫入時相同，交給下一個網頁請求接上，不必再存一次設定。
             return YSCacheEarly::attachIfDetached( $settings ) ? 'attach' : 'on';

@@ -29,6 +29,13 @@ final class YSCacheSettingsRepo {
         ) {$collation};" );
     }
 
+    /** 資料表裡有存過的設定（第一次安裝時沒有；停用時 YSCache::disable() 會存一次）。查詢失敗也當成沒有。 */
+    public static function stored(): bool {
+        global $wpdb;
+        $table = self::table();
+        return $wpdb->get_var( "SELECT setting_name FROM {$table} WHERE setting_name = 'settings'" ) !== null;
+    }
+
     public static function defaults(): array {
         return [
             'enabled'         => false,

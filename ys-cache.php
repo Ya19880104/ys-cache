@@ -44,10 +44,8 @@ register_activation_hook( __FILE__, static function ( bool $network ): void {
     if ( $network ) {
         wp_die( esc_html__( 'Activate YS CACHE on each site separately.', 'ys-cache' ) );
     }
-    \YangSheep\Cache\Database\YSCacheSettingsRepo::install();
-    // 一般停用會關閉快取（YSCache::disable()），重新啟用後要在設定頁開啟快取才會加上 WP_CACHE。這裡處理沒有經過停用掛鉤
-    // （例如直接刪除外掛資料夾）、設定仍是開啟的情況：需要提前快取時在 wp-config.php 開啟 WP_CACHE。
-    \YangSheep\Cache\YSCacheWpConfig::ensure( \YangSheep\Cache\YSCache::settings( true ) );
+    // 第一次安裝時直接開啟快取；停用後再啟用要在設定頁開啟（見 YSCache::activate()）。
+    \YangSheep\Cache\YSCache::activate();
 } );
 register_deactivation_hook( __FILE__, static function (): void {
     \YangSheep\Cache\YSCache::disable();

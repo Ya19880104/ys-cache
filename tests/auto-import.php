@@ -32,6 +32,47 @@ namespace YangSheep\Cache {
         {
             return 'Dynamic Caching in SiteGround Speed Optimizer is on (' . $blocking . ').';
         }
+
+        /** 測試替身：與 YS CACHE 相同，以三個探測路徑檢查（只處理 * 萬用字元）。 */
+        public static function wholeSiteRule($value, bool $preload = false): ?array
+        {
+            $pattern = '~^' . str_replace('\\*', '.*', preg_quote((string) $value, '~')) . '/?$~i';
+            foreach (['/', '/ys-cache-probe/', '/a/b/c/'] as $probe) {
+                if (!preg_match($pattern, $probe)) {
+                    return null;
+                }
+            }
+            return ['line' => 1, 'rule' => $value];
+        }
+    }
+
+    /** 測試替身：wp-config.php 的 WP_CACHE（記下呼叫；$GLOBALS['wp_config_status'] 是結果）。 */
+    final class YSCacheWpConfig
+    {
+        public static function ensure(array $settings, bool $fromFile = false): string
+        {
+            $GLOBALS['events'][] = 'wp-config:' . ($fromFile ? 'file' : 'constant');
+            return $GLOBALS['wp_config_status'] ?? 'written';
+        }
+
+        public static function message(string $status): string
+        {
+            return $status === 'readonly' ? 'WP_CACHE is off, so the early cache cannot run. wp-config.php is not writable.' : '';
+        }
+    }
+
+    /** 測試替身：Bunny API 查詢拉取區（$GLOBALS['bunny_zone'] 是 API 回傳的拉取區：id 與網域）。 */
+    final class YSCacheCdnDiscovery
+    {
+        public static function discover(array $layer): array
+        {
+            $GLOBALS['events'][] = 'bunny-lookup';
+            $zone = $GLOBALS['bunny_zone'] ?? null;
+            if (!$zone || $layer['token'] !== 'bunny-fixture-key' || (string) $zone['id'] !== $layer['zone_id'] || !in_array($layer['hostname'], $zone['hosts'], true)) {
+                return ['status' => 'error'];
+            }
+            return ['status' => 'ok', 'resource' => ['id' => (string) $zone['id'], 'name' => 'zone', 'hostname' => $layer['hostname']]];
+        }
     }
 }
 
@@ -53,6 +94,9 @@ namespace {
     define('SOURCE_PLUGIN_FILE', 'wp-rocket-stable/wp-rocket.php');
     define('COMPANION_FILE', 'ys-cache-rocket-import/ys-cache-rocket-import.php');
     define('RECOVERY_EVENT', 'ys_cache_rocket_import_recover');
+    define('FP_FILE', 'flying-press/flying-press.php');
+    // FlyingPress 5.6 的 assets/advanced-cache.php 開頭。
+    define('FP_DROPIN', "<?php\n// FlyingPress\n\nif (!headers_sent()) {\n  header('x-flying-press-cache: HIT');\n}\n");
 
     mkdir(ABSPATH . 'wp-admin/includes', 0700, true);
     touch(ABSPATH . 'wp-admin/includes/plugin.php');
@@ -157,6 +201,12 @@ namespace {
             verify(YSCacheImport::pending() && wp_next_scheduled(RECOVERY_EVENT), 'recovery is scheduled before stopping the source plugin');
             $GLOBALS['config_preserved'] = ($GLOBALS['filters']['rocket_set_wp_cache_constant'] ?? '') === '__return_false';
             file_put_contents(ABSPATH . 'advanced-cache.php', '');
+        }
+        // FlyingPress 停用時（AdvancedCache::remove_advanced_cache）刪掉自己的 drop-in；WP Rocket 的篩選器與它無關。
+        if ($file === FP_FILE) {
+            verify(YSCacheImport::pending() && wp_next_scheduled(RECOVERY_EVENT), 'recovery is scheduled before stopping FlyingPress');
+            $GLOBALS['config_preserved'] = isset($GLOBALS['filters']['rocket_set_wp_cache_constant']);
+            @unlink(ABSPATH . 'advanced-cache.php');
         }
     }
 
@@ -497,6 +547,186 @@ namespace {
     $importScript = (string) file_get_contents(dirname(__DIR__) . '/assets/js/ys-cache-import.js');
     verify(str_contains($importAdmin, '<input type="hidden" name="action"') && str_contains($importScript, "form.getAttribute('action')")
         && !preg_match('/\bform\.action\b/', $importScript), 'the import button posts to the form action attribute, not the hidden action field');
+
+    // ---------- FlyingPress：啟用 YS CACHE 時自動移轉 ----------
+    $fpSettings = [
+        'cache_bypass_urls' => ['/members/', 'https://sample.test/landing/', 'checkout', '/%E7%B6%B2%E9%A0%81/', 'sample.test/promo/'],
+        'cache_bypass_cookies' => ['^wp_woocommerce_session_', 'fixture_cookie.*', 'exact_cookie$'],
+        'cache_include_queries' => ['color', 'Size'],
+        'cache_link_prefetch' => false,
+        'cache_logged_in' => false,
+        'cache_mobile' => true,
+        'cdn' => true,
+        'cdn_type' => 'custom',
+        'cdn_url' => 'https://cdn.sample.test/',
+        'cdn_file_types' => 'image',
+        'license_status' => 'active',
+    ];
+
+    function fp_fixture(bool $coreActive = true): void
+    {
+        global $active, $installed, $options, $fpSettings, $bunny_zone, $wp_config_status;
+        fixture($coreActive);
+        $active = $coreActive ? [FP_FILE, CORE_FILE] : [FP_FILE];
+        $installed = [FP_FILE => ['Name' => 'FlyingPress']];
+        $options = ['FLYING_PRESS_CONFIG' => $fpSettings, 'siteurl' => 'https://sample.test'];
+        $bunny_zone = null;
+        $wp_config_status = 'written';
+        file_put_contents(ABSPATH . 'advanced-cache.php', FP_DROPIN);
+    }
+
+    $cookieWarning = 'YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: wp_woocommerce_session_, fixture_cookie, exact_cookie.';
+    $queryWarning = 'Some FlyingPress query parameters were not imported: Size. YS CACHE caches separate copies only for parameter names made of lowercase letters, digits, - and _.';
+
+    fp_fixture(false);
+    verify(YSCacheImport::sourceActive(), 'an active FlyingPress counts as a source to switch from');
+    activate_plugin(CORE_FILE);
+    verify($events === ['activate:' . CORE_FILE, 'schedule-recovery', 'deactivate:' . FP_FILE, 'enable-cache', 'wp-config:file'],
+        'activating YS CACHE switches from FlyingPress, then writes WP_CACHE from the file');
+    verify(is_plugin_active(CORE_FILE) && !is_plugin_active(FP_FILE) && $cache_settings['enabled'] && !$config_preserved,
+        'FlyingPress is off, YS CACHE is on, and the WP Rocket filter is not used');
+    $result = YSCacheImport::lastResult();
+    verify($result['state'] === 'success' && !YSCacheImport::pending() && !$cron, 'the FlyingPress switch is recorded as a success and the rollback is cleared');
+    verify($cache_settings['exclude_paths'] === "*/members/*\n/landing/*\n*checkout*\n*/網頁/*\n/promo/*", 'FlyingPress page exclusions become path rules');
+    verify($cache_settings['exclude_cookies'] === "wp_woocommerce_session_\nfixture_cookie\nexact_cookie", 'FlyingPress cookie rules become name prefixes');
+    verify($cache_settings['cache_query_params'] === 'color' && $cache_settings['prefetch'] === false, 'query parameters and link prefetch carry over');
+    $cdn = $cache_settings['providers']['cdn'];
+    verify(count($cdn) === 1 && $cdn[0]['provider'] === 'cname' && $cdn[0]['hostname'] === 'cdn.sample.test' && $cdn[0]['rewrite_images']
+        && !$cdn[0]['rewrite_urls'] && $cdn[0]['scope'] === 'static', 'an image CDN without a Bunny credential becomes a CNAME layer');
+    verify($result['warnings'] === [$cookieWarning, $queryWarning,
+        'Files are served from cdn.sample.test, but YS CACHE cannot purge it until you add the CDN credential in the CDN settings.'], 'warnings explain what differs');
+
+    // Cache Purger for BunnyCDN 的金鑰讀得到拉取區、拉取區有這個網域：建立能清除的 Bunny 層；金鑰不寫進移轉紀錄。
+    fp_fixture(false);
+    $options['FLYING_PRESS_CONFIG']['cdn_url'] = 'sample.b-cdn.net';
+    $options['FLYING_PRESS_CONFIG']['cdn_file_types'] = 'all';
+    $options['bunnycdn_api_key'] = 'bunny-fixture-key';
+    $options['bunnycdn_pull_zone'] = '1000001';
+    $bunny_zone = ['id' => 1000001, 'hosts' => ['sample.b-cdn.net']];
+    activate_plugin(CORE_FILE);
+    $cdn = $cache_settings['providers']['cdn'];
+    verify(in_array('bunny-lookup', $events, true) && count($cdn) === 1 && $cdn[0]['provider'] === 'bunny' && $cdn[0]['enabled']
+        && $cdn[0]['zone_id'] === '1000001' && $cdn[0]['token'] === 'bunny-fixture-key' && $cdn[0]['hostname'] === 'sample.b-cdn.net'
+        && $cdn[0]['rewrite_urls'] && $cdn[0]['rewrite_images'] && $cdn[0]['scope'] === 'static' && $cdn[0]['auto_purge'] === 'inherit',
+        'a confirmed Bunny pull zone becomes a purgeable Bunny layer for every file type');
+    verify(!str_contains(json_encode(YSCacheImport::lastResult()) . json_encode($wpdb->records), 'bunny-fixture-key'), 'the Bunny key stays out of the migration records');
+    verify(YSCacheImport::lastResult()['warnings'] === [$cookieWarning, $queryWarning], 'a confirmed Bunny layer needs no CDN warning');
+
+    // 金鑰在、拉取區卻沒有這個網域：照樣改寫網址（CNAME 層），提醒還不能清除。
+    fp_fixture(false);
+    $options['FLYING_PRESS_CONFIG']['cdn_url'] = 'https://other.b-cdn.net';
+    $options['FLYING_PRESS_CONFIG']['cdn_file_types'] = 'css_js_font';
+    $options['bunnycdn_api_key'] = 'bunny-fixture-key';
+    $options['bunnycdn_pull_zone'] = '1000001';
+    $bunny_zone = ['id' => 1000001, 'hosts' => ['sample.b-cdn.net']];
+    activate_plugin(CORE_FILE);
+    $cdn = $cache_settings['providers']['cdn'];
+    verify($cdn[0]['provider'] === 'cname' && $cdn[0]['scope'] === 'code' && $cdn[0]['rewrite_urls'] && !$cdn[0]['rewrite_images'] && !isset($cdn[0]['token']),
+        'CSS, JavaScript and fonts become a code layer without the unconfirmed key');
+    verify(array_slice(YSCacheImport::lastResult()['warnings'], 2) === [
+        'FlyingPress also served fonts from the CDN. YS CACHE serves CSS and JavaScript from it, and fonts from the site.',
+        'The Bunny CDN credential on this site could not be confirmed for other.b-cdn.net. Files are served from the CDN, but YS CACHE cannot purge it until you add the credential in the CDN settings.',
+    ], 'an unconfirmed Bunny key and the font difference are both explained');
+
+    // FlyingCDN 不能轉；Cloudflare：cfut_ 開頭是 API 權杖（不用 email），37～45 個十六進位字元是 Global API Key（要 email）。
+    $converted = YSCacheImportSettings::convertFlyingPress(['cdn' => true, 'cdn_type' => 'flying_cdn', 'cf_zone_id' => str_repeat('b', 32), 'cf_api_key' => 'cfut_fixture', 'cf_email' => 'owner@example.com', 'cf_page_caching' => true], []);
+    $cdn = $converted['settings']['providers']['cdn'];
+    verify(count($cdn) === 1 && $cdn[0]['provider'] === 'cloudflare' && $cdn[0]['auth_type'] === 'token' && $cdn[0]['auth_email'] === '' && $cdn[0]['token'] === 'cfut_fixture'
+        && $converted['warnings'] === ['FlyingCDN cannot be imported. Files are served from the site until you set up a CDN in YS CACHE.',
+            'FlyingPress let Cloudflare cache pages. YS CACHE purges Cloudflare after changes but does not turn on page caching there.'],
+        'an API token imports without the email; FlyingCDN and Cloudflare page caching are explained');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cf_zone_id' => str_repeat('c', 32), 'cf_api_key' => str_repeat('a', 37), 'cf_email' => 'owner@example.com'], []);
+    $cdn = $converted['settings']['providers']['cdn'];
+    verify($cdn[0]['auth_type'] === 'global_key' && $cdn[0]['auth_email'] === 'owner@example.com', 'a Global API Key imports with the account email');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cf_zone_id' => str_repeat('c', 32), 'cf_api_key' => str_repeat('a', 37)], []);
+    verify($converted['settings']['providers']['cdn'] === [] && $converted['warnings'] === ['The source Cloudflare zone or credentials were incomplete. Configure the integration in YS CACHE to enable purging.'],
+        'a Global API Key without the email is not imported');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_logged_in' => true, 'object_cache' => true], ['ttl' => 37]);
+    verify($converted['warnings'] === ['FlyingPress cached pages for signed-in users. YS CACHE never caches pages for signed-in users.',
+        'The FlyingPress object cache stopped with FlyingPress. YS CACHE does not include an object cache.']
+        && $converted['settings']['ttl_seconds'] === 2220 && !isset($converted['settings']['ttl']), 'signed-in caching and the object cache are explained; the lifetime stays');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cdn' => true, 'cdn_type' => 'custom', 'cdn_url' => 'https://cdn.sample.test'],
+        ['providers' => ['cdn' => [['provider' => 'cname', 'hostname' => 'img.sample.test', 'rewrite_images' => true]]]]);
+    verify(count($converted['settings']['providers']['cdn']) === 1 && $converted['warnings'] === ['YS CACHE already serves files from a CDN. Its settings were kept.'],
+        'an existing YS CACHE CDN is kept');
+
+    // 轉不了的排除規則：整個匯入停下、FlyingPress 照常啟用。FlyingPress 比對含網域的完整網址，網域就含有的文字等於不快取整個網站。
+    $GLOBALS['options'] = ['siteurl' => 'https://sample.test'];
+    foreach (['?ref=', 'utm=1', '/shop/*', '(a|b)', '/', 'sample', 'a', 'https://sample.test/', 'test/shop/', 'https://other.example/x', 'other.example/sample.test/x', '%3Fx', 'mailto:x'] as $rule) {
+        $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule]], []);
+        verify($converted['unsupported'] === ['cache_bypass_urls'], 'unsupported FlyingPress page exclusion: ' . $rule);
+    }
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => ['/Shop/', 'HTTPS://SAMPLE.TEST/Landing/', '//sample.test/sale/', 'faq']], []);
+    verify($converted['unsupported'] === [] && $converted['settings']['exclude_paths'] === "*/Shop/*\n/Landing/*\n/sale/*\n*faq*", 'case and the site host prefix are handled');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['(wp|wc)_session', 'a b', '^']], []);
+    verify($converted['unsupported'] === ['cache_bypass_cookies'] && $converted['warnings'] === [], 'unsupported FlyingPress cookie rules');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/', $n), range(1, 600))], []);
+    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_bypass_urls' => ['bytes' => 17999, 'existing' => 0]], 'an oversized FlyingPress list is reported');
+
+    fp_fixture();
+    $options['FLYING_PRESS_CONFIG']['cache_bypass_urls'] = ['?ref='];
+    $options['FLYING_PRESS_CONFIG']['cache_bypass_cookies'] = ['(wp|wc)_session'];
+    $GLOBALS['list_separator'] = '、';
+    $result = YSCacheImport::migrate();
+    unset($GLOBALS['list_separator']);
+    verify(is_wp_error($result) && $result->code === 'unsupported'
+        && $result->message === 'Some FlyingPress exclusion rules could not be converted (Exclude Pages from Cache、Bypass Cache for Cookies). Use plain text without query strings, anchors, wildcards or regular expressions, and do not exclude the whole site. Then try again.'
+        && !$events && is_plugin_active(FP_FILE), 'unsupported FlyingPress rules stop the switch with the FlyingPress field names');
+    fp_fixture();
+    $options['FLYING_PRESS_CONFIG']['cache_bypass_urls'] = array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/', $n), range(1, 600));
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'oversized'
+        && str_contains($result->message, 'FlyingPress “Exclude Pages from Cache” and YS CACHE “Exclusions → Paths” would come to 17,999 bytes together (0 bytes already in YS CACHE, 17,999 bytes from FlyingPress)')
+        && str_contains($result->message, 'Nothing was imported.') && !$events && is_plugin_active(FP_FILE), 'an oversized FlyingPress list stops the switch with a length message');
+
+    // drop-in 要是 FlyingPress 的：別的外掛的（包括 WP Rocket 的）都不停用 FlyingPress。
+    fp_fixture();
+    file_put_contents(ABSPATH . 'advanced-cache.php', '<?php use WP_Rocket\Buffer\Cache; define("WP_ROCKET_ADVANCED_CACHE", true);');
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'dropin' && !$events && is_plugin_active(FP_FILE), 'a WP Rocket drop-in does not count as the FlyingPress one');
+    fp_fixture();
+    file_put_contents(ABSPATH . 'advanced-cache.php', "<?php\n// FlyingPress\n// edited by hand");
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'dropin' && is_plugin_active(FP_FILE), 'a drop-in that only mentions FlyingPress does not count');
+
+    // wp-config.php 寫不進去：照樣切換，提醒為什麼提前快取還不能運作。
+    fp_fixture(false);
+    $wp_config_status = 'readonly';
+    activate_plugin(CORE_FILE);
+    verify($cache_settings['enabled'] && end(YSCacheImport::lastResult()['warnings']) === 'WP_CACHE is off, so the early cache cannot run. wp-config.php is not writable.',
+        'a read-only wp-config.php is explained after the switch');
+
+    // YS CACHE 開不起來：60 秒後的排程（或下一次進後台）重新啟用 FlyingPress。
+    fp_fixture();
+    $can_enable = false;
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'restore' && YSCacheImport::pending() && !is_plugin_active(FP_FILE) && !in_array('wp-config:file', $events, true),
+        'a failed switch from FlyingPress leaves a rollback record and does not touch wp-config.php');
+    fresh_request();
+    do_action(RECOVERY_EVENT);
+    verify(is_plugin_active(FP_FILE) && !YSCacheImport::pending() && YSCacheImport::lastResult()['state'] === 'restored' && !$cache_settings['enabled'],
+        'the rollback turns FlyingPress back on');
+
+    // 第一次安裝（YSCache::activate()）：沒有存過設定、也沒有啟用中的 WP Rocket 或 FlyingPress 時直接開啟快取；有的話交給自動移轉。
+    // 停用中的 FlyingPress 不算（不會自動移轉，也不擋開啟）。
+    fp_fixture();
+    $active = [CORE_FILE];
+    verify(!YSCacheImport::sourceActive(), 'an inactive FlyingPress does not count as a source to switch from');
+    fixture();
+    $installed = $active = [];
+    verify(!YSCacheImport::sourceActive(), 'no cache plugin to switch from');
+    $core = (string) file_get_contents(dirname(__DIR__) . '/src/YSCache.php');
+    $main = (string) file_get_contents(dirname(__DIR__) . '/ys-cache.php');
+    verify(preg_match('~public static function activate\(\): void \{\s*YSCacheSettingsRepo::install\(\);\s*if \( ! YSCacheSettingsRepo::stored\(\) && ! Migration\\\\YSCacheImport::sourceActive\(\) \) \{\s*self::enable\(\);\s*\}\s*YSCacheWpConfig::ensure\( self::settings\( true \) \);\s*\}~', $core) === 1
+        && preg_match('~register_activation_hook\( __FILE__, static function \( bool \$network \): void \{[^}]*\}\s*[^}]*\\\\YangSheep\\\\Cache\\\\YSCache::activate\(\);\s*\} \);~', $main) === 1,
+        'activation creates the table, turns caching on at first install without a source plugin, then checks WP_CACHE');
+
+    // 以 WP-CLI 啟用（沒有登入的使用者）：命令列本來就能停用外掛，照樣自動移轉。放在最後：WP_CLI 常數定義後無法取消。
+    fp_fixture(false);
+    $authorized = false;
+    define('WP_CLI', true);
+    activate_plugin(CORE_FILE);
+    verify(!is_plugin_active(FP_FILE) && $cache_settings['enabled'] && YSCacheImport::lastResult()['state'] === 'success', 'activating with WP-CLI also switches from FlyingPress');
 
     echo "Automatic import regression checks passed.\n";
 }
