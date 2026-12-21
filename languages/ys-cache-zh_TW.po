@@ -2411,13 +2411,13 @@ msgstr "FlyingPress 也讓字型走 CDN。YS CACHE 只讓 CSS 與 JavaScript 走
 
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
-msgid "The Bunny CDN credential on this site could not be confirmed for %s. Files are served from the CDN, but YS CACHE cannot purge it until you add the credential in the CDN settings."
-msgstr "無法確認這個網站的 Bunny CDN 金鑰適用於 %s。檔案已改由 CDN 提供，但要先在 CDN 設定加上金鑰，YS CACHE 才能清除它的快取。"
+msgid "The Bunny CDN credential on this site could not be confirmed for %s, so it was added to the CDN settings without rewriting any addresses. After checking that it serves this site's files, tick “Rewrite public asset URLs to this CDN hostname” for that layer, or add it as a Bunny CDN layer so YS CACHE can also purge it."
+msgstr "無法確認這個網站的 Bunny CDN 金鑰能用於 %s，所以它加入 CDN 設定時不改寫任何網址。確認它送得出這個網站的檔案後，請在那一層勾選「將公開資源網址改寫至此 CDN 主機名稱」，或改用 Bunny CDN 層加入，YS CACHE 也能清除它。"
 
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
-msgid "Files are served from %s, but YS CACHE cannot purge it until you add the CDN credential in the CDN settings."
-msgstr "檔案已改由 %s 提供，但要先在 CDN 設定加上金鑰，YS CACHE 才能清除它的快取。"
+msgid "YS CACHE could not confirm that %s serves this site's files, so it was added to the CDN settings without rewriting any addresses. After checking it, tick “Rewrite public asset URLs to this CDN hostname” for that layer and save."
+msgstr "YS CACHE 無法確認 %s 送得出這個網站的檔案，所以它加入 CDN 設定時不改寫任何網址。確認後，請在那一層勾選「將公開資源網址改寫至此 CDN 主機名稱」並儲存。"
 
 #: src/Migration/YSCacheImportSettings.php
 msgid "FlyingPress let Cloudflare cache pages. YS CACHE purges Cloudflare after changes but does not turn on page caching there."
@@ -2431,3 +2431,12 @@ msgstr "FlyingPress 依這些 cookie 的值分開快取：%s。YS CACHE 對帶�
 #: src/Migration/YSCacheImportSettings.php
 msgid "Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions."
 msgstr "這個網站的程式透過 flying_press_is_cacheable 篩選器決定 FlyingPress 快取哪些頁面。YS CACHE 不讀這個篩選器，請把它排除在快取外的頁面加到排除清單。"
+
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%s is already in the YS CACHE CDN settings. Its settings were kept."
+msgstr "%s 已在 YS CACHE 的 CDN 設定中，保留原本的設定。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "FlyingPress served only images from this CDN. Once you tick the box, YS CACHE also serves CSS, JavaScript, fonts and media files from it."
+msgstr "FlyingPress 只從這個 CDN 送出圖片。勾選後，YS CACHE 也會從它送出 CSS、JavaScript、字型與媒體檔案。"

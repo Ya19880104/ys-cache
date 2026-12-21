@@ -204,11 +204,13 @@ final class YSCacheImportSettings
      * - 另外快取的查詢參數（cache_include_queries）→ cache_query_params；YS CACHE 只收小寫英數字、- 與 _，其他略過並提醒。
      * - 預先載入連結（cache_link_prefetch）→ prefetch。
      * - CDN：自訂網域（cdn_type custom）依 cdn_file_types 建一層改寫網址的 CDN。網站上有 Cache Purger for BunnyCDN 的金鑰與拉取區、
-     *   而且 Bunny API 確認那個拉取區有這個網域（$verifyBunny）時建 Bunny 層，內容變更時可以清除；否則只建 CNAME 層並提醒。
-     *   FlyingCDN 不能轉。
+     *   而且 Bunny API 確認那個拉取區有這個網域（$verifyBunny）時建 Bunny 層，內容變更時可以清除。否則建 CNAME 層但不改寫網址並提醒：
+     *   授權失效的 FlyingPress（例如 5.6.7）不再改寫網址，這個 CDN 可能已經停用好幾週，確認它送得出網站的檔案再勾選改寫。CNAME 層沒有
+     *   開關（存檔時 enabled 一律是 false），改不改寫只看 rewrite_urls、rewrite_images。FlyingCDN 不能轉。
      * - Cloudflare（cf_zone_id、cf_api_key、cf_email）→ Cloudflare 層。
      * - 登入者快取、物件快取：YS CACHE 沒有，提醒。手機另存一份（cache_mobile）不必轉：YS CACHE 一律分開手機與電腦的快取。
-     * - FlyingPress 沒有快取壽命（cache_refresh 是定期整站重建），保留 YS CACHE 現有的壽命。
+     * - 「Cache refresh」（5.x 的 cache_refresh、cache_refresh_interval；4.x 的 cache_lifespan）是每隔一段時間清除全部頁面再預載。
+     *   間隔比 YS CACHE 現有的效期短時，改用這個間隔當效期，頁面不會比以前舊；沒開或比較長，保留 YS CACHE 的效期。
      *
      * $site 是移轉當下從網站讀到的：
      * - bunny：Cache Purger for BunnyCDN 的金鑰與拉取區 ID（api_key、pull_zone）；verify_bunny：fn(string $key, string $zone, string $host): bool
@@ -315,6 +317,11 @@ final class YSCacheImportSettings
             $current['ttl_seconds'] = self::lifetime((float) $current['ttl'] * 60);
         }
         unset($current['ttl']);
+        // 先把舊的 ttl（分鐘）換成 ttl_seconds，才和 FlyingPress 的間隔比較。
+        $refresh = self::flyingPressRefresh($source);
+        if ($refresh > 0 && $refresh < (int) ($current['ttl_seconds'] ?? self::MAX_LIFETIME_SECONDS + 1)) {
+            $current['ttl_seconds'] = self::lifetime($refresh);
+        }
 
         $providers = is_array($current['providers'] ?? null) ? $current['providers'] : [];
         $cdn = is_array($providers['cdn'] ?? null) ? $providers['cdn'] : [];
@@ -388,6 +395,22 @@ final class YSCacheImportSettings
         return in_array($rule, ['/*', '*/*'], true) || YSCache::wholeSiteRule($rule) !== null ? null : $rule;
     }
 
+    /** FlyingPress 定期清除全部頁面的間隔（秒）；沒開或認不得時是 0。間隔名稱與 FlyingPress 設定頁的選項相同。 */
+    private static function flyingPressRefresh(array $source): int
+    {
+        if (array_key_exists('cache_refresh', $source)) {
+            $interval = !empty($source['cache_refresh']) ? ($source['cache_refresh_interval'] ?? '2hours') : null;
+        } else {
+            $interval = $source['cache_lifespan'] ?? null;
+        }
+        if (!is_string($interval) || $interval === '' || $interval === 'never') {
+            return 0;
+        }
+        $known = ['2hours' => 7200, '6hours' => 21600, 'twicedaily' => 43200, 'daily' => 86400];
+        $seconds = $known[$interval] ?? (wp_get_schedules()[$interval]['interval'] ?? 0);
+        return is_numeric($seconds) ? max(0, (int) $seconds) : 0;
+    }
+
     private static function flyingPressCdn(array $source, array $bunny, ?callable $verifyBunny, array &$cdn, array &$warnings): void
     {
         $host = strtolower(self::text($source['cdn_url'] ?? ''));
@@ -399,6 +422,12 @@ final class YSCacheImportSettings
         foreach ($cdn as $row) {
             if (!empty($row['rewrite_images']) || !empty($row['rewrite_urls'])) {
                 $warnings[] = __('YS CACHE already serves files from a CDN. Its settings were kept.', 'ys-cache');
+                return;
+            }
+            // 再匯入一次（例如重新啟用 FlyingPress 之後）不重複加入同一個網域。
+            if (strtolower(trim((string) ($row['hostname'] ?? ''))) === $host) {
+                /* translators: %s: CDN hostname. */
+                $warnings[] = sprintf(__('%s is already in the YS CACHE CDN settings. Its settings were kept.', 'ys-cache'), $host);
                 return;
             }
         }
@@ -423,12 +452,17 @@ final class YSCacheImportSettings
             $cdn[] = ['provider' => 'bunny', 'auto_purge' => 'inherit', 'zone_id' => $zone, 'token' => $key] + $layer;
             return;
         }
-        $cdn[] = ['provider' => 'cname'] + $layer;
+        // 確認不了的 CDN 先不改寫網址：FlyingPress 可能早就沒有改寫到這個網域（例如授權失效之後）。保留網域與範圍，勾選改寫就能用。
+        $cdn[] = ['provider' => 'cname', 'enabled' => false, 'rewrite_images' => false, 'rewrite_urls' => false] + $layer;
         $warnings[] = $key !== ''
             /* translators: %s: CDN hostname. */
-            ? sprintf(__('The Bunny CDN credential on this site could not be confirmed for %s. Files are served from the CDN, but YS CACHE cannot purge it until you add the credential in the CDN settings.', 'ys-cache'), $host)
+            ? sprintf(__('The Bunny CDN credential on this site could not be confirmed for %s, so it was added to the CDN settings without rewriting any addresses. After checking that it serves this site\'s files, tick “Rewrite public asset URLs to this CDN hostname” for that layer, or add it as a Bunny CDN layer so YS CACHE can also purge it.', 'ys-cache'), $host)
             /* translators: %s: CDN hostname. */
-            : sprintf(__('Files are served from %s, but YS CACHE cannot purge it until you add the CDN credential in the CDN settings.', 'ys-cache'), $host);
+            : sprintf(__('YS CACHE could not confirm that %s serves this site\'s files, so it was added to the CDN settings without rewriting any addresses. After checking it, tick “Rewrite public asset URLs to this CDN hostname” for that layer and save.', 'ys-cache'), $host);
+        if ($types === 'image') {
+            // 設定頁只有「改寫公開資源網址」可以勾，範圍是全部靜態檔，比 FlyingPress 只改圖片還廣。
+            $warnings[] = __('FlyingPress served only images from this CDN. Once you tick the box, YS CACHE also serves CSS, JavaScript, fonts and media files from it.', 'ys-cache');
+        }
     }
 
     private static function flyingPressCloudflare(array $source, array &$cdn, array &$warnings): void

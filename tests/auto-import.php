@@ -133,6 +133,7 @@ namespace {
     function user_trailingslashit($url) { return ($GLOBALS['trailing_slashes'] ?? true) ? rtrim($url, '/\\') . '/' : rtrim($url, '/\\'); }
     function sanitize_email($email) { return filter_var($email, FILTER_VALIDATE_EMAIL) ?: ''; }
     function wp_parse_url($url, $part = -1) { return parse_url($url, $part); }
+    function wp_get_schedules() { return ['hourly' => ['interval' => 3600], 'weekly' => ['interval' => 604800]]; }
     function wp_json_encode($data) { return json_encode($data); }
     function wp_generate_uuid4() { return 'test-' . bin2hex(random_bytes(16)); }
     function is_wp_error($value) { return $value instanceof WP_Error; }
@@ -562,6 +563,8 @@ namespace {
         'cdn_type' => 'custom',
         'cdn_url' => 'https://cdn.sample.test/',
         'cdn_file_types' => 'image',
+        'cache_refresh' => true,
+        'cache_refresh_interval' => '6hours',
         'license_status' => 'active',
     ];
 
@@ -594,10 +597,18 @@ namespace {
     verify($cache_settings['exclude_cookies'] === "wp_woocommerce_session_\nfixture_cookie\nexact_cookie", 'FlyingPress cookie rules become name prefixes');
     verify($cache_settings['cache_query_params'] === 'color' && $cache_settings['prefetch'] === false, 'query parameters and link prefetch carry over');
     $cdn = $cache_settings['providers']['cdn'];
-    verify(count($cdn) === 1 && $cdn[0]['provider'] === 'cname' && $cdn[0]['hostname'] === 'cdn.sample.test' && $cdn[0]['rewrite_images']
-        && !$cdn[0]['rewrite_urls'] && $cdn[0]['scope'] === 'static', 'an image CDN without a Bunny credential becomes a CNAME layer');
-    verify($result['warnings'] === [$cookieWarning, $queryWarning,
-        'Files are served from cdn.sample.test, but YS CACHE cannot purge it until you add the CDN credential in the CDN settings.'], 'warnings explain what differs');
+    // 改不改寫只看 rewrite_urls、rewrite_images（CNAME 層沒有開關）：兩個都關，網域與範圍留著。
+    $routes = new ReflectionMethod(YangSheep\Cache\YSCacheProviders::class, 'routingHosts');
+    verify(count($cdn) === 1 && $cdn[0]['provider'] === 'cname' && $cdn[0]['hostname'] === 'cdn.sample.test' && !$cdn[0]['rewrite_images']
+        && !$cdn[0]['rewrite_urls'] && $cdn[0]['scope'] === 'static' && $routes->invoke(null, ['cdn' => $cdn]) === [],
+        'an image CDN without a Bunny credential becomes a CNAME layer that rewrites nothing until someone checks it');
+    verify($result['warnings'] === [$cookieWarning, $queryWarning, 'YS CACHE could not confirm that cdn.sample.test serves this site\'s files, so it was added to the CDN settings without rewriting any addresses. After checking it, tick “Rewrite public asset URLs to this CDN hostname” for that layer and save.',
+        'FlyingPress served only images from this CDN. Once you tick the box, YS CACHE also serves CSS, JavaScript, fonts and media files from it.'], 'warnings explain what differs');
+    // 再匯入一次：同一個網域已經在設定裡（不改寫的 CNAME 層），不重複加入。
+    $again = YSCacheImportSettings::convertFlyingPress($fpSettings, $cache_settings);
+    verify(count($again['settings']['providers']['cdn']) === 1 && in_array('cdn.sample.test is already in the YS CACHE CDN settings. Its settings were kept.', $again['warnings'], true),
+        'importing again does not add the same CDN hostname twice');
+    verify($cache_settings['ttl_seconds'] === 21600, 'a FlyingPress refresh every 6 hours becomes a 6-hour lifetime');
 
     // Cache Purger for BunnyCDN 的金鑰讀得到拉取區、拉取區有這個網域：建立能清除的 Bunny 層；金鑰不寫進移轉紀錄。
     fp_fixture(false);
@@ -612,6 +623,7 @@ namespace {
         && $cdn[0]['zone_id'] === '1000001' && $cdn[0]['token'] === 'bunny-fixture-key' && $cdn[0]['hostname'] === 'sample.b-cdn.net'
         && $cdn[0]['rewrite_urls'] && $cdn[0]['rewrite_images'] && $cdn[0]['scope'] === 'static' && $cdn[0]['auto_purge'] === 'inherit',
         'a confirmed Bunny pull zone becomes a purgeable Bunny layer for every file type');
+    verify(($routes->invoke(null, ['cdn' => $cdn])['image']['host'] ?? '') === 'sample.b-cdn.net', 'a confirmed Bunny layer rewrites file addresses right away');
     verify(!str_contains(json_encode(YSCacheImport::lastResult()) . json_encode($wpdb->records), 'bunny-fixture-key'), 'the Bunny key stays out of the migration records');
     verify(YSCacheImport::lastResult()['warnings'] === [$cookieWarning, $queryWarning], 'a confirmed Bunny layer needs no CDN warning');
 
@@ -624,12 +636,34 @@ namespace {
     $bunny_zone = ['id' => 1000001, 'hosts' => ['sample.b-cdn.net']];
     activate_plugin(CORE_FILE);
     $cdn = $cache_settings['providers']['cdn'];
-    verify($cdn[0]['provider'] === 'cname' && $cdn[0]['scope'] === 'code' && $cdn[0]['rewrite_urls'] && !$cdn[0]['rewrite_images'] && !isset($cdn[0]['token']),
-        'CSS, JavaScript and fonts become a code layer without the unconfirmed key');
+    verify($cdn[0]['provider'] === 'cname' && $cdn[0]['scope'] === 'code' && !$cdn[0]['rewrite_urls'] && !$cdn[0]['rewrite_images'] && !isset($cdn[0]['token'])
+        && $routes->invoke(null, ['cdn' => $cdn]) === [], 'CSS, JavaScript and fonts become a code layer that rewrites nothing, without the unconfirmed key');
     verify(array_slice(YSCacheImport::lastResult()['warnings'], 2) === [
         'FlyingPress also served fonts from the CDN. YS CACHE serves CSS and JavaScript from it, and fonts from the site.',
-        'The Bunny CDN credential on this site could not be confirmed for other.b-cdn.net. Files are served from the CDN, but YS CACHE cannot purge it until you add the credential in the CDN settings.',
+        'The Bunny CDN credential on this site could not be confirmed for other.b-cdn.net, so it was added to the CDN settings without rewriting any addresses. After checking that it serves this site\'s files, tick “Rewrite public asset URLs to this CDN hostname” for that layer, or add it as a Bunny CDN layer so YS CACHE can also purge it.',
     ], 'an unconfirmed Bunny key and the font difference are both explained');
+
+    // Cache refresh：FlyingPress 每隔一段時間清除全部頁面。間隔比 YS CACHE 的效期短才換過來，頁面不會比以前舊；沒開、比較長或沒有這個設定就保留。
+    $refreshCases = [
+        [['cache_refresh' => true, 'cache_refresh_interval' => '2hours'], ['ttl_seconds' => 28800], 7200],
+        [['cache_refresh' => true], ['ttl_seconds' => 28800], 7200],
+        [['cache_refresh' => true, 'cache_refresh_interval' => 'twicedaily'], ['ttl_seconds' => 28800], 28800],
+        [['cache_refresh' => true, 'cache_refresh_interval' => 'daily'], ['ttl_seconds' => 43200], 43200],
+        [['cache_refresh' => true, 'cache_refresh_interval' => '6hours'], [], 21600],
+        [['cache_refresh' => false, 'cache_refresh_interval' => '2hours'], ['ttl_seconds' => 28800], 28800],
+        [['cache_refresh' => false, 'cache_lifespan' => '2hours'], ['ttl_seconds' => 28800], 28800],
+        [['cache_lifespan' => 'hourly'], ['ttl_seconds' => 28800], 3600],
+        [['cache_lifespan' => 'never'], ['ttl_seconds' => 28800], 28800],
+        [['cache_refresh' => true, 'cache_refresh_interval' => 'unknown'], ['ttl_seconds' => 28800], 28800],
+        [[], ['ttl_seconds' => 28800], 28800],
+        // 舊設定只有 ttl（分鐘）時，先換成秒再比較：37 分鐘比 2 小時短，保留。
+        [['cache_refresh' => true, 'cache_refresh_interval' => '2hours'], ['ttl' => 37], 2220],
+    ];
+    foreach ($refreshCases as [$source, $current, $expected]) {
+        $converted = YSCacheImportSettings::convertFlyingPress($source, $current);
+        verify(($converted['settings']['ttl_seconds'] ?? null) === $expected && $converted['warnings'] === [],
+            'FlyingPress cache refresh ' . json_encode($source) . ' gives a lifetime of ' . $expected);
+    }
 
     // FlyingCDN 不能轉；Cloudflare：cfut_ 開頭是 API 權杖（不用 email），37～45 個十六進位字元是 Global API Key（要 email）。
     $converted = YSCacheImportSettings::convertFlyingPress(['cdn' => true, 'cdn_type' => 'flying_cdn', 'cf_zone_id' => str_repeat('b', 32), 'cf_api_key' => 'cfut_fixture', 'cf_email' => 'owner@example.com', 'cf_page_caching' => true], []);
@@ -727,7 +761,7 @@ namespace {
     activate_plugin(CORE_FILE);
     verify(!is_plugin_active(FP_FILE) && str_ends_with($cache_settings['exclude_cookies'], "\nwmc_current_currency")
         && in_array('Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.', YSCacheImport::lastResult()['warnings'], true)
-        && count(YSCacheImport::lastResult()['warnings']) === 5, 'the switch reads FlyingPress filters and flags callbacks from other code');
+        && count(YSCacheImport::lastResult()['warnings']) === 6, 'the switch reads FlyingPress filters and flags callbacks from other code');
     unset($filters['flying_press_cache_include_cookies'], $GLOBALS['wp_filter']['flying_press_is_cacheable']);
 
     // drop-in 要是 FlyingPress 的：別的外掛的（包括 WP Rocket 的）都不停用 FlyingPress。
