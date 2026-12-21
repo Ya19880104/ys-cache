@@ -578,7 +578,7 @@ namespace {
     }
 
     // 只有沒寫 ^ 的名稱要提醒：^名稱 與 ^名稱$ 和 YS CACHE 相同或排除得更多。
-    $cookieWarning = 'YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: fixture_cookie.';
+    $cookieWarning = 'YS CACHE matches cookie names from the start and with the same capital letters, while FlyingPress matched them anywhere in the name and ignored capital letters. Check these cookie rules: fixture_cookie.';
     $queryWarning = 'Some FlyingPress query parameters were not imported: Size. YS CACHE caches separate copies only for parameter names made of lowercase letters, digits, - and _.';
 
     fp_fixture(false);
@@ -668,6 +668,11 @@ namespace {
     verify($converted['unsupported'] === ['cache_bypass_cookies'], 'a cookie rule matching the end of the name stops the switch');
     $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['^member$', '^vip(.*)']], []);
     verify($converted['unsupported'] === [] && $converted['settings']['exclude_cookies'] === "member\nvip" && $converted['warnings'] === [], 'anchored cookie rules convert without a warning');
+    // FlyingPress 不分大小寫，YS CACHE 分：^Member 也比對到 member_x，換過來就比對不到，要列出來。
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['^Member', '^vip']], []);
+    verify($converted['settings']['exclude_cookies'] === "Member\nvip" && $converted['warnings'] === [
+        'YS CACHE matches cookie names from the start and with the same capital letters, while FlyingPress matched them anywhere in the name and ignored capital letters. Check these cookie rules: Member.',
+    ], 'a cookie rule with capital letters is listed');
 
     // WordPress 在子資料夾（siteurl https://sample.test/wp）：FlyingPress 比對 https://sample.test/wp/ 加上請求路徑。
     $sub = ['siteurl' => 'https://sample.test/wp'];
@@ -683,7 +688,7 @@ namespace {
     verify($converted['unsupported'] === ['flying_press_cache_include_cookies'], 'a cookie name YS CACHE cannot hold stops the switch');
     $converted = YSCacheImportSettings::convertFlyingPress([], [], ['include_cookies' => ['wmc_current_currency'], 'cacheable_filter' => true]);
     verify($converted['unsupported'] === [] && $converted['settings']['exclude_cookies'] === 'wmc_current_currency' && $converted['warnings'] === [
-        'Code on this site made FlyingPress cache a separate copy for each value of these cookies: wmc_current_currency. YS CACHE does not use the cache for visitors who have them.',
+        'FlyingPress cached a separate copy for each value of these cookies: wmc_current_currency. YS CACHE does not use the cache for visitors who have them, and visitors without them all get the same cached page.',
         'Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.',
     ], 'cookies FlyingPress cached per value become exclusions; the cacheable filter is explained');
     $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/', $n), range(1, 600))], []);
@@ -705,13 +710,25 @@ namespace {
         && str_contains($result->message, 'FlyingPress “Exclude Pages from Cache” and YS CACHE “Exclusions → Paths” would come to 17,999 bytes together (0 bytes already in YS CACHE, 17,999 bytes from FlyingPress)')
         && str_contains($result->message, 'Nothing was imported.') && !$events && is_plugin_active(FP_FILE), 'an oversized FlyingPress list stops the switch with a length message');
 
+    // FlyingPress 5.6 自己一定掛 flying_press_is_cacheable（WooCommerce、Pretty Links 整合），這些不提醒。
+    $ownCallbacks = [
+        'FlyingPress\\Integrations\\WooCommerce::is_cacheable' => ['function' => ['FlyingPress\\Integrations\\WooCommerce', 'is_cacheable'], 'accepted_args' => 1],
+        'FlyingPress\\Integrations\\Plugins\\Marketing\\PrettyLinks::is_cacheable' => ['function' => ['\\FlyingPress\\Integrations\\Plugins\\Marketing\\PrettyLinks', 'is_cacheable'], 'accepted_args' => 1],
+    ];
+    fp_fixture(false);
+    $GLOBALS['wp_filter']['flying_press_is_cacheable'] = (object) ['callbacks' => [10 => $ownCallbacks]];
+    activate_plugin(CORE_FILE);
+    verify(!is_plugin_active(FP_FILE) && !in_array('Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.', YSCacheImport::lastResult()['warnings'], true),
+        'FlyingPress\'s own flying_press_is_cacheable callbacks give no warning');
+
     fp_fixture(false);
     $filters['flying_press_cache_include_cookies'] = static fn (array $cookies): array => [...$cookies, 'wmc_current_currency'];
-    $filters['flying_press_is_cacheable'] = static fn (bool $cacheable): bool => $cacheable;
+    $GLOBALS['wp_filter']['flying_press_is_cacheable'] = (object) ['callbacks' => [10 => $ownCallbacks, 20 => ['site' => ['function' => static fn (bool $cacheable): bool => $cacheable, 'accepted_args' => 1]]]];
     activate_plugin(CORE_FILE);
     verify(!is_plugin_active(FP_FILE) && str_ends_with($cache_settings['exclude_cookies'], "\nwmc_current_currency")
-        && count(YSCacheImport::lastResult()['warnings']) === 5, 'the switch reads rules that site code adds through FlyingPress filters');
-    unset($filters['flying_press_cache_include_cookies'], $filters['flying_press_is_cacheable']);
+        && in_array('Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.', YSCacheImport::lastResult()['warnings'], true)
+        && count(YSCacheImport::lastResult()['warnings']) === 5, 'the switch reads FlyingPress filters and flags callbacks from other code');
+    unset($filters['flying_press_cache_include_cookies'], $GLOBALS['wp_filter']['flying_press_is_cacheable']);
 
     // drop-in 要是 FlyingPress 的：別的外掛的（包括 WP Rocket 的）都不停用 FlyingPress。
     fp_fixture();

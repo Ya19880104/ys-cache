@@ -195,11 +195,12 @@ final class YSCacheImportSettings
      *   列為不支援：少排除會把 FlyingPress 不快取的頁面快取起來，所以整個匯入停下。
      * - 「Bypass Cache for Cookies」（cache_bypass_cookies）：FlyingPress 以正規式比對 cookie 名稱的任何位置，不分大小寫；YS CACHE
      *   比對名稱開頭。^名稱（可帶結尾的 .* 或 $）與 YS CACHE 相同或排除得更多，直接轉。沒有 ^ 的一般名稱也轉：FlyingPress 的畫面要的
-     *   就是 cookie 名稱，WP Rocket 的匯入也這樣轉，只有名稱中間才出現這段文字的 cookie 不再排除，所以列出來提醒。「名稱$」（以這段
-     *   文字結尾）與其他正規式比對不到相同的 cookie，列為不支援。
-     * - 網站程式掛在 FlyingPress 篩選器上的規則：flying_press_cache_include_cookies 的 cookie（FlyingPress 依它的值分開快取）轉成
-     *   排除 cookie，帶著這些 cookie 的訪客不用快取，不會拿到別的版本；flying_press_is_cacheable 無法轉換，提醒。
-     *   flying_press_cache_excluded_roles 不必轉：YS CACHE 從不為登入的使用者送出快取。
+     *   就是 cookie 名稱，WP Rocket 的匯入也這樣轉，只有名稱中間才出現這段文字的 cookie 不再排除，所以列出來提醒。YS CACHE 分大小寫，
+     *   含大寫字母的規則也列出來。「名稱$」（以這段文字結尾）與其他正規式比對不到相同的 cookie，列為不支援。
+     * - FlyingPress 篩選器上的規則：flying_press_cache_include_cookies 的 cookie（FlyingPress 依它的值分開快取，由它自己的多幣別整合
+     *   WCML、Aelia、Curcy、YITH 或網站程式填入）轉成排除 cookie，帶著這些 cookie 的訪客不用快取，不會拿到別的版本。
+     *   flying_press_is_cacheable 上 FlyingPress 以外的程式無法轉換，提醒。flying_press_cache_excluded_roles 不必轉：YS CACHE
+     *   從不為登入的使用者送出快取。
      * - 另外快取的查詢參數（cache_include_queries）→ cache_query_params；YS CACHE 只收小寫英數字、- 與 _，其他略過並提醒。
      * - 預先載入連結（cache_link_prefetch）→ prefetch。
      * - CDN：自訂網域（cdn_type custom）依 cdn_file_types 建一層改寫網址的 CDN。網站上有 Cache Purger for BunnyCDN 的金鑰與拉取區、
@@ -211,7 +212,8 @@ final class YSCacheImportSettings
      *
      * $site 是移轉當下從網站讀到的：
      * - bunny：Cache Purger for BunnyCDN 的金鑰與拉取區 ID（api_key、pull_zone）；verify_bunny：fn(string $key, string $zone, string $host): bool
-     * - include_cookies：flying_press_cache_include_cookies 篩選器回傳的 cookie 名稱；cacheable_filter：flying_press_is_cacheable 有沒有人掛
+     * - include_cookies：flying_press_cache_include_cookies 篩選器回傳的 cookie 名稱
+     * - cacheable_filter：flying_press_is_cacheable 上有沒有 FlyingPress 以外的程式（FlyingPress 自己的 WooCommerce、Pretty Links 整合一定在）
      * - siteurl：WordPress 的 siteurl（沒給時讀選項），FlyingPress 以它組出比對用的網址
      */
     public static function convertFlyingPress(array $source, array $current, array $site = []): array
@@ -252,11 +254,11 @@ final class YSCacheImportSettings
                 continue;
             }
             $cookies[] = $name;
-            if (!$anchored) {
+            if (!$anchored || preg_match('/[A-Z]/', $name)) {
                 $imported[] = $name;
             }
         }
-        // 依 cookie 的值分開快取（網站程式掛在 flying_press_cache_include_cookies）：帶著這些 cookie 的訪客改成不用快取。
+        // FlyingPress 依這些 cookie 的值分開快取（flying_press_cache_include_cookies）：帶著這些 cookie 的訪客改成不用快取。
         $variants = [];
         foreach ((array) ($site['include_cookies'] ?? []) as $name) {
             if (is_string($name) && preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $name)) {
@@ -273,14 +275,14 @@ final class YSCacheImportSettings
         if ($imported !== []) {
             $warnings[] = sprintf(
                 /* translators: %s: list of cookie names. */
-                __('YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: %s.', 'ys-cache'),
+                __('YS CACHE matches cookie names from the start and with the same capital letters, while FlyingPress matched them anywhere in the name and ignored capital letters. Check these cookie rules: %s.', 'ys-cache'),
                 implode(wp_get_list_item_separator(), array_unique($imported))
             );
         }
         if ($variants !== []) {
             $warnings[] = sprintf(
                 /* translators: %s: list of cookie names. */
-                __('Code on this site made FlyingPress cache a separate copy for each value of these cookies: %s. YS CACHE does not use the cache for visitors who have them.', 'ys-cache'),
+                __('FlyingPress cached a separate copy for each value of these cookies: %s. YS CACHE does not use the cache for visitors who have them, and visitors without them all get the same cached page.', 'ys-cache'),
                 implode(wp_get_list_item_separator(), array_unique($variants))
             );
         }

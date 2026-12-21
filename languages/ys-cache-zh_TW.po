@@ -2373,8 +2373,8 @@ msgstr "FlyingPress「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組�
 
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
-msgid "YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: %s."
-msgstr "YS CACHE 從名稱開頭比對 Cookie，FlyingPress 則比對名稱的任何位置。請檢查這些 Cookie 規則：%s。"
+msgid "YS CACHE matches cookie names from the start and with the same capital letters, while FlyingPress matched them anywhere in the name and ignored capital letters. Check these cookie rules: %s."
+msgstr "YS CACHE 從開頭比對 cookie 名稱，而且分大小寫；FlyingPress 比對名稱的任何位置，不分大小寫。請檢查這些 cookie 規則：%s。"
 
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
@@ -2425,8 +2425,8 @@ msgstr "FlyingPress 原本讓 Cloudflare 快取頁面。YS CACHE 會在內容變
 
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
-msgid "Code on this site made FlyingPress cache a separate copy for each value of these cookies: %s. YS CACHE does not use the cache for visitors who have them."
-msgstr "這個網站的程式讓 FlyingPress 依這些 cookie 的值分開快取：%s。YS CACHE 對帶著這些 cookie 的訪客不使用快取。"
+msgid "FlyingPress cached a separate copy for each value of these cookies: %s. YS CACHE does not use the cache for visitors who have them, and visitors without them all get the same cached page."
+msgstr "FlyingPress 依這些 cookie 的值分開快取：%s。YS CACHE 對帶著這些 cookie 的訪客不使用快取，沒有這些 cookie 的訪客都拿到同一份快取頁面。"
 
 #: src/Migration/YSCacheImportSettings.php
 msgid "Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions."

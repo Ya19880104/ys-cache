@@ -137,6 +137,32 @@ final class YSCacheImport
         return self::kind((string) ((get_plugins()[$plugin] ?? [])['Name'] ?? ''));
     }
 
+    /** 篩選器上有沒有不屬於這個命名空間的程式（類別方法、函式或在類別裡建立的匿名函式）。 */
+    private static function foreignCallback(string $hook, string $namespace): bool
+    {
+        $registered = $GLOBALS['wp_filter'][$hook] ?? null;
+        $callbacks = is_object($registered) && isset($registered->callbacks) ? $registered->callbacks : (is_array($registered) ? $registered : []);
+        foreach ((array) $callbacks as $priority) {
+            foreach ((array) $priority as $callback) {
+                $function = is_array($callback) ? ($callback['function'] ?? null) : null;
+                if ($function === null) {
+                    continue;
+                }
+                if (is_array($function) && isset($function[0])) {
+                    $owner = is_object($function[0]) ? get_class($function[0]) : (string) $function[0];
+                } elseif ($function instanceof \Closure) {
+                    $owner = (new \ReflectionFunction($function))->getClosureScopeClass()?->getName() ?? '';
+                } else {
+                    $owner = is_object($function) ? get_class($function) : (string) $function;
+                }
+                if (stripos(ltrim($owner, '\\'), $namespace) !== 0) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Cache Purger for BunnyCDN 的金鑰與拉取區 ID（FlyingPress 的 CDN 是 Bunny 時用來建立能清除的 Bunny 層）。 */
     private static function bunnyCredentials(): array
     {
@@ -287,12 +313,13 @@ final class YSCacheImport
             return new WP_Error('settings', __('No compatible cache settings were found to import.', 'ys-cache'));
         }
         if ($kind === 'flyingpress') {
-            // FlyingPress 還在運作：網站程式掛在它篩選器上的規則現在讀得到（FlyingPress 自己沒有掛這兩個）。
+            // FlyingPress 還在運作，它的篩選器現在讀得到：flying_press_cache_include_cookies 由它自己的多幣別整合或網站程式填入；
+            // flying_press_is_cacheable 一定有 FlyingPress 自己的整合，只看其他程式。
             $migration = YSCacheImportSettings::convertFlyingPress($source, YSCache::settings(true), [
                 'bunny' => self::bunnyCredentials(),
                 'verify_bunny' => [self::class, 'verifyBunny'],
                 'include_cookies' => has_filter('flying_press_cache_include_cookies') ? (array) apply_filters('flying_press_cache_include_cookies', []) : [],
-                'cacheable_filter' => has_filter('flying_press_is_cacheable'),
+                'cacheable_filter' => self::foreignCallback('flying_press_is_cacheable', 'FlyingPress\\'),
             ]);
             if ($migration['unsupported'] || $migration['oversized']) {
                 return self::flyingPressRefusal($migration);
