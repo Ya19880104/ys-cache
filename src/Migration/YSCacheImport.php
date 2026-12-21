@@ -287,7 +287,13 @@ final class YSCacheImport
             return new WP_Error('settings', __('No compatible cache settings were found to import.', 'ys-cache'));
         }
         if ($kind === 'flyingpress') {
-            $migration = YSCacheImportSettings::convertFlyingPress($source, YSCache::settings(true), self::bunnyCredentials(), [self::class, 'verifyBunny']);
+            // FlyingPress 還在運作：網站程式掛在它篩選器上的規則現在讀得到（FlyingPress 自己沒有掛這兩個）。
+            $migration = YSCacheImportSettings::convertFlyingPress($source, YSCache::settings(true), [
+                'bunny' => self::bunnyCredentials(),
+                'verify_bunny' => [self::class, 'verifyBunny'],
+                'include_cookies' => has_filter('flying_press_cache_include_cookies') ? (array) apply_filters('flying_press_cache_include_cookies', []) : [],
+                'cacheable_filter' => has_filter('flying_press_is_cacheable'),
+            ]);
             if ($migration['unsupported'] || $migration['oversized']) {
                 return self::flyingPressRefusal($migration);
             }
@@ -426,6 +432,7 @@ final class YSCacheImport
         $names = [
             'cache_bypass_urls' => [__('Exclude Pages from Cache', 'ys-cache'), $exclusions . ' → ' . __('Paths', 'ys-cache')],
             'cache_bypass_cookies' => [__('Bypass Cache for Cookies', 'ys-cache'), $exclusions . ' → Cookie'],
+            'flying_press_cache_include_cookies' => ['flying_press_cache_include_cookies', $exclusions . ' → Cookie'],
         ];
         $messages = [];
         if ($migration['unsupported']) {

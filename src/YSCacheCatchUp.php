@@ -20,7 +20,7 @@ defined( 'ABSPATH' ) || exit;
  * - 已登入的使用者在後台（含 admin-ajax，例如 Heartbeat）：所有自有事件（同 beta.9）。
  * - 其他請求（訪客的頁面、AJAX、REST，包括區塊編輯器與 MCP 走的 REST）：只看單次事件，也就是有變更等著處理才會排入的工作
  *   （清除其他顯示了變更內容的頁面、Enhance 清除重試、設定匯入的復原）。每分鐘的預載、每小時的清理這類週期事件不由訪客觸發，
- *   留給 WP-Cron、主機排程、後台與預載自己的接力。
+ *   留給 WP-Cron、主機排程、後台與預載自己的接力。這種請求以另一組簽章送出（scope=single），端點也只跑單次事件。
  * 停用 WP-Cron 的網站只剩主機排程（常見每 15 分鐘），事件逾時 10 秒就補；WP-Cron 開著時下一個請求本來就會叫起 WP-Cron，逾時 60 秒才補，
  * 避免和它搶同一次。不連鎖：每次請求最多觸發一次，鎖讓每分鐘最多派送一次。各工作有自己的鎖，主機排程同時跑也不會重複。
  *
@@ -53,6 +53,8 @@ final class YSCacheCatchUp {
     /** 端點執行的時間預算：超過就不再開始新的事件，剩下的留給下一次。 */
     private const RUN_BUDGET = 50.0;
     private const TOKEN_PREFIX = 'ys-cache-catchup|';
+    /** 只補單次事件的請求（訪客請求派送的）用另一組簽章：端點據此只跑單次事件，送出的範圍無法被改成全部。 */
+    private const SINGLE_PREFIX = 'ys-cache-catchup-single|';
     /** 開始一輪預載的端點（排入即開始與接力共用）。 */
     public const START_ACTION = 'ys_cache_preload_start';
     /** 排入即開始的派送鎖：30 秒內最多派送一次。接力不經過這把鎖（只有持有 preload-run.lock 的那一輪會接力）。 */
@@ -217,7 +219,7 @@ final class YSCacheCatchUp {
             if ( self::overdue( _get_cron_array(), $now - self::lateSeconds(), $singleOnly ) === [] || ! self::acquire( $now ) ) {
                 return;
             }
-            self::dispatch( $now );
+            self::dispatch( $now, $singleOnly );
         } catch ( \Throwable $failure ) {
             return;
         }
@@ -250,23 +252,23 @@ final class YSCacheCatchUp {
         return $taken;
     }
 
-    /** 送出補作業的請求。 */
-    private static function dispatch( int $now ): void {
-        self::send( self::ACTION, self::TOKEN_PREFIX, $now );
+    /** 送出補作業的請求；$singleOnly 時端點只跑單次事件（scope=single，簽章也不同）。 */
+    private static function dispatch( int $now, bool $singleOnly = false ): void {
+        self::send( self::ACTION, $singleOnly ? self::SINGLE_PREFIX : self::TOKEN_PREFIX, $now, $singleOnly ? [ 'scope' => 'single' ] : [] );
     }
 
     /** 送出不等待的請求（同 WordPress 核心 spawn_cron() 的做法）。 */
-    private static function send( string $action, string $prefix, int $now ): void {
+    private static function send( string $action, string $prefix, int $now, array $extra = [] ): void {
         wp_remote_post( admin_url( 'admin-ajax.php' ), [
             'timeout'   => 0.01,
             'blocking'  => false,
             'sslverify' => apply_filters( 'https_local_ssl_verify', false ),
-            'body'      => [ 'action' => $action, 'time' => $now, 'token' => self::sign( $prefix, $now ) ],
+            'body'      => [ 'action' => $action, 'time' => $now, 'token' => self::sign( $prefix, $now ) ] + $extra,
         ] );
     }
 
-    public static function token( int $time ): string {
-        return self::sign( self::TOKEN_PREFIX, $time );
+    public static function token( int $time, bool $singleOnly = false ): string {
+        return self::sign( $singleOnly ? self::SINGLE_PREFIX : self::TOKEN_PREFIX, $time );
     }
 
     /** 開始預載的端點用的 token（與補作業的不同，不能互換）。 */
@@ -278,12 +280,16 @@ final class YSCacheCatchUp {
         return hash_hmac( 'sha256', $prefix . $time, wp_salt( 'auth' ) );
     }
 
-    /** 時間必須是純數字，與現在相差不超過 TOKEN_WINDOW 秒，token 吻合（$start 為 true 時比對開始預載的 token）。 */
-    public static function verify( $time, $token, int $now, bool $start = false ): bool {
+    /**
+     * 時間必須是純數字，與現在相差不超過 TOKEN_WINDOW 秒，token 吻合（$start 為 true 時比對開始預載的 token，$singleOnly 為 true 時
+     * 比對只補單次事件的 token）。
+     */
+    public static function verify( $time, $token, int $now, bool $start = false, bool $singleOnly = false ): bool {
         if ( ! is_string( $time ) || ! is_string( $token ) || preg_match( '/\A[1-9][0-9]{0,11}\z/', $time ) !== 1 ) {
             return false;
         }
-        return abs( $now - (int) $time ) <= self::TOKEN_WINDOW && hash_equals( self::sign( $start ? self::START_PREFIX : self::TOKEN_PREFIX, (int) $time ), $token );
+        $prefix = $start ? self::START_PREFIX : ( $singleOnly ? self::SINGLE_PREFIX : self::TOKEN_PREFIX );
+        return abs( $now - (int) $time ) <= self::TOKEN_WINDOW && hash_equals( self::sign( $prefix, (int) $time ), $token );
     }
 
     /**
@@ -367,21 +373,23 @@ final class YSCacheCatchUp {
     public static function handle(): void {
         $method = isset( $_SERVER['REQUEST_METHOD'] ) && is_string( $_SERVER['REQUEST_METHOD'] ) ? $_SERVER['REQUEST_METHOD'] : '';
         $post = is_array( $_POST ?? null ) ? $_POST : [];
-        if ( $method !== 'POST' || ! self::enabled() || ! self::verify( $post['time'] ?? null, $post['token'] ?? null, time() ) ) {
+        $singleOnly = ( $post['scope'] ?? '' ) === 'single';
+        if ( $method !== 'POST' || ! self::enabled() || ! self::verify( $post['time'] ?? null, $post['token'] ?? null, time(), false, $singleOnly ) ) {
             status_header( 403 );
             wp_die( '', '', [ 'response' => 403 ] );
         }
-        self::execute( time() );
+        self::execute( time(), $singleOnly );
         wp_die();
     }
 
     /**
      * 照 wp-cron.php 的做法執行到期的自有事件：週期事件先重新排程，再刪除這一筆，最後才執行（執行中出錯也不會卡住排程）。
      * DOING_CRON 讓只在 cron／命令列執行的工作（YSCachePreload::run()）照常運作。刪除失敗代表別的程序已經接手這一筆，略過它。
+     * $singleOnly（訪客請求派送的）只跑單次事件，週期事件（預載、每小時的工作）照舊留給 WP-Cron、主機排程與後台。
      *
      * @return int 執行了幾個事件
      */
-    public static function execute( int $now ): int {
+    public static function execute( int $now, bool $singleOnly = false ): int {
         // 瀏覽器或代理中斷這個請求時不要半途停下。
         ignore_user_abort( true );
         // WP-Cron（wp-cron.php 或另一個補作業）正在跑：不要同時改排程清單，留給它。
@@ -396,8 +404,8 @@ final class YSCacheCatchUp {
         if ( ! defined( 'DOING_CRON' ) ) {
             define( 'DOING_CRON', true );
         }
-        // 補跑的預載算是 WP-Cron 跟不上時的補救：預載據此判斷 WP-Cron 的間隔（見 YSCachePreload::shouldRelay()）。
-        if ( class_exists( YSCachePreload::class ) && method_exists( YSCachePreload::class, 'startedByLoopback' ) ) {
+        // 補跑的預載算是 WP-Cron 跟不上時的補救：預載據此判斷 WP-Cron 的間隔（見 YSCachePreload::shouldRelay()）。只補單次事件時不跑預載。
+        if ( ! $singleOnly && class_exists( YSCachePreload::class ) && method_exists( YSCachePreload::class, 'startedByLoopback' ) ) {
             YSCachePreload::startedByLoopback();
         }
         $started = microtime( true );
@@ -419,6 +427,9 @@ final class YSCacheCatchUp {
                             }
                             $args = is_array( $event['args'] ?? null ) ? $event['args'] : [];
                             $schedule = $event['schedule'] ?? false;
+                            if ( $singleOnly && is_string( $schedule ) && $schedule !== '' ) {
+                                continue;
+                            }
                             if ( is_string( $schedule ) && $schedule !== '' ) {
                                 wp_reschedule_event( $timestamp, $schedule, $hook, $args, true );
                             }

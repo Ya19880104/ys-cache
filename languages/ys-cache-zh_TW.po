@@ -2422,3 +2422,12 @@ msgstr "檔案已改由 %s 提供，但要先在 CDN 設定加上金鑰，YS CAC
 #: src/Migration/YSCacheImportSettings.php
 msgid "FlyingPress let Cloudflare cache pages. YS CACHE purges Cloudflare after changes but does not turn on page caching there."
 msgstr "FlyingPress 原本讓 Cloudflare 快取頁面。YS CACHE 會在內容變更後清除 Cloudflare，但不會在 Cloudflare 開啟頁面快取。"
+
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "Code on this site made FlyingPress cache a separate copy for each value of these cookies: %s. YS CACHE does not use the cache for visitors who have them."
+msgstr "這個網站的程式讓 FlyingPress 依這些 cookie 的值分開快取：%s。YS CACHE 對帶著這些 cookie 的訪客不使用快取。"
+
+#: src/Migration/YSCacheImportSettings.php
+msgid "Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions."
+msgstr "這個網站的程式透過 flying_press_is_cacheable 篩選器決定 FlyingPress 快取哪些頁面。YS CACHE 不讀這個篩選器，請把它排除在快取外的頁面加到排除清單。"

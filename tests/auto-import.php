@@ -132,7 +132,7 @@ namespace {
     // WordPress 的 user_trailingslashit()：固定網址結尾有斜線時補上斜線（$GLOBALS['trailing_slashes'] 為 false 時去掉）。
     function user_trailingslashit($url) { return ($GLOBALS['trailing_slashes'] ?? true) ? rtrim($url, '/\\') . '/' : rtrim($url, '/\\'); }
     function sanitize_email($email) { return filter_var($email, FILTER_VALIDATE_EMAIL) ?: ''; }
-    function wp_parse_url($url, $part) { return parse_url($url, $part); }
+    function wp_parse_url($url, $part = -1) { return parse_url($url, $part); }
     function wp_json_encode($data) { return json_encode($data); }
     function wp_generate_uuid4() { return 'test-' . bin2hex(random_bytes(16)); }
     function is_wp_error($value) { return $value instanceof WP_Error; }
@@ -143,7 +143,9 @@ namespace {
     function get_option($name) { return $GLOBALS['options'][$name] ?? false; }
     function delete_option($name) { unset($GLOBALS['options'][$name]); }
     function plugin_basename($file) { return substr($file, strlen(WP_PLUGIN_DIR) + 1); }
-    function add_filter($name, $callback, $priority) { $GLOBALS['filters'][$name] = $callback; }
+    function add_filter($name, $callback, $priority = 10) { $GLOBALS['filters'][$name] = $callback; }
+    function has_filter($name) { return isset($GLOBALS['filters'][$name]); }
+    function apply_filters($name, $value) { return isset($GLOBALS['filters'][$name]) ? ($GLOBALS['filters'][$name])($value) : $value; }
     function remove_filter($name, $callback, $priority) { unset($GLOBALS['filters'][$name]); }
 
     function add_action($name, $callback, $priority = 10, $acceptedArgs = 1): void
@@ -551,7 +553,7 @@ namespace {
     // ---------- FlyingPress：啟用 YS CACHE 時自動移轉 ----------
     $fpSettings = [
         'cache_bypass_urls' => ['/members/', 'https://sample.test/landing/', 'checkout', '/%E7%B6%B2%E9%A0%81/', 'sample.test/promo/'],
-        'cache_bypass_cookies' => ['^wp_woocommerce_session_', 'fixture_cookie.*', 'exact_cookie$'],
+        'cache_bypass_cookies' => ['^wp_woocommerce_session_', 'fixture_cookie.*', '^exact_cookie$'],
         'cache_include_queries' => ['color', 'Size'],
         'cache_link_prefetch' => false,
         'cache_logged_in' => false,
@@ -575,7 +577,8 @@ namespace {
         file_put_contents(ABSPATH . 'advanced-cache.php', FP_DROPIN);
     }
 
-    $cookieWarning = 'YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: wp_woocommerce_session_, fixture_cookie, exact_cookie.';
+    // 只有沒寫 ^ 的名稱要提醒：^名稱 與 ^名稱$ 和 YS CACHE 相同或排除得更多。
+    $cookieWarning = 'YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: fixture_cookie.';
     $queryWarning = 'Some FlyingPress query parameters were not imported: Size. YS CACHE caches separate copies only for parameter names made of lowercase letters, digits, - and _.';
 
     fp_fixture(false);
@@ -660,6 +663,29 @@ namespace {
     verify($converted['unsupported'] === [] && $converted['settings']['exclude_paths'] === "*/Shop/*\n/Landing/*\n/sale/*\n*faq*", 'case and the site host prefix are handled');
     $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['(wp|wc)_session', 'a b', '^']], []);
     verify($converted['unsupported'] === ['cache_bypass_cookies'] && $converted['warnings'] === [], 'unsupported FlyingPress cookie rules');
+    // 「名稱$」是以這段文字結尾（例如 site_member）：YS CACHE 比對開頭，換不過來；^名稱$ 是整個名稱，轉成開頭只會排除得更多。
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['_member$']], []);
+    verify($converted['unsupported'] === ['cache_bypass_cookies'], 'a cookie rule matching the end of the name stops the switch');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['^member$', '^vip(.*)']], []);
+    verify($converted['unsupported'] === [] && $converted['settings']['exclude_cookies'] === "member\nvip" && $converted['warnings'] === [], 'anchored cookie rules convert without a warning');
+
+    // WordPress 在子資料夾（siteurl https://sample.test/wp）：FlyingPress 比對 https://sample.test/wp/ 加上請求路徑。
+    $sub = ['siteurl' => 'https://sample.test/wp'];
+    foreach (['/wp/', 'wp/', 'sample.test/wp', '/wp/about/', 'wp/about', 'test/wp/x'] as $rule) {
+        $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule]], [], $sub);
+        verify($converted['unsupported'] === ['cache_bypass_urls'], 'unsupported page exclusion under a subfolder install: ' . $rule);
+    }
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => ['sample.test/wp/about', 'https://sample.test/wp/shop/', '/about/']], [], $sub);
+    verify($converted['unsupported'] === [] && $converted['settings']['exclude_paths'] === "/about*\n/shop/*\n*/about/*", 'a subfolder install keeps only the path after siteurl');
+
+    // 網站程式掛在 FlyingPress 篩選器上：依值分開快取的 cookie 改成排除；flying_press_is_cacheable 只能提醒。
+    $converted = YSCacheImportSettings::convertFlyingPress([], [], ['include_cookies' => ['wmc_current_currency', 'lang code'], 'cacheable_filter' => true]);
+    verify($converted['unsupported'] === ['flying_press_cache_include_cookies'], 'a cookie name YS CACHE cannot hold stops the switch');
+    $converted = YSCacheImportSettings::convertFlyingPress([], [], ['include_cookies' => ['wmc_current_currency'], 'cacheable_filter' => true]);
+    verify($converted['unsupported'] === [] && $converted['settings']['exclude_cookies'] === 'wmc_current_currency' && $converted['warnings'] === [
+        'Code on this site made FlyingPress cache a separate copy for each value of these cookies: wmc_current_currency. YS CACHE does not use the cache for visitors who have them.',
+        'Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.',
+    ], 'cookies FlyingPress cached per value become exclusions; the cacheable filter is explained');
     $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/', $n), range(1, 600))], []);
     verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_bypass_urls' => ['bytes' => 17999, 'existing' => 0]], 'an oversized FlyingPress list is reported');
 
@@ -678,6 +704,14 @@ namespace {
     verify(is_wp_error($result) && $result->code === 'oversized'
         && str_contains($result->message, 'FlyingPress “Exclude Pages from Cache” and YS CACHE “Exclusions → Paths” would come to 17,999 bytes together (0 bytes already in YS CACHE, 17,999 bytes from FlyingPress)')
         && str_contains($result->message, 'Nothing was imported.') && !$events && is_plugin_active(FP_FILE), 'an oversized FlyingPress list stops the switch with a length message');
+
+    fp_fixture(false);
+    $filters['flying_press_cache_include_cookies'] = static fn (array $cookies): array => [...$cookies, 'wmc_current_currency'];
+    $filters['flying_press_is_cacheable'] = static fn (bool $cacheable): bool => $cacheable;
+    activate_plugin(CORE_FILE);
+    verify(!is_plugin_active(FP_FILE) && str_ends_with($cache_settings['exclude_cookies'], "\nwmc_current_currency")
+        && count(YSCacheImport::lastResult()['warnings']) === 5, 'the switch reads rules that site code adds through FlyingPress filters');
+    unset($filters['flying_press_cache_include_cookies'], $filters['flying_press_is_cacheable']);
 
     // drop-in 要是 FlyingPress 的：別的外掛的（包括 WP Rocket 的）都不停用 FlyingPress。
     fp_fixture();

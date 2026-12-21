@@ -271,6 +271,7 @@ namespace {
     expect_same( false, $args['sslverify'], 'The loopback does not verify the certificate by default' );
     expect_same( 'ys_cache_catchup', $args['body']['action'], 'The action name' );
     expect_same( true, CatchUp::verify( (string) $args['body']['time'], $args['body']['token'], time() ), 'The dispatched token is valid' );
+    expect_same( false, isset( $args['body']['scope'] ), 'An admin request runs every late job' );
     CatchUp::maybeDispatch();
     expect_same( 1, count( $GLOBALS['posts'] ), 'The lock allows one dispatch a minute' );
 
@@ -285,7 +286,10 @@ namespace {
     $GLOBALS['cron'][ time() - 61 ] = $event( 'ys_cache_tagged_pages' );
     CatchUp::maybeDispatch();
     expect_same( 1, count( $GLOBALS['posts'] ), 'A visitor dispatches when a job left by a change is late (clearing other pages)' );
-    expect_same( 'ys_cache_catchup', $GLOBALS['posts'][0][1]['body']['action'], 'The same catch-up request as from the admin area' );
+    $body = $GLOBALS['posts'][0][1]['body'];
+    expect_same( [ 'ys_cache_catchup', 'single' ], [ $body['action'], $body['scope'] ?? null ], 'The same endpoint, limited to jobs left by a change' );
+    expect_same( [ true, false ], [ CatchUp::verify( (string) $body['time'], $body['token'], time(), false, true ), CatchUp::verify( (string) $body['time'], $body['token'], time() ) ],
+        'The visitor token opens only the single-jobs scope, so dropping scope=single cannot widen it' );
     CatchUp::maybeDispatch();
     expect_same( 1, count( $GLOBALS['posts'] ), 'The lock still allows one dispatch a minute' );
     // 單次與週期事件排在同一個時間：有單次的就算。
@@ -445,6 +449,20 @@ namespace {
     $GLOBALS['cron'] = [ time() - 300 => $event( 'ys_cache_tagged_pages' ) ];
     expect_same( 'die:0', $call(), 'A signed request ends normally' );
     expect_same( [ [ 'unschedule', 'ys_cache_tagged_pages' ], [ 'run', 'ys_cache_tagged_pages', [] ] ], $GLOBALS['events'], 'A signed request runs the due events' );
+    // 訪客派送的請求（scope=single）：只跑單次事件，週期事件（預載、每小時清理）留著；簽章要是這個範圍的。
+    $GLOBALS['events'] = [];
+    $GLOBALS['cron'] = [ time() - 300 => $event( 'ys_cache_tagged_pages' ) + $event( 'ys_cache_preload', 'ys_cache_every_minute' ) + $event( 'ys_cache_prune', 'hourly' ) ];
+    $_POST = [ 'time' => (string) time(), 'token' => CatchUp::token( time(), true ), 'scope' => 'single' ];
+    expect_same( 'die:0', $call(), 'A signed single-jobs request ends normally' );
+    expect_same( [ [ 'unschedule', 'ys_cache_tagged_pages' ], [ 'run', 'ys_cache_tagged_pages', [] ] ], $GLOBALS['events'], 'It runs only the job left by a change' );
+    $GLOBALS['events'] = [];
+    $_POST = [ 'time' => (string) time(), 'token' => CatchUp::token( time(), true ) ];
+    expect_same( [ 'die:403', [] ], [ $call(), $GLOBALS['events'] ], 'A single-jobs token without its scope is refused' );
+    $_POST = [ 'time' => (string) time(), 'token' => CatchUp::token( time() ), 'scope' => 'single' ];
+    $GLOBALS['cron'] = [ time() - 300 => $event( 'ys_cache_prune', 'hourly' ) ];
+    expect_same( [ 'die:403', [] ], [ $call(), $GLOBALS['events'] ], 'An admin token sent with scope=single is refused too' );
+    expect_same( 0, CatchUp::execute( time(), true ), 'execute() with singleOnly leaves recurring jobs' );
+    $_POST = [ 'time' => (string) time(), 'token' => CatchUp::token( time() ) ];
     $GLOBALS['filters']['ys_cache_catchup_enabled'] = static fn ( $enabled ) => false;
     $GLOBALS['events'] = [];
     expect_same( 'die:403', $call(), 'The kill switch stops the endpoint too' );

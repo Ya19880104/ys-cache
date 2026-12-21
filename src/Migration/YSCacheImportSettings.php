@@ -193,8 +193,13 @@ final class YSCacheImportSettings
      * - 「Exclude Pages from Cache」（cache_bypass_urls）：FlyingPress 以「網址含有這段文字」比對，不分大小寫。轉成 *文字*；網域開頭的
      *   寫法只取路徑，轉成「路徑*」（見 flyingPressPath()）。轉不了的（查詢字串、萬用字元或正規式符號、會排除整個網站的、跨過網域的）
      *   列為不支援：少排除會把 FlyingPress 不快取的頁面快取起來，所以整個匯入停下。
-     * - 「Bypass Cache for Cookies」（cache_bypass_cookies）：FlyingPress 以正規式比對 cookie 名稱的任何位置；YS CACHE 比對名稱開頭。
-     *   只轉一般的名稱（可帶開頭的 ^、結尾的 .* 或 $），其他列為不支援；轉了的規則另外提醒比對方式不同。
+     * - 「Bypass Cache for Cookies」（cache_bypass_cookies）：FlyingPress 以正規式比對 cookie 名稱的任何位置，不分大小寫；YS CACHE
+     *   比對名稱開頭。^名稱（可帶結尾的 .* 或 $）與 YS CACHE 相同或排除得更多，直接轉。沒有 ^ 的一般名稱也轉：FlyingPress 的畫面要的
+     *   就是 cookie 名稱，WP Rocket 的匯入也這樣轉，只有名稱中間才出現這段文字的 cookie 不再排除，所以列出來提醒。「名稱$」（以這段
+     *   文字結尾）與其他正規式比對不到相同的 cookie，列為不支援。
+     * - 網站程式掛在 FlyingPress 篩選器上的規則：flying_press_cache_include_cookies 的 cookie（FlyingPress 依它的值分開快取）轉成
+     *   排除 cookie，帶著這些 cookie 的訪客不用快取，不會拿到別的版本；flying_press_is_cacheable 無法轉換，提醒。
+     *   flying_press_cache_excluded_roles 不必轉：YS CACHE 從不為登入的使用者送出快取。
      * - 另外快取的查詢參數（cache_include_queries）→ cache_query_params；YS CACHE 只收小寫英數字、- 與 _，其他略過並提醒。
      * - 預先載入連結（cache_link_prefetch）→ prefetch。
      * - CDN：自訂網域（cdn_type custom）依 cdn_file_types 建一層改寫網址的 CDN。網站上有 Cache Purger for BunnyCDN 的金鑰與拉取區、
@@ -204,19 +209,23 @@ final class YSCacheImportSettings
      * - 登入者快取、物件快取：YS CACHE 沒有，提醒。手機另存一份（cache_mobile）不必轉：YS CACHE 一律分開手機與電腦的快取。
      * - FlyingPress 沒有快取壽命（cache_refresh 是定期整站重建），保留 YS CACHE 現有的壽命。
      *
-     * @param array{api_key?:string,pull_zone?:string} $bunny       Cache Purger for BunnyCDN 的金鑰與拉取區 ID
-     * @param callable|null                            $verifyBunny fn(string $key, string $zone, string $host): bool
+     * $site 是移轉當下從網站讀到的：
+     * - bunny：Cache Purger for BunnyCDN 的金鑰與拉取區 ID（api_key、pull_zone）；verify_bunny：fn(string $key, string $zone, string $host): bool
+     * - include_cookies：flying_press_cache_include_cookies 篩選器回傳的 cookie 名稱；cacheable_filter：flying_press_is_cacheable 有沒有人掛
+     * - siteurl：WordPress 的 siteurl（沒給時讀選項），FlyingPress 以它組出比對用的網址
      */
-    public static function convertFlyingPress(array $source, array $current, array $bunny = [], ?callable $verifyBunny = null): array
+    public static function convertFlyingPress(array $source, array $current, array $site = []): array
     {
         $warnings = [];
         $unsupported = [];
         $oversized = [];
+        $siteurl = $site['siteurl'] ?? get_option('siteurl');
+        $siteurl = is_string($siteurl) ? $siteurl : '';
 
         $paths = self::lines($current['exclude_paths'] ?? '');
         $existing = strlen(implode("\n", $paths));
         foreach (self::lines($source['cache_bypass_urls'] ?? []) as $keyword) {
-            $rule = self::flyingPressPath($keyword);
+            $rule = self::flyingPressPath($keyword, $siteurl);
             if ($rule === null) {
                 $unsupported['cache_bypass_urls'] = true;
                 continue;
@@ -232,14 +241,30 @@ final class YSCacheImportSettings
         $existing = strlen(implode("\n", $cookies));
         $imported = [];
         foreach (self::lines($source['cache_bypass_cookies'] ?? []) as $pattern) {
-            // 開頭的 ^ 與 YS CACHE 的比對相同；結尾的 .*、(.*) 不影響結果；結尾的 $（整個名稱）換成比對開頭，只會排除得更多。
-            $name = preg_replace('/(?:\.\*|\(\.\*\)|\$)$/', '', (string) preg_replace('/^\^/', '', $pattern));
-            if (!is_string($name) || !preg_match('/^[a-zA-Z0-9_-]+$/D', $name)) {
+            // 結尾的 .*、(.*) 不影響結果。^名稱$（整個名稱）換成比對開頭只會排除得更多；沒有 ^ 的名稱$ 是「以這段文字結尾」，換不過來。
+            $anchored = str_starts_with($pattern, '^');
+            $name = (string) preg_replace('/(?:\.\*|\(\.\*\))$/', '', $anchored ? substr($pattern, 1) : $pattern);
+            if (str_ends_with($name, '$')) {
+                $name = $anchored ? substr($name, 0, -1) : '';
+            }
+            if (!preg_match('/^[a-zA-Z0-9_-]+$/D', $name)) {
                 $unsupported['cache_bypass_cookies'] = true;
                 continue;
             }
             $cookies[] = $name;
-            $imported[] = $name;
+            if (!$anchored) {
+                $imported[] = $name;
+            }
+        }
+        // 依 cookie 的值分開快取（網站程式掛在 flying_press_cache_include_cookies）：帶著這些 cookie 的訪客改成不用快取。
+        $variants = [];
+        foreach ((array) ($site['include_cookies'] ?? []) as $name) {
+            if (is_string($name) && preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $name)) {
+                $cookies[] = $name;
+                $variants[] = $name;
+            } elseif (is_string($name) && $name !== '') {
+                $unsupported['flying_press_cache_include_cookies'] = true;
+            }
         }
         $current['exclude_cookies'] = implode("\n", array_unique($cookies));
         if (strlen($current['exclude_cookies']) > 12000) {
@@ -251,6 +276,16 @@ final class YSCacheImportSettings
                 __('YS CACHE matches cookie names from the start, while FlyingPress matched them anywhere in the name. Check these cookie rules: %s.', 'ys-cache'),
                 implode(wp_get_list_item_separator(), array_unique($imported))
             );
+        }
+        if ($variants !== []) {
+            $warnings[] = sprintf(
+                /* translators: %s: list of cookie names. */
+                __('Code on this site made FlyingPress cache a separate copy for each value of these cookies: %s. YS CACHE does not use the cache for visitors who have them.', 'ys-cache'),
+                implode(wp_get_list_item_separator(), array_unique($variants))
+            );
+        }
+        if (!empty($site['cacheable_filter'])) {
+            $warnings[] = __('Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.', 'ys-cache');
         }
 
         $params = self::lines($current['cache_query_params'] ?? '');
@@ -285,7 +320,8 @@ final class YSCacheImportSettings
         if (!empty($source['cdn']) && $type === 'flying_cdn') {
             $warnings[] = __('FlyingCDN cannot be imported. Files are served from the site until you set up a CDN in YS CACHE.', 'ys-cache');
         } elseif (!empty($source['cdn']) && $type === 'custom') {
-            self::flyingPressCdn($source, $bunny, $verifyBunny, $cdn, $warnings);
+            $verifyBunny = $site['verify_bunny'] ?? null;
+            self::flyingPressCdn($source, (array) ($site['bunny'] ?? []), is_callable($verifyBunny) ? $verifyBunny : null, $cdn, $warnings);
         }
         self::flyingPressCloudflare($source, $cdn, $warnings);
         $providers['cdn'] = array_values($cdn);
@@ -303,40 +339,50 @@ final class YSCacheImportSettings
     /**
      * FlyingPress 的一條「Exclude Pages from Cache」轉成 YS CACHE 的排除路徑；轉不了時回傳 null（見 convertFlyingPress()）。
      *
-     * FlyingPress 以 stripos() 在 site_url($_SERVER['REQUEST_URI']) 裡找這段文字：比對的是含網域、查詢字串、仍是百分比編碼的完整網址。
-     * YS CACHE 比對解碼後的路徑，所以先解碼；網址前段（https://網域/）就含有的文字會讓 FlyingPress 不快取整個網站，跨過網域與路徑的
-     * （例如 test/shop）、含查詢字串符號的，YS CACHE 都比對不到，列為轉不了。網域開頭的寫法（https://網域/路徑、網域/路徑）只取路徑，
-     * 比對路徑開頭。
+     * FlyingPress 以 stripos() 在 site_url($_SERVER['REQUEST_URI']) 裡找這段文字：比對的是「siteurl/」加上請求路徑、含查詢字串、
+     * 仍是百分比編碼的完整網址。YS CACHE 比對解碼後的路徑，所以先解碼，再看這段文字落在哪裡：
+     * - 整段都在每個網址都有的開頭（siteurl/，例如網域的一部分、/、WordPress 子資料夾）裡：FlyingPress 不快取整個網站，轉不了。
+     * - 以 siteurl/ 開頭（可省略 https: 或 https://）：只取後面的路徑，比對路徑開頭。
+     * - 前半段是開頭的結尾（例如 test/shop、wp/about）：跨過開頭與路徑，YS CACHE 比對不到，轉不了。
+     * - 其他：路徑含有這段文字，轉成 *文字*。含查詢字串符號、萬用字元、正規式符號或網域的，轉不了。
      */
-    private static function flyingPressPath(string $keyword): ?string
+    private static function flyingPressPath(string $keyword, string $siteurl): ?string
     {
         $keyword = rawurldecode($keyword);
         if ($keyword === '' || strlen($keyword) > 2048 || preg_match('/[\x00-\x20\x7f\\\\?#&=*\[\]{}()|^$+<>]/', $keyword)) {
             return null;
         }
-        $siteurl = get_option('siteurl');
-        $host = is_string($siteurl) ? strtolower((string) wp_parse_url($siteurl, PHP_URL_HOST)) : '';
+        $parts = wp_parse_url($siteurl);
+        $host = is_array($parts) ? strtolower((string) ($parts['host'] ?? '')) : '';
         if ($host === '') {
             return null;
         }
-        $scheme = strtolower((string) wp_parse_url($siteurl, PHP_URL_SCHEME)) ?: 'https';
+        $base = $host . (isset($parts['port']) ? ':' . (int) $parts['port'] : '') . rtrim(strtolower((string) ($parts['path'] ?? '')), '/') . '/';
+        $prefix = strtolower((string) ($parts['scheme'] ?? 'https')) . '://' . $base;
         $lower = strtolower($keyword);
-        if (str_contains($scheme . '://' . $host . '/', $lower)) {
+        if (str_contains($prefix, $lower)) {
             return null;
         }
-        $rest = (string) preg_replace('#^(?:https?:)?//#', '', $lower);
-        if (str_starts_with($rest, $host . '/')) {
-            $path = substr($keyword, strlen($keyword) - strlen($rest) + strlen($host));
-            $rule = $path . '*';
-        } else {
-            $slash = strpos($lower, '/');
-            if ($rest !== $lower || str_contains($lower, $host) || preg_match('#^[a-z][a-z0-9+.-]*:#', $lower)
-                || ($slash !== false && $slash > 0 && str_ends_with($host, substr($lower, 0, $slash)))) {
+        // https://網域/子資料夾/路徑、//網域/…、網域/…：以每個網址都有的開頭開始，只取後面的路徑。
+        $bare = (string) preg_replace('#^(?:https?:)?//#', '', $lower);
+        if (str_starts_with($bare, $base)) {
+            return self::flyingPressRule('/' . substr($keyword, strlen($keyword) - strlen($bare) + strlen($base)) . '*');
+        }
+        // 前半段是開頭的結尾（兩個字元以上，只有開頭最後的 / 時就是路徑的開頭）：跨過開頭與路徑。
+        for ($length = min(strlen($prefix), strlen($lower)) ; $length >= 2; $length--) {
+            if (str_starts_with($lower, substr($prefix, -$length))) {
                 return null;
             }
-            $rule = '*' . $keyword . '*';
         }
-        // 與設定頁存檔相同的檢查：會排除整個網站的規則不匯入。
+        if ($bare !== $lower || str_contains($lower, $host) || preg_match('#^[a-z][a-z0-9+.-]*:#', $lower)) {
+            return null;
+        }
+        return self::flyingPressRule('*' . $keyword . '*');
+    }
+
+    /** 與設定頁存檔相同的檢查：會排除整個網站的規則不匯入。 */
+    private static function flyingPressRule(string $rule): ?string
+    {
         return in_array($rule, ['/*', '*/*'], true) || YSCache::wholeSiteRule($rule) !== null ? null : $rule;
     }
 
