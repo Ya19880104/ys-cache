@@ -2528,11 +2528,13 @@ namespace {
         } );
         expect_same( [ true, 4 ], [ $turn, count( $slept ) ], 'Start after the fourth wait when the turn has come' );
         // 篩選器 ys_cache_preload_start_wait 縮短兩輪之間的一分鐘，限制在 0 到 60 秒。
-        $setRunAt( time() - 15 );
+        // 同一個時間點算，跨過一秒的邊界也不影響結果。
+        $now = time();
+        $setRunAt( $now - 15 );
         $spacing = [];
         foreach ( [ 20, -5, 600 ] as $value ) {
             $GLOBALS['filters']['ys_cache_preload_start_wait'] = $value;
-            $spacing[] = [ Preload::loopbackSpacing(), Preload::loopbackWait( time() ) ];
+            $spacing[] = [ Preload::loopbackSpacing(), Preload::loopbackWait( $now ) ];
         }
         unset( $GLOBALS['filters']['ys_cache_preload_start_wait'] );
         expect_same( [ [ 20, 5 ], [ 0, 0 ], [ 60, 45 ] ], $spacing, 'The filter shortens the minute between runs, within 0 to 60 seconds' );

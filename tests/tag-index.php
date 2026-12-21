@@ -208,6 +208,21 @@ namespace {
         return parse_url( $url );
     }
 
+    /** 這次請求的使用者能不能編輯內容：$GLOBALS['editor']。 */
+    function current_user_can( string $capability ): bool {
+        expect_same( 'edit_posts', $capability, 'the capability that marks an editor' );
+        return ! empty( $GLOBALS['editor'] );
+    }
+
+    function wp_doing_cron(): bool {
+        return ! empty( $GLOBALS['doing_cron'] );
+    }
+
+    /** $GLOBALS['filters'] 裡有的篩選器回傳那個值。 */
+    function apply_filters( string $hook, $value ) {
+        return array_key_exists( $hook, $GLOBALS['filters'] ) ? $GLOBALS['filters'][ $hook ] : $value;
+    }
+
     require dirname( __DIR__ ) . '/src/YSCacheTagIndex.php';
     require dirname( __DIR__ ) . '/src/YSCacheNginx.php';
     require dirname( __DIR__ ) . '/src/YSCacheLiteSpeed.php';
@@ -230,6 +245,9 @@ namespace {
         }
         $GLOBALS['database_down'] = false;
         $GLOBALS['generation_reads'] = 0;
+        $GLOBALS['editor'] = false;
+        $GLOBALS['doing_cron'] = false;
+        $GLOBALS['filters'] = [];
         unset( $GLOBALS['during_scan'], $GLOBALS['after_clear'] );
     }
 
@@ -391,6 +409,49 @@ namespace {
     file_put_contents( $folder . '/tags.events', str_repeat( 'x', 1048577 ) );
     Index::changed( [ '14' ] );
     expect_same( 1048577, strlen( file_text( 'tags.events' ) ), 'events that nobody processes stop growing' );
+
+    // 當場清除：能編輯內容的使用者（後台、區塊編輯器與 MCP 走的 REST）、WP-Cron 與 WP-CLI 造成的變更沒有顧客在等。停用 WP-Cron、
+    // 主機排程 15 分鐘才跑一次的網站，排程裡的查找也要等 15 分鐘；這些變更當場清掉索引裡已經有的頁面，變更照樣留給排程，
+    // 由它再查一次變更當下還在渲染的頁面。
+    reset_site();
+    store_page( '/list/', '+post 12', 1000 );
+    store_page( '/other/', '13', 900 );
+    store_page( '/after/', '12', -0.5 );
+    $GLOBALS['editor'] = true;
+    Index::changed( [ '12', '+post' ] );
+    expect_same( [ '/list/' ], $GLOBALS['invalidated'], 'an editor\'s change clears the pages that show it at once' );
+    expect_same( [ "1800000000.000\t12 +post\n", [ HOOK => (int) NOW + 31 ] ], [ file_text( 'tags.events' ), $GLOBALS['scheduled'] ], 'and leaves the change for the job' );
+    store_page( '/still-rendering/', '12', 0.2 );
+    expect_same( [ '/still-rendering/' ], run_job(), 'the job clears a page that was rendering during the change, not the one already cleared' );
+    expect_same( [], run_job( 60 ), 'nothing is left' );
+    // 顧客的請求（下單改庫存、留言）照舊只附加一行，等排程。
+    reset_site();
+    store_page( '/list/', '+post 12', 1000 );
+    Index::changed( [ '12' ] );
+    expect_same( [], $GLOBALS['invalidated'], 'a customer\'s change waits for the job' );
+    expect_same( [ '/list/' ], run_job(), 'which clears the page' );
+    // WP-Cron（例如排程發佈的文章）。
+    reset_site();
+    store_page( '/list/', '+post 12', 1000 );
+    $GLOBALS['doing_cron'] = true;
+    Index::changed( [ '12' ] );
+    expect_same( [ '/list/' ], $GLOBALS['invalidated'], 'a change in WP-Cron, such as a scheduled post, clears at once' );
+    // 篩選器可以關閉；排程正在跑時不等它，留給排程。
+    reset_site();
+    store_page( '/list/', '+post 12', 1000 );
+    $GLOBALS['editor'] = true;
+    $GLOBALS['filters']['ys_cache_tagged_pages_now'] = false;
+    Index::changed( [ '12' ] );
+    expect_same( [], $GLOBALS['invalidated'], 'the filter turns it off' );
+    unset( $GLOBALS['filters']['ys_cache_tagged_pages_now'] );
+    $GLOBALS['now'] += 1;
+    expect_same( 0.0, while_locked( 'tags-run.lock', static function (): float {
+        $before = $GLOBALS['now'];
+        Index::changed( [ '12' ] );
+        return $GLOBALS['now'] - $before;
+    } ), 'an editor does not wait for a running job' );
+    expect_same( [], $GLOBALS['invalidated'], 'and nothing is cleared meanwhile' );
+    expect_same( [ '/list/' ], run_job(), 'the next job clears it' );
 
     // 基本的一輪：顯示了它、在變更之前開始渲染的頁面。
     reset_site();
@@ -811,6 +872,13 @@ namespace {
     clearstatcache();
     Index::recover();
     expect_same( [], $GLOBALS['scheduled'], 'nothing to recover' );
+
+    // WP-CLI（例如 wp post update）也當場清除。
+    reset_site();
+    store_page( '/list/', '+post 12', 1000 );
+    define( 'WP_CLI', true );
+    Index::changed( [ '12' ] );
+    expect_same( [ '/list/' ], $GLOBALS['invalidated'], 'a change from WP-CLI clears at once' );
 
     // 掛鉤與停用外掛。
     $GLOBALS['actions'] = [];

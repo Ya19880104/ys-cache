@@ -11,6 +11,10 @@ defined( 'ABSPATH' ) || exit;
  * 掃一次索引，清除在改變之前開始渲染、而且顯示了它的頁面。讓顧客等的請求只多一次檔案附加；一次最多清 PAGES_PER_RUN 頁，其餘一分鐘後
  * 再清，永遠不因標籤清全站。
  *
+ * 沒有顧客在等的變更（能編輯內容的使用者、WP-Cron、WP-CLI）另外當場清一次索引裡已經有的頁面（purgeNow()）：停用 WP-Cron 的網站靠主機
+ * 排程，常見每 15 分鐘才跑一次，列出文章的頁面（自訂文章類型的列表頁、首頁以外的區塊）原本要等到那時才清。排程照樣執行，補清變更當下
+ * 還在渲染、之後才存好的頁面。
+ *
  * 檔案在儲存區的根目錄（YSCacheStorage::directory()，網站目錄外）：
  * - tags.tsv：每行「渲染開始 \t 到期 \t 變體 \t 路徑[?參數] \t 標籤 標籤 …」，依存好的順序。同一個變體與網址只有最後一次渲染算數（見 latest()）；
  *   沒有標籤的行表示那一次渲染的副本已經不在快取裡。
@@ -88,13 +92,47 @@ final class YSCacheTagIndex {
         }
     }
 
-    /** 內容改變：記下要找的標籤，交給排程。 */
+    /** 內容改變：記下要找的標籤，交給排程。沒有顧客在等的變更另外當場清一次（見 now()）。 */
     public static function changed( array $tags ): void {
-        $directory = $tags === [] || ! self::wanted( YSCache::settings() ) ? '' : YSCacheStorage::directory();
+        $settings = $tags === [] ? [] : YSCache::settings();
+        $directory = $tags === [] || ! self::wanted( $settings ) ? '' : YSCacheStorage::directory();
         if ( $directory !== '' ) {
-            self::append( $directory, self::EVENTS, self::event( microtime( true ), implode( ' ', $tags ) ), self::MAX_EVENTS );
+            $time = microtime( true );
+            self::append( $directory, self::EVENTS, self::event( $time, implode( ' ', $tags ) ), self::MAX_EVENTS );
             self::schedule( self::SETTLE + 1 );
+            if ( self::now() ) {
+                // 排程正在跑時不等它：變更已經記下，由它或下一輪清除。
+                self::locked( $directory, self::RUN_LOCK, static fn (): bool => self::purgeNow( $directory, $settings, $tags, $time ), 0.0 );
+            }
         }
+    }
+
+    /**
+     * 這次變更沒有訪客或顧客在等，可以當場清除：能編輯內容的使用者（後台，以及區塊編輯器、MCP 等走的 REST）、WP-Cron（排程發佈）、WP-CLI。
+     * 顧客的請求（下單改庫存、留言）照舊只附加一行。篩選器 ys_cache_tagged_pages_now 可以關閉（例如索引很大、不想讓編輯者的請求掃描）。
+     */
+    private static function now(): bool {
+        $now = ( defined( 'WP_CLI' ) && WP_CLI ) || ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() )
+            || ( function_exists( 'current_user_can' ) && current_user_can( 'edit_posts' ) );
+        return (bool) apply_filters( 'ys_cache_tagged_pages_now', $now );
+    }
+
+    /**
+     * 當場清除：顯示了這次的標籤、在這一刻之前開始渲染的頁面（索引裡已經有的），最多 PAGES_PER_RUN 頁。變更留在 tags.events 不動：
+     * 這一刻還在渲染、之後才存好的頁面，SETTLE 秒後的排程才找得到；這裡清掉的頁面，排程問儲存區或頁面世代就知道清過，不再清一次。
+     *
+     * @param string[] $tags
+     */
+    private static function purgeNow( string $directory, array $settings, array $tags, float $time ): bool {
+        $changes = [];
+        foreach ( $tags as $tag ) {
+            $changes[ $tag ] = $time;
+        }
+        $gone = self::purgePages( self::ordered( self::latest( $directory, $changes ) ), $settings )[1];
+        if ( $gone !== '' ) {
+            self::append( $directory, self::INDEX, $gone, self::MAX_INDEX );
+        }
+        return true;
     }
 
     /** 清除全站：索引裡的頁面都不在了，還沒處理的變更也不必再查。清不掉時不影響結果，只會多查一次。 */

@@ -238,14 +238,14 @@ Activating, deactivating or updating a plugin clears the site. Apart from the pl
 
 ### Other pages that show the content
 
-When WordPress renders a page for the cache, YS CACHE also records which posts and products the page shows, what kind of content its lists show, and which addresses of the site it links to. When content changes, WP-Cron looks it up in these records and clears the other pages it appears on, for example:
+When WordPress renders a page for the cache, YS CACHE also records which posts and products the page shows, what kind of content its lists show, and which addresses of the site it links to. When content changes, YS CACHE looks it up in these records and clears the other pages it appears on, for example:
 
 - product pages that show it as a related product or an upsell
 - pages with a product shortcode, a product or query block, or a list made with a page builder
 - pages with a list of recent posts or products in the sidebar or footer
 - pages that link to it, when its title, address, password or publish status changed
 
-Nobody waits for this. The change itself only adds a line to a file. The lookup runs about 30 seconds later, so that it also finds pages that were being rendered at that moment, and clears up to 20 pages a minute, so that a small server does not have to render many pages at once. Pages that show or link to the item come first, then the lists it can now appear in. It never clears the whole site. If the server runs WP-Cron on its own schedule, each run clears up to 20 pages.
+When someone who can edit content makes the change, in the admin area, the block editor or a tool that uses the REST API such as an MCP server, or when WP-Cron or WP-CLI makes it, for example a scheduled post, the pages already in the records are cleared right away, up to 20 of them. Without this, a site whose WP-Cron runs from a server cron job every 15 minutes would show the old list for up to 15 minutes. Changes made by visitors and customers, such as orders and comments, only add a line to a file, so that nobody waits. Either way, WP-Cron looks the change up again about 30 seconds later, so that it also finds pages that were being rendered at that moment, and clears up to 20 pages a minute, so that a small server does not have to render many pages at once. To leave all of this to WP-Cron, return false from the `ys_cache_tagged_pages_now` filter. Pages that show or link to the item come first, then the lists it can now appear in. It never clears the whole site. If the server runs WP-Cron on its own schedule, each run clears up to 20 pages.
 
 Only pages that the change can alter are cleared. A new price or rating clears the pages that show the price or an **Add to cart** button, and the lists of products on sale or sorted by price or rating. A new stock status clears only the pages that show the price or the button. When WooCommerce hides out of stock items, a product that sells out clears every page that shows it, and a product that is back in stock also clears the lists it can appear in again. New text clears the pages that show the text or an excerpt made from it. A new image, excerpt or short description clears every page that shows the item. These clear no other pages: a new stock quantity, a sale, a comment, an SEO setting, a page template, and saving without changes.
 
@@ -685,14 +685,14 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 #### 顯示這些內容的其他頁面
 
-WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪些文章與商品、頁面上的清單列出哪一類內容，以及連到哪些站內網址。內容改變時，WP-Cron 從這些紀錄查出它還出現在哪些頁面並清除，例如：
+WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪些文章與商品、頁面上的清單列出哪一類內容，以及連到哪些站內網址。內容改變時，YS CACHE 從這些紀錄查出它還出現在哪些頁面並清除，例如：
 
 - 把它列為相關商品或加購商品的商品頁
 - 放了商品短代碼、商品或查詢迴圈區塊，或用頁面產生器做出清單的頁面
 - 側欄或頁尾有最新文章或最新商品清單的頁面
 - 連到它的頁面（標題、網址、密碼或發布狀態改變時）
 
-沒有人需要等這件事：變更當下只在檔案裡多寫一行。大約 30 秒後才查，這樣變更當下還在產生的頁面也找得到；每分鐘最多清除 20 頁，小型主機不必同時重新產生很多頁。先清顯示或連到這篇內容的頁面，再清它現在可能出現的清單。永遠不會因此清除全站。由主機排程執行 WP-Cron 時，每次執行最多清除 20 頁。
+能編輯內容的使用者做的變更（在後台、區塊編輯器，或 MCP 伺服器這類使用 REST API 的工具），以及 WP-Cron 或 WP-CLI 做的變更（例如排程發佈的文章），會當場清除紀錄裡已經有的頁面，最多 20 頁。不這樣做的話，由主機排程每 15 分鐘執行一次 WP-Cron 的網站，清單最多會晚 15 分鐘更新。訪客與顧客造成的變更（例如下單、留言）只在檔案裡多寫一行，不讓任何人等。不論哪一種，WP-Cron 大約 30 秒後都會再查一次，這樣變更當下還在產生的頁面也找得到；每分鐘最多清除 20 頁，小型主機不必同時重新產生很多頁。要全部交給 WP-Cron，可以讓 `ys_cache_tagged_pages_now` 篩選器回傳 false。先清顯示或連到這篇內容的頁面，再清它現在可能出現的清單。永遠不會因此清除全站。由主機排程執行 WP-Cron 時，每次執行最多清除 20 頁。
 
 只清除這項變更會影響的頁面。價格或評價改變時，清除顯示它的價格或「加入購物車」按鈕的頁面，以及特價商品清單和依價格或評價排序的清單。有貨狀態改變時，只清除顯示它的價格或按鈕的頁面。WooCommerce 設定隱藏缺貨商品時，商品賣完會清除所有顯示它的頁面，恢復有貨時另外清除它可能重新出現的清單。內文改變時，清除顯示它的內文或由內文截出的摘要的頁面。圖片、摘要或商品簡短說明改變時，清除所有顯示它的頁面。下列變更不清除其他頁面：庫存數量、賣出商品、留言、SEO 設定、頁面範本，以及沒有修改就儲存。
 
