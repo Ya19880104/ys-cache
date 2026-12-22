@@ -4030,6 +4030,55 @@ if ( array_keys( $GLOBALS['tagged'] ) !== [ 1 ] || ( $GLOBALS['scoped_purges'][1
     throw new RuntimeException( 'Failing cache tags keep the neighbours: ' . json_encode( $GLOBALS['scoped_purges'], JSON_UNESCAPED_SLASHES ) );
 }
 
+// P1 其他外掛清除指定的頁面（ys_cache_purge_urls）：只清這些網址，不找其他頁面、不清全站。查詢字串與片段去掉（同一個路徑的各種參數一起清），
+// 以 / 開頭的路徑換成本站網址，直接寫中文與大寫的百分比編碼都換成 WordPress 的寫法，重複的只留一個。
+$tagSite();
+$purge = static function ( array $expected, string $label, ...$args ): void {
+    request();
+    fire( 'ys_cache_purge_urls', ...$args );
+    assert_scoped( [], $label . ' before shutdown' );
+    fire( 'shutdown' );
+    assert_count( 0, $label );
+    assert_scoped( $expected === [] ? [] : [ $expected ], $label );
+    if ( $GLOBALS['tagged'] !== [] ) {
+        throw new RuntimeException( $label . ': only the given pages' );
+    }
+};
+$purge( urls( '/models/', '/models/a100/' ), 'two addresses', urls( '/models/', '/models/a100/' ) );
+$purge( urls( '/models/' ), 'one address', home_url( '/models/' ) );
+$purge( urls( '/models/', '/' ), 'paths', [ '/models/', '/' ] );
+$purge( urls( '/models/', '/models/a100/' ), 'query strings and fragments', [ home_url( '/models/?page=2' ), '/models/#top', '/models/a100/?a=/b/#c' ] );
+$purge( urls( '/%e5%9e%8b%e8%99%9f/', '/%e5%9e%8b%e8%99%9f/a%20b/' ), 'Chinese paths', [ '/型號/', home_url( '/%E5%9E%8B%E8%99%9F/' ), home_url( '/型號/a b/' ) ] );
+$purge( [], 'nothing to clear', [ '', ' ', '?x=1', '#top', 'models/', 'mailto:a@example.test', 12, null, [ '/models/' ], '//store.example.test/models/' ] );
+$purge( [], 'no address', null );
+$purge( [], 'an empty list', [] );
+request();
+fire( 'ys_cache_purge_urls', '/models/' );
+fire( 'ys_cache_purge_urls', [ '/files/' ] );
+fire( 'shutdown' );
+assert_scoped( [ urls( '/models/', '/files/' ) ], 'Several calls in one request are cleared together' );
+assert_content( [ true ], 'Given pages are a content change' );
+request();
+fire( 'ys_cache_purge_urls', array_map( static fn ( int $i ): string => '/models/' . $i . '-x/', range( 1, 301 ) ) );
+fire( 'shutdown' );
+assert_count( 1, 'More than 300 addresses clear the whole site' );
+
+// P2 有自己網址、但不是 WordPress 文章的內容改變（ys_cache_item_changed）：清它自己的頁面，再找出連到它的頁面。
+$tagCase( 'an item with its own address', [ 'links /models/a100' ], static fn () => fire( 'ys_cache_item_changed', home_url( '/models/a100/' ) ) );
+assert_scoped( [ urls( '/models/a100/' ) ], 'The item itself is cleared at once' );
+$tagCase( 'items as paths', [ 'links /models/a100', 'links /%e5%9e%8b%e8%99%9f/b200' ], static fn () => fire( 'ys_cache_item_changed', [ '/models/a100/?color=red', '/型號/b200/' ] ) );
+assert_scoped( [ urls( '/models/a100/', '/%e5%9e%8b%e8%99%9f/b200/' ) ], 'The items are cleared at once' );
+$tagCase( 'an item and a list page', [ 'links /models/a100' ], static function (): void {
+    fire( 'ys_cache_purge_urls', [ '/models/' ] );
+    fire( 'ys_cache_item_changed', '/models/a100/' );
+} );
+assert_scoped( [ urls( '/models/', '/models/a100/' ) ], 'The list page is cleared with the item' );
+$tagCase( 'an item together with a post', [ 'shows 12', 'links /blog/news', 'links /models/a100' ], static function () use ( $edit ): void {
+    $edit( 12, [ 'post_title' => 'News!' ] );
+    fire( 'ys_cache_item_changed', '/models/a100/' );
+} );
+expect_nothing( 'ys_cache_item_changed', [ null, 7, '' ] );
+
 // T8 TranslatePress：各語言的網址也算連到它的頁面。替身在最後才宣告，前面的測試等於沒有 TranslatePress。
 if ( ! class_exists( 'TRP_Translate_Press' ) ) {
     final class TRP_Translate_Press {
@@ -4053,6 +4102,7 @@ $tagCase( 'a title on a translated site', [ 'shows 12', 'links /blog/news', 'lin
 $tagCase( 'a slug on a translated site', [ 'shows 12', 'links /blog/news', 'links /de/blog/neues', 'links /blog/fresh', 'links /de/blog/fresh' ],
     static fn () => $edit( 12, [ 'post_name' => 'fresh' ] ), $german );
 $tagCase( 'a price on a translated site', [ ...$card, 'cards /de/product/leinenhemd' ], static fn () => fire( 'updated_post_meta', 1, 21, '_price', '5' ), $german );
+$tagCase( 'an item on a translated site', [ 'links /models/linen-shirt', 'links /de/models/leinenhemd' ], static fn () => fire( 'ys_cache_item_changed', '/models/linen-shirt/' ), $german );
 $tagCase( 'a category in the address on a translated site', [ 'shows 12', 'lists 12', 'links /blog/5/news', 'links /de/blog/5/neues', 'links /blog/6/news', 'links /de/blog/6/neues' ],
     static fn () => $relate( 12, [ 2 ], [ 5 ], 'category' ), static function () use ( $german ): void {
         $german();

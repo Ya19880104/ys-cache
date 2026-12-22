@@ -274,6 +274,27 @@ do_action( 'ys_cache_shows_post', $post_id );
 
 The records are in the cache directory and are deleted when the whole site is cleared. Changes made with WP-CLI as a user other than the web server's are not looked up. If the server runs WP-Cron with WP-CLI, run it as the web server's user: as another user, no change is looked up. Nothing is recorded when automatic purging is off or with YS CLOUD, which can only clear the whole site. To turn this off, add `define( 'YS_CACHE_TAGS', false );` to `wp-config.php`.
 
+### Clear pages from another plugin
+
+A plugin or theme that keeps content outside WordPress posts, for example in its own database tables, can tell YS CACHE what changed. When YS CACHE is not active, these actions do nothing, so there is no need to check for it:
+
+```php
+// Clear only these pages: one address or a list, as full addresses of this site or as paths.
+do_action( 'ys_cache_purge_urls', [ home_url( '/models/' ), '/models/a100/' ] );
+
+// An item with an address of its own changed: clear its page and the other pages that link to it.
+do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ) );
+
+// Something that appears on every page changed: clear the whole site.
+do_action( 'ys_cache_content_changed' );
+```
+
+The pages are cleared once, at the end of the request, however often the actions run, and preload renders them again. Leave out query strings and page numbers: `/models/?sort=price` and `/models/page/2/` are cleared together with `/models/`. Addresses of other sites are ignored.
+
+`ys_cache_item_changed` looks for the other pages in the records described in [Other pages that show the content](#other-pages-that-show-the-content), so they are cleared at the same pace. When the address of an item changed, pass the old and the new address. A list that should start to show a new item does not link to it yet: clear that list with `ys_cache_purge_urls`.
+
+The three actions follow **Automatic purge**: while it is off, they clear nothing. More than 300 addresses in one request clear the whole site. So does every one of these actions with YS CLOUD, Weglot or ConveyThis, as with other content changes.
+
 ### Response headers
 
 | Header | Meaning |
@@ -726,6 +747,27 @@ do_action( 'ys_cache_shows_post', $post_id );
 ```
 
 紀錄放在快取目錄裡，清除全站時一併刪除。用網頁伺服器以外的使用者執行 WP-CLI 所做的變更不會查詢。主機若以 WP-CLI 執行 WP-Cron，請用網頁伺服器的使用者執行：換成其他使用者，所有變更都不會查詢。關閉自動清除，或使用只能清除全站的 YS CLOUD 時，不做紀錄。要關閉這項功能，請在 `wp-config.php` 加上 `define( 'YS_CACHE_TAGS', false );`。
+
+#### 從其他外掛清除頁面
+
+佈景主題或外掛把內容存在 WordPress 文章以外的地方時（例如自己的資料表），可以告訴 YS CACHE 什麼改變了。YS CACHE 沒有啟用時，這些動作什麼都不做，不必先檢查：
+
+```php
+// 只清除這些頁面：一個網址或一組，寫成本站的完整網址或路徑。
+do_action( 'ys_cache_purge_urls', [ home_url( '/models/' ), '/models/a100/' ] );
+
+// 有自己網址的項目改變了：清除它的頁面，以及其他連到它的頁面。
+do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ) );
+
+// 每一頁都有的東西改變了：清除全站。
+do_action( 'ys_cache_content_changed' );
+```
+
+同一個請求裡不論呼叫幾次，都在請求結束時一次清除，再由預載重新產生。不必列出查詢字串與分頁：`/models/?sort=price` 與 `/models/page/2/` 會和 `/models/` 一起清除。別的網站的網址會略過。
+
+`ys_cache_item_changed` 從上面「顯示這些內容的其他頁面」的紀錄查出其他頁面，清除的速度也相同。項目換了網址時，新舊網址都要給。新增的項目還沒有出現在清單裡，清單也就還沒有連到它，請用 `ys_cache_purge_urls` 清除那份清單。
+
+這三個動作都依照「自動清除」的設定，關閉時什麼都不清除。同一個請求超過 300 個網址時，改為清除全站。使用 YS CLOUD、Weglot 或 ConveyThis 時，和其他內容變更一樣，一律清除全站。
 
 #### 回應標頭
 

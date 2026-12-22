@@ -230,6 +230,8 @@ final class YSCacheInvalidation {
     private ?array $globalTypes = null;
     /** 立即算出的網址（變更前網址、已刪除文章、分類縮圖）。 */
     private array $urls = [];
+    /** 其他外掛回報改變、有自己網址的內容（itemsChanged()）：網址 => true。它們也在 $urls 裡，這裡另外記下要找連到它們的頁面。 */
+    private array $items = [];
     /** 沒有自己頁面的內容：文章類型 => 改變的編號 => true（0 是分組等不屬於某一篇的改變）。 */
     private array $embedded = [];
     /** shutdown 時再計算網址的文章 ID（取得最終的網址與分類）。 */
@@ -406,6 +408,9 @@ final class YSCacheInvalidation {
         ] as $hook ) {
             add_action( $hook, [ $this, 'mark' ], 10, 0 );
         }
+        // 給其他外掛用：清除指定的頁面，以及它們自己資料表裡、有自己網址的內容改變。整站的改變用上面的 ys_cache_content_changed。
+        add_action( 'ys_cache_purge_urls', [ $this, 'urlsGiven' ] );
+        add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ] );
         // 轉址規則：Rank Math 與 Redirection。
         add_action( 'rank_math/redirection/saved', [ $this, 'rankMathRedirectSaved' ], 10, 2 );
         add_action( 'redirection_redirect_updated', [ $this, 'redirectionSaved' ], 10, 2 );
@@ -551,13 +556,46 @@ final class YSCacheInvalidation {
         return self::unique( $urls );
     }
 
-    /** 把「永遠清除」設定的本站路徑換成本站絕對網址（比照 YSCache::siteBase()，避免翻譯外掛改寫 home_url() 造成雙重前綴）。 */
-    private function alwaysPurgeUrls(): array {
-        if ( $this->alwaysPurge === null ) {
-            return [];
+    /** do_action( 'ys_cache_purge_urls', $urls )：只清除這些頁面（一個網址或一組，寫法見 givenUrls()）。 */
+    public function urlsGiven( $urls = [] ): void {
+        $this->addUrls( self::givenUrls( $urls ) );
+    }
+
+    /**
+     * do_action( 'ys_cache_item_changed', $urls )：外掛存在自己的資料表、有自己網址的內容改變了（一個網址或一組）。清除它的頁面，再找出
+     * 連到它的其他頁面（YSCacheTags 記下的連結），與文章改標題時相同。
+     */
+    public function itemsChanged( $urls = [] ): void {
+        $urls = self::givenUrls( $urls );
+        $this->addUrls( $urls );
+        $this->items += array_fill_keys( $urls, true );
+    }
+
+    /**
+     * 其他外掛給的網址換成本站的絕對網址。收完整網址與從網域根目錄算起的路徑（/models/）；查詢字串與片段去掉，同一個路徑的各種參數本來就
+     * 一起清除。看不懂的略過；別的網站的網址由 YSCache::pagePurgeTarget() 略過。
+     *
+     * @return string[]
+     */
+    private static function givenUrls( $given ): array {
+        $urls = [];
+        foreach ( is_array( $given ) ? $given : [ $given ] as $url ) {
+            if ( is_string( $url ) && preg_match( '~\A(https?://[^/?#]+)?(/(?!/)[^?#]*)?~i', trim( $url ), $part ) === 1 && $part !== [ '' ] ) {
+                $urls[] = $part[1] . self::encodedPath( $part[2] ?? '/' );
+            }
         }
-        $paths = ( $this->alwaysPurge )();
-        if ( ! is_array( $paths ) || $paths === [] ) {
+        return self::siteUrls( $urls );
+    }
+
+    /** 「永遠清除」設定的路徑。 */
+    private function alwaysPurgeUrls(): array {
+        $paths = $this->alwaysPurge === null ? [] : ( $this->alwaysPurge )();
+        return is_array( $paths ) ? self::siteUrls( $paths ) : [];
+    }
+
+    /** 把本站路徑換成本站絕對網址（比照 YSCache::siteBase()，避免翻譯外掛改寫 home_url() 造成雙重前綴），完整網址照舊。 */
+    private static function siteUrls( array $paths ): array {
+        if ( $paths === [] ) {
             return [];
         }
         $request = wp_parse_url( home_url( '/' ) );
@@ -687,6 +725,11 @@ final class YSCacheInvalidation {
             if ( $what & ( self::PRICE | self::LISTED ) && $isProduct( $id ) ) {
                 $tags[] = '$product';
             }
+        }
+        $items = array_map( 'strval', array_keys( $this->items ) );
+        $translated = $items !== [] && class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::translatedUrls( $items ) : [];
+        foreach ( [ ...$items, ...array_merge( ...array_values( $translated ) ) ] as $url ) {
+            array_push( $tags, ...YSCacheTags::linkTags( $url ) );
         }
         return array_values( array_unique( [ ...$tags, ...$this->embeddedTags() ] ) );
     }
@@ -2267,15 +2310,19 @@ final class YSCacheInvalidation {
         if ( ! is_array( $parts ) || ! isset( $parts['path'] ) || isset( $parts['query'] ) ) {
             return;
         }
-        // 與 WordPress 產生的固定網址相同的寫法：非英文字以小寫十六進位編碼。
-        $path = trim( (string) preg_replace_callback( '/%[0-9A-Fa-f]{2}|[^\x21-\x7e]+/',
-            static fn ( array $part ): string => strtolower( $part[0][0] === '%' ? $part[0] : rawurlencode( $part[0] ) ), $parts['path'] ), '/' );
+        $path = trim( self::encodedPath( $parts['path'] ), '/' );
         // WordPress 裝在子目錄時，Redirection 的來源包含子目錄，Rank Math 的不含。
         $base = trim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
         if ( $base !== '' && str_starts_with( $path . '/', $base . '/' ) ) {
             $path = ltrim( substr( $path, strlen( $base ) ), '/' );
         }
         $this->addUrls( [ home_url( $path === '' ? '/' : user_trailingslashit( '/' . $path ) ) ] );
+    }
+
+    /** 與 WordPress 產生的固定網址相同的寫法：非英文字以小寫十六進位編碼。 */
+    private static function encodedPath( string $path ): string {
+        return (string) preg_replace_callback( '/%[0-9A-Fa-f]{2}|[^\x21-\x7e]+/',
+            static fn ( array $part ): string => strtolower( $part[0][0] === '%' ? $part[0] : rawurlencode( $part[0] ) ), $path );
     }
 
     /**
