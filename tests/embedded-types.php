@@ -1,6 +1,7 @@
 <?php
 // 沒有自己頁面的內容（常見問題、合作夥伴、彈出訊息）：類型不能公開瀏覽，內容由短碼、區塊或佈景印在其他頁面裡。這裡確認後台人員改了它們之後：
-// - 清首頁與「永遠清除」的路徑，其他頁面以快取標籤 =類型 與編號交給排程查找（產生頁面時記下標籤的那一端見 tests/tags.php）；不清全站。
+// - 清首頁與「永遠清除」的路徑，其他頁面以快取標籤 =類型 與編號交給排程查找（產生頁面時記下標籤的那一端見 tests/tags.php）；印在大多數頁面上
+//   （由標籤索引判斷，見 tests/tag-index.php）才清全站。
 // - 儲存、發佈、下架、刪除、改欄位、換分組、分組改名、換圖片都算；排程發佈由 WP-Cron 執行，沒有登入的使用者，也算。
 // - 訪客的請求（表單紀錄、折價券）、後台人員瀏覽前台、草稿、編輯鎖定、沒有後台介面的類型不算。
 
@@ -23,9 +24,18 @@ namespace YangSheep\Cache {
             return [];
         }
     }
+
+    final class YSCacheGuard {
+        public static array $triggers = [];
+
+        public static function setTrigger( string $trigger ): void {
+            self::$triggers[] = $trigger;
+        }
+    }
 }
 
 namespace {
+    use YangSheep\Cache\YSCacheGuard;
     use YangSheep\Cache\YSCacheInvalidation;
 
     if ( PHP_SAPI !== 'cli' ) {
@@ -136,10 +146,13 @@ namespace {
         return $single ? '' : [];
     }
 
-    /** faq、partner：沒有自己的頁面，後台可以編輯。entry：表單紀錄，沒有後台介面。gone 沒有登記。 */
+    /**
+     * faq、partner：沒有自己的頁面，後台可以編輯。logo：外掛依目前使用者的權限決定要不要顯示後台介面（Easy Accordion、Logo Carousel）。
+     * entry：表單紀錄，沒有後台介面。gone 沒有登記。
+     */
     function get_post_type_object( string $type ): ?object {
-        return in_array( $type, [ 'post', 'faq', 'partner', 'entry', 'shop_coupon', 'product_variation', 'attachment', 'revision', 'popup' ], true )
-            ? (object) [ 'name' => $type, 'show_ui' => $type !== 'entry' ] : null;
+        return in_array( $type, [ 'post', 'faq', 'partner', 'logo', 'entry', 'shop_coupon', 'product_variation', 'attachment', 'revision', 'popup' ], true )
+            ? (object) [ 'name' => $type, 'show_ui' => $type === 'logo' ? $GLOBALS['editor'] : $type !== 'entry' ] : null;
     }
 
     function is_post_type_viewable( object $type ): bool {
@@ -226,6 +239,7 @@ namespace {
         $_SERVER['REQUEST_METHOD'] = 'POST';
         $GLOBALS['language_homes'] = $GLOBALS['global_types'] = $GLOBALS['featured'] = [];
         $GLOBALS['running'] = '';
+        $GLOBALS['everywhere'] = false;
         $GLOBALS['wpdb'] = new FixtureDb();
         $GLOBALS['posts'] = [
             12 => new WP_Post( 12, 'post', 'publish', 'News', 'news' ),
@@ -236,13 +250,17 @@ namespace {
             35 => new WP_Post( 35, 'faq', 'draft' ),
             36 => new WP_Post( 36, 'gone' ),
             37 => new WP_Post( 37, 'product_variation' ),
+            38 => new WP_Post( 38, 'logo' ),
             88 => new WP_Post( 88, 'attachment', 'inherit' ),
         ];
     }
 
-    /** 執行一次請求裡的變更，回傳 [ 全站清除幾次, 逐頁清除的網址, 要找的標籤 ]。 */
+    /**
+     * 執行一次請求裡的變更，回傳 [ 全站清除幾次, 逐頁清除的網址, 要找的標籤 ]。$GLOBALS['embedded_tags'] 是其中屬於沒有自己頁面的內容的；
+     * $GLOBALS['everywhere'] 是標籤索引的答案：它們印在大多數頁面上。
+     */
     function changed( callable $changes ): array {
-        $GLOBALS['actions'] = [];
+        $GLOBALS['actions'] = $GLOBALS['embedded_tags'] = YSCacheGuard::$triggers = [];
         $result = [ 0, [], [] ];
         ( new YSCacheInvalidation(
             static function () use ( &$result ): void {
@@ -253,8 +271,10 @@ namespace {
                 array_push( $result[1], ...$urls );
                 return true;
             },
-            static function ( array $tags ) use ( &$result ): void {
+            static function ( array $tags, array $embedded = [] ) use ( &$result ): bool {
                 array_push( $result[2], ...$tags );
+                $GLOBALS['embedded_tags'] = $embedded;
+                return $GLOBALS['everywhere'];
             },
             static fn (): array => [ '/support/*' ]
         ) )->register();
@@ -309,6 +329,25 @@ namespace {
         $GLOBALS['featured'] = [ 32 ];
         expect_same( [ 0, $pages, [ '=partner', ...$shown( 32 ) ] ], changed( $change ), 'A logo ' . $what );
     }
+    // 印在大多數頁面上：改清全站，清除紀錄寫下是哪些類型。標籤索引只對沒有自己頁面的內容這樣判斷，同一次請求也改了文章時分開給。
+    defaults();
+    expect_same( $found, changed( $changes['saved'] ), 'An item on a few pages' );
+    expect_same( [ [ '=faq', ...$shown( 31 ) ], [] ], [ $GLOBALS['embedded_tags'], YSCacheGuard::$triggers ], 'The index gets its tags' );
+    $GLOBALS['everywhere'] = true;
+    expect_same( [ 1, $pages, $found[2] ], changed( $changes['saved'] ), 'An item on most pages' );
+    expect_same( [ 'post-type:faq' ], YSCacheGuard::$triggers, 'The purge log names the type' );
+    $news = $GLOBALS['posts'][12];
+    $older = new WP_Post( 12, 'post', 'publish', 'News', 'news', 0, 1, '2026-01-01 00:00:00', '', 'Older' );
+    $both = static function () use ( $changes, $news, $older ): void {
+        fire( 'wp_after_insert_post', 12, $news, true, $older );
+        fire( 'updated_post_meta', 1, 32, 'logo', '88' );
+        $changes['saved']();
+    };
+    expect_same( [ 1, true ], [ ( $result = changed( $both ) )[0], in_array( '12c', $result[2], true ) ], 'An article and two items in one request' );
+    expect_same( [ [ '=partner', ...$shown( 32 ), '=faq', ...$shown( 31 ) ], [ 'post-type:partner,faq' ] ], [ $GLOBALS['embedded_tags'], YSCacheGuard::$triggers ], 'Only the items are counted' );
+    $GLOBALS['everywhere'] = false;
+    expect_same( [ 0, true, [] ], [ ( $result = changed( static fn () => fire( 'wp_after_insert_post', 12, $news, true, $older ) ) )[0], in_array( '12c', $result[2], true ), $GLOBALS['embedded_tags'] ], 'An article alone' );
+
     // 只是補產生缺少的圖片尺寸：原本的圖片照常顯示。
     defaults();
     $GLOBALS['featured'] = [ 32 ];
@@ -359,6 +398,8 @@ namespace {
     defaults();
     [ $GLOBALS['editor'], $GLOBALS['admin'], $_SERVER['REQUEST_METHOD'] ] = [ false, false, 'GET' ];
     expect_same( $found, changed( static fn () => fire( 'transition_post_status', 'publish', 'future', $faq ) ), 'A scheduled item goes online' );
+    expect_same( [ 0, $pages, [ '=logo', ...$shown( 38 ) ] ], changed( static fn () => fire( 'transition_post_status', 'publish', 'future', $GLOBALS['posts'][38] ) ),
+        'A scheduled item whose type only shows its screens to staff goes online' );
     expect_same( $nothing, changed( static fn () => fire( 'transition_post_status', 'trash', 'publish', $hidden( 'trash' ) ) ), 'A cleanup job' );
 
     // 一次改很多筆（匯入、批次編輯）：照樣不清全站，編號最多列 300 個，其他頁面由類型找到。

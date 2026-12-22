@@ -9,9 +9,9 @@ defined( 'ABSPATH' ) || exit;
 /**
  * 快取標籤的索引與排程：頁面存進快取之後附加它的標籤（YSCacheTags），內容改變時只記下要找的標籤，由單次排程 ys_cache_tagged_pages
  * 掃一次索引，清除在改變之前開始渲染、而且顯示了它的頁面。讓顧客等的請求只多一次檔案附加；一次最多清 PAGES_PER_RUN 頁，其餘一分鐘後
- * 再清，永遠不因標籤清全站。
+ * 再清。只有沒有自己頁面的內容（常見問題、公告）印在大多數頁面上時改清全站（onMostPages()），文章與商品永遠不會。
  *
- * 沒有顧客在等的變更（能編輯內容的使用者、WP-Cron、WP-CLI）另外當場清一次索引裡已經有的頁面（purgeNow()）：停用 WP-Cron 的網站靠主機
+ * 沒有顧客在等的變更（能編輯內容的使用者、WP-Cron、WP-CLI）另外當場清一次索引裡已經有的頁面（changed()）：停用 WP-Cron 的網站靠主機
  * 排程，常見每 15 分鐘才跑一次，列出文章的頁面（自訂文章類型的列表頁、首頁以外的區塊）原本要等到那時才清。排程照樣執行，補清變更當下
  * 還在渲染、之後才存好的頁面。
  *
@@ -92,19 +92,40 @@ final class YSCacheTagIndex {
         }
     }
 
-    /** 內容改變：記下要找的標籤，交給排程。沒有顧客在等的變更另外當場清一次（見 now()）。 */
-    public static function changed( array $tags ): void {
+    /**
+     * 內容改變：記下要找的標籤，交給排程。沒有顧客在等的變更（見 now()）另外當場清除顯示了它、索引裡已經有的頁面，最多 PAGES_PER_RUN 頁。
+     * 變更留在 tags.events 不動：這一刻還在渲染、之後才存好的頁面，SETTLE 秒後的排程才找得到；當場清掉的頁面，排程問儲存區或頁面世代就
+     * 知道清過，不再清一次。
+     *
+     * 回傳 true 表示 $embedded 印在大多數頁面上，這裡什麼都沒有清：呼叫端要清全站（clear() 會一併清掉記下的變更；清不掉時仍由排程處理）。
+     *
+     * @param string[] $tags
+     * @param string[] $embedded $tags 之中屬於沒有自己頁面的內容的。
+     */
+    public static function changed( array $tags, array $embedded = [] ): bool {
         $settings = $tags === [] ? [] : YSCache::settings();
         $directory = $tags === [] || ! self::wanted( $settings ) ? '' : YSCacheStorage::directory();
-        if ( $directory !== '' ) {
-            $time = microtime( true );
-            self::append( $directory, self::EVENTS, self::event( $time, implode( ' ', $tags ) ), self::MAX_EVENTS );
-            self::schedule( self::SETTLE + 1 );
-            if ( self::now() ) {
-                // 排程正在跑時不等它：變更已經記下，由它或下一輪清除。
-                self::locked( $directory, self::RUN_LOCK, static fn (): bool => self::purgeNow( $directory, $settings, $tags, $time ), 0.0 );
-            }
+        if ( $directory === '' ) {
+            return false;
         }
+        $time = microtime( true );
+        self::append( $directory, self::EVENTS, self::event( $time, implode( ' ', $tags ) ), self::MAX_EVENTS );
+        self::schedule( self::SETTLE + 1 );
+        if ( ! self::now() ) {
+            return false;
+        }
+        $latest = self::latest( $directory, array_fill_keys( $tags, $time ) );
+        if ( self::onMostPages( $latest, $embedded ) ) {
+            return true;
+        }
+        // 排程正在跑時不等它：變更已經記下，由它或下一輪清除。
+        self::locked( $directory, self::RUN_LOCK, static function () use ( $directory, $settings, $latest ): void {
+            $gone = self::purgePages( self::ordered( $latest ), $settings )[1];
+            if ( $gone !== '' ) {
+                self::append( $directory, self::INDEX, $gone, self::MAX_INDEX );
+            }
+        }, 0.0 );
+        return false;
     }
 
     /**
@@ -118,21 +139,19 @@ final class YSCacheTagIndex {
     }
 
     /**
-     * 當場清除：顯示了這次的標籤、在這一刻之前開始渲染的頁面（索引裡已經有的），最多 PAGES_PER_RUN 頁。變更留在 tags.events 不動：
-     * 這一刻還在渲染、之後才存好的頁面，SETTLE 秒後的排程才找得到；這裡清掉的頁面，排程問儲存區或頁面世代就知道清過，不再清一次。
-     *
-     * @param string[] $tags
+     * 這些標籤是不是在大多數頁面上：頁尾的常見問題、每一頁都有的公告。一次 PAGES_PER_RUN 頁要很多輪，期間有的頁面是新的、有的是舊的。
+     * 超過一輪，而且超過 LAYOUT_PAGES 個頁面或記下的頁面一半以上才算；裝置、參數與分頁算同一個頁面，副本已經不在的不算。
      */
-    private static function purgeNow( string $directory, array $settings, array $tags, float $time ): bool {
-        $changes = [];
-        foreach ( $tags as $tag ) {
-            $changes[ $tag ] = $time;
+    private static function onMostPages( array $latest, array $embedded ): bool {
+        $pages = [];
+        foreach ( $embedded === [] ? [] : $latest as [ , , , $page, $tags, , $length ] ) {
+            if ( $length > 0 ) {
+                $group = YSCacheEarlyStore::groupPath( explode( '?', $page, 2 )[0] );
+                $pages[ $group ] = ( $pages[ $group ] ?? false ) || array_intersect( $tags, $embedded ) !== [];
+            }
         }
-        $gone = self::purgePages( self::ordered( self::latest( $directory, $changes ) ), $settings )[1];
-        if ( $gone !== '' ) {
-            self::append( $directory, self::INDEX, $gone, self::MAX_INDEX );
-        }
-        return true;
+        $showing = count( array_filter( $pages ) );
+        return $showing > self::PAGES_PER_RUN && ( $showing > self::LAYOUT_PAGES || $showing * 2 > count( $pages ) );
     }
 
     /** 清除全站：索引裡的頁面都不在了，還沒處理的變更也不必再查。清不掉時不影響結果，只會多查一次。 */

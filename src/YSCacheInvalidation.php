@@ -181,7 +181,8 @@ final class YSCacheInvalidation {
      * 其他外掛印在每一頁的設定：Google 代碼管理工具（GTM4WP）、WPCode 的頁首與頁尾、CAPTCHA 4WP、Chaty 的聯絡按鈕、Simple Cloudflare
      * Turnstile。只算後台人員的變更（editing()），這些外掛自己寫下的紀錄、統計、提示與測試不印在頁面上。
      */
-    private const PLUGIN_OPTIONS = '/\A(?:gtm4wp-options\z|ihaf_insert_(?:header|footer|body)\z|c4wp_admin_options\z|cht_|chaty_(?!views\z|intro_popup\z|contact_us_setting\z)'
+    private const PLUGIN_OPTIONS = '/\A(?:gtm4wp-options\z|ihaf_insert_(?:header|footer|body)\z|c4wp_admin_options\z|cht_(?!(?:created_on|redirect|is_chatway_added)\z)'
+        . '|chaty_(?!(?:views|intro_popup|contact_us_setting|show_signup_modal|update_message|next_signup_date|db_version)\z|(?:show|hide)_(?:review|upgrade)_box)'
         . '|cfturnstile_(?!(?:log|analytics|invalid_secret_notice|soft_tested|do_activation_redirect|uninstall_remove)\z))/';
     /**
      * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine 的自訂內容類型與
@@ -297,7 +298,8 @@ final class YSCacheInvalidation {
      * @param callable|null $invalidatePages 立即清除這些網址：( array $urls, bool $content )。$urls 為本站的絕對網址；
      *                                       $content 為 false 表示只有庫存變更，true 表示包含內容變更。回傳 false 表示沒有逐頁清除
      *                                       （關閉自動清除，或已改為清除全站），這時不再計算上一篇／下一篇；其他回傳值（含 void）照常計算。
-     * @param callable|null $tagged          記下要找的快取標籤：( string[] $tags )。只在逐頁清除之後呼叫。
+     * @param callable|null $tagged          記下要找的快取標籤：( string[] $tags, string[] $embedded )，$embedded 是其中屬於沒有自己頁面的內容
+     *                                       的。只在逐頁清除之後呼叫。回傳 true 表示它們印在大多數頁面上，要清全站。
      * @param callable|null $alwaysPurge     內容變更時永遠一併清除的本站路徑（回傳 string[]，庫存變更不加入）。
      */
     public function __construct( callable $invalidate, ?callable $invalidatePages = null, ?callable $tagged = null, ?callable $alwaysPurge = null ) {
@@ -396,7 +398,7 @@ final class YSCacheInvalidation {
             // 拖曳排序文章與分類（Post Types Order、Taxonomy Terms Order）：直接改 menu_order 與 term_order，不經過文章與分類的掛鉤。
             'PTO/order_update_complete', 'tto/update-order',
             // 程式碼片段存在自己的資料表（Code Snippets）或檔案（FluentSnippets，切換開關也是 updated），可能改變任何一頁。
-            'code_snippets/create_snippet', 'code_snippets/update_snippet', 'code_snippets/delete_snippet',
+            'code_snippets/create_snippet', 'code_snippets/update_snippet', 'code_snippets/trash_snippet', 'code_snippets/delete_snippet',
             'code_snippets/activate_snippet', 'code_snippets/activate_snippets', 'code_snippets/deactivate_snippet',
             'fluent_snippets/snippet_created', 'fluent_snippets/snippet_updated', 'fluent_snippets/snippet_deleted',
             // Disable Comments 改了設定（通知頁面快取的掛鉤）；WP Table Builder 的表格由短碼印出，看不出放在哪些頁面。
@@ -467,13 +469,17 @@ final class YSCacheInvalidation {
             return;
         }
         // 其他顯示這些內容的頁面交給排程查找。出錯時不影響已經送出的清除與前後篇。
+        $everywhere = false;
         try {
             $tags = $this->tagged === null ? [] : $this->changedTags();
-            if ( $tags !== [] ) {
-                ( $this->tagged )( $tags );
-            }
+            $everywhere = $tags !== [] && ( $this->tagged )( $tags, $this->embeddedTags() ) === true;
         } catch ( \Throwable $failure ) {
             // 這些頁面等自己的快取到期。
+        }
+        if ( $everywhere ) {
+            $this->markFor( 'post-type:' . implode( ',', array_keys( $this->embedded ) ) );
+            ( $this->invalidate )();
+            return;
         }
         // 上一篇／下一篇另送一批：不佔本身網址的 MAX_URLS 名額，排在本身的網址之後，也不會因此改為清除全站。
         $neighbours = $this->adjacentUrls( $urls );
@@ -682,13 +688,19 @@ final class YSCacheInvalidation {
                 $tags[] = '$product';
             }
         }
+        return array_values( array_unique( [ ...$tags, ...$this->embeddedTags() ] ) );
+    }
+
+    /** 沒有自己頁面的內容的標籤：類型，以及改變的每一篇。 */
+    private function embeddedTags(): array {
+        $tags = [];
         foreach ( $this->embedded as $type => $ids ) {
             $tags[] = YSCacheTags::embeddedTag( (string) $type );
             foreach ( array_slice( array_keys( array_diff_key( $ids, [ 0 => true ] ) ), 0, self::MAX_URLS ) as $id ) {
                 array_push( $tags, ...YSCacheTags::shownTags( $id ) );
             }
         }
-        return array_values( array_unique( $tags ) );
+        return $tags;
     }
 
     private static function unique( array $urls ): array {
@@ -1300,10 +1312,11 @@ final class YSCacheInvalidation {
 
     /**
      * 清首頁（最常放這些內容；佈景或外掛可能存著查詢的結果，產生頁面時看不出來），其他頁面以快取標籤查找。只算後台人員的變更與排程發佈：
-     * 表單紀錄、訂單的附屬資料也常是這種類型，由訪客的請求寫入。沒有後台介面的類型（oEmbed 的快取等）是程式自己寫的，也不算。
+     * 表單紀錄、訂單的附屬資料也常是這種類型，由訪客的請求寫入。沒有後台介面的類型（oEmbed 的快取等）是程式自己寫的，也不算；有些外掛依
+     * 目前使用者的權限決定要不要顯示介面，WP-Cron 沒有使用者，所以排程發佈的不看這一項。
      */
     private function embeddedTypeChanged( string $type, int $id = 0, bool $scheduled = false ): void {
-        if ( ! self::embeddedType( $type ) || empty( get_post_type_object( $type )->show_ui ) || ( ! $scheduled && ! self::editing() ) ) {
+        if ( ! self::embeddedType( $type ) || ( ! $scheduled && ( empty( get_post_type_object( $type )->show_ui ) || ! self::editing() ) ) ) {
             return;
         }
         $this->embedded[ $type ][ $id ] = true;

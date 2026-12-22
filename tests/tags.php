@@ -2,7 +2,7 @@
 // 快取標籤（YSCacheTags）：一次渲染顯示了哪些內容、列出哪一類清單、連到哪裡，以及變更時要找的標籤。這裡確認：
 // - 每個掛鉤記下的標籤，而且一律原值傳回；沒有開始記錄時什麼都不做。
 // - 次要查詢：指定的編號（目前沒顯示的也記）、清單、分類限制的各種寫法、特價與依價格排序、看不懂的條件當成沒有限制；
-//   沒有自己頁面的類型（常見問題、合作夥伴）只記類型。
+//   沒有自己頁面的類型（常見問題、合作夥伴）只記類型；以編號直接載入的（圖庫、電子書的短碼）記編號。
 // - 最後的 HTML：站內連結的各種寫法、不算的連結、連結之後有沒有價格、只有購買按鈕的商品。
 // - 變更那一端產生的標籤（shownTags、linkTags、listTags）與頁面記下的是同一種寫法：同一個詞彙以編號、slug、term_taxonomy_id 查詢都找得到。
 // 索引、排程與清除見 tests/tag-index.php；每一種變更對應到哪些標籤見 tests/invalidation.php。
@@ -87,6 +87,12 @@ namespace {
     function get_post_type_object( string $type ): ?object {
         return in_array( $type, [ 'post', 'page', 'product', 'product_variation', 'shop_coupon', 'revision', 'nav_menu_item', 'faq', 'partner' ], true )
             ? (object) [ 'name' => $type ] : null;
+    }
+
+    /** 每一頁讀上千次自訂欄位：同一個編號只問一次類型。55 是選單項目，77 已經刪除。 */
+    function get_post_type( int $id ) {
+        $GLOBALS['types_asked'][] = $id;
+        return [ 12 => 'post', 31 => 'faq', 32 => 'partner', 55 => 'nav_menu_item' ][ $id ] ?? false;
     }
 
     function is_taxonomy_viewable( $taxonomy ): bool {
@@ -255,6 +261,29 @@ namespace {
         apply_filters( 'the_content', 'x' );
     } ), 'unusable values are ignored' );
 
+    // 以編號直接載入（get_post()）的內容沒有查詢，也沒有其他掛鉤：讀它的自訂欄位時記下，只記沒有自己頁面的類型。
+    $GLOBALS['types_asked'] = [];
+    expect_same( '31 32', page( static function (): void {
+        foreach ( [ 31, 12, 55, 77, 31, 12, 32 ] as $id ) {
+            expect_same( null, apply_filters( 'get_post_metadata', null, $id, 'answer', true, 'post' ), 'a field is read unchanged' );
+        }
+        expect_same( [ 'x' ], apply_filters( 'get_post_metadata', [ 'x' ], 31, '', false, 'post' ), 'a field that another plugin fills in' );
+    } ), 'items without pages of their own that are loaded by ID' );
+    expect_same( [ 31, 12, 55, 77, 32 ], $GLOBALS['types_asked'], 'the type of an item is looked up once' );
+    expect_same( '32 =faq', page( static function (): void {
+        do_action( 'parse_query', new WP_Query( [ 'post_type' => 'faq' ] ) );
+        apply_filters( 'get_post_metadata', null, 31, 'answer', true, 'post' );
+        apply_filters( 'get_post_metadata', null, 32, 'logo', true, 'post' );
+    } ), 'the items of a type that is listed are not recorded one by one' );
+    // 短碼的 id 屬性（[dflip id="31"]）：指定的內容目前是草稿、沒有輸出時也記。
+    expect_same( '35 12', page( static function (): void {
+        expect_same( '', apply_filters( 'do_shortcode_tag', '', 'dflip', [ 'id' => '35' ], [] ), 'an empty shortcode stays empty' );
+        expect_same( '<p>x</p>', apply_filters( 'do_shortcode_tag', '<p>x</p>', 'add_to_cart', [ 'id' => 12, 'class' => 'y' ], [] ), 'the output of a shortcode is unchanged' );
+        foreach ( [ '', [], [ 'id' => 'b5c1e3f' ], [ 'id' => '12e4567' ], [ 'id' => '' ], [ 'id' => [ 5 ] ], [ 'slug' => 'spring' ] ] as $attributes ) {
+            apply_filters( 'do_shortcode_tag', 'x', 'contact-form-7', $attributes, [] );
+        }
+    } ), 'the item that a shortcode names' );
+
     // 次要查詢。每一項：說明、查詢變數、解析後的分類條件（或 null）、標籤。
     $many = range( 101, 201 );
     $queries = [
@@ -271,7 +300,7 @@ namespace {
         [ 'one group of such a type', [ 'post_type' => 'faq' ], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ] ] ], '=faq' ],
         [ 'chosen items of such a type', [ 'post_type' => 'faq', 'post__in' => [ 5, 6 ], 'posts_per_page' => -1 ], null, '=faq' ],
         [ 'one item of such a type by ID', [ 'post_type' => 'faq', 'p' => 12 ], null, '12' ],
-        [ 'one item of such a type by name', [ 'post_type' => 'faq', 'name' => 'shipping' ], null, '' ],
+        [ 'one item of such a type by name', [ 'post_type' => 'faq', 'name' => 'shipping' ], null, '=faq' ],
         [ 'variations, images and revisions belong to a post', [ 'post_type' => [ 'product', 'product_variation', 'revision' ] ], null, '+product' ],
         [ 'coupons are not shown', [ 'post_type' => 'shop_coupon' ], null, '' ],
         [ 'a type that is not registered', [ 'post_type' => 'gone' ], null, '' ],

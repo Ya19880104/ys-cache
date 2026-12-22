@@ -9,7 +9,7 @@ defined( 'ABSPATH' ) || exit;
  *（YSCacheTagIndex）。只加清除：YSCacheInvalidation 推算的網址照舊清除，記不到標籤的頁面就和沒有標籤時相同。
  *
  * 標籤（索引裡以空白分隔）：
- * - 12、12c、12p、12cp：顯示了編號 12 的內容；c 是內文或摘要，p 是價格或購買按鈕。
+ * - 12、12c、12p、12cp：顯示了編號 12 的內容；c 是內文或摘要，p 是價格或購買按鈕。沒有自己頁面的內容（圖庫、電子書）由短碼以編號載入時也是。
  * - ~雜湊、~雜湊p：最後的 HTML 裡有連到這個路徑的連結；p 表示連結之後、下一個連結之前有價格（商品卡片）。
  * - +product、+product:product_cat=59、+page^80、+*：列出這一類內容的清單（新內容上架時可能出現）。
  * - $product：依價格或評價決定的商品清單（特價，依價格或評價排序）。
@@ -33,6 +33,8 @@ final class YSCacheTags {
     private static array $shown = [];
     /** 這次渲染的清單標籤 => true。 */
     private static array $lists = [];
+    /** 讀過自訂欄位的編號 => true。 */
+    private static array $read = [];
 
     /** 這次渲染可能寫入共用快取：開始記錄。掛鉤一律原值傳回，只記下編號。 */
     public static function start(): void {
@@ -42,6 +44,7 @@ final class YSCacheTags {
         self::$recording = true;
         self::$shown = [];
         self::$lists = [];
+        self::$read = [];
         add_action( 'the_post', [ self::class, 'sawPost' ], PHP_INT_MAX, 1 );
         add_action( 'ys_cache_shows_post', [ self::class, 'declared' ], 10, 1 );
         add_filter( 'get_the_excerpt', [ self::class, 'sawExcerpt' ], PHP_INT_MAX, 2 );
@@ -57,6 +60,8 @@ final class YSCacheTags {
         // 加購、向上銷售與短碼先問商品要不要顯示：下架或缺貨隱藏的也記，恢復時才找得到這一頁。
         add_filter( 'woocommerce_product_is_visible', [ self::class, 'sawVisibility' ], PHP_INT_MAX, 2 );
         add_filter( 'render_block', [ self::class, 'sawBlock' ], PHP_INT_MAX, 2 );
+        add_filter( 'do_shortcode_tag', [ self::class, 'sawShortcodeTag' ], PHP_INT_MAX, 3 );
+        add_filter( 'get_post_metadata', [ self::class, 'sawMeta' ], PHP_INT_MAX, 2 );
         add_action( 'parse_query', [ self::class, 'sawQuery' ], PHP_INT_MAX, 1 );
         add_filter( 'woocommerce_shortcode_products_query_results', [ self::class, 'sawShortcode' ], PHP_INT_MAX, 2 );
         add_filter( 'widget_display_callback', [ self::class, 'sawWidget' ], PHP_INT_MAX, 2 );
@@ -121,6 +126,27 @@ final class YSCacheTags {
         return $html;
     }
 
+    /** 短碼的 id 屬性指定的內容（[dflip id="31"]）：是草稿、沒有任何輸出時也記，發佈之後才找得到這一頁。 */
+    public static function sawShortcodeTag( $output, $tag = '', $attributes = [] ) {
+        self::note( is_array( $attributes ) ? $attributes['id'] ?? 0 : 0 );
+        return $output;
+    }
+
+    /**
+     * 讀了某一筆的自訂欄位：外掛以編號直接載入（get_post()）沒有自己頁面的內容時沒有任何掛鉤，只有讀它的設定時看得出來。一頁讀上千次，
+     * 同一個編號只看一次；已經記下整個類型（=faq）時不必再記編號。
+     */
+    public static function sawMeta( $value, $id = 0 ) {
+        if ( is_int( $id ) && ! isset( self::$read[ $id ] ) ) {
+            self::$read[ $id ] = true;
+            $type = (string) get_post_type( $id );
+            if ( YSCacheInvalidation::embeddedType( $type ) && ! isset( self::$lists[ self::embeddedTag( $type ) ] ) ) {
+                self::note( $id );
+            }
+        }
+        return $value;
+    }
+
     public static function sawQuery( $query ): void {
         if ( ! $query instanceof \WP_Query || $query->is_main_query() ) {
             return;
@@ -181,9 +207,9 @@ final class YSCacheTags {
      * 一個次要查詢找的是哪些內容：
      * - 指定一篇（p、page_id）或一組固定的編號（post__in）：記成顯示這些編號，目前沒列出來的也記（下架或缺貨隱藏的商品恢復時才找得到）。
      *   編號比要顯示的多時（隨機相關商品要 100 個只顯示 4 個）不記，實際顯示的由其他掛鉤記下。WooCommerce 的特價清單記 $product。
-     * - 以名稱指定的單一內容不記。
+     * - 沒有自己頁面的類型只記類型（=faq），以名稱指定的也是。
+     * - 其他類型以名稱指定的單一內容不記。
      * - 其他是清單：新內容上架時可能出現。看不懂或寬鬆的條件（OR、NOT IN、名稱、meta）當成沒有限制，寧可多清。
-     * - 沒有自己頁面的類型只記類型（=faq）。
      */
     private static function noteQuery( array $vars, array $terms, bool $anyType = false ): void {
         foreach ( [ 'p', 'page_id' ] as $single ) {
@@ -192,16 +218,16 @@ final class YSCacheTags {
                 return;
             }
         }
-        foreach ( [ 'attachment_id', 'name', 'pagename' ] as $single ) {
-            if ( ! empty( $vars[ $single ] ) ) {
-                return;
-            }
-        }
         $types = array_filter( (array) ( $vars['post_type'] ?? '' ), static fn ( $type ): bool => is_string( $type ) && $type !== '' );
         $types = $types === [] ? [ $anyType ? '*' : 'post' ] : ( in_array( 'any', $types, true ) ? [ '*' ] : $types );
         foreach ( $types as $type ) {
             if ( YSCacheInvalidation::embeddedType( $type ) ) {
                 self::noteTag( self::embeddedTag( $type ) );
+            }
+        }
+        foreach ( [ 'attachment_id', 'name', 'pagename' ] as $single ) {
+            if ( ! empty( $vars[ $single ] ) ) {
+                return;
             }
         }
         $types = array_filter( $types, static fn ( string $type ): bool => $type === '*' || is_post_type_viewable( $type ) );

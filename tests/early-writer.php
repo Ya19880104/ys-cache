@@ -1966,6 +1966,8 @@ namespace {
         expect_same( true, is_array( $stored( '/form-identity/' ) ), 'The cookieless render of that page is stored' );
         $bypassed( $fetch( '/form-ip/', [ 'CF-Connecting-IP: 198.51.100.23' ] ), 'A form that prints the visitor\'s IP address' );
         expect_same( null, $stored( '/form-ip/' ), 'A render with a printed client IP is not stored' );
+        expect_same( 'MISS', $header( $fetch( '/form-ip/', [ 'X-YS-Cache-Preload: fixture', 'CF-Connecting-IP: 203.0.113.10' ] ), 'x-ys-cache' ), 'Preload renders that page with the address of the server' );
+        expect_same( true, is_array( $stored( '/form-ip/' ) ), 'The address of the server is not a visitor\'s, so that render is stored' );
         // 外掛把這一頁自己的網址記進 cookie 再印出來：訪客與預載的渲染都照常寫入。印出這位訪客的上一頁時不寫入。
         expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( '/remembers-page/' ), 'x-ys-cache' ), $header( $fetch( '/remembers-page/' ), 'x-ys-cache' ) ], 'A page that prints its own address from a cookie is cached' );
         expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( '/remembers-page-preloaded/', [ 'X-YS-Cache-Preload: fixture' ] ), 'x-ys-cache' ), $header( $fetch( '/remembers-page-preloaded/' ), 'x-ys-cache' ) ],

@@ -204,7 +204,7 @@ namespace {
     foreach ( [
         'PTO/order_update_complete', 'tto/update-order',
         'code_snippets/create_snippet', 'code_snippets/update_snippet', 'code_snippets/activate_snippet', 'code_snippets/activate_snippets',
-        'code_snippets/deactivate_snippet', 'code_snippets/delete_snippet',
+        'code_snippets/deactivate_snippet', 'code_snippets/trash_snippet', 'code_snippets/delete_snippet',
         'fluent_snippets/snippet_created', 'fluent_snippets/snippet_updated', 'fluent_snippets/snippet_deleted',
         'disable_comments_purge_caches', 'wptb_after_table_save',
     ] as $hook ) {
@@ -247,7 +247,9 @@ namespace {
     // 這些外掛自己寫下的紀錄、統計、提示與測試，以及名稱相似的選項。
     foreach ( [
         'cfturnstile_log', 'cfturnstile_analytics', 'cfturnstile_invalid_secret_notice', 'cfturnstile_soft_tested', 'cfturnstile_do_activation_redirect',
-        'cfturnstile_uninstall_remove', 'chaty_views', 'chaty_intro_popup', 'chaty_contact_us_setting', 'gtm4wp-options-stats', 'my_cht_active', 'ihaf_activated',
+        'cfturnstile_uninstall_remove', 'chaty_views', 'chaty_intro_popup', 'chaty_contact_us_setting', 'chaty_show_review_box_after', 'chaty_hide_review_box',
+        'chaty_show_upgrade_box_after', 'chaty_hide_upgrade_box', 'chaty_show_signup_modal', 'chaty_update_message', 'chaty_next_signup_date', 'chaty_db_version',
+        'cht_created_on', 'cht_redirect', 'cht_is_chatway_added', 'gtm4wp-options-stats', 'my_cht_active', 'ihaf_activated',
     ] as $option ) {
         expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, 'a', 'b' ) ), 'Not shown on pages: ' . $option );
     }

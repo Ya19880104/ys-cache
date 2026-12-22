@@ -423,6 +423,7 @@ namespace {
     expect_same( [ "1800000000.000\t12 +post\n", [ HOOK => (int) NOW + 31 ] ], [ file_text( 'tags.events' ), $GLOBALS['scheduled'] ], 'and leaves the change for the job' );
     store_page( '/still-rendering/', '12', 0.2 );
     expect_same( [ '/still-rendering/' ], run_job(), 'the job clears a page that was rendering during the change, not the one already cleared' );
+    expect_same( [ 'd /list/', 'd /still-rendering/' ], $GLOBALS['asked'], 'the job does not ask about the page that was cleared at once' );
     expect_same( [], run_job( 60 ), 'nothing is left' );
     // 顧客的請求（下單改庫存、留言）照舊只附加一行，等排程。
     reset_site();
@@ -452,6 +453,54 @@ namespace {
     } ), 'an editor does not wait for a running job' );
     expect_same( [], $GLOBALS['invalidated'], 'and nothing is cleared meanwhile' );
     expect_same( [ '/list/' ], run_job(), 'the next job clears it' );
+
+    // 沒有自己頁面的內容（第二個參數是它們的標籤）印在大多數頁面上：一次 20 頁要很多輪，期間有的頁面是新的、有的是舊的。這時回傳 true，
+    // 由呼叫端清全站。超過一輪，而且超過 100 個頁面或記下的頁面一半以上才算；裝置、參數與分頁算同一個頁面，其中一份顯示了它就算。
+    foreach ( [
+        'on every page of a small site, where one run is enough' => [ 20, 0, false ],
+        'on every page' => [ 21, 0, true ],
+        'on half of the pages' => [ 30, 30, false ],
+        'on more than half of the pages' => [ 31, 30, true ],
+        'on a hundred pages of a large site' => [ 100, 150, false ],
+        'on more than a hundred pages of a large site' => [ 101, 150, true ],
+    ] as $what => [ $showing, $others, $everywhere ] ) {
+        foreach ( [ '=faq', '31cp' ] as $tag ) {
+            reset_site();
+            foreach ( range( 1, $showing ) as $n ) {
+                store_page( '/p-' . $n . '/', $tag . ' 5', 2000 - $n );
+                store_page( '/p-' . $n . '/page/2/', $tag, 500, 'm' );
+                store_page( '/p-' . $n . '/page/3/', '5', 500 );
+            }
+            foreach ( $others === 0 ? [] : range( 1, $others ) as $n ) {
+                store_page( '/o-' . $n . '/', '5', 400 );
+                store_page( '/o-' . $n . '/?color=red', '5', 400 );
+            }
+            $GLOBALS['editor'] = true;
+            expect_same( [ $everywhere, $everywhere ? 0 : 20 ], [ Index::changed( [ '=faq', '31cp' ], [ '=faq', '31cp' ] ), count( $GLOBALS['invalidated'] ) ], 'content (' . $tag . ') ' . $what );
+            expect_same( "1800000000.000\t=faq 31cp\n", file_text( 'tags.events' ), 'the change is there until the site is really cleared' );
+        }
+    }
+    // 副本已經不在的頁面不算在總數裡。
+    reset_site();
+    foreach ( range( 1, 60 ) as $n ) {
+        store_page( '/p-' . $n . '/', $n > 25 ? '5' : '=faq', 1000 );
+        file_put_contents( $folder . '/tags.tsv', $n > 25 ? sprintf( "%.3F\t%d\td\t/p-%d/\t\n", NOW - 1000, (int) NOW + 28800, $n ) : '', FILE_APPEND );
+    }
+    $GLOBALS['editor'] = true;
+    expect_same( true, Index::changed( [ '=faq' ], [ '=faq' ] ), 'on every page that is still cached' );
+    // 其他情形：一般文章即使印在每一頁也不清全站；顧客的請求與關閉當場清除時只記下；排程正在跑時照樣清全站。
+    reset_site();
+    foreach ( range( 1, 40 ) as $n ) {
+        store_page( '/p-' . $n . '/', $n === 1 ? '12 =faq =news' : '12 =news', 1000 );
+    }
+    expect_same( [ false, [] ], [ Index::changed( [ '=news' ], [ '=news' ] ), $GLOBALS['invalidated'] ], 'a visitor\'s request only records the change' );
+    $GLOBALS['editor'] = true;
+    expect_same( true, while_locked( 'tags-run.lock', static fn (): bool => Index::changed( [ '=news' ], [ '=news' ] ) ), 'on every page while a job is running' );
+    expect_same( [ false, 20 ], [ Index::changed( [ '12', '=faq' ], [ '=faq' ] ), count( $GLOBALS['invalidated'] ) ], 'an article on every page, changed together with an item on one page' );
+    expect_same( [ false, 40 ], [ Index::changed( [ '12' ] ), count( $GLOBALS['invalidated'] ) ], 'an article on every page' );
+    $GLOBALS['filters']['ys_cache_tagged_pages_now'] = false;
+    expect_same( false, Index::changed( [ '=news' ], [ '=news' ] ), 'the filter leaves everything to the job' );
+    expect_same( [ false, false ], [ Index::changed( [], [] ), Index::changed( [] ) ], 'nothing changed' );
 
     // 基本的一輪：顯示了它、在變更之前開始渲染的頁面。
     reset_site();
