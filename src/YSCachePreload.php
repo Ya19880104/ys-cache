@@ -4,7 +4,7 @@ namespace YangSheep\Cache;
 
 defined( 'ABSPATH' ) || exit;
 
-// 簽章與驗證在不依賴 WordPress 的 YSCachePreloadToken（drop-in 也用它）。不經過外掛的自動載入、直接載入這個檔案時也要找得到它。
+// 簽章與驗證在不依賴 WordPress 的 YSCachePreloadToken。不經過外掛的自動載入、直接載入這個檔案時也要找得到它。
 // 類別已經存在時不再載入：drop-in 可能已經從另一份外掛（同一台主機上的網站複本、搬家留下的舊資料夾）載入同名的類別，再宣告一次是
 // 致命錯誤。
 if ( ! class_exists( YSCachePreloadToken::class, false ) ) {

@@ -130,7 +130,6 @@ final class YSCacheCatchUp {
             YSCachePreload::HOOK,
             YSCacheTagIndex::HOOK,
             'ys_cache_retry_enhance_purge',
-            YSCacheGuard::HOURLY_HOOK,
             'ys_cache_rocket_import_recover',
             YSCachePrune::HOOK,
         ];
@@ -217,8 +216,6 @@ final class YSCacheCatchUp {
                 return __( 'Clearing other pages that show edited content', 'ys-cache' );
             case 'ys_cache_retry_enhance_purge':
                 return __( 'Enhance purge retry', 'ys-cache' );
-            case YSCacheGuard::HOURLY_HOOK:
-                return __( 'DoS protection hourly summary', 'ys-cache' );
             case YSCacheImport::RECOVERY_EVENT:
                 return __( 'Settings import recovery', 'ys-cache' );
             case YSCachePrune::HOOK:

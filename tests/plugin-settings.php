@@ -6,18 +6,7 @@
 // - 轉址規則只清來源網址，樣式規則才清全站。
 // 沒有自己頁面的文章類型見 tests/embedded-types.php。
 
-namespace YangSheep\Cache {
-    final class YSCacheGuard {
-        public static array $triggers = [];
-
-        public static function setTrigger( string $trigger ): void {
-            self::$triggers[] = $trigger;
-        }
-    }
-}
-
 namespace {
-    use YangSheep\Cache\YSCacheGuard;
     use YangSheep\Cache\YSCacheInvalidation;
 
     if ( PHP_SAPI !== 'cli' ) {
@@ -183,7 +172,6 @@ namespace {
         if ( $who === 'cli' ) {
             unset( $_SERVER['REQUEST_METHOD'] );
         }
-        YSCacheGuard::$triggers = [];
         $result = [ 0, [] ];
         ( new YSCacheInvalidation( static function () use ( &$result ): void {
             ++$result[0];
@@ -238,7 +226,6 @@ namespace {
     ] as $option ) {
         foreach ( [ 'added_option' => [ $option, 'a' ], 'updated_option' => [ $option, 'a', 'b' ], 'deleted_option' => [ $option ] ] as $hook => $arguments ) {
             expect_same( $site, changed( static fn () => fire( $hook, ...$arguments ) ), $hook . ' ' . $option );
-            expect_same( [ $option ], YSCacheGuard::$triggers, 'The purge log names ' . $option );
             expect_same( $nothing, changed( static fn () => fire( $hook, ...$arguments ), 'visitor' ), 'A visitor causes ' . $hook . ' ' . $option );
             expect_same( $nothing, changed( static fn () => fire( $hook, ...$arguments ), 'browsing' ), 'Viewing a page causes ' . $hook . ' ' . $option );
         }
@@ -257,7 +244,6 @@ namespace {
     // 四、JetEngine 的選項頁（公司資料、頁首頁尾的文字）：前台表單也能寫入，只算後台人員。
     $page = (object) [ 'slug' => 'company-profile' ];
     expect_same( $site, changed( static fn () => fire( 'jet-engine/options-pages/updated', $page ) ), 'A JetEngine options page' );
-    expect_same( [ 'jet-engine:company-profile' ], YSCacheGuard::$triggers, 'The purge log names the options page' );
     expect_same( $site, changed( static fn () => fire( 'jet-engine/options-pages/updated' ) ), 'A JetEngine options page without its object' );
     expect_same( $nothing, changed( static fn () => fire( 'jet-engine/options-pages/updated', $page ), 'visitor' ), 'A visitor sends a JetEngine form' );
 
@@ -274,8 +260,6 @@ namespace {
         expect_same( $site, changed( $write( $query ) ), 'Written by an editor: ' . $query );
         expect_same( $nothing, changed( $write( $query ), 'visitor' ), 'Written by a visitor: ' . $query );
     }
-    changed( $write( "UPDATE `wp7_hfcm_scripts` SET `status` = 'active'" ) );
-    expect_same( [ 'hfcm_scripts' ], YSCacheGuard::$triggers, 'The purge log names the table' );
     foreach ( [
         'SELECT * FROM `wp7_hfcm_scripts`', "UPDATE `wp7_posts` SET post_title = 'hfcm_scripts'", "INSERT INTO `wp7_postmeta` (`a`) VALUES ('UPDATE wp7_hfcm_scripts SET a = 1')",
         "SELECT 'UPDATE wp7_hfcm_scripts SET a = 1'", "UPDATE `wp8_hfcm_scripts` SET `status` = 'active'", "UPDATE `hfcm_scripts` SET `status` = 'active'",
@@ -300,7 +284,6 @@ namespace {
     };
     $form = [ 'pys' => [ 'core' => [ 'debug_enabled' => '1' ] ], '_wpnonce' => 'nonce-pys_save_settings' ];
     expect_same( $site, changed( $save( $form ) ), 'PixelYourSite settings are saved' );
-    expect_same( [ 'pixelyoursite' ], YSCacheGuard::$triggers, 'The purge log names PixelYourSite' );
     foreach ( [
         'without its nonce' => [ $form, 'edit_posts' ],
         'with another nonce' => [ [ '_wpnonce' => 'nonce-pys_enable_gdpr_ajax' ] + $form, 'manage_pys' ],

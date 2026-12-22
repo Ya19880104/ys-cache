@@ -425,55 +425,6 @@ Run the commands as the user that runs the website, so that they can use the cac
 
 While the cache of YS CACHE is in use, a WP-Cron job deletes expired copies from the early cache and from the cache inside WordPress every hour, for at most 2 seconds each, so the storage does not keep growing on a site without preload. Full preloads keep cleaning up as before.
 
-## DoS protection
-
-When more requests reach WordPress than there are PHP workers, the rest wait in line and the site slows down or shows errors. Observation mode records which requests keep the workers busy. It never blocks, delays or changes a request, and it is off by default.
-
-Observation mode needs the early cache. Pages that the early cache serves never reach WordPress and are not recorded. Every request passed on to WordPress is, including `admin-ajax.php`, the REST API and `wp-cron.php`.
-
-### Turn on observation mode
-
-1. Open **Cache settings → DoS protection**, turn on **Observation mode** and save. This tab has its own save button, and saving it does not clear the cache.
-2. If you know the site's PHP worker limit, enter it. It is `pm.max_children` in the PHP-FPM settings, and your host can tell you the number. Leave the field blank to detect the limit. YS CACHE uses the highest of three numbers: the one you entered, the limit PHP-FPM reports, and the most requests seen at the same time.
-3. Check that **Status** shows **On, recording requests**. If it does not, the notice at the top of the tab gives the reason.
-
-### What is recorded
-
-- **Requests.** One line for each request: time, duration, CPU time, memory, status code, the type of request, why it was not served from the cache, and the least number of other requests that were running.
-- **Snapshots.** When the workers are nearly or completely busy, YS CACHE saves what is running at that moment, at most once a minute.
-- **Cache purges.** When a purge happened, how much it cleared and what started it. A purge of the whole site often explains a sudden load, because every page has to be rendered again.
-- **Daily totals.** Requests by type, duration and result. These are kept for 30 days in the WordPress database. An hourly job adds them up, so WP-Cron must run on the site. If a server cron job runs WP-Cron from the command line, it must run as the same system user as PHP on the website. The tab shows a notice when the job has not run for more than a day.
-
-Visitor IP addresses, cookies and query values are not stored. A visitor's address becomes a code made with a secret key of the site. Query strings are reduced to the names of their parameters. In page paths and names, anything that could be personal or secret is replaced with a placeholder:
-
-| Placeholder | Replaces |
-|---|---|
-| `:e` | An email address |
-| `:n` | A number of four or more digits, or a phone number |
-| `:h`, `:t` | A code or token, such as a password reset key or an order key |
-| `:s` | The words of a search |
-| `:q` | Everything from the first parameter on, when an address has parameters in its path |
-
-The records are in a folder next to the cache storage, outside the website folder. Purging the cache does not delete them. The folder usually stays below 20 MB, because new records replace the oldest ones. Deactivating YS CACHE deletes the folder and the daily totals.
-
-### Read the results
-
-**Status** shows the worker limit in use, how often PHP-FPM reached it, and what observation costs per request. **Download diagnostics** saves all records in one text file, which you can give to your host or developer. It names pages of the site and the internal servers that call `wp-cron.php`.
-
-PHP-FPM gives the most reliable numbers. If the tab says that PHP-FPM does not give its status, YS CACHE only has its own count of running requests. That count is a minimum, and the real number can be higher.
-
-In some PHP versions, asking PHP-FPM for its status can crash a PHP process. YS CACHE does not ask on these versions: 8.0, 8.1.0 to 8.1.26, 8.2.0 to 8.2.13, 8.3.0, 8.3 from 8.3.28 on, 8.4.15 to 8.4.27, and 8.5.0 to 8.5.12.
-
-### Stop it
-
-**Stop now** ends recording with the next request. It stays off until you select **Turn on again**. If you cannot open the admin, use one of these:
-
-- With WP-CLI, run `wp ys-cache guard off` as the system user that runs PHP on the website. `wp ys-cache guard status`, `on` and `export --file=<file>` are also available. As another user, `off` takes effect with the next page request, and `status` and `export` cannot see the records.
-- Create an empty file named `guard.off` in the guard folder. The folder is in the cache directory, which is the server's temporary directory unless `YS_CACHE_STORAGE_ROOT` is set. Its name starts with `ys-cache-` and ends with `-guard`.
-- Add `define( 'YS_CACHE_GUARD', false );` to `wp-config.php`. This also hides the controls in the tab.
-
-If you set or change `YS_CACHE_STORAGE_ROOT` later, recording continues in a new folder. Delete the old one yourself, because it still contains the earlier records and the key.
-
 ## 繁體中文
 
 ### LiteSpeed Cache（Beta）
@@ -898,52 +849,3 @@ WooCommerce 庫存更新會清除受影響的商品頁及已發布的語系版�
 #### 過期的快取
 
 使用 YS CACHE 的快取時，WP-Cron 每小時會刪除提前快取與 WordPress 內快取裡過期的檔案，各最多花 2 秒，沒有開預載的網站儲存空間也不會一直增加。整批預載裡原本的清理照舊。
-
-### DoS 防護
-
-到達 WordPress 的請求比 PHP 工作程序多時，其餘的請求要排隊，網站會變慢或出現錯誤。觀察模式會記錄是哪些請求占用工作程序。它不會擋下、延後或改變任何請求，預設關閉。
-
-觀察模式需要提前快取。提前快取送出的頁面不會到達 WordPress，所以不記錄；交給 WordPress 的每個請求都會記錄，包括 `admin-ajax.php`、REST API 與 `wp-cron.php`。
-
-#### 開啟觀察模式
-
-1. 開啟「快取設定 → DoS 防護」，開啟「觀察模式」並儲存。這個分頁有自己的儲存按鈕，儲存時不會清除快取。
-2. 知道網站的 PHP 工作程序上限時，請填進去。它是 PHP-FPM 設定的 `pm.max_children`，可以詢問主機商。留空代表自動偵測。YS CACHE 使用這三個數字裡最大的：你填入的、PHP-FPM 回報的，以及同時看到的最大請求數。
-3. 確認「狀態」顯示「開啟，正在記錄請求」。若不是，分頁上方的提示會說明原因。
-
-#### 記錄的內容
-
-- **請求。** 每個請求一行：時間、耗時、CPU 時間、記憶體、狀態碼、請求的種類、沒有由快取送出的原因，以及當時至少還有多少個其他請求在執行。
-- **快照。** 工作程序快要用完或全部忙碌時，記下當時正在執行的請求，每分鐘最多一次。
-- **快取清除。** 清除的時間、範圍與觸發來源。清除全站之後，所有頁面都要重新產生，負載突然升高常常是這個原因。
-- **每日統計。** 依種類、耗時與結果統計的請求數，在 WordPress 資料庫保留 30 天。統計由每小時的排程彙總，所以網站的 WP-Cron 必須正常執行。若由主機排程從命令列執行 WP-Cron，執行的系統使用者必須與網站的 PHP 相同。超過一天沒有彙總時，分頁會顯示提示。
-
-不會存下訪客的 IP、Cookie 與網址參數的值。訪客的位址只留下用網站金鑰算出的代碼，查詢字串只留參數名稱。頁面路徑與名稱裡可能是個資或機密的部分，會換成代號：
-
-| 代號 | 取代的內容 |
-|---|---|
-| `:e` | 電子郵件 |
-| `:n` | 四位數以上的數字，或電話號碼 |
-| `:h`、`:t` | 代碼或權杖，例如重設密碼的金鑰、訂單金鑰 |
-| `:s` | 搜尋的文字 |
-| `:q` | 參數混進路徑的網址，從第一個參數開始的部分 |
-
-紀錄放在快取儲存區旁邊的資料夾，位於網站資料夾之外，清除快取時不會刪除。新紀錄會取代最舊的，資料夾通常不到 20 MB。停用 YS CACHE 時會刪除這個資料夾與每日統計。
-
-#### 查看結果
-
-「狀態」列出目前使用的工作程序上限、PHP-FPM 碰到上限的次數，以及觀察每個請求的成本。「下載診斷包」把所有紀錄存成一個文字檔，可以交給主機商或工程師。檔案裡看得到網站的頁面，以及呼叫 `wp-cron.php` 的內部伺服器位址。
-
-PHP-FPM 提供的數字最可靠。分頁提示無法取得 PHP-FPM 的狀態時，YS CACHE 只有自己的請求計數可用。這個計數是下限，實際的數目可能更多。
-
-有些 PHP 版本在查詢 PHP-FPM 的狀態時，可能讓 PHP 程序當掉。在這些版本上 YS CACHE 不查詢：8.0、8.1.0 到 8.1.26、8.2.0 到 8.2.13、8.3.0、8.3.28 起的 8.3、8.4.15 到 8.4.27，以及 8.5.0 到 8.5.12。
-
-#### 停用
-
-「立即停用」從下一個請求起停止記錄，直到按下「重新開啟」。進不了後台時，可以用下列任一種方式：
-
-- 使用 WP-CLI，以執行網站 PHP 的系統使用者執行 `wp ys-cache guard off`。另有 `wp ys-cache guard status`、`on` 與 `export --file=<檔案>`。換成其他使用者時，`off` 到下一個網頁請求才生效，`status` 與 `export` 看不到紀錄。
-- 在防護資料夾建立名為 `guard.off` 的空檔案。這個資料夾在快取目錄裡，沒有設定 `YS_CACHE_STORAGE_ROOT` 時就是伺服器的暫存目錄；名稱以 `ys-cache-` 開頭，以 `-guard` 結尾。
-- 在 `wp-config.php` 加上 `define( 'YS_CACHE_GUARD', false );`，分頁裡的控制項也會隱藏。
-
-之後若設定或更改 `YS_CACHE_STORAGE_ROOT`，紀錄會寫到新的資料夾。請自行刪除舊的資料夾，裡面仍有先前的紀錄與金鑰。

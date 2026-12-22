@@ -58,9 +58,6 @@ namespace YangSheep\Cache {
             return self::$directory;
         }
     }
-    final class YSCacheGuard {
-        public const HOURLY_HOOK = 'ys_cache_guard_hourly';
-    }
 }
 
 namespace YangSheep\Cache\Database {

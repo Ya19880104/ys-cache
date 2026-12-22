@@ -611,7 +611,7 @@ final class YSCacheAdmin {
                         </ul>
                     <?php endif; ?>
                 <?php endif; ?>
-                <?php // 預載與其他背景工作（清除其他頁面、Enhance 重試、防護彙總…）任何一項等 WP-Cron 太久都在這裡提醒。 ?>
+                <?php // 預載與其他背景工作（清除其他頁面、Enhance 重試…）任何一項等 WP-Cron 太久都在這裡提醒。 ?>
                 <?php if ( is_array( $jobLateness ) && ! empty( $jobLateness['late'] ) ) : ?>
                     <div class="notice notice-warning inline" data-preload-overdue data-jobs-overdue>
                         <p><?php

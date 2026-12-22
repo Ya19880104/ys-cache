@@ -1,20 +1,10 @@
 <?php
 /**
- * ACF 選項頁存檔（acf/save_post 優先序 20：各種 post_id、edit_posts 權限與防護觸發名稱 acf:<post_id>）
+ * ACF 選項頁存檔（acf/save_post 優先序 20：各種 post_id 與 edit_posts 權限）
  * 以及補齊的頁面產生器範本類型（Oxygen、Breakdance、Brizy、Elementor、Divi）全站清除驗證。
  */
 
-namespace YangSheep\Cache {
-    final class YSCacheGuard {
-        public static array $triggers = [];
-        public static function setTrigger( string $trigger ): void {
-            self::$triggers[] = $trigger;
-        }
-    }
-}
-
 namespace {
-    use YangSheep\Cache\YSCacheGuard;
     use YangSheep\Cache\YSCacheInvalidation;
 
     if ( PHP_SAPI !== 'cli' ) {
@@ -89,7 +79,6 @@ namespace {
     $pagePurges = 0;
     $reset = static function () use ( &$fullPurges, &$pagePurges ): YSCacheInvalidation {
         $GLOBALS['actions'] = [];
-        YSCacheGuard::$triggers = [];
         $fullPurges = 0;
         $pagePurges = 0;
         $inv = new YSCacheInvalidation(
@@ -105,21 +94,13 @@ namespace {
     expect_same( true, isset( $GLOBALS['actions']['acf/save_post'][20] ), 'acf/save_post is hooked at priority 20' );
     expect_same( false, isset( $GLOBALS['actions']['acf/save_post'][10] ), 'acf/save_post is not hooked at priority 10' );
 
-    // 二、ACF 選項頁 post_id：options、option、自訂選項頁 ID、多語選項頁 ID 皆觸發全站清除並記錄 acf:<post_id>。
+    // 二、ACF 選項頁 post_id：options、option、自訂選項頁 ID、多語選項頁 ID 皆觸發全站清除。
     $GLOBALS['can_edit_posts'] = true;
-    foreach ( [
-        'options'       => 'acf:options',
-        'option'        => 'acf:option',
-        'site-settings' => 'acf:site-settings',
-        'theme_options' => 'acf:theme_options',
-        'options_zh_TW' => 'acf:options_zh_TW',
-        '  footer_bar ' => 'acf:footer_bar',
-    ] as $postId => $expectedTrigger ) {
+    foreach ( [ 'options', 'option', 'site-settings', 'theme_options', 'options_zh_TW', '  footer_bar ' ] as $postId ) {
         $reset();
         fire( 'acf/save_post', $postId );
         fire( 'shutdown' );
-        expect_same( [ 1, 0, [ $expectedTrigger ] ], [ $fullPurges, $pagePurges, YSCacheGuard::$triggers ],
-            'ACF options page post_id purges whole site and records trigger: ' . var_export( $postId, true ) );
+        expect_same( [ 1, 0 ], [ $fullPurges, $pagePurges ], 'ACF options page post_id purges whole site: ' . var_export( $postId, true ) );
     }
 
     // 三、非選項頁的 post_id（數字、數字字串、user_／term_／comment_／block_、空白、非字串型別）不觸發全站清除。
@@ -131,8 +112,7 @@ namespace {
         $reset();
         fire( 'acf/save_post', $ignored );
         fire( 'shutdown' );
-        expect_same( [ 0, 0, [] ], [ $fullPurges, $pagePurges, YSCacheGuard::$triggers ],
-            'Ignore non-options ACF post_id: ' . var_export( $ignored, true ) );
+        expect_same( [ 0, 0 ], [ $fullPurges, $pagePurges ], 'Ignore non-options ACF post_id: ' . var_export( $ignored, true ) );
     }
 
     // 四、權限不足（無 edit_posts，例如訪客或一般會員經前台 acf_form() 送出）即使傳入 options 也不清除全站。
@@ -141,8 +121,7 @@ namespace {
         $reset();
         fire( 'acf/save_post', $postId );
         fire( 'shutdown' );
-        expect_same( [ 0, 0, [] ], [ $fullPurges, $pagePurges, YSCacheGuard::$triggers ],
-            'Do not purge when current user lacks edit_posts: ' . $postId );
+        expect_same( [ 0, 0 ], [ $fullPurges, $pagePurges ], 'Do not purge when current user lacks edit_posts: ' . $postId );
     }
     $GLOBALS['can_edit_posts'] = true;
 

@@ -21,7 +21,6 @@ YS CACHE 是 WordPress 的訪客 HTML 快取外掛，支援單頁與全站清除
 - **自動清除。** 儲存商品或文章時，會清除該頁、所屬彙整頁與首頁；WooCommerce 庫存變更只清受影響的頁面。其他顯示這項內容的頁面（例如相關商品或側欄的清單）會在幾分鐘內跟著更新。選單、小工具、佈景主題、折扣規則、ACF 選項頁與頁面產生器範本變更會清除全站；「永遠清除這些頁面」可以加入每次內容變更都要清除的頁面。本機快取立即清除，並由預載重新產生。WordPress Cron 在背景合併相近的變更，先清來源，再依 CDN 層排序清除。暫時失敗會在 24 小時內逐步拉長重試間隔。如果 Cron 延遲，會在恢復執行時做最後一次清除嘗試。CDN 層可跟隨主設定或僅手動清除。[清除的範圍](docs/cache-integrations.md#清除與回填)
 - **個別頁面控制與工具。** 可以把單一文章或頁面設為「不要快取這個頁面」、在後台列表清除單一項目、在「工具 → 網站健康狀態」檢查快取，並用 `wp ys-cache` 指令管理。[個別頁面控制與工具](docs/cache-integrations.md#個別頁面控制與工具)
 - **伺服器。** PHP 允許 WordPress 呼叫重設功能時，可自動偵測 OPcache。相容主機可啟用 LiteSpeed 或獨立 Nginx Cache（Beta）管理來源 HTML，並在 CDN 前清除。在「整合」也可設定 YS CLOUD。 [獨立 Nginx 設定](docs/nginx-cache.md#繁體中文)
-- **DoS 防護。** 觀察模式會記錄哪些請求占用 PHP，網站變慢時可以看出工作程序被什麼塞滿。預設關閉，開啟後也不會擋下任何請求。開關在「快取設定 → DoS 防護」。 [觀察模式說明](docs/cache-integrations.md#dos-防護)
 - **CDN。** Cloudflare、Bunny CDN 和 Gcore 可用供應商憑證查找現有資源 ID。選擇傳遞範圍，由來源到外層排列，並填寫要清除的網站別名。純 CNAME 層會將符合條件的靜態資源改寫至既有 CDN 網域。DNS 與 API 清除由供應商設定。 [CDN 連線說明](docs/cache-integrations.md#cdn-和-cname)
 - **語系。** 後台依 WordPress 使用者語言顯示。使用 TranslatePress 的網站，請個別測試每個語系網址及其對應圖片。
 

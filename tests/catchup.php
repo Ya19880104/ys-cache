@@ -61,9 +61,6 @@ namespace YangSheep\Cache {
     final class YSCacheTagIndex {
         public const HOOK = 'ys_cache_tagged_pages';
     }
-    final class YSCacheGuard {
-        public const HOURLY_HOOK = 'ys_cache_guard_hourly';
-    }
 }
 
 namespace {
@@ -243,7 +240,7 @@ namespace {
     ];
 
     // 自己的事件名稱。
-    expect_same( [ 'ys_cache_preload', 'ys_cache_tagged_pages', 'ys_cache_retry_enhance_purge', 'ys_cache_guard_hourly', 'ys_cache_rocket_import_recover', 'ys_cache_prune' ],
+    expect_same( [ 'ys_cache_preload', 'ys_cache_tagged_pages', 'ys_cache_retry_enhance_purge', 'ys_cache_rocket_import_recover', 'ys_cache_prune' ],
         CatchUp::hooks(), 'Only the YS CACHE events are handled' );
 
     // 到期判斷：60 秒門檻與別人的事件。
@@ -403,7 +400,7 @@ namespace {
     $GLOBALS['cron'] = [
         $past + 10 => $event( 'ys_cache_tagged_pages' ),
         $past      => $event( 'ys_cache_preload', 'ys_cache_every_minute' ) + $event( 'woocommerce_scheduled_sales', 'daily' ),
-        $now + 600 => $event( 'ys_cache_guard_hourly', 'hourly' ),
+        $now + 600 => $event( 'ys_cache_prune', 'hourly' ),
         'version'  => 2,
     ];
     expect_same( 2, CatchUp::execute( $now ), 'Two due events of YS CACHE run' );

@@ -482,7 +482,7 @@ final class YSCacheInvalidation {
             // 這些頁面等自己的快取到期。
         }
         if ( $everywhere ) {
-            $this->markFor( 'post-type:' . implode( ',', array_keys( $this->embedded ) ) );
+            $this->mark();
             ( $this->invalidate )();
             return;
         }
@@ -2225,16 +2225,8 @@ final class YSCacheInvalidation {
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
             || ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 && self::editing() ) ) ) {
-            $this->markFor( $option );
+            $this->mark();
         }
-    }
-
-    /** 清除全站，清除紀錄記下是什麼造成的（YSCacheGuard::notePurge()）。 */
-    private function markFor( string $trigger ): void {
-        if ( class_exists( YSCacheGuard::class ) ) {
-            YSCacheGuard::setTrigger( $trigger );
-        }
-        $this->mark();
     }
 
     /** 寫入沒有掛鉤的外掛的資料表（PLUGIN_TABLES），只算後台人員的變更：JetEngine 的自訂內容類型也收訪客送出的表單。 */
@@ -2245,16 +2237,16 @@ final class YSCacheInvalidation {
             && str_starts_with( $match[1], $wpdb->prefix ) ) {
             $table = substr( $match[1], strlen( $wpdb->prefix ) );
             if ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() ) {
-                $this->markFor( $table );
+                $this->mark();
             }
         }
         return $query;
     }
 
     /** JetEngine 的選項頁（公司資料、頁首與頁尾的文字）。前台表單也能寫入，只算後台人員的變更。 */
-    public function jetOptionsSaved( $page = null ): void {
+    public function jetOptionsSaved(): void {
         if ( self::editing() ) {
-            $this->markFor( 'jet-engine:' . ( is_object( $page ) && is_string( $page->slug ?? null ) ? $page->slug : '' ) );
+            $this->mark();
         }
     }
 
@@ -2266,7 +2258,7 @@ final class YSCacheInvalidation {
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- 下面以 wp_verify_nonce() 驗證。
         $nonce = isset( $_REQUEST['pys'], $_REQUEST['_wpnonce'] ) && is_string( $_REQUEST['_wpnonce'] ) ? wp_unslash( $_REQUEST['_wpnonce'] ) : '';
         if ( $nonce !== '' && current_user_can( 'manage_pys' ) && wp_verify_nonce( $nonce, 'pys_save_settings' ) ) {
-            $this->markFor( 'pixelyoursite' );
+            $this->mark();
         }
     }
 
@@ -2303,7 +2295,7 @@ final class YSCacheInvalidation {
             return;
         }
         if ( ! $exact ) {
-            $this->markFor( 'redirect' );
+            $this->mark();
             return;
         }
         $parts = wp_parse_url( $source );
@@ -2343,7 +2335,7 @@ final class YSCacheInvalidation {
                 return;
             }
         }
-        $this->markFor( 'acf:' . $id );
+        $this->mark();
     }
 
     /**

@@ -78,7 +78,7 @@ expect_same( 1, preg_match( '~' . $pattern[1] . '~', $summary ), 'The pattern in
 [ $code, $output ] = run_lint( [ '--list' ] );
 $listed = preg_split( '/\R/', trim( $output ) ) ?: [];
 expect_same( 0, $code, 'List the drop-in files' );
-foreach ( [ 'templates/early-cache.php', 'src/YSCacheEarlyRequest.php', 'src/YSCacheEarlyStore.php', 'src/YSCacheEarlyOutput.php', 'src/YSCachePreloadToken.php', 'src/YSCacheEarlyGuard.php' ] as $file ) {
+foreach ( [ 'templates/early-cache.php', 'src/YSCacheEarlyRequest.php', 'src/YSCacheEarlyStore.php', 'src/YSCacheEarlyOutput.php' ] as $file ) {
     expect_same( true, in_array( $file, $listed, true ), 'Check ' . $file );
 }
 $loaded = [];

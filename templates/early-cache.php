@@ -1,6 +1,5 @@
 <?php
 
-use YangSheep\Cache\YSCacheEarlyGuard;
 use YangSheep\Cache\YSCacheEarlyOutput;
 use YangSheep\Cache\YSCacheEarlyRequest;
 use YangSheep\Cache\YSCacheEarlyStore;
@@ -27,31 +26,7 @@ return static function ( $config = null ): void {
     if ( PHP_SAPI === 'cli' || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
         return;
     }
-    // DoS 防護（YSCacheEarlyGuard，設計 3.2 節）：請求交給 WordPress 之前在每個出口呼叫，只記錄，不送標頭、不改變任何行為；命中快取的
-    // 請求不呼叫。防護資料夾是快取儲存區旁的「<儲存區名稱>-guard」，裡面沒有 config.json 就是沒有開啟：只花一次 is_file()，不載入防護檔。
-    $guard = static function ( string $exit, $detail = null ) use ( $config ): void {
-        $early = (string) $config['directory'];
-        if ( $early === '' || ( defined( 'YS_CACHE_GUARD' ) && ! YS_CACHE_GUARD ) ) {
-            return;
-        }
-        try {
-            $folder = dirname( $early, 2 ) . '/' . basename( dirname( $early ) ) . '-guard';
-            if ( @is_file( $folder . '/config.json' ) ) {
-                require_once dirname( __DIR__ ) . '/src/YSCacheEarlyGuard.php';
-                YSCacheEarlyGuard::admit( $folder, $exit, $detail, $config );
-            }
-        } catch ( \Throwable $failure ) {
-            // 防護的任何錯誤都不影響請求：照原本的流程交給 WordPress。admit() 自己的錯誤記在 guard-error.json。
-            unset( $failure );
-        }
-    };
-    // wp-cron.php 先回應（fastcgi_finish_request()）才載入 WordPress：這裡 headers_sent() 已經是真，所以先判斷排程。
-    if ( defined( 'DOING_CRON' ) && DOING_CRON ) {
-        $guard( 'cron' );
-        return;
-    }
-    if ( headers_sent() ) {
-        $guard( 'sent' );
+    if ( ( defined( 'DOING_CRON' ) && DOING_CRON ) || headers_sent() ) {
         return;
     }
     // 交給 WordPress 渲染、可能寫入共用快取的請求：之後開啟的 PHP session 不送 session.cache_limiter 的禁止快取標頭，
@@ -70,7 +45,6 @@ return static function ( $config = null ): void {
         }
     };
     if ( array_key_exists( YSCacheEarlyRequest::PRELOAD_HEADER, $_SERVER ) ) {
-        $guard( 'preload' );
         $quietSession();
         $remember();
         YSCacheEarlyOutput::open();
@@ -80,14 +54,12 @@ return static function ( $config = null ): void {
         ( defined( 'XMLRPC_REQUEST' ) && XMLRPC_REQUEST ) || ( defined( 'REST_REQUEST' ) && REST_REQUEST ) ||
         ( defined( 'WP_INSTALLING' ) && WP_INSTALLING ) || ( defined( 'SHORTINIT' ) && SHORTINIT ) ||
         ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
-        $guard( 'entry' );
         return;
     }
     $status = http_response_code();
     if ( ! empty( $_SESSION ) || ( $status !== false && $status !== 200 ) ||
         ( function_exists( 'session_status' ) && session_status() === PHP_SESSION_ACTIVE ) ||
         array_diff( headers_list(), [ 'X-Powered-By: PHP/' . PHP_VERSION ] ) ) {
-        $guard( 'env' );
         return;
     }
 
@@ -102,14 +74,11 @@ return static function ( $config = null ): void {
             : null;
         $policy = (string) ( $config['policy_file'] ?? '' );
         if ( $entry === null || $entry['policy'] !== ( $policy !== '' && is_file( $policy ) ? (string) @hash_file( 'sha256', $policy ) : '' ) ) {
-            $reason = is_string( $fragments ) ? $fragments : 'miss';
-            $guard( 'fragments', $reason );
-            header( 'X-YS-Cache-Early: ' . $reason );
+            header( 'X-YS-Cache-Early: ' . ( is_string( $fragments ) ? $fragments : 'miss' ) );
             return;
         }
         $body = @gzdecode( $entry['body'] );
         if ( ! is_string( $body ) || $body === '' ) {
-            $guard( 'fragments', 'miss' );
             header( 'X-YS-Cache-Early: miss' );
             return;
         }
@@ -129,13 +98,11 @@ return static function ( $config = null ): void {
         exit;
     }
     if ( $_POST ) {
-        $guard( 'post' );
         return;
     }
 
     $request = YSCacheEarlyRequest::evaluate( $_SERVER, $_COOKIE, $config );
     if ( ! is_array( $request ) ) {
-        $guard( $request );
         $remember();
         header( 'X-YS-Cache-Early: ' . $request );
         return;
@@ -145,8 +112,7 @@ return static function ( $config = null ): void {
     // 拿掉的段落記在 YS_CACHE_STRIPPED_QUERY：轉址時補回，寫入前也確認頁面沒有從其他來源印出這些值。
     // 查詢字串的空段落（/foo/?、?&&）一起拿掉，存進去的頁面不會印出這些多餘的符號。
     // 不會寫入的請求（排除路徑、公開表單路徑、帶寫入端不接受的 cookie、另外快取的參數是編碼過的別名寫法）原樣交給 WordPress。
-    $handoff = static function ( string $reason ) use ( $guard, $quietSession, $remember, $request, $config ): void {
-        $guard( $reason );
+    $handoff = static function ( string $reason ) use ( $quietSession, $remember, $request, $config ): void {
         $quietSession();
         $stripped = ( ! empty( $request['strip'] ) || ! empty( $request['tidy'] ) ) && empty( $request['alias'] )
             && YSCacheEarlyRequest::strippable( $_SERVER, $_COOKIE, $config, (string) $request['path'] )
@@ -174,7 +140,6 @@ return static function ( $config = null ): void {
     // 依請求的類型協商的頁面（Vary: Accept 或 Content-Type，例如 ActivityPub 的作者頁與文章）：JSON、XML 請求由外掛回它自己的格式，
     // 原樣交給 WordPress。寫入端不存這種請求的回應，所以不整理網址，也不開輸出緩衝。
     if ( ! empty( $entry['negotiated'] ) && YSCacheEarlyRequest::dataRequest( $_SERVER ) ) {
-        $guard( 'negotiated' );
         $remember();
         header( 'X-YS-Cache-Early: header' );
         return;

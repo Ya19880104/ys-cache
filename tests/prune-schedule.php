@@ -3,9 +3,15 @@
 // - 本機 HTML 快取在用時排一個每小時的事件（只排一次），不用或停用外掛時取消。
 // - 每次執行對提前快取與內嵌快取各給 2 秒的預算，內嵌快取以設定的壽命判斷。
 // - 儲存區用不了（命令列是別的使用者、看到另一個暫存目錄）時什麼都不做。
+// - 0.2.0-beta.8～beta.12 的 DoS 觀察模式留下的選項、排程與紀錄資料夾刪除一次；沒開過的網站什麼都不碰，不跟隨連結。
 // 檔案本身的清理見 tests/prune.php。
 
 namespace YangSheep\Cache {
+    /** 測試替身：$GLOBALS['strangers'] 的路徑屬於別的使用者。 */
+    function fileowner( string $path ): int {
+        return in_array( $path, $GLOBALS['strangers'] ?? [], true ) ? 1002 : 1001;
+    }
+
     final class YSCache {
         public static function settings(): array {
             return $GLOBALS['settings'];
@@ -77,6 +83,15 @@ namespace {
         unset( $GLOBALS['scheduled'][ $hook ] );
         return 1;
     }
+    $GLOBALS['options'] = [];
+    function get_option( string $name, $default = false ) {
+        return $GLOBALS['options'][ $name ] ?? $default;
+    }
+    function delete_option( string $name ): bool {
+        $known = isset( $GLOBALS['options'][ $name ] );
+        unset( $GLOBALS['options'][ $name ] );
+        return $known;
+    }
 
     require dirname( __DIR__ ) . '/src/YSCachePrune.php';
     use YangSheep\Cache\YSCachePrune as Prune;
@@ -127,6 +142,56 @@ namespace {
     $GLOBALS['storage'] = '';
     Prune::run();
     expect_same( [], $GLOBALS['calls'], 'A command line that cannot use the web storage touches nothing' );
+
+    // 拿掉的 DoS 觀察模式（0.2.0-beta.8～beta.12）：開過的網站留下七個選項、每小時的事件與儲存區旁的紀錄資料夾。
+    $root = sys_get_temp_dir() . '/ys-cache-prune-schedule-' . bin2hex( random_bytes( 4 ) );
+    $folder = $root . '/store-guard';
+    $leftovers = static function () use ( $folder ): array {
+        clearstatcache();
+        return [ array_keys( $GLOBALS['options'] ), array_keys( $GLOBALS['scheduled'] ), file_exists( $folder ) ];
+    };
+    $guard = [ 'ys_cache_guard', 'ys_cache_guard_rev', 'ys_cache_guard_state', 'ys_cache_guard_secret', 'ys_cache_guard_runtime', 'ys_cache_guard_learned', 'ys_cache_guard_stats' ];
+    mkdir( $root . '/store', 0700, true );
+    try {
+        mkdir( $folder . '/cnt', 0700, true );
+        foreach ( [ 'config.json', 'purges.tsv', 'cnt/2026122100-g0.json' ] as $file ) {
+            file_put_contents( $folder . '/' . $file, 'x' );
+        }
+        $GLOBALS['scheduled'] = [ 'ys_cache_prune' => 1, 'ys_cache_guard_hourly' => 2 ];
+        $GLOBALS['storage'] = $root . '/store';
+        $GLOBALS['options'] = [ 'ys_cache_web_store' => 'x' ];
+        Prune::run();
+        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune', 'ys_cache_guard_hourly' ], true ], $leftovers(), 'Without the setting nothing is touched' );
+        $GLOBALS['options'] += array_fill_keys( $guard, [ 'mode' => 'observe' ] );
+        $GLOBALS['storage'] = '';
+        Prune::run();
+        expect_same( [ [ 'ys_cache_web_store', ...$guard ], [ 'ys_cache_prune', 'ys_cache_guard_hourly' ], true ], $leftovers(), 'A command line that cannot use the web storage leaves it to the next run' );
+        $GLOBALS['storage'] = $root . '/store';
+        $GLOBALS['strangers'] = [ $folder ];
+        Prune::run();
+        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], 3 ], [ ...array_slice( $leftovers(), 0, 2 ), count( glob( $folder . '/{,*/}*.{json,tsv}', GLOB_BRACE ) ) ], 'A folder of another user is not ours' );
+        $GLOBALS['strangers'] = [];
+        $GLOBALS['options'] += array_fill_keys( $guard, [ 'mode' => 'observe' ] );
+        $GLOBALS['scheduled']['ys_cache_guard_hourly'] = 2;
+        Prune::run();
+        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], false ], $leftovers(), 'The options, the hourly event and the folder are removed' );
+        expect_same( true, is_dir( $root . '/store' ), 'The cache storage stays' );
+        // 只有選項、沒有資料夾（開過又關掉）；資料夾的位置是檔案時（不是我們的）不動它。
+        $GLOBALS['options']['ys_cache_guard'] = [ 'mode' => 'off' ];
+        Prune::run();
+        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], false ], $leftovers(), 'Only the setting is left' );
+        file_put_contents( $folder, 'x' );
+        $GLOBALS['options']['ys_cache_guard'] = [ 'mode' => 'off' ];
+        Prune::run();
+        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], true ], $leftovers(), 'A file at that place is not ours' );
+    } finally {
+        foreach ( [ '/store-guard/cnt/2026122100-g0.json', '/store-guard/purges.tsv', '/store-guard/config.json', '/store-guard' ] as $file ) {
+            is_file( $root . $file ) && unlink( $root . $file );
+        }
+        foreach ( [ '/store-guard/cnt', '/store-guard', '/store', '' ] as $path ) {
+            is_dir( $root . $path ) && rmdir( $root . $path );
+        }
+    }
 
     echo "Prune schedule tests passed.\n";
 }

@@ -140,8 +140,6 @@
             tab.tabIndex = tab === selected ? 0 : -1;
         });
         panels.forEach((panel) => { panel.hidden = panel.dataset.tabPanel !== key; });
-        // 「DoS 防護」在主表單之外，有自己的表單與儲存按鈕。
-        form.hidden = key === 'guard';
         form.querySelector('.ys-cache-form-footer').hidden = section === 'help';
         if (remember) window.history.replaceState(window.history.state, '', `#ys-cache-panel-${key}`);
     };

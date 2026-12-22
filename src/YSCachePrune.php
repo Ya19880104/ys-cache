@@ -54,6 +54,7 @@ final class YSCachePrune {
         if ( $base === '' ) {
             return $removed;
         }
+        self::removeObservation( $base . '-guard', $base );
         if ( YSCacheEarly::wanted( $settings ) ) {
             $early = YSCacheEarly::directory();
             if ( $early !== '' ) {
@@ -62,5 +63,35 @@ final class YSCachePrune {
         }
         $removed['inline'] = YSCacheStorage::prune( $base, max( 1, (int) ( $settings['ttl_seconds'] ?? 0 ) ), self::BUDGET );
         return $removed;
+    }
+
+    /**
+     * 0.2.0-beta.8～beta.12 的 DoS 觀察模式已經拿掉：開過它的網站留下的紀錄資料夾（儲存區旁）、每小時的事件與選項，在這裡刪除一次。
+     * 以設定（ys_cache_guard）判斷開過沒有，最後才刪它：中途停下來時由下一次接著做。資料夾要是真的、與儲存區屬於同一個使用者
+     * （共用的 /tmp 可能有別人建立的同名資料夾）。
+     */
+    private static function removeObservation( string $folder, string $base ): void {
+        if ( get_option( 'ys_cache_guard' ) === false ) {
+            return;
+        }
+        if ( ! is_link( $folder ) && is_dir( $folder ) && fileowner( $folder ) === fileowner( $base ) ) {
+            self::removeTree( $folder );
+        }
+        wp_clear_scheduled_hook( 'ys_cache_guard_hourly' );
+        foreach ( [ '_rev', '_state', '_secret', '_runtime', '_learned', '_stats', '' ] as $suffix ) {
+            delete_option( 'ys_cache_guard' . $suffix );
+        }
+    }
+
+    /** 刪除資料夾與裡面的檔案；連結只刪連結本身。 */
+    private static function removeTree( string $path ): void {
+        if ( is_link( $path ) || ! is_dir( $path ) ) {
+            @unlink( $path );
+            return;
+        }
+        foreach ( array_diff( @scandir( $path ) ?: [], [ '.', '..' ] ) as $name ) {
+            self::removeTree( $path . '/' . $name );
+        }
+        @rmdir( $path );
     }
 }

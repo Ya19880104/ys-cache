@@ -24,18 +24,9 @@ namespace YangSheep\Cache {
             return [];
         }
     }
-
-    final class YSCacheGuard {
-        public static array $triggers = [];
-
-        public static function setTrigger( string $trigger ): void {
-            self::$triggers[] = $trigger;
-        }
-    }
 }
 
 namespace {
-    use YangSheep\Cache\YSCacheGuard;
     use YangSheep\Cache\YSCacheInvalidation;
 
     if ( PHP_SAPI !== 'cli' ) {
@@ -260,7 +251,7 @@ namespace {
      * $GLOBALS['everywhere'] 是標籤索引的答案：它們印在大多數頁面上。
      */
     function changed( callable $changes ): array {
-        $GLOBALS['actions'] = $GLOBALS['embedded_tags'] = YSCacheGuard::$triggers = [];
+        $GLOBALS['actions'] = $GLOBALS['embedded_tags'] = [];
         $result = [ 0, [], [] ];
         ( new YSCacheInvalidation(
             static function () use ( &$result ): void {
@@ -329,13 +320,12 @@ namespace {
         $GLOBALS['featured'] = [ 32 ];
         expect_same( [ 0, $pages, [ '=partner', ...$shown( 32 ) ] ], changed( $change ), 'A logo ' . $what );
     }
-    // 印在大多數頁面上：改清全站，清除紀錄寫下是哪些類型。標籤索引只對沒有自己頁面的內容這樣判斷，同一次請求也改了文章時分開給。
+    // 印在大多數頁面上：改清全站。標籤索引只對沒有自己頁面的內容這樣判斷，同一次請求也改了文章時分開給。
     defaults();
     expect_same( $found, changed( $changes['saved'] ), 'An item on a few pages' );
-    expect_same( [ [ '=faq', ...$shown( 31 ) ], [] ], [ $GLOBALS['embedded_tags'], YSCacheGuard::$triggers ], 'The index gets its tags' );
+    expect_same( [ '=faq', ...$shown( 31 ) ], $GLOBALS['embedded_tags'], 'The index gets its tags' );
     $GLOBALS['everywhere'] = true;
     expect_same( [ 1, $pages, $found[2] ], changed( $changes['saved'] ), 'An item on most pages' );
-    expect_same( [ 'post-type:faq' ], YSCacheGuard::$triggers, 'The purge log names the type' );
     $news = $GLOBALS['posts'][12];
     $older = new WP_Post( 12, 'post', 'publish', 'News', 'news', 0, 1, '2026-01-01 00:00:00', '', 'Older' );
     $both = static function () use ( $changes, $news, $older ): void {
@@ -344,7 +334,7 @@ namespace {
         $changes['saved']();
     };
     expect_same( [ 1, true ], [ ( $result = changed( $both ) )[0], in_array( '12c', $result[2], true ) ], 'An article and two items in one request' );
-    expect_same( [ [ '=partner', ...$shown( 32 ), '=faq', ...$shown( 31 ) ], [ 'post-type:partner,faq' ] ], [ $GLOBALS['embedded_tags'], YSCacheGuard::$triggers ], 'Only the items are counted' );
+    expect_same( [ '=partner', ...$shown( 32 ), '=faq', ...$shown( 31 ) ], $GLOBALS['embedded_tags'], 'Only the items are counted' );
     $GLOBALS['everywhere'] = false;
     expect_same( [ 0, true, [] ], [ ( $result = changed( static fn () => fire( 'wp_after_insert_post', 12, $news, true, $older ) ) )[0], in_array( '12c', $result[2], true ), $GLOBALS['embedded_tags'] ], 'An article alone' );
 

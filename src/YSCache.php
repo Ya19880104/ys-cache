@@ -4,6 +4,7 @@ namespace YangSheep\Cache;
 
 use YangSheep\Cache\Admin\YSCacheAdmin;
 use YangSheep\Cache\Admin\YSCacheAdminBar;
+use YangSheep\Cache\Admin\YSCacheReaderNotice;
 use YangSheep\Cache\Database\YSCacheSettingsRepo;
 
 defined( 'ABSPATH' ) || exit;
@@ -73,6 +74,7 @@ final class YSCache {
     private function __construct() {
         if ( is_admin() ) {
             YSCacheAdmin::register();
+            YSCacheReaderNotice::register();
         }
         YSCacheAdminBar::register();
         YSCacheAssetOptimization::register();
@@ -83,9 +85,6 @@ final class YSCache {
         add_action( 'init', static function (): void {
             YSCacheEarly::maybeUpgrade( self::settings() );
         }, 1, 0 );
-        // DoS 防護（YS_CACHE_GUARD 為 false 時只留讀取器失敗的提示）。drop-in 改寫（maybeUpgrade()）遞增的 rev 由下一個網頁請求的
-        // ensure() 寫進 config.json：rev 在請求開始之後才遞增時，這個請求的 alloptions 可能是舊的，ensure() 不寫。
-        YSCacheGuard::register();
 
         // 讀取器拿掉了追蹤參數（YS_CACHE_STRIPPED_QUERY）：WordPress 轉址到本站時補回，廣告歸因不會在轉址時遺失。
         if ( defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {

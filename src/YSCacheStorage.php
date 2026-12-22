@@ -291,7 +291,7 @@ final class YSCacheStorage {
     /**
      * 儲存區的位置：儲存根目錄存在、可寫，而且位置不在網站目錄裡；不建立、不檢查擁有者。不能用時回傳空字串。
      * 沒有副作用（directory() 會建立儲存區並記下網頁的儲存環境）：網頁請求不讀也不寫任何選項，命令列只讀自動載入的
-     * ys_cache_web_store。DoS 防護在每個請求以它推導防護資料夾的位置（YSCacheGuard::path()）。
+     * ys_cache_web_store。
      */
     public static function location(): string {
         return self::storeIn( self::storageBase() );

@@ -65,7 +65,6 @@ $sections = [
         'html' => __( 'HTML cache', 'ys-cache' ),
         'exclusions' => __( 'Exclusions', 'ys-cache' ),
         'opcache' => 'OPcache',
-        'guard' => __( 'DoS protection', 'ys-cache' ),
     ] ],
     'optimization' => [ __( 'Asset optimization', 'ys-cache' ), 'performance', [
         'css' => 'CSS',
@@ -816,7 +815,6 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
         </section>
         <div class="ys-cache-form-footer"><button type="submit" class="button button-primary"><?php esc_html_e( 'Save settings', 'ys-cache' ); ?></button></div>
     </form>
-    <?php \YangSheep\Cache\Admin\YSCacheGuardAdmin::render(); ?>
     <?php // 「立即預載」表單放在主設定表單之外，按鈕透過 form 屬性送出至 admin-post.php，避免巢狀表單。 ?>
     <form id="ys-cache-preload-now" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php?action=' . \YangSheep\Cache\Admin\YSCacheAdmin::PRELOAD_NOW ) ); ?>">
         <?php wp_nonce_field( \YangSheep\Cache\Admin\YSCacheAdmin::PRELOAD_NOW ); ?>

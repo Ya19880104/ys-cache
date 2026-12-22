@@ -6,7 +6,7 @@
 // - preload：預設跑一輪；--all 排入整批並馬上寫入佇列；--status 只顯示預載；預載關閉或儲存區用不了時以錯誤結束。
 //   提前快取開著卻不用、沒在運作（WP_CACHE、drop-in、http 的網站位址）、這一輪沒有開始、佇列沒寫進去時說明原因，不回報成功。
 // - status --format=json：以名稱為鍵的清單空的時候也是物件 {}。
-// - 指令只在 WP_CLI 時登記，而且先登記 ys-cache 才登記子指令 guard。
+// - 指令只在 WP_CLI 時登記。
 
 namespace {
     if ( PHP_SAPI !== 'cli' ) {
@@ -255,7 +255,7 @@ namespace {
 
     // 登記。
     $main = (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' );
-    expect_same( 1, preg_match( "/if \( defined\( 'WP_CLI' \) && WP_CLI \) \{\s*(?:\/\/[^\n]*\s*)?\\\\WP_CLI::add_command\( 'ys-cache', [^\n]*YSCacheCli::class \);\s*\\\\WP_CLI::add_command\( 'ys-cache guard'/", $main ), 'Registered only with WP_CLI, parent before the guard subcommand' );
+    expect_same( 1, preg_match( "/if \( defined\( 'WP_CLI' \) && WP_CLI \) \{\s*\\\\WP_CLI::add_command\( 'ys-cache', [^\n]*YSCacheCli::class \);\s*\}/", $main ), 'Registered only with WP_CLI' );
 
     echo "WP-CLI tests passed.\n";
 }
