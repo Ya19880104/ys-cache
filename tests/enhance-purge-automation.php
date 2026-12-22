@@ -5,6 +5,11 @@ namespace YangSheep\Cache {
         return $GLOBALS['now'];
     }
 
+    /** 重新讀取排程清單（tests/cron-list.php 驗證）。 */
+    final class YSCacheCatchUp {
+        public static function reloadSchedule(): void {}
+    }
+
     final class YSCacheNginx {
         public static function fingerprint(): string { return $GLOBALS['nginx_fingerprint'] ?? 'configured-host'; }
         /** beta.5 以這次請求的 home_url() 算出的身分；與目前相同時是空字串。 */

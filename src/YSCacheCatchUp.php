@@ -77,12 +77,33 @@ final class YSCacheCatchUp {
         add_action( 'wp_ajax_nopriv_' . self::ACTION, [ self::class, 'handle' ], 10, 0 );
         add_action( 'wp_ajax_' . self::START_ACTION, [ self::class, 'handleStart' ], 10, 0 );
         add_action( 'wp_ajax_nopriv_' . self::START_ACTION, [ self::class, 'handleStart' ], 10, 0 );
+        // 自己的每項工作做完之後，同一個程序多半還有別的外掛的工作要處理。
+        foreach ( self::hooks() as $hook ) {
+            add_action( $hook, [ self::class, 'reloadSchedule' ], PHP_INT_MAX, 0 );
+        }
         // 每個載入 WordPress 的網頁請求都在結束時檢查（提前快取命中不載入 WordPress）。補作業與開始預載的請求本身、預載抓取頁面的請求、
         // WP-Cron、WP-CLI 都不觸發。
         if ( ! self::ownRequest() && ! YSCachePreload::isPreloadRequest() && ! ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() )
             && ! ( defined( 'WP_CLI' ) && WP_CLI ) ) {
             add_action( 'shutdown', [ self::class, 'maybeDispatch' ], 100, 0 );
         }
+    }
+
+    /**
+     * 讓這個程序重新讀取排程清單：自己的工作做完、等待過，以及自己要寫清單之前呼叫。
+     *
+     * WordPress 把所有外掛的排程存在同一個設定裡，每個程序只讀一次，改一項就把手上的整份寫回去。預載一輪最多 40 秒，這段時間別的請求
+     * 排入的工作（例如編輯者排程的文章）不在手上那一份裡；wp-cron.php 或 wp cron event run 接著處理下一項時會把它蓋掉，文章就一直不上線。
+     */
+    public static function reloadSchedule(): void {
+        if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
+            // 外部物件快取由寫入清單的程序更新：只換掉這個程序手上的，不刪大家共用的那一份（同核心讀 WP-Cron 的鎖）。
+            wp_cache_get( 'alloptions', 'options', true );
+            wp_cache_get( 'cron', 'options', true );
+            return;
+        }
+        wp_cache_delete( 'alloptions', 'options' );
+        wp_cache_delete( 'cron', 'options' );
     }
 
     /** 這次請求是補作業或開始預載的端點本身。 */
@@ -99,7 +120,8 @@ final class YSCacheCatchUp {
     }
 
     /**
-     * 補作業負責的事件名稱。只有 YS CACHE 自己的事件：別的外掛的排程不是我們該在後台請求裡代跑的。
+     * 補作業負責的事件名稱。只有 YS CACHE 自己的事件：別的外掛的排程不是我們該在後台請求裡代跑的。每個請求都會用到，所以不為了名稱載入
+     * 匯入程式（YSCacheImport::RECOVERY_EVENT）。
      *
      * @return string[]
      */
@@ -109,7 +131,7 @@ final class YSCacheCatchUp {
             YSCacheTagIndex::HOOK,
             'ys_cache_retry_enhance_purge',
             YSCacheGuard::HOURLY_HOOK,
-            YSCacheImport::RECOVERY_EVENT,
+            'ys_cache_rocket_import_recover',
             YSCachePrune::HOOK,
         ];
     }
@@ -347,6 +369,8 @@ final class YSCacheCatchUp {
             }
             sleep( $seconds );
         } );
+        // 等待最多 60 秒、一輪最多 40 秒，之後這個請求還會寫排程清單（自己的，或別的外掛在請求結束時的）。
+        self::reloadSchedule();
         if ( ! $turn ) {
             wp_die();
         }
@@ -355,6 +379,7 @@ final class YSCacheCatchUp {
         }
         YSCachePreload::startedByLoopback();
         YSCachePreload::run();
+        self::reloadSchedule();
         wp_die();
     }
 

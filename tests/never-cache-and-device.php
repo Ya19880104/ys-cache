@@ -124,6 +124,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     class_alias( FixtureNginx::class, 'YangSheep\Cache\YSCacheNginx' );
 
     final class FixturePreload {
+        public const HOOK = 'ys_cache_preload';
         public const TARGETS = [ 'home', 'pages', 'posts' ];
         public static function register(): void {}
         public static function speed( array $settings ): array { return [ 45, 0.5 ]; }

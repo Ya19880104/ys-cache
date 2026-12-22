@@ -136,6 +136,11 @@ namespace YangSheep\Cache {
         }
     }
 
+    /** 重新讀取排程清單（tests/cron-list.php 驗證）。 */
+    final class YSCacheCatchUp {
+        public static function reloadSchedule(): void {}
+    }
+
     final class YSCacheEnhancePurge {
         public static function room( array $settings ): int {
             return $GLOBALS['room'];

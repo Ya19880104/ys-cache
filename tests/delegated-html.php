@@ -37,7 +37,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             $GLOBALS['fixture_slug_hooks'][] = $args[1];
         }
         if ( $args[0] === 'ys_cache_tagged_pages' ) {
-            header( 'X-Fixture-Tag-Job: ' . implode( '::', $args[1] ) );
+            // 依執行的順序列出。
+            $GLOBALS['fixture_tag_job'][ $args[2] ?? 10 ] = implode( '::', $args[1] );
+            ksort( $GLOBALS['fixture_tag_job'] );
+            header( 'X-Fixture-Tag-Job: ' . implode( ', ', $GLOBALS['fixture_tag_job'] ) );
         }
     }
     function sanitize_title( $title ) { return trim( (string) preg_replace( '~[^a-z0-9]+~', '-', strtolower( $title ) ), '-' ); }
@@ -112,6 +115,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     class_alias( FixtureNginx::class, 'YangSheep\Cache\YSCacheNginx' );
     // 預載有自己的測試（tests/preload.php）；這裡只驗證 HTML 標頭與磁碟行為。
     final class FixturePreload {
+        public const HOOK = 'ys_cache_preload';
         public const TARGETS = [ 'home', 'pages', 'posts' ];
         public static function register(): void {}
         public static function speed( array $settings ): array {
@@ -628,7 +632,8 @@ try {
     $copies = [ $variant, $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Phone: 1' ] ), $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Locale: de_DE' ] ) ];
     check( count( array_unique( array_filter( $copies ) ) ), 3, 'Each device and language has its own line' );
     check( $tagged( '/nginx-tagged/', 'DELEGATED', [ 'X-Fixture-Https: 1' ] ), 's' . substr( $variant, 1 ), 'A page that was requested over HTTPS' );
-    check( request( $address, '/nginx-tagged/' )[1]['x-fixture-tag-job'] ?? '', 'YangSheep\Cache\YSCacheTagIndex::run', 'The job that clears the tagged pages has a handler' );
+    check( request( $address, '/nginx-tagged/' )[1]['x-fixture-tag-job'] ?? '', 'YangSheep\Cache\YSCacheTagIndex::run, YangSheep\Cache\YSCacheCatchUp::reloadSchedule',
+        'The job that clears the tagged pages has a handler, and the list of jobs is read again after it' );
     foreach ( [
         [ '/local-tagged-private/', 'BYPASS' ], [ '/native-tagged-private/', 'no-cache,esi=on' ], [ '/local-tagged-auto-off/', 'MISS' ], [ '/nginx-tagged-auto-off/', 'DELEGATED' ],
         [ '/nginx-tagged/', 'BYPASS', [ 'Cookie: wordpress_logged_in_mock=fixture' ] ], [ '/nginx-tagged/', 'BYPASS', [], 'HEAD' ],

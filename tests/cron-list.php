@@ -1,0 +1,411 @@
+<?php
+// WordPress 的排程清單：所有外掛的排程存在同一個設定裡，每個程序只讀一次，寫的時候把手上的整份寫回去。替身照核心的做法：資料庫一份，
+// 每個程序手上一份，有外部物件快取時再加共用的一份。這裡確認別的請求在下列期間排入或取消的工作（例如編輯者排程的文章）都還算數：
+// - WP-Cron 或 WP-CLI 執行 YS CACHE 的工作期間（預載一輪最多 40 秒），之後同一個程序還有別的外掛的工作要處理。
+// - 補作業的端點依序執行自己的工作期間；別的程序先接手的工作不再執行一次。
+// - 開始預載的端點等待與執行期間，之後這個請求又寫了排程清單。
+// - 請求開始之後、YS CACHE 排入自己的清除工作之前。
+
+namespace YangSheep\Cache\Migration {
+    final class YSCacheImport {
+        public const RECOVERY_EVENT = 'ys_cache_rocket_import_recover';
+    }
+}
+
+namespace YangSheep\Cache {
+    final class YSCachePreload {
+        public const HOOK = 'ys_cache_preload';
+        public static bool $turn = true;
+        /** @var ?callable 等待期間發生的事。 */
+        public static $waiting = null;
+        /** @var ?callable 這一輪期間發生的事。 */
+        public static $running = null;
+
+        public static function isPreloadRequest(): bool {
+            return false;
+        }
+
+        public static function loopbackTurn( callable $sleep ): bool {
+            ( self::$waiting )();
+            return self::$turn;
+        }
+
+        public static function startedByLoopback(): void {}
+
+        /** 真的 run() 在提前快取不能用時取消自己的排程，這也會寫排程清單。 */
+        public static function run(): void {
+            wp_clear_scheduled_hook( self::HOOK );
+            ( self::$running )();
+        }
+    }
+    final class YSCache {
+        public static function settings( bool $refresh = false ): array {
+            return [ 'enabled' => true, 'auto_purge' => true, 'preload' => true ];
+        }
+
+        public static function usesLocalHtml( array $settings ): bool {
+            return true;
+        }
+
+        public static function delegatesToCloud( array $settings ): bool {
+            return false;
+        }
+    }
+    final class YSCacheStorage {
+        public static string $directory = '';
+
+        public static function location(): string {
+            return self::$directory;
+        }
+    }
+    final class YSCacheGuard {
+        public const HOURLY_HOOK = 'ys_cache_guard_hourly';
+    }
+}
+
+namespace YangSheep\Cache\Database {
+    final class YSCacheSettingsRepo {
+        public static function readPurgeRecord( string $name ): array {
+            return [ 'change' => 'fixture', 'next_run' => time() + 45 ];
+        }
+    }
+}
+
+namespace {
+    if ( PHP_SAPI !== 'cli' ) {
+        exit;
+    }
+    define( 'ABSPATH', sys_get_temp_dir() . '/' );
+
+    function expect_same( $expected, $actual, string $message ): void {
+        if ( $expected !== $actual ) {
+            throw new RuntimeException( $message . ': ' . var_export( $actual, true ) . ' (expected ' . var_export( $expected, true ) . ')' );
+        }
+    }
+
+    // 資料庫（option_name => [ 值, 自動載入 ]）、外部物件快取、這個程序手上的快取。
+    $GLOBALS['database'] = [];
+    $GLOBALS['shared'] = [];
+    $GLOBALS['local'] = [];
+    $GLOBALS['persistent'] = false;
+    $GLOBALS['hooks'] = [];
+
+    /** 別的請求：從空的程序快取開始，結束後回到原本的程序。 */
+    function another_request( callable $does ): void {
+        $mine = $GLOBALS['local'];
+        $GLOBALS['local'] = [];
+        $does();
+        $GLOBALS['local'] = $mine;
+    }
+
+    function wp_using_ext_object_cache(): bool {
+        return $GLOBALS['persistent'];
+    }
+    function wp_cache_get( string $key, string $group = '', bool $force = false ) {
+        if ( $GLOBALS['persistent'] && ( $force || ! isset( $GLOBALS['local'][ $key ] ) ) ) {
+            unset( $GLOBALS['local'][ $key ] );
+            if ( isset( $GLOBALS['shared'][ $key ] ) ) {
+                $GLOBALS['local'][ $key ] = $GLOBALS['shared'][ $key ];
+            }
+        }
+        return $GLOBALS['local'][ $key ] ?? false;
+    }
+    function wp_cache_set( string $key, $value, string $group = '' ): bool {
+        $GLOBALS['local'][ $key ] = $value;
+        if ( $GLOBALS['persistent'] ) {
+            $GLOBALS['shared'][ $key ] = $value;
+        }
+        return true;
+    }
+    function wp_cache_delete( string $key, string $group = '' ): bool {
+        unset( $GLOBALS['local'][ $key ], $GLOBALS['shared'][ $key ] );
+        return true;
+    }
+    function wp_load_alloptions( bool $force = false ): array {
+        $all = wp_cache_get( 'alloptions', 'options', $force );
+        if ( ! $all ) {
+            $all = array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['database'], static fn ( array $row ): bool => $row[1] ) );
+            wp_cache_set( 'alloptions', $all, 'options' );
+        }
+        return $all;
+    }
+    function get_option( string $name, $default = false ) {
+        $all = wp_load_alloptions();
+        if ( isset( $all[ $name ] ) ) {
+            return $all[ $name ];
+        }
+        $value = wp_cache_get( $name, 'options' );
+        if ( $value === false && isset( $GLOBALS['database'][ $name ] ) ) {
+            $value = $GLOBALS['database'][ $name ][0];
+            wp_cache_set( $name, $value, 'options' );
+        }
+        return $value === false ? $default : $value;
+    }
+    function update_option( string $name, $value, $autoload = null ): bool {
+        if ( get_option( $name ) === $value ) {
+            return false;
+        }
+        $loaded = $GLOBALS['database'][ $name ][1] ?? false;
+        $GLOBALS['database'][ $name ] = [ $value, $loaded ];
+        if ( $loaded ) {
+            $all = wp_load_alloptions( true );
+            $all[ $name ] = $value;
+            wp_cache_set( 'alloptions', $all, 'options' );
+        } else {
+            wp_cache_set( $name, $value, 'options' );
+        }
+        return true;
+    }
+    function delete_option( string $name ): bool {
+        return true;
+    }
+    /** WP-Cron 的鎖：有外部物件快取時存在那裡，沒有時在資料庫。 */
+    function set_transient( string $name, $value ): bool {
+        return $GLOBALS['persistent'] ? wp_cache_set( $name, $value, 'transient' ) : update_option( '_transient_' . $name, $value );
+    }
+    function delete_transient( string $name ): bool {
+        unset( $GLOBALS['database'][ '_transient_' . $name ] );
+        return wp_cache_delete( $GLOBALS['persistent'] ? $name : '_transient_' . $name );
+    }
+
+    function _get_cron_array(): array {
+        return get_option( 'cron', [] );
+    }
+    function _set_cron_array( array $cron ): bool {
+        ksort( $cron );
+        return update_option( 'cron', $cron );
+    }
+    function wp_next_scheduled( string $hook, array $args = [] ) {
+        foreach ( _get_cron_array() as $time => $events ) {
+            if ( isset( $events[ $hook ][ md5( serialize( $args ) ) ] ) ) {
+                return $time;
+            }
+        }
+        return false;
+    }
+    function wp_schedule_event( int $time, string $recurrence, string $hook, array $args = [] ): bool {
+        $cron = _get_cron_array();
+        $cron[ $time ][ $hook ][ md5( serialize( $args ) ) ] = [ 'schedule' => $recurrence === '' ? false : $recurrence, 'args' => $args, 'interval' => 3600 ];
+        return _set_cron_array( $cron );
+    }
+    function wp_schedule_single_event( int $time, string $hook, array $args = [] ): bool {
+        return wp_schedule_event( $time, '', $hook, $args );
+    }
+    function wp_reschedule_event( int $time, string $recurrence, string $hook, array $args = [], bool $wp_error = false ): bool {
+        return wp_schedule_event( time() + 3600, $recurrence, $hook, $args );
+    }
+    function wp_unschedule_event( int $time, string $hook, array $args = [], bool $wp_error = false ): bool {
+        $cron = _get_cron_array();
+        unset( $cron[ $time ][ $hook ][ md5( serialize( $args ) ) ] );
+        if ( empty( $cron[ $time ][ $hook ] ) ) {
+            unset( $cron[ $time ][ $hook ] );
+        }
+        if ( empty( $cron[ $time ] ) ) {
+            unset( $cron[ $time ] );
+        }
+        return _set_cron_array( $cron );
+    }
+    function wp_clear_scheduled_hook( string $hook, array $args = [] ): void {
+        while ( $time = wp_next_scheduled( $hook, $args ) ) {
+            wp_unschedule_event( $time, $hook, $args );
+        }
+    }
+    function is_wp_error( $value ): bool {
+        return false;
+    }
+
+    function add_action( string $hook, $callback, int $priority = 10, int $args = 1 ): void {
+        $GLOBALS['hooks'][ $hook ][ $priority ][] = $callback;
+    }
+    function add_filter( string $hook, $callback, int $priority = 10, int $args = 1 ): void {
+        add_action( $hook, $callback, $priority, $args );
+    }
+    function apply_filters( string $hook, $value ) {
+        return $value;
+    }
+    function do_action_ref_array( string $hook, array $args ): void {
+        $GLOBALS['ran'][] = $hook;
+        $callbacks = $GLOBALS['hooks'][ $hook ] ?? [];
+        ksort( $callbacks );
+        foreach ( array_merge( ...$callbacks ) as $callback ) {
+            $callback();
+        }
+    }
+    function wp_doing_cron(): bool {
+        return true;
+    }
+    function wp_salt( string $scheme ): string {
+        return 'cron-list-fixture';
+    }
+    function status_header( int $code ): void {}
+    function wp_die( $message = '', $title = '', $args = [] ): void {
+        throw new RuntimeException( 'die:' . (int) ( $args['response'] ?? 0 ) );
+    }
+    /** 補作業直接讀資料庫裡 WP-Cron 的鎖。 */
+    final class FakeWpdb {
+        public string $options = 'wp_options';
+
+        public function prepare( string $query, ...$args ): string {
+            return (string) end( $args );
+        }
+
+        public function get_var( string $name ) {
+            return $GLOBALS['database'][ $name ][0] ?? null;
+        }
+    }
+    $GLOBALS['wpdb'] = new FakeWpdb();
+
+    require dirname( __DIR__ ) . '/src/YSCachePrune.php';
+    require dirname( __DIR__ ) . '/src/YSCacheEnhancePurge.php';
+    require dirname( __DIR__ ) . '/src/YSCacheTagIndex.php';
+    require dirname( __DIR__ ) . '/src/YSCacheCatchUp.php';
+
+    use YangSheep\Cache\YSCacheCatchUp as CatchUp;
+    use YangSheep\Cache\YSCacheEnhancePurge;
+    use YangSheep\Cache\YSCachePreload;
+    use YangSheep\Cache\YSCacheStorage;
+    use YangSheep\Cache\YSCacheTagIndex;
+
+    /** 同核心的 wp-cron.php 與 wp cron event run：先讀出到期的工作，再一項一項重新排程、移除、執行。 */
+    $cron = static function (): void {
+        foreach ( _get_cron_array() as $time => $events ) {
+            foreach ( $time <= time() ? $events : [] as $hook => $instances ) {
+                foreach ( $instances as $event ) {
+                    if ( $event['schedule'] ) {
+                        wp_reschedule_event( $time, $event['schedule'], $hook, $event['args'], true );
+                    }
+                    wp_unschedule_event( $time, $hook, $event['args'], true );
+                    do_action_ref_array( $hook, $event['args'] );
+                }
+            }
+        }
+    };
+    /** 編輯者排程一篇文章，並取消另一篇的排程。 */
+    $editor = static function (): void {
+        another_request( static function (): void {
+            wp_schedule_single_event( time() + 900, 'publish_future_post', [ 71 ] );
+            wp_clear_scheduled_hook( 'publish_future_post', [ 72 ] );
+        } );
+    };
+    /** 新的請求看到的排程：兩篇文章的工作還在不在。 */
+    $articles = static function (): array {
+        $found = [];
+        another_request( static function () use ( &$found ): void {
+            $found = [ wp_next_scheduled( 'publish_future_post', [ 71 ] ) !== false, wp_next_scheduled( 'publish_future_post', [ 72 ] ) !== false ];
+        } );
+        return $found;
+    };
+    /** 另一個請求看到的這項工作。 */
+    $scheduled = static function ( string $hook, array $args = [] ): bool {
+        $found = false;
+        another_request( static function () use ( $hook, $args, &$found ): void {
+            $found = wp_next_scheduled( $hook, $args ) !== false;
+        } );
+        return $found;
+    };
+    $start = static function ( bool $persistent, bool $autoload, array $events ): void {
+        $GLOBALS['persistent'] = $persistent;
+        $GLOBALS['database'] = [ 'cron' => [ [], $autoload ], 'blogname' => [ 'Fixture', true ] ];
+        $GLOBALS['shared'] = $GLOBALS['local'] = $GLOBALS['hooks'] = $GLOBALS['ran'] = [];
+        another_request( static function () use ( $events ): void {
+            foreach ( $events as [ $late, $recurrence, $hook ] ) {
+                wp_schedule_event( time() - $late, $recurrence, $hook );
+            }
+            wp_schedule_single_event( time() + 600, 'publish_future_post', [ 72 ] );
+        } );
+    };
+
+    foreach ( [ 'no object cache' => [ false, true ], 'an object cache' => [ true, true ], 'no object cache, list not autoloaded' => [ false, false ],
+        'an object cache, list not autoloaded' => [ true, false ] ] as $site => [ $persistent, $autoload ] ) {
+        // 工作執行期間編輯者改了排程，之後同一個程序處理別的外掛的工作。
+        foreach ( CatchUp::hooks() as $hook ) {
+            $start( $persistent, $autoload, [ [ 60, 'hourly', $hook ], [ 30, 'hourly', 'other_plugin_job' ] ] );
+            add_action( $hook, $editor );
+            CatchUp::register();
+            $cron();
+            expect_same( [ $hook, 'other_plugin_job' ], $GLOBALS['ran'], 'Both jobs ran: ' . $hook . ', ' . $site );
+            expect_same( [ true, false ], $articles(), 'An article scheduled while ' . $hook . ' runs stays scheduled, and one unscheduled stays out: ' . $site );
+            expect_same( [ true, true ], [ $scheduled( $hook ), $scheduled( 'other_plugin_job' ) ], 'Both jobs are scheduled again: ' . $hook . ', ' . $site );
+        }
+
+        // 補作業：第一項執行期間，編輯者改了排程，另一個程序做完了第二項。
+        $start( $persistent, $autoload, [ [ 300, '', 'ys_cache_tagged_pages' ], [ 200, 'hourly', 'ys_cache_prune' ], [ 100, '', 'ys_cache_retry_enhance_purge' ] ] );
+        add_action( 'ys_cache_tagged_pages', static function () use ( $editor ): void {
+            $editor();
+            another_request( static function (): void {
+                wp_reschedule_event( time() - 200, 'hourly', 'ys_cache_prune' );
+                wp_unschedule_event( time() - 200, 'ys_cache_prune' );
+            } );
+        } );
+        CatchUp::register();
+        expect_same( 2, CatchUp::execute( time() ), 'The catch-up leaves a job that another process finished: ' . $site );
+        expect_same( [ 'ys_cache_tagged_pages', 'ys_cache_retry_enhance_purge' ], $GLOBALS['ran'], 'It runs the others: ' . $site );
+        expect_same( [ [ true, false ], true ], [ $articles(), $scheduled( 'ys_cache_prune' ) ], 'The changes made while the catch-up ran stay: ' . $site );
+
+        // 開始預載的端點：等待期間與這一輪期間都有人改排程；結束時別的外掛又寫了清單。
+        foreach ( [ 'the wait' => 'waiting', 'the round' => 'running', 'a wait without a turn' => 'refused' ] as $when => $case ) {
+            $start( $persistent, $autoload, [ [ 60, 'hourly', 'ys_cache_preload' ] ] );
+            wp_next_scheduled( 'anything' );
+            YSCachePreload::$turn = $case !== 'refused';
+            YSCachePreload::$waiting = $case === 'running' ? static function (): void {} : $editor;
+            YSCachePreload::$running = $case === 'running' ? $editor : static function (): void {};
+            $_SERVER['REQUEST_METHOD'] = 'POST';
+            $_POST = [ 'time' => (string) time(), 'token' => CatchUp::startToken( time() ) ];
+            try {
+                CatchUp::handleStart();
+            } catch ( RuntimeException $end ) {
+                expect_same( 'die:0', $end->getMessage(), 'The start endpoint ends normally' );
+            }
+            wp_schedule_single_event( time() + 60, 'other_plugin_at_shutdown' );
+            expect_same( [ [ true, false ], true ], [ $articles(), $scheduled( 'other_plugin_at_shutdown' ) ], 'The changes made during ' . $when . ' of the start endpoint stay: ' . $site );
+        }
+
+        // 排入自己的清除工作：手上的清單是請求開始時的。那時還排著的工作，現在已經有人做完了。
+        $start( $persistent, $autoload, [ [ 5, '', YSCacheTagIndex::HOOK ] ] );
+        YSCacheStorage::$directory = sys_get_temp_dir() . '/ys-cache-cron-list-' . bin2hex( random_bytes( 6 ) ) . '/';
+        mkdir( YSCacheStorage::$directory );
+        $events = YSCacheStorage::$directory . ( new ReflectionClassConstant( YSCacheTagIndex::class, 'EVENTS' ) )->getValue();
+        file_put_contents( $events, "1.000\tp1\n" );
+        expect_same( true, wp_next_scheduled( YSCacheTagIndex::HOOK ) !== false, 'The request read the list while the job was still waiting: ' . $site );
+        $editor();
+        another_request( static function (): void {
+            wp_unschedule_event( time() - 5, YSCacheTagIndex::HOOK );
+        } );
+        YSCacheTagIndex::recover();
+        expect_same( [ [ true, false ], true ], [ $articles(), $scheduled( YSCacheTagIndex::HOOK ) ], 'Clearing the pages that show an item is scheduled again, and the articles stay as they are: ' . $site );
+        unlink( $events );
+        rmdir( YSCacheStorage::$directory );
+
+        // 送往 CDN 等服務的清除：每 5 分鐘一次的補救工作，另一個請求已經排好時不重複。
+        foreach ( [ 'nothing scheduled' => false, 'another request scheduled it' => true ] as $before => $recovery ) {
+            $start( $persistent, $autoload, [] );
+            wp_next_scheduled( 'anything' );
+            $editor();
+            if ( $recovery ) {
+                another_request( static fn (): bool => wp_schedule_event( time() + 200, 'ys_cache_purge_recovery', 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_recovery' ] ) );
+            }
+            YSCacheEnhancePurge::recoverSchedule();
+            expect_same( [ true, false ], $articles(), 'Scheduling a purge retry leaves the articles as they are: ' . $before . ', ' . $site );
+            $jobs = [];
+            foreach ( $GLOBALS['database']['cron'][0] as $events ) {
+                array_push( $jobs, ...array_column( $events['ys_cache_retry_enhance_purge'] ?? [], 'schedule' ) );
+            }
+            sort( $jobs );
+            expect_same( [ false, 'ys_cache_purge_recovery' ], $jobs, 'One retry and one recovery job are scheduled: ' . $before . ', ' . $site );
+        }
+    }
+
+    // 外部物件快取裡是大家共用的一份：重新讀取時不刪除，否則每個請求都要再向資料庫讀一次。
+    $start( true, true, [] );
+    wp_load_alloptions();
+    CatchUp::reloadSchedule();
+    expect_same( true, isset( $GLOBALS['shared']['alloptions'] ), 'Reading the list again keeps the shared copy in the object cache' );
+
+    // hooks() 寫死的名稱與各類別的相同。
+    foreach ( [ 'YSCacheEnhancePurge.php' => 'const HOOK', 'Migration/YSCacheImport.php' => 'const RECOVERY_EVENT' ] as $file => $constant ) {
+        expect_same( 1, preg_match( '~' . $constant . " = '([a-z_]+)'~", (string) file_get_contents( dirname( __DIR__ ) . '/src/' . $file ), $name ), 'The job name is in ' . $file );
+        expect_same( true, in_array( $name[1], CatchUp::hooks(), true ), 'The job of ' . $file . ' is one of our jobs' );
+    }
+
+    echo "Cron list tests passed.\n";
+}

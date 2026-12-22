@@ -380,7 +380,7 @@ final class YSCacheEnhancePurge {
     }
 
     private static function ensureRecovery(): void {
-        if ( ! wp_next_scheduled( self::HOOK, [ self::RECOVERY ] ) ) {
+        if ( self::missing( [ self::RECOVERY ] ) ) {
             wp_schedule_event( time() + self::RECOVERY_SECONDS, self::RECOVERY, self::HOOK, [ self::RECOVERY ] );
         }
     }
@@ -388,8 +388,17 @@ final class YSCacheEnhancePurge {
     private static function schedule( int $due ): void {
         // Distinct due times avoid WordPress's ten-minute same-arguments duplicate window.
         $args = [ $due ];
-        if ( ! wp_next_scheduled( self::HOOK, $args ) ) {
+        if ( self::missing( $args ) ) {
             wp_schedule_single_event( max( time(), $due ), self::HOOK, $args );
         }
+    }
+
+    /** 這一筆還沒有排入。要寫排程清單時才重新讀取：手上的是請求開始時或送出清除之前的，別的請求可能又排入了工作。 */
+    private static function missing( array $args ): bool {
+        if ( wp_next_scheduled( self::HOOK, $args ) ) {
+            return false;
+        }
+        YSCacheCatchUp::reloadSchedule();
+        return ! wp_next_scheduled( self::HOOK, $args );
     }
 }

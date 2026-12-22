@@ -245,6 +245,7 @@ namespace {
 
         // 預載、失效收集與 CDN 佇列各有自己的測試；這裡只記錄寫入端如何呼叫它們。
         final class FixturePreload {
+            public const HOOK = 'ys_cache_preload';
             public const TARGETS = [ 'home', 'pages', 'posts' ];
             public static function register(): void {}
             public static function speed( array $settings ): array {
@@ -372,6 +373,7 @@ namespace {
         }
         if ( str_starts_with( $path, '/__tags-' ) ) {
             // 快取標籤：/__tags-changed/ 記下內容變更，/__tags-run/ 執行排程的工作（主機排程以純 http 呼叫 wp-cron.php，網站位址是 http）。
+            function wp_cache_delete( string $key, string $group ) { return true; }
             function wp_next_scheduled( string $hook ) { return false; }
             function wp_schedule_single_event( int $time, string $hook ) { fixture_log( 'schedule ' . $hook . ' ' . ( $time - time() ) ); }
             if ( $path === '/__tags-changed/' ) {
