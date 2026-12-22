@@ -792,7 +792,7 @@ namespace {
     verify(is_plugin_active(FP_FILE) && !YSCacheImport::pending() && YSCacheImport::lastResult()['state'] === 'restored' && !$cache_settings['enabled'],
         'the rollback turns FlyingPress back on');
 
-    // 第一次安裝（YSCache::activate()）：沒有存過設定、也沒有啟用中的 WP Rocket 或 FlyingPress 時直接開啟快取；有的話交給自動移轉。
+    // 第一次安裝與重新啟用（YSCache::activate()，見 tests/activation.php）：沒有啟用中的 WP Rocket 或 FlyingPress 時才直接開啟快取；有的話交給自動移轉。
     // 停用中的 FlyingPress 不算（不會自動移轉，也不擋開啟）。
     fp_fixture();
     $active = [CORE_FILE];
@@ -800,11 +800,9 @@ namespace {
     fixture();
     $installed = $active = [];
     verify(!YSCacheImport::sourceActive(), 'no cache plugin to switch from');
-    $core = (string) file_get_contents(dirname(__DIR__) . '/src/YSCache.php');
     $main = (string) file_get_contents(dirname(__DIR__) . '/ys-cache.php');
-    verify(preg_match('~public static function activate\(\): void \{\s*YSCacheSettingsRepo::install\(\);\s*if \( ! YSCacheSettingsRepo::stored\(\) && ! Migration\\\\YSCacheImport::sourceActive\(\) \) \{\s*self::enable\(\);\s*\}\s*YSCacheWpConfig::ensure\( self::settings\( true \) \);\s*\}~', $core) === 1
-        && preg_match('~register_activation_hook\( __FILE__, static function \( bool \$network \): void \{[^}]*\}\s*[^}]*\\\\YangSheep\\\\Cache\\\\YSCache::activate\(\);\s*\} \);~', $main) === 1,
-        'activation creates the table, turns caching on at first install without a source plugin, then checks WP_CACHE');
+    verify(preg_match('~register_activation_hook\( __FILE__, static function \( bool \$network \): void \{[^}]*\}\s*[^}]*\\\\YangSheep\\\\Cache\\\\YSCache::activate\(\);\s*\} \);~', $main) === 1,
+        'the activation hook calls YSCache::activate() (tests/activation.php)');
 
     // 以 WP-CLI 啟用（沒有登入的使用者）：命令列本來就能停用外掛，照樣自動移轉。放在最後：WP_CLI 常數定義後無法取消。
     fp_fixture(false);

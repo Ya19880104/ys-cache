@@ -44,7 +44,7 @@ register_activation_hook( __FILE__, static function ( bool $network ): void {
     if ( $network ) {
         wp_die( esc_html__( 'Activate YS CACHE on each site separately.', 'ys-cache' ) );
     }
-    // 第一次安裝時直接開啟快取；停用後再啟用要在設定頁開啟（見 YSCache::activate()）。
+    // 第一次安裝時直接開啟快取；停用後再啟用時恢復成停用前的樣子（見 YSCache::activate()）。
     \YangSheep\Cache\YSCache::activate();
 } );
 register_deactivation_hook( __FILE__, static function (): void {

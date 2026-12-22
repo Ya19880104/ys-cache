@@ -197,21 +197,23 @@ final class YSCache {
     }
 
     /**
-     * 外掛啟用時（register_activation_hook）：建立設定資料表。第一次安裝（還沒有存過設定）、網站上也沒有啟用中的 WP Rocket 或
-     * FlyingPress 時直接開啟快取：裝上去就快取，不必再到設定頁開啟。有 WP Rocket 或 FlyingPress 時交給接著執行的自動移轉
-     * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟。停用後再啟用不會自動開啟（停用時存過設定）。
+     * 外掛啟用時（register_activation_hook）：建立設定資料表。第一次安裝（還沒有存過設定），或停用外掛時快取是開著的（disable()
+     * 記下的 resume），直接開啟快取：裝上去就快取，不必再到設定頁開啟。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
+     * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，記號留到下一次啟用。
      * 最後與先前相同：需要提前快取時在 wp-config.php 開啟 WP_CACHE（也處理直接刪除外掛資料夾、設定仍是開啟的情況）。
      */
     public static function activate(): void {
         YSCacheSettingsRepo::install();
-        if ( ! YSCacheSettingsRepo::stored() && ! Migration\YSCacheImport::sourceActive() ) {
+        if ( ( ! YSCacheSettingsRepo::stored() || ! empty( self::settings( true )['resume'] ) ) && ! Migration\YSCacheImport::sourceActive() ) {
             self::enable();
         }
         YSCacheWpConfig::ensure( self::settings( true ) );
     }
 
+    /** 停用外掛：關閉快取，並記下原本是開著的。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號就不在了。 */
     public static function disable(): bool {
         $settings = self::settings();
+        $settings['resume'] = ! empty( $settings['enabled'] ) || ! empty( $settings['resume'] );
         $settings['enabled'] = false;
         return YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
     }
