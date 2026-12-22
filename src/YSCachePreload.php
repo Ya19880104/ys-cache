@@ -1473,13 +1473,14 @@ final class YSCachePreload {
     }
 
     /**
-     * 其他預載對象列舉的內容類型與分類法：YSCacheSitemaps 依檔名略過這些子 sitemap。附件與文章格式不預載，也一併列入。
+     * 其他預載對象列舉的內容類型與分類法：YSCacheSitemaps 依檔名略過這些子 sitemap。附件、版面範本與文章格式不預載，也一併列入。
      *
      * @return array{0:string[],1:string[]}
      */
     public static function listedKinds(): array {
         [ $categories, $tags ] = self::publicTaxonomies();
-        return [ array_values( array_unique( [ 'page', 'product', 'attachment', ...self::contentTypes() ] ) ), [ ...$categories, ...$tags, 'post_format' ] ];
+        return [ array_values( array_unique( [ 'page', 'product', 'attachment', ...YSCacheInvalidation::GLOBAL_POST_TYPES, ...self::contentTypes() ] ) ),
+            [ ...$categories, ...$tags, 'post_format' ] ];
     }
 
     /**
@@ -1788,11 +1789,15 @@ final class YSCachePreload {
         return array_slice( $urls, 0, max( 0, $limit ) );
     }
 
-    /** 文章，以及其他可公開瀏覽的內容類型（頁面與商品另外列舉，附件不預載）。 */
+    /**
+     * 文章，以及其他可公開瀏覽的內容類型（頁面與商品另外列舉，附件不預載）。佈景與頁面產生器的版面區塊、範本常登記成公開的類型
+     *（Blocksy 的 ct_content_block、Bricks 的 bricks_template），訪客打開卻是 404 或轉址，不列入。
+     */
     private static function contentTypes(): array {
         $types = [ 'post' ];
+        $skip = [ 'post', 'page', 'product', 'attachment', ...YSCacheInvalidation::GLOBAL_POST_TYPES ];
         foreach ( (array) get_post_types( [ 'public' => true ], 'names' ) as $type ) {
-            if ( is_string( $type ) && ! in_array( $type, [ 'post', 'page', 'product', 'attachment' ], true ) && is_post_type_viewable( $type ) ) {
+            if ( is_string( $type ) && ! in_array( $type, $skip, true ) && is_post_type_viewable( $type ) ) {
                 $types[] = $type;
             }
         }

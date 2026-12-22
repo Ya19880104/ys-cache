@@ -250,7 +250,8 @@ namespace {
 
     function get_post_types( array $args = [], string $output = 'names' ): array {
         $GLOBALS['post_type_query'] = [ $args, $output ];
-        return [ 'post' => 'post', 'page' => 'page', 'attachment' => 'attachment', 'product' => 'product', 'portfolio' => 'portfolio', 'hidden_type' => 'hidden_type' ];
+        return [ 'post' => 'post', 'page' => 'page', 'attachment' => 'attachment', 'product' => 'product', 'portfolio' => 'portfolio', 'hidden_type' => 'hidden_type',
+            'ct_content_block' => 'ct_content_block', 'bricks_template' => 'bricks_template' ];
     }
 
     function is_post_type_viewable( $type ): bool {
@@ -391,7 +392,7 @@ namespace {
     }
 
     function post_type_exists( string $type ): bool {
-        return in_array( $type, [ 'page', 'post', 'product', 'portfolio' ], true );
+        return in_array( $type, [ 'page', 'post', 'product', 'portfolio', 'ct_content_block', 'bricks_template' ], true );
     }
 
     function get_object_taxonomies( string $type ): array {
@@ -548,6 +549,7 @@ namespace {
         require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
         require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
         require dirname( __DIR__ ) . '/src/YSCacheIntegrations.php';
+        require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
         require dirname( __DIR__ ) . '/src/YSCachePreload.php';
         require dirname( __DIR__ ) . '/src/YSCacheSitemaps.php';
         define( 'YS_ECOMMERCE_VERSION', '3.0.1' );
@@ -695,7 +697,7 @@ namespace {
             8 => home_url( '/blog/' ), 13 => home_url( '/store/' ), 20 => home_url( '/about/' ), 21 => home_url( '/members/' ), 22 => home_url( '/about/' ),
             23 => home_url( '/my-cart/' ), 24 => home_url( '/basket/' ),
             30 => home_url( '/2026/11/hello/' ), 31 => home_url( '/?p=31' ), 40 => home_url( '/product/soap/' ), 41 => 'https://other.example.test/x/',
-            50 => home_url( '/portfolio/work/' ),
+            50 => home_url( '/portfolio/work/' ), 51 => home_url( '/ct_content_block/header/' ), 52 => home_url( '/template/footer/' ),
         ];
         $GLOBALS['fixture_taxonomies'] = [
             'category' => (object) [ 'name' => 'category', 'hierarchical' => true ],
@@ -715,6 +717,8 @@ namespace {
             'post' => [ (object) [ 'ID' => 30 ], (object) [ 'ID' => 31 ] ],
             'product' => [ (object) [ 'ID' => 40 ], (object) [ 'ID' => 41 ] ],
             'portfolio' => [ (object) [ 'ID' => 50 ] ],
+            // 版面區塊與範本（Blocksy、Bricks）：內容類型雖然公開，訪客打開是 404 或轉址，不預載。
+            'ct_content_block' => [ (object) [ 'ID' => 51 ] ], 'bricks_template' => [ (object) [ 'ID' => 52 ] ],
         ];
         $GLOBALS['hooks'] = [];
         $sitePaths = [ '/', '/shop/', '/store/', '/blog/', '/about/', '/category/news/', '/product_cat/soap/', '/store/category/gift-box/',
@@ -1204,6 +1208,8 @@ namespace {
         expect_same( [ true, true, true, true, false, false, true, false ], array_map( static fn ( string $url ): bool => YSCacheSitemaps::covered( $url, $kindTypes, $kindTaxonomies ), [
             'https://a.test/wp-sitemap-posts-post-1.xml', 'https://a.test/wp-sitemap-taxonomies-product_cat-2.xml', 'https://a.test/portfolio-sitemap3.xml', 'https://a.test/post_tag-sitemap.xml',
             'https://a.test/wp-sitemap-users-1.xml', 'https://a.test/author-sitemap.xml', 'https://a.test/attachment-sitemap.xml', 'https://a.test/sitemap-1.xml' ] ), 'Tell which child sitemaps other groups cover' );
+        expect_same( [ true, true ], array_map( static fn ( string $url ): bool => YSCacheSitemaps::covered( $url, $kindTypes, $kindTaxonomies ),
+            [ 'https://a.test/bricks_template-sitemap.xml', 'https://a.test/wp-sitemap-posts-ct_content_block-1.xml' ] ), 'Sitemaps do not bring layout templates back' );
         expect_same( [ 'https://a.test/blog/x.xml', 'https://a.test/blog/?p=1' ], YSCacheSitemaps::local( [ 'http://A.test/blog/x.xml#frag', 'https://a.test/other.xml', 'https://b.test/blog/y.xml',
             'ftp://a.test/blog/z.xml', 'https://user:pass@a.test/blog/w.xml', 'https://a.test/blog/?p=1', 'https://a.test:8443/blog/v.xml', 42 ], 'a.test', '/blog/' ), 'Keep same-site addresses under the site address' );
 
@@ -2173,12 +2179,14 @@ namespace {
         $GLOBALS['transients'][ YSCacheSitemaps::TRANSIENT ] = [ 'host' => 'store.example.test', 'at' => time(), 'sitemaps' => [ 'https://store.example.test/sitemap.xml' ],
             'pages' => [ '/events/a/', '/events/b/', '/events/c/' ], 'error' => '' ];
         $GLOBALS['filters']['ys_cache_preload_paths'] = array_merge( [ '/events/a/' ], array_map( static fn ( int $i ): string => '/post-' . $i . '/', range( 1, 1999 ) ) );
+        // 只看整批預載開始時記下的數字：這一輪渲染 1 頁就停，不必跑滿 40 秒。
+        YSCache::$settings['preload_pages'] = 1;
         Preload::enqueueAll();
         Preload::persist();
         Preload::run();
         expect_same( [ 'included' => 1, 'available' => 3 ], Preload::status()['sitemap'], 'Record how many sitemap pages fit in the full preload list' );
         YSCacheSitemaps::forget();
-        unset( $GLOBALS['filters']['ys_cache_preload_paths'] );
+        unset( $GLOBALS['filters']['ys_cache_preload_paths'], YSCache::$settings['preload_pages'] );
 
         // 0.2.0-beta.9：預載依回應時間自動調速（WP Rocket 的負載保護）。平均回應時間是指數移動平均（0.7 × 舊 + 0.3 × 新，同 WP Rocket），
         // 每輪頁數照 WP Rocket 的 round(-5 × 平均 + 55)（5 到 45 頁）換算成設定頁數的比例：平均 2 秒以下照設定，越慢越少，最少 5 頁；
@@ -2340,7 +2348,7 @@ namespace {
         $GLOBALS['filters']['ys_cache_preload_paths'] = [ '/', '/about/', '/never/' ];
         expect_same( [ '/', '/about/' ], Preload::paths(), 'Leave never-cached posts out of the preload list' );
         // 與文章編輯畫面的方塊相同：公開、可瀏覽的內容類型，不含附件（'any' 會漏掉 exclude_from_search 的公開類型）。
-        expect_same( [ 'post', 'page', 'product', 'portfolio' ], $query['post_type'] ?? null, 'Look up never-cached posts of every public viewable post type' );
+        expect_same( [ 'post', 'page', 'product', 'portfolio', 'ct_content_block', 'bricks_template' ], $query['post_type'] ?? null, 'Look up never-cached posts of every public viewable post type' );
         // TranslatePress：同一篇文章的各語言網址也不排入；「預設語言也使用子目錄」時原網址只會轉址，各語言的網址也一起排除。
         $neverCache = new ReflectionProperty( Preload::class, 'neverCache' );
         $GLOBALS['trp_enabled'] = true;

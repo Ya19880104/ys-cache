@@ -67,9 +67,10 @@ final class YSCacheInvalidation {
     ];
     /**
      * 版面共用的文章類型：內容會出現在任何頁面，變更時清除全站。可用 ys_cache_global_post_types 增減。只放後台才會寫入的類型：訪客瀏覽或送出
-     * 表單時寫入的（例如 MetForm 的 metform-entry）放進來，就會變成訪客清除全站。
+     * 表單時寫入的（例如 MetForm 的 metform-entry）放進來，就會變成訪客清除全站。這些類型沒有給訪客看的頁面（打開是 404 或轉址），
+     * 預載也依這份清單略過它們（YSCachePreload::contentTypes()）；篩選器加入的類型可能有自己的頁面，照常預載。
      */
-    private const GLOBAL_POST_TYPES = [
+    public const GLOBAL_POST_TYPES = [
         'custom_css', 'nav_menu_item', 'wp_block', 'wp_global_styles', 'wp_navigation', 'wp_template', 'wp_template_part',
         // 表單（Contact Form 7、WPForms、JetFormBuilder、Kadence、Mailchimp for WP、MetForm、Everest Forms、SureForms、Forminator）：
         // 欄位與設定印在每個放了這張表單的頁面裡。
