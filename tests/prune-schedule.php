@@ -102,20 +102,31 @@ namespace {
         unset( $GLOBALS['scheduled'][ $hook ] );
         return 1;
     }
+    // 選項資料表，與持久性物件快取裡的副本（$GLOBALS['cached']；沒有物件快取時是 null）。
     $GLOBALS['options'] = [];
+    $GLOBALS['cached'] = null;
     function wp_load_alloptions(): array {
-        return array_map( 'serialize', $GLOBALS['options'] );
+        return array_map( 'serialize', $GLOBALS['cached'] ?? $GLOBALS['options'] );
+    }
+    function wp_cache_delete( string $key, string $group = '' ): bool {
+        if ( [ $key, $group ] === [ 'alloptions', 'options' ] ) {
+            $GLOBALS['cached'] = null;
+        }
+        return true;
     }
     if ( ! function_exists( 'posix_geteuid' ) ) {
         function posix_geteuid(): int {
             return 1001;
         }
     }
+    /** 與 WordPress 相同：資料表裡沒有這個選項時直接返回，不碰物件快取。 */
     function delete_option( string $name ): bool {
         $GLOBALS['deleted'][] = $name;
-        $known = isset( $GLOBALS['options'][ $name ] );
-        unset( $GLOBALS['options'][ $name ] );
-        return $known;
+        if ( ! isset( $GLOBALS['options'][ $name ] ) ) {
+            return false;
+        }
+        unset( $GLOBALS['options'][ $name ], $GLOBALS['cached'][ $name ] );
+        return true;
     }
 
     require dirname( __DIR__ ) . '/src/YSCachePrune.php';
@@ -229,6 +240,12 @@ namespace {
         Prune::maintainSchedule();
         expect_same( [ [ 'ys_cache_web_store' ], true ], [ $leftovers()[0], $leftovers()[2] ], 'A file at that place is not ours' );
         unlink( $folder );
+        // 選項已經從資料表刪除，物件快取裡卻還有舊的一份（清除的同時，另一個請求把整批選項寫回去）：丟掉那一份，不會每個請求都再清一次。
+        $GLOBALS['cached'] = $GLOBALS['options'] + [ 'ys_cache_guard' => [ 'mode' => 'off' ] ];
+        Prune::maintainSchedule();
+        $GLOBALS['deleted'] = [];
+        Prune::maintainSchedule();
+        expect_same( [], $GLOBALS['deleted'], 'A stale copy in the object cache is cleaned once, not on every request' );
         // 更新後還沒有網頁請求就停用外掛（wp plugin deactivate）：之後沒有人會清，所以當場刪除。
         mkdir( $folder, 0700 );
         file_put_contents( $folder . '/config.json', 'x' );

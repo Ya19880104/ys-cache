@@ -4096,6 +4096,13 @@ $GLOBALS['home_base'] = '/blog';
 $GLOBALS['options']['home'] = 'https://store.example.test/blog';
 $purge( urls( '/models/', '/models/a100/', '/files/', '/', '/blogger/' ), 'WordPress in a sub-directory',
     [ home_url( '/models/' ), '/models/a100/', '/blog/files/', '/', '/blogger/' ] );
+// 子目錄的名稱是中文（網站位址存成中文或大寫的百分比編碼）：帶子目錄的路徑也不會再加一次。
+foreach ( [ '/部落格', '/%E9%83%A8%E8%90%BD%E6%A0%BC' ] as $directory ) {
+    $GLOBALS['options']['home'] = 'https://store.example.test' . $directory;
+    $GLOBALS['home_base'] = '/%e9%83%a8%e8%90%bd%e6%a0%bc';
+    $purge( urls( '/models/', '/files/', '/news/' ), 'a sub-directory with a Chinese name: ' . $directory,
+        [ $GLOBALS['options']['home'] . '/models/', '/部落格/files/', '/news/' ] );
+}
 unset( $GLOBALS['home_base'] );
 $GLOBALS['options']['home'] = 'https://store.example.test';
 

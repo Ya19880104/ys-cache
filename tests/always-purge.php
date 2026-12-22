@@ -343,6 +343,21 @@ $invSub->postSaved( 10, $GLOBALS['posts'][10], true, new WP_Post( 10, 'page', 'p
 $invSub->flush();
 expect_same( true, in_array( 'https://store.example.test/site/news/', $pageBatches[0], true ), 'Subdirectory always-purge URL avoids double prefix' );
 
+// 2e. 子目錄的名稱是中文：設定的路徑送出時是小寫的百分比編碼，與存成中文的網站位址比對時也不重複加前綴。
+$GLOBALS['home_url'] = $GLOBALS['options']['home'] = 'https://store.example.test/部落格';
+expect_same( true, YSCache::save( [ 'always_purge' => '/部落格/news/' ] ), 'A path below a Chinese sub-directory can be saved' );
+$pageBatches = [];
+$invChinese = new YSCacheInvalidation(
+    static function (): void {},
+    static function ( array $urls, bool $content ) use ( &$pageBatches ): bool { $pageBatches[] = $urls; return true; },
+    null,
+    [ YSCache::class, 'alwaysPurgePaths' ]
+);
+$invChinese->postSaved( 10, $GLOBALS['posts'][10], true, new WP_Post( 10, 'page', 'publish', 0, 'about', 0, '2026-01-01 00:00:00', 'Old' ) );
+$invChinese->flush();
+expect_same( [ 'https://store.example.test/%e9%83%a8%e8%90%bd%e6%a0%bc/news/' ],
+    array_values( array_filter( $pageBatches[0], static fn ( string $url ): bool => str_ends_with( $url, '/news/' ) ) ), 'A Chinese sub-directory is not added twice' );
+
 // 三、WP Rocket cache_purge_pages 匯入：只收不含 (.*) 或萬用字元的精確本站路徑，最多 50 行。
 $GLOBALS['options']['home'] = 'https://store.example.test';
 $imported = YSCacheImportSettings::convert( [

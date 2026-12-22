@@ -199,13 +199,18 @@ final class YSCache {
     /**
      * 外掛啟用時（register_activation_hook）：建立設定資料表。第一次安裝（還沒有存過設定），或停用外掛時快取是開著的（disable()
      * 記下的 resume），直接開啟快取：裝上去就快取，不必再到設定頁開啟。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
-     * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，記號留到下一次啟用。
-     * 最後與先前相同：需要提前快取時在 wp-config.php 開啟 WP_CACHE（也處理直接刪除外掛資料夾、設定仍是開啟的情況）。
+     * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，記號留到下一次啟用。移轉失敗、還沒還原時也不開啟：
+     * 我們的 advanced-cache.php 會擋住還原。
+     * 直接刪除外掛資料夾時 WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更沒有人清除，啟用時清掉舊副本。
+     * 最後，需要提前快取時在 wp-config.php 開啟 WP_CACHE。
      */
     public static function activate(): void {
         YSCacheSettingsRepo::install();
-        if ( ( ! YSCacheSettingsRepo::stored() || ! empty( self::settings( true )['resume'] ) ) && ! Migration\YSCacheImport::sourceActive() ) {
+        if ( ( ! YSCacheSettingsRepo::stored() || ! empty( self::settings( true )['resume'] ) ) &&
+            ! Migration\YSCacheImport::sourceActive() && ! Migration\YSCacheImport::pending() ) {
             self::enable();
+        } elseif ( ! empty( self::settings()['enabled'] ) ) {
+            YSCacheSettingsRepo::invalidate();
         }
         YSCacheWpConfig::ensure( self::settings( true ) );
     }

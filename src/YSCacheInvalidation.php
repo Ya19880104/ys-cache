@@ -603,7 +603,7 @@ final class YSCacheInvalidation {
 
     /**
      * 把本站路徑換成本站絕對網址（比照 YSCache::siteBase()，避免翻譯外掛改寫 home_url() 造成雙重前綴），完整網址照舊。WordPress 裝在
-     * 子目錄時，路徑帶不帶子目錄都可以。
+     * 子目錄時，路徑（都已經過 encodedPath()）帶不帶子目錄都可以。
      */
     private static function siteUrls( array $paths ): array {
         if ( $paths === [] ) {
@@ -623,7 +623,7 @@ final class YSCacheInvalidation {
         if ( isset( $site['port'] ) && (int) $site['port'] !== $defaultPort ) {
             $authority .= ':' . (int) $site['port'];
         }
-        $base = rtrim( $site['path'] ?? '', '/' );
+        $base = self::encodedPath( rtrim( $site['path'] ?? '', '/' ) );
         $urls = [];
         foreach ( $paths as $entry ) {
             if ( ! is_string( $entry ) ) {

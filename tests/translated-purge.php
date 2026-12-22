@@ -156,6 +156,19 @@ namespace {
     expect_same( null, $target->invoke( null, 'http://store.example.test:8080/x/', $languages, true ), 'Keep the strict scheme and port check for the site itself' );
     expect_same( null, $target->invoke( null, 'ftp://de.example.test/x/', $languages, true ), 'Only http and https language addresses' );
     expect_same( null, $target->invoke( null, 'http://de.example.test:8080/x/', [], false ), 'A language domain needs the language host list' );
+    // 其他外掛給的網址（YSCache::ownAddress()）：啟用的語言網域是本站的頁面，照給的寫法清除（CDN 上的副本在那個網域）；停用的不是。
+    $GLOBALS['wpdb'] = new class {
+        public string $prefix = 'wp_';
+        public function get_var( string $query ): string {
+            return '{"auto_detect":false}';
+        }
+    };
+    require dirname( __DIR__ ) . '/src/Database/YSCacheSettingsRepo.php';
+    $GLOBALS['language_domains'] = [ 'de_DE' => [ 'enabled' => true, 'domain' => 'https://de.example.test' ], 'fr_FR' => [ 'enabled' => false, 'domain' => 'https://fr.example.test' ] ];
+    expect_same( [ 'https://de.example.test/beispiel-seite/', null, 'https://store.example.test/x/' ],
+        array_map( [ YangSheep\Cache\YSCache::class, 'ownAddress' ], [ 'https://de.example.test/beispiel-seite/', 'https://fr.example.test/x/', 'https://store.example.test/x/' ] ),
+        'An address on an enabled language domain belongs to the site' );
+    unset( $GLOBALS['language_domains'], $GLOBALS['wpdb'] );
 
     // 網站的 scheme（siteBase()）：網站位址（home 選項）是 http、網頁由代理以 https 提供時，網站本身主機（不分大小寫）的請求沿用
     // home_url() 的 https。別的主機的請求保留網站本身的 scheme：別名主機的 HTTPS 請求不改網站的 http；Multiple Domains 存成 http://

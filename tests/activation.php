@@ -2,13 +2,19 @@
 // 啟用與停用外掛（YSCache::activate()、disable()）：
 // - 第一次安裝直接開啟快取。
 // - 停用時關閉快取、卸下讀取器；重新啟用時恢復成停用前的樣子：原本開著就開啟（與 WP Rocket 相同），原本關著就維持關閉。
-// - 期間換成別的頁面快取時不開啟；它不在了之後再啟用一次就恢復。啟用中的 WP Rocket 或 FlyingPress 交給自動移轉。
+// - 期間換成別的頁面快取時不開啟；它不在了之後再啟用一次就恢復。啟用中的 WP Rocket 或 FlyingPress 交給自動移轉，沒有完成的移轉
+//   先等它還原。
+// - 沒有經過停用（外掛資料夾被直接刪除）、設定仍是開啟的，啟用時也清掉舊副本。
 // - 之後在設定頁儲存過，就以那次的設定為準。
 
 namespace YangSheep\Cache\Migration {
     final class YSCacheImport {
         public static function sourceActive(): bool {
             return $GLOBALS['source'] ?? false;
+        }
+
+        public static function pending(): bool {
+            return $GLOBALS['pending'] ?? false;
         }
     }
 }
@@ -172,8 +178,9 @@ namespace {
     expect_same( [ true, true ], $activate(), 'Activating the plugin again brings the cache back' );
     // 停用期間的內容變更沒有人清除：恢復之前要清掉舊副本。
     expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'Copies from before the deactivation are cleared' );
-    expect_same( [ true, true ], $activate(), 'Activating it without a deactivation changes nothing' );
-    expect_same( [ 'table', 'wp-config on' ], $GLOBALS['log'], 'And clears nothing' );
+    // 外掛資料夾被直接刪除時，WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更同樣沒有人清除。
+    expect_same( [ true, true ], $activate(), 'Activating it without a deactivation keeps the cache on' );
+    expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'Copies from before the plugin folder went away are cleared too' );
 
     expect_same( true, YSCache::save( [ 'enabled' => false ] ), 'The cache is turned off in the settings' );
     YSCache::disable();
@@ -192,6 +199,11 @@ namespace {
     $GLOBALS['source'] = true;
     expect_same( [ false, false ], $activate(), 'An active WP Rocket or FlyingPress is left to the automatic import' );
     $GLOBALS['source'] = false;
+    // 移轉失敗、還沒還原（WP Rocket 已經停用）：開啟快取會佔住 advanced-cache.php，之後就還原不了。
+    $GLOBALS['pending'] = true;
+    expect_same( [ false, false ], $activate(), 'An unfinished import is rolled back first' );
+    $GLOBALS['pending'] = false;
+    expect_same( [ true, true ], $activate(), 'After that, the next activation brings the cache back' );
 
     // 恢復不了、之後在設定頁儲存成關閉：那次的設定算數。
     YSCache::enable();
