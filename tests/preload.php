@@ -1,6 +1,11 @@
 <?php
 
 namespace YangSheep\Cache {
+    /** 測試用的時鐘：比真的時間快 $GLOBALS['clock'] 秒（模擬頁面要好幾秒才回應，不必真的等）。 */
+    function microtime( bool $float = false ) {
+        return $float ? \microtime( true ) + ( $GLOBALS['clock'] ?? 0.0 ) : \microtime();
+    }
+
     final class YSCache {
         public static array $settings = [ 'early' => true, 'preload' => true, 'exclude_paths' => '' ];
 
@@ -424,6 +429,7 @@ namespace {
      */
     function wp_remote_get( string $url, array $args ) {
         $GLOBALS['remote'][] = [ $url, $args ];
+        $GLOBALS['clock'] = ( $GLOBALS['clock'] ?? 0.0 ) + ( $GLOBALS['page_seconds'] ?? 0.0 );
         $parts = parse_url( $url );
         $sent = (string) preg_replace_callback( '~%[0-9a-f]{2}~i', static fn ( array $octet ): string => strtoupper( $octet[0] ),
             $parts['path'] . ( isset( $parts['query'] ) ? '?' . $parts['query'] : '' ) );
@@ -2378,7 +2384,8 @@ namespace {
         YSCache::$settings['preload'] = true;
         expect_same( 1, YSCacheCatchUp::$kicks, 'Nothing is written or started while preloading is off' );
 
-        // 接力（FlyingPress 自我接力）：WP-Cron 跟不上、這一輪正常用完時間或頁數、還有工作、伺服器不慢、連續接力未滿 120 輪。
+        // 接力（FlyingPress 自我接力）：WP-Cron 跟不上、這一輪正常用完時間或頁數、還有工作、連續接力未滿 120 輪。頁面慢也接力，
+        // 只是接力的一輪做得比較少（見下面「慢的伺服器」）。
         $now = time();
         $relayState = static fn ( array $data ): array => Preload::normalize( $data + [ 'pending' => [ '/x/' => 1 ], 'cron_at' => $now - 900, 'cron_gap' => 900 ], $now );
         foreach ( [
@@ -2393,8 +2400,8 @@ namespace {
             [ [], 'slow', false, 'Slow responses end the chain' ],
             [ [], 'memory', false, 'Low memory ends the chain' ],
             [ [], '', false, 'Everything left is waiting for a retry' ],
-            [ [ 'pace' => 2.5 ], 'budget', false, 'The server responds slowly' ],
-            [ [ 'pace' => 2.0 ], 'budget', true, 'An average of 2 seconds is not slow' ],
+            [ [ 'pace' => 2.5 ], 'budget', true, 'Pages take 2.5 seconds' ],
+            [ [ 'pace' => 9.0 ], 'limit', true, 'Pages take 9 seconds' ],
             [ [ 'relays' => 120 ], 'budget', false, '120 relays in a row' ],
             [ [ 'relays' => 119 ], 'budget', true, '119 relays in a row' ],
             [ [ 'pending' => [] ], 'budget', false, 'Nothing left to do' ],
@@ -2438,6 +2445,32 @@ namespace {
         $state = Preload::readState( $directory );
         expect_same( [ 12, 2, 0, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_gap'] <= 62 ],
             'Leave the next run to WP-Cron once it runs every minute' );
+
+        // 慢的伺服器：頁面平均超過 2 秒時，迴路請求開始的一輪（接力、排入即開始、補作業）只用一半的時間，WP-Cron 開始的一輪照舊；
+        // 兩種都再依回應時間減少（budgetFor()），也都照常接力。平均 2 秒以下的網站不變。
+        YSCache::$settings['preload_pages'] = 45;
+        $round = static function ( bool $loopback, float $seconds ) use ( $directory ): array {
+            Store::invalidateAll( $directory );
+            Preload::enqueuePaths( array_map( static fn ( int $i ): string => '/slow-' . $i . '/', range( 1, 30 ) ) );
+            Preload::persist();
+            $state = Preload::readState( $directory );
+            $state = [ 'pace' => $seconds, 'last_run' => time(), 'run_at' => time() - 61, 'cron_at' => time() - 900, 'cron_gap' => 900, 'relays' => 0 ] + $state;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+            $GLOBALS['remote'] = [];
+            $GLOBALS['page_seconds'] = $seconds;
+            YSCacheCatchUp::$relays = 0;
+            if ( $loopback ) {
+                Preload::startedByLoopback();
+            }
+            Preload::run();
+            unset( $GLOBALS['page_seconds'], $GLOBALS['clock'] );
+            return [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays ];
+        };
+        expect_same( [ [ 12, 1 ], [ 6, 1 ], [ 27, 1 ], [ 27, 1 ], [ 2, 1 ] ],
+            [ $round( false, 3.0 ), $round( true, 3.0 ), $round( false, 1.5 ), $round( true, 1.5 ), $round( true, 8.0 ) ],
+            'On a slow server a run that a loopback request starts takes half the time, and the next one still follows' );
+        YSCache::$settings['preload_pages'] = 2;
+        $state = Preload::readState( $directory );
         // 迴路請求開始的一輪與上一輪開始至少隔 60 秒，設定的每分鐘頁數才成立（loopbackWait()）。
         expect_same( true, abs( $state['run_at'] - time() ) <= 2, 'Record when the run started rendering' );
         $now = time();

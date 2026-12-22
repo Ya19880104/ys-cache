@@ -87,6 +87,11 @@ final class YSCachePreload {
      */
     private const CRON_HEALTHY_SECONDS = 150;
     public const MAX_RELAYS = 120;
+    /**
+     * 頁面平均超過 2 秒時，迴路請求開始的一輪只用一半的時間（roundSeconds()）：WP-Cron 跟不上的網站原本每 5 到 15 分鐘才做一輪，
+     * 每分鐘接一輪時，伺服器大半的時間仍留給訪客。
+     */
+    private const SLOW_PACE = 2.0;
     /** 迴路請求開始的一輪與上一輪開始至少相隔幾秒（loopbackWait()）：同 WP-Cron 的排程，設定的「每分鐘頁數」才成立。 */
     public const RUN_SPACING = 60;
     /** 文章編輯畫面「不要快取這個頁面」存的 post meta（值是 '1'）；整批預載一次最多查 500 篇。 */
@@ -592,7 +597,8 @@ final class YSCachePreload {
                 $state['run_at'] = time();
                 return $state;
             } );
-            $summary = self::process( $directory, $fetch, $fresh, self::BUDGET_SECONDS - ( microtime( true ) - $started ), $maxPages, $delay, null, $exclude );
+            $budget = self::roundSeconds( self::recentPace( self::readState( $directory ) ), $loopback ) - ( microtime( true ) - $started );
+            $summary = self::process( $directory, $fetch, $fresh, $budget, $maxPages, $delay, null, $exclude );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。等著重新檢查的路徑（withFull()）不必
             // 等：一直轉址的網址很多、又常清除全站時，佇列可能永遠清不空。全部查完後，略過的路徑比上次檢查時少（有頁面恢復了）再檢查一次。
             $state = self::readState( $directory );
@@ -636,9 +642,10 @@ final class YSCachePreload {
      * 這一輪結束後要不要直接派送下一輪（接力，YSCacheCatchUp::relay()）。全部符合才接力：
      * - WP-Cron 跟不上：最近兩次由 WP-Cron 開始的預載相隔超過 150 秒，或最近一次已超過 150 秒（主機排程每 15 分鐘、
      *   停用 WP-Cron 又沒有主機排程、快取命中太多而沒有請求觸發 WP-Cron）。WP-Cron 每分鐘都有跑時照每分鐘一輪，不額外加重負載。
-     * - 佇列裡還有工作，而且這一輪是正常用完時間或頁數（不是錯誤、回應太慢或記憶體不足，那些情況交給下一次 WP-Cron）。
-     * - 伺服器不慢：平均回應時間 2 秒以內（超過時 pagesFor() 已在減量，不再連續跑）。
+     * - 佇列裡還有工作，而且這一輪是正常用完時間或頁數（不是錯誤、兩個回應超過 10 秒或記憶體不足，那些情況交給下一次 WP-Cron）。
      * - 連續接力不到 120 輪（約 2 小時）；WP-Cron 開始的一輪或佇列清空時重新計算。
+     * 頁面慢（平均超過 2 秒）也接力，只是每一輪做得比較少（roundSeconds()、budgetFor()）：不接力的話，主機排程每 15 分鐘才做一輪，
+     * 幾百頁的網站要一整天才補得完，期間訪客一直遇到沒有快取的頁面。
      *
      * @param array{stopped:string} $summary process() 的結果
      */
@@ -646,7 +653,17 @@ final class YSCachePreload {
         $cronKeepsUp = $state['cron_at'] > 0 && $now - $state['cron_at'] <= self::CRON_HEALTHY_SECONDS
             && $state['cron_gap'] > 0 && $state['cron_gap'] <= self::CRON_HEALTHY_SECONDS;
         return ! $cronKeepsUp && $state['pending'] !== [] && in_array( $summary['stopped'] ?? '', [ 'budget', 'limit' ], true )
-            && ( $state['pace'] === null || $state['pace'] <= 2.0 ) && $state['relays'] < self::MAX_RELAYS;
+            && $state['relays'] < self::MAX_RELAYS;
+    }
+
+    /** 這一輪最多用幾秒（之後 budgetFor() 再依回應時間減少）：頁面平均超過 2 秒時，迴路請求開始的一輪只用一半。 */
+    private static function roundSeconds( ?float $pace, bool $loopback ): float {
+        return $loopback && $pace !== null && $pace > self::SLOW_PACE ? self::BUDGET_SECONDS / 2 : self::BUDGET_SECONDS;
+    }
+
+    /** 上一輪留下的平均回應時間；超過 5 分鐘沒有更新就當成沒有，重新量。 */
+    private static function recentPace( array $state ): ?float {
+        return $state['last_run'] > 0 && time() - $state['last_run'] <= self::PACE_SECONDS ? $state['pace'] : null;
     }
 
     /**
@@ -854,7 +871,7 @@ final class YSCachePreload {
         ?callable $sleep = null, ?callable $exclude = null, ?callable $memoryFull = null ): array {
         $started = microtime( true );
         $state = self::readState( $directory );
-        $pace = $state['last_run'] > 0 && time() - $state['last_run'] <= self::PACE_SECONDS ? $state['pace'] : null;
+        $pace = self::recentPace( $state );
         $maxPages = self::pagesFor( $maxPages, $pace );
         $budget = self::budgetFor( $budget, $pace );
         $memoryFull ??= static fn (): bool => self::memoryFull();
