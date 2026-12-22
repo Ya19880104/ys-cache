@@ -1306,6 +1306,12 @@ namespace {
     expect_same( true, Integrations::shareableHtml( fixture_page( $jetForm . '</form>' ) ), 'A JetFormBuilder form without CSRF protection is shared' );
     expect_same( false, Integrations::shareableHtml( fixture_page( $jetForm . '<input type="hidden" name="_jfb_csrf_token" value="7c1e"></form>' ) ), 'A JetFormBuilder CSRF token is bound to the visitor who loaded the page' );
 
+    // 有條件地宣告：網頁子程序用自己的替身。
+    if ( ! function_exists( 'get_option' ) ) {
+        function get_option( string $name, $default = false ) {
+            return $name === 'home' ? 'https://store.example.test' : $default;
+        }
+    }
     // 頁面印出這次請求帶來的訪客身分（分析 cookie、IP、PHP session 裡的值）時不共用，例如表單的智慧標籤。
     $identity = static fn ( string $body, array $cookies = [], array $server = [], array $session = [] ): bool =>
         Integrations::printsRequestIdentity( fixture_page( $body ), $cookies, $server, $session );
@@ -1347,6 +1353,23 @@ namespace {
     expect_same( true, $identity( '<input type="hidden" name="csrf" value="a8f3c2e9d1b7465f">', [], [], [ 'plugin' => [ 'csrf' => 'a8f3c2e9d1b7465f' ] ] ), 'A token kept in the PHP session and printed in the page belongs to one visitor' );
     expect_same( false, $identity( '<a href="https://store.example.test/landing/">Landing</a>', [], [], [ 'landing' => 'https://store.example.test/landing/' ] ), 'Session URLs are page addresses, not identities' );
     expect_same( false, $identity( '<p>Shared page</p>', [], [], [ 'csrf' => 'a8f3c2e9d1b7465f' ] ), 'Session values that are not printed do not matter' );
+    // 登入外掛把訪客上一頁的網址存進 cookie（登入後要回到的頁面）：選單、麵包屑與 canonical 本來就會印出這些網址，不是訪客身分。
+    // 印在表單欄位裡的（表單智慧標籤帶出的到達頁）才是這位訪客的值；這一頁自己的網址人人相同。
+    $address = 'https://store.example.test/product-category/soap/';
+    $last = [ 'login_redirect_url' => $address ];
+    $menu = '<nav><a href="' . $address . '">Soap</a></nav><script type="application/ld+json">{"@id":"https:\/\/store.example.test\/product-category\/soap\/"}</script>';
+    $field = '<input type="hidden" name="landing" value="' . $address . '">';
+    expect_same( [ false, false ], [ $identity( $menu, $last ), $identity( $menu, [ 'login_redirect_url' => rawurlencode( $address ) ] ) ],
+        'The address of a page of this site kept in a cookie is not a visitor identity' );
+    expect_same( true, $identity( $menu . $field, $last ), 'A page address from a cookie printed in a form field belongs to that visitor' );
+    expect_same( false, $identity( $menu . $field, $last, [ 'REQUEST_URI' => '/product-category/soap/?utm_source=fb' ] ), 'The address of the page itself is the same for every visitor' );
+    foreach ( [ 'with a query string' => $address . '?key=9f8e7d6c5b4a', 'with a fragment' => $address . '#9f8e7d6c5b4a', 'with credentials' => 'https://jo:secret@store.example.test/soap/',
+        'of another site' => 'https://profile.example.org/members/jo/', 'of another port' => 'https://store.example.test:8443/members/jo/' ] as $label => $value ) {
+        expect_same( true, $identity( '<a href="' . $value . '">Continue</a>', [ 'fixture_last' => $value ] ), 'An address ' . $label . ' can carry a visitor identity' );
+    }
+    expect_same( [], $shareable( [ 'Set-Cookie: fixture_last=' . rawurlencode( $address ) . '; path=/' ], fixture_page( $menu ) ), 'A response cookie with the address of a page of this site does not make the render personal' );
+    expect_same( null, $shareable( [ 'Set-Cookie: fixture_last=' . rawurlencode( $address . '?key=9f8e7d6c5b4a' ) . '; path=/' ], fixture_page( '<a href="' . $address . '?key=9f8e7d6c5b4a">Continue</a>' ) ),
+        'A response cookie with an address that has a query string does' );
 
     echo "Early writer guard checks passed.\n";
 

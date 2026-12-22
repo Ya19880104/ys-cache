@@ -1274,8 +1274,9 @@ final class YSCacheIntegrations {
 				}
 			}
 			// 與請求 cookie 相同的比對：原樣、HTML 或 JSON 跳脫後出現在頁面上；電子郵件 6 個字元以上，其他 12 個字元以上。
+			// 本站某一頁的網址不算（siteAddress()）：把目前這一頁記進 cookie 的外掛，會讓每一頁都印著自己的 cookie 值。
 			$value = trim( trim( $pair[1] ), '"' );
-			foreach ( array_unique( [ $value, rawurldecode( $value ) ] ) as $candidate ) {
+			foreach ( self::siteAddress( $value ) !== null ? [] : array_unique( [ $value, rawurldecode( $value ) ] ) as $candidate ) {
 				if ( self::printsValue( $html, $candidate ) ) {
 					return null;
 				}
@@ -1338,7 +1339,8 @@ final class YSCacheIntegrations {
 			if ( ! is_string( $value ) || self::startsWithAny( (string) $name, self::NON_IDENTITY_REQUEST_COOKIES ) ) {
 				continue;
 			}
-			if ( self::printsValue( $html, $value ) || self::printsValue( $html, rawurldecode( $value ) ) ) {
+			$address = self::siteAddress( $value );
+			if ( $address !== null ? self::printsAddressField( $html, $address, $server ) : self::printsValue( $html, $value ) || self::printsValue( $html, rawurldecode( $value ) ) ) {
 				return true;
 			}
 		}
@@ -1366,6 +1368,28 @@ final class YSCacheIntegrations {
 			}
 		} );
 		return $printed;
+	}
+
+	/**
+	 * cookie 的值是本站某一頁的網址時回傳它，否則回傳 null。外掛常把上一頁或到達頁存進 cookie（登入後要回到的頁面），選單、麵包屑與
+	 * canonical 本來就會印出這些網址，不是訪客身分。帶查詢字串、片段、帳號或別的主機的網址可能帶著訪客的資料，不算。
+	 */
+	private static function siteAddress( string $value ): ?string {
+		$address = str_contains( $value, '://' ) ? $value : rawurldecode( $value );
+		if ( preg_match( '~\Ahttps?://([^/?#@\s]+)(?:/[^?#\s]*)?\z~i', $address, $parts ) !== 1 ) {
+			return null;
+		}
+		$home = (array) parse_url( (string) get_option( 'home', '' ) );
+		$hosts = [ strtolower( ( $home['host'] ?? '' ) . ( isset( $home['port'] ) ? ':' . $home['port'] : '' ) ), ...self::languageHosts() ];
+		return in_array( strtolower( $parts[1] ), $hosts, true ) ? $address : null;
+	}
+
+	/** 網址印在表單欄位裡（表單智慧標籤帶出的到達頁、登入後的轉址）：那是這位訪客的值。這一頁自己的網址人人相同，不算。 */
+	private static function printsAddressField( string $html, string $address, array $server ): bool {
+		$path = static fn ( string $url ): string => rtrim( rawurldecode( (string) parse_url( $url, PHP_URL_PATH ) ), '/' );
+		return self::printsValue( $html, $address )
+			&& preg_match( '~<input\b[^>]*?\bvalue\s*=\s*["\']?' . preg_quote( $address, '~' ) . '(?=["\'\s>])~i', $html ) === 1
+			&& $path( $address ) !== $path( is_string( $server['REQUEST_URI'] ?? null ) ? $server['REQUEST_URI'] : '' );
 	}
 
 	/**
