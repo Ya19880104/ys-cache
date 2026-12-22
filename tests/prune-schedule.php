@@ -3,7 +3,8 @@
 // - 本機 HTML 快取在用時排一個每小時的事件（只排一次），不用或停用外掛時取消。
 // - 每次執行對提前快取與內嵌快取各給 2 秒的預算，內嵌快取以設定的壽命判斷。
 // - 儲存區用不了（命令列是別的使用者、看到另一個暫存目錄）時什麼都不做。
-// - 0.2.0-beta.8～beta.12 的 DoS 觀察模式留下的選項、排程與紀錄資料夾刪除一次；沒開過的網站什麼都不碰，不跟隨連結。
+// - 0.2.0-beta.8～beta.12 的 DoS 觀察模式留下的選項、排程與紀錄資料夾：更新後第一個進到 WordPress 的網頁請求就刪除，不管本機快取有沒有在用；
+//   停用外掛時也刪。沒開過的網站什麼都不碰，不跟隨連結。
 // 檔案本身的清理見 tests/prune.php。
 
 namespace YangSheep\Cache {
@@ -44,9 +45,22 @@ namespace YangSheep\Cache {
         }
     }
 
+    /** 測試替身：這個程序的使用者（Windows 沒有 posix，下面另外定義全域函式讓 function_exists() 成立）。 */
+    function posix_geteuid(): int {
+        return 1001;
+    }
+
     final class YSCacheStorage {
         public static function directory(): string {
             return $GLOBALS['storage'];
+        }
+
+        public static function location(): string {
+            return $GLOBALS['storage'];
+        }
+
+        public static function commandLine(): bool {
+            return $GLOBALS['cli'] ?? false;
         }
 
         public static function prune( string $directory, int $ttl, float $budget = 2.0 ): int {
@@ -89,8 +103,13 @@ namespace {
         return 1;
     }
     $GLOBALS['options'] = [];
-    function get_option( string $name, $default = false ) {
-        return $GLOBALS['options'][ $name ] ?? $default;
+    function wp_load_alloptions(): array {
+        return array_map( 'serialize', $GLOBALS['options'] );
+    }
+    if ( ! function_exists( 'posix_geteuid' ) ) {
+        function posix_geteuid(): int {
+            return 1001;
+        }
     }
     function delete_option( string $name ): bool {
         $GLOBALS['deleted'][] = $name;
@@ -128,7 +147,7 @@ namespace {
     $GLOBALS['settings'] = [ 'enabled' => true ];
     Prune::maintainSchedule();
     Prune::cancel();
-    expect_same( [ 2, false ], [ $GLOBALS['cleared'], isset( $GLOBALS['scheduled']['ys_cache_prune'] ) ], 'Deactivation cancels it' );
+    expect_same( false, isset( $GLOBALS['scheduled']['ys_cache_prune'] ), 'Deactivation cancels it' );
 
     // 執行。
     $GLOBALS['storage'] = '/store';
@@ -163,43 +182,64 @@ namespace {
         foreach ( [ 'config.json', 'purges.tsv', 'cnt/2026122100-g0.json' ] as $file ) {
             file_put_contents( $folder . '/' . $file, 'x' );
         }
+        $GLOBALS['settings'] = [ 'enabled' => true ];
         $GLOBALS['scheduled'] = [ 'ys_cache_prune' => 1, 'ys_cache_guard_hourly' => 2 ];
         $GLOBALS['storage'] = $root . '/store';
         $GLOBALS['options'] = [ 'ys_cache_web_store' => 'x' ];
-        Prune::run();
+        Prune::maintainSchedule();
         expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune', 'ys_cache_guard_hourly' ], true ], $leftovers(), 'Without the setting nothing is touched' );
         $GLOBALS['options'] += array_fill_keys( $guard, [ 'mode' => 'observe' ] );
-        $GLOBALS['storage'] = '';
-        Prune::run();
-        expect_same( [ [ 'ys_cache_web_store', ...$guard ], [ 'ys_cache_prune', 'ys_cache_guard_hourly' ], true ], $leftovers(), 'A command line that cannot use the web storage leaves it to the next run' );
-        $GLOBALS['storage'] = $root . '/store';
+        $GLOBALS['cli'] = true;
+        Prune::maintainSchedule();
+        expect_same( [ [ 'ys_cache_web_store', ...$guard ], [ 'ys_cache_prune', 'ys_cache_guard_hourly' ], true ], $leftovers(),
+            'A command line may not see the web storage, so it leaves it to the next web request' );
+        $GLOBALS['cli'] = false;
         $GLOBALS['strangers'] = [ $folder ];
-        Prune::run();
-        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], 3 ], [ ...array_slice( $leftovers(), 0, 2 ), count( glob( $folder . '/{,*/}*.{json,tsv}', GLOB_BRACE ) ) ], 'A folder of another user is not ours' );
+        Prune::maintainSchedule();
+        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], 3 ], [ ...array_slice( $leftovers(), 0, 2 ), count( glob( $folder . '/{,*/}*.{json,tsv}', GLOB_BRACE ) ) ], 'A folder of another user stays' );
         $GLOBALS['strangers'] = [];
         // 連結只刪掉連結本身，不走進它指向的地方：紀錄資料夾本身是連結，或裡面有連結。
         foreach ( [ [ $folder, 3 ], [ $folder . '/cnt', 1 ] ] as [ $link, $left ] ) {
             $GLOBALS['options']['ys_cache_guard'] = [ 'mode' => 'observe' ];
             $GLOBALS['links'] = [ $link ];
-            Prune::run();
+            Prune::maintainSchedule();
             expect_same( $left, count( glob( $folder . '/{,*/}*.{json,tsv}', GLOB_BRACE ) ), 'A link is not followed: ' . basename( $link ) );
         }
         $GLOBALS['links'] = [];
+        // 本機快取沒有在用（交給 Nginx、YS CLOUD，或關掉 HTML 快取）：照樣清除。
+        $GLOBALS['settings'] = [ 'enabled' => true, 'delegated' => true ];
         $GLOBALS['options'] += array_fill_keys( $guard, [ 'mode' => 'observe' ] );
-        $GLOBALS['scheduled']['ys_cache_guard_hourly'] = 2;
+        $GLOBALS['scheduled'] = [ 'ys_cache_guard_hourly' => 2 ];
         $GLOBALS['deleted'] = [];
-        Prune::run();
-        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], false ], $leftovers(), 'The options, the hourly event and the folder are removed' );
+        Prune::maintainSchedule();
+        expect_same( [ [ 'ys_cache_web_store' ], [], false ], $leftovers(), 'The options, the hourly event and the folder are removed' );
         expect_same( 'ys_cache_guard', end( $GLOBALS['deleted'] ), 'The setting goes last: a run that stops halfway is repeated' );
         expect_same( true, is_dir( $root . '/store' ), 'The cache storage stays' );
+        // wp-cron.php 手上是這一輪開始時的清單：先刪掉的事件輪到它時會再排一次。設定已經沒有了，由事件自己清掉。
+        $GLOBALS['scheduled'] = [ 'ys_cache_prune' => 1, 'ys_cache_guard_hourly' => 2 ];
+        [ $callback, $priority ] = $GLOBALS['actions']['ys_cache_guard_hourly'][0] ?? [ static fn () => null, 10 ];
+        $callback();
+        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], false ], $leftovers(), 'An event that WordPress scheduled again removes itself' );
         // 只有選項、沒有資料夾（開過又關掉）；資料夾的位置是檔案時（不是我們的）不動它。
         $GLOBALS['options']['ys_cache_guard'] = [ 'mode' => 'off' ];
-        Prune::run();
-        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], false ], $leftovers(), 'Only the setting is left' );
+        Prune::maintainSchedule();
+        expect_same( [ 'ys_cache_web_store' ], $leftovers()[0], 'Only the setting is left' );
         file_put_contents( $folder, 'x' );
         $GLOBALS['options']['ys_cache_guard'] = [ 'mode' => 'off' ];
-        Prune::run();
-        expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], true ], $leftovers(), 'A file at that place is not ours' );
+        Prune::maintainSchedule();
+        expect_same( [ [ 'ys_cache_web_store' ], true ], [ $leftovers()[0], $leftovers()[2] ], 'A file at that place is not ours' );
+        unlink( $folder );
+        // 更新後還沒有網頁請求就停用外掛（wp plugin deactivate）：之後沒有人會清，所以當場刪除。
+        mkdir( $folder, 0700 );
+        file_put_contents( $folder . '/config.json', 'x' );
+        $GLOBALS['cli'] = true;
+        $GLOBALS['options'] += array_fill_keys( $guard, [ 'mode' => 'observe' ] );
+        $GLOBALS['scheduled'] = [ 'ys_cache_prune' => 1, 'ys_cache_guard_hourly' => 2 ];
+        Prune::cancel();
+        expect_same( [ [ 'ys_cache_web_store' ], [], false ], $leftovers(), 'Deactivation removes everything, also from the command line' );
+        $GLOBALS['scheduled'] = [ 'ys_cache_guard_hourly' => 2 ];
+        Prune::cancel();
+        expect_same( [], $GLOBALS['scheduled'], 'Also an event that WordPress scheduled again after the setting was gone' );
     } finally {
         foreach ( [ '/store-guard/cnt/2026122100-g0.json', '/store-guard/purges.tsv', '/store-guard/config.json', '/store-guard' ] as $file ) {
             is_file( $root . $file ) && unlink( $root . $file );

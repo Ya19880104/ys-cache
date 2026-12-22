@@ -801,24 +801,6 @@ final class YSCacheEarlyRequest {
         return $value === $host || ( ! str_contains( $host, ':' ) && $value === $host . ':443' );
     }
 
-    /** 查詢字串只含追蹤參數時回傳 true；空查詢字串（`/?`）視為沒有參數。 */
-    public static function onlyIgnoredParams( string $query, array $extra = [] ): bool {
-        if ( strlen( $query ) > 4096 ) {
-            return false;
-        }
-        foreach ( explode( '&', $query ) as $pair ) {
-            if ( $pair === '' ) {
-                continue;
-            }
-            $name = strtolower( rawurldecode( str_replace( '+', ' ', explode( '=', $pair, 2 )[0] ) ) );
-            if ( $name === '' || ( ! in_array( $name, self::IGNORED_PARAMS, true ) && ! in_array( $name, $extra, true )
-                && ! self::matches( $name, self::IGNORED_PARAM_PREFIXES ) ) ) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     /** 變體只分裝置（與 wp_is_mobile() 一致），加上可選的語言建議，以及翻譯服務抓原文頁時的語言（TRANSLATION_HEADERS）。 */
     public static function variant( array $server, array $config ): ?string {
         $agent = (string) ( $server['HTTP_USER_AGENT'] ?? '' );

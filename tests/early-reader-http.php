@@ -119,6 +119,14 @@ try {
     expect_same( null, $header( $plain, 'content-encoding' ), 'Decompress for clients without gzip' );
     expect_same( $html, $plain['body'], 'Plain body is the exact HTML' );
 
+    // 讀取器執行之前，防火牆或 wp-config.php 的程式已經改過狀態碼、加上自己的標頭或開始了工作階段：交給 WordPress，不以快取的 200 蓋掉。
+    foreach ( [ 'session data' => 200, 'open session' => 200, 'status' => 403, 'header' => 200 ] as $state => $status ) {
+        foreach ( [ '/hello/', '/?wc-ajax=get_refreshed_fragments' ] as $uri ) {
+            $early = $fetch( $uri, [ 'X-Test-State: ' . $state ] );
+            expect_same( [ $status, null, 'WORDPRESS' ], [ $early['status'], $header( $early, 'x-ys-cache' ), $early['body'] ], 'Leave ' . $uri . ' to WordPress when it starts with: ' . $state );
+        }
+    }
+
     $etag = (string) $header( $gzip, 'etag' );
     $revalidated = $fetch( '/hello/', [ 'If-None-Match: ' . $etag, 'Cache-Control: max-age=0' ] );
     expect_same( 304, $revalidated['status'], 'Answer a reload with a matching ETag with 304' );

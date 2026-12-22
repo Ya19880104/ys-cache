@@ -15,14 +15,21 @@ final class YSCachePrune {
     public const HOOK = 'ys_cache_prune';
     /** 每個儲存區的時間預算（秒）。 */
     private const BUDGET = 2.0;
+    /** 拿掉的 DoS 觀察模式每小時的事件，見 removeObservation()。 */
+    private const OBSERVATION_HOOK = 'ys_cache_guard_hourly';
 
     public static function register(): void {
         add_action( self::HOOK, [ self::class, 'run' ], 10, 0 );
         add_action( 'init', [ self::class, 'maintainSchedule' ], 20, 0 );
+        // 事件比設定晚走時由它自己清掉：wp-cron.php 手上是這一輪開始時的清單，中途被刪掉的事件輪到時，WordPress 會再排一次。
+        add_action( self::OBSERVATION_HOOK, static function (): void {
+            wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
+        }, 10, 0 );
     }
 
-    /** 依設定排程或取消；只讀排程清單（自動載入的選項），不碰儲存區。 */
+    /** 依設定排程或取消；只讀排程清單與自動載入的選項，不碰儲存區。 */
     public static function maintainSchedule(): void {
+        self::removeObservation();
         $next = wp_next_scheduled( self::HOOK );
         if ( YSCache::usesLocalHtml( YSCache::settings() ) ) {
             if ( ! $next ) {
@@ -33,8 +40,10 @@ final class YSCachePrune {
         }
     }
 
-    /** 停用外掛：取消排程。 */
+    /** 停用外掛：取消排程。觀察模式的紀錄這時也要刪，之後沒有人會清。 */
     public static function cancel(): void {
+        self::removeObservation( true );
+        wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
         wp_clear_scheduled_hook( self::HOOK );
     }
 
@@ -54,7 +63,6 @@ final class YSCachePrune {
         if ( $base === '' ) {
             return $removed;
         }
-        self::removeObservation( $base . '-guard', $base );
         if ( YSCacheEarly::wanted( $settings ) ) {
             $early = YSCacheEarly::directory();
             if ( $early !== '' ) {
@@ -67,17 +75,20 @@ final class YSCachePrune {
 
     /**
      * 0.2.0-beta.8～beta.12 的 DoS 觀察模式已經拿掉：開過它的網站留下的紀錄資料夾（儲存區旁）、每小時的事件與選項，在這裡刪除一次。
-     * 以設定（ys_cache_guard）判斷開過沒有，最後才刪它：中途停下來時由下一次接著做。資料夾要是真的、與儲存區屬於同一個使用者
-     * （共用的 /tmp 可能有別人建立的同名資料夾）。
+     * 以設定（ys_cache_guard，自動載入，所以沒開過的網站不多一次查詢）判斷開過沒有，最後才刪它：中途停下來時由下一次接著做。
+     * 命令列可能看到另一個暫存目錄，留給網頁請求；停用外掛時（$leaving）沒有下一次，看得到多少就刪多少。只刪屬於這個程序的使用者的
+     * 資料夾：共用的 /tmp 可能有別人建立的同名資料夾。
      */
-    private static function removeObservation( string $folder, string $base ): void {
-        if ( get_option( 'ys_cache_guard' ) === false ) {
+    private static function removeObservation( bool $leaving = false ): void {
+        if ( ! isset( wp_load_alloptions()['ys_cache_guard'] ) || ( ! $leaving && YSCacheStorage::commandLine() ) ) {
             return;
         }
-        if ( ! is_link( $folder ) && is_dir( $folder ) && fileowner( $folder ) === fileowner( $base ) ) {
+        $store = YSCacheStorage::location();
+        $folder = $store . '-guard';
+        if ( $store !== '' && is_dir( $folder ) && ( ! function_exists( 'posix_geteuid' ) || fileowner( $folder ) === posix_geteuid() ) ) {
             self::removeTree( $folder );
         }
-        wp_clear_scheduled_hook( 'ys_cache_guard_hourly' );
+        wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
         foreach ( [ '_rev', '_state', '_secret', '_runtime', '_learned', '_stats', '' ] as $suffix ) {
             delete_option( 'ys_cache_guard' . $suffix );
         }

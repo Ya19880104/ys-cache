@@ -485,7 +485,6 @@ final class YSCacheInvalidation {
             // 這些頁面等自己的快取到期。
         }
         if ( $everywhere ) {
-            $this->mark();
             ( $this->invalidate )();
             return;
         }

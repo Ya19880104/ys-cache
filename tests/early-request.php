@@ -313,6 +313,7 @@ foreach ( [
     expect_same( 'header', Request::fragmentsRequest( array_replace( $fragmentsServer, $override ), [], $fragmentsConfig ), 'Hand the fragments to WooCommerce with ' . $label );
 }
 expect_same( 'host', Request::fragmentsRequest( array_replace( $fragmentsServer, [ 'HTTPS' => '' ] ), [], $fragmentsConfig ), 'Only over HTTPS' );
+expect_same( 'agent', Request::fragmentsRequest( array_replace( $fragmentsServer, [ 'HTTP_USER_AGENT' => 'ExampleBot/1.0' ] ), [], $fragmentsConfig + [ 'deny_agents' => [ 'ExampleBot' ] ] ), 'Honor excluded agents for the fragments' );
 foreach ( [
     'without WooCommerce' => [ $fragmentsServer, $config + [ 'home_path' => '/' ] ],
     'another endpoint' => [ array_replace( $fragmentsServer, [ 'REQUEST_URI' => '/?wc-ajax=add_to_cart', 'QUERY_STRING' => 'wc-ajax=add_to_cart' ] ), $fragmentsConfig ],

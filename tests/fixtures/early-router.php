@@ -8,6 +8,24 @@ if ( isset( $_SERVER['HTTP_X_TEST_HEADER_CALLBACK'] ) ) {
         header( 'X-Test-Firewall: kept' );
     } );
 }
+// 讀取器執行之前已經有的狀態（X-Test-State），來自 wp-config.php 或 auto_prepend_file 的程式。
+switch ( $_SERVER['HTTP_X_TEST_STATE'] ?? '' ) {
+    case 'session data':
+        $_SESSION = [ 'visitor' => 1 ];
+        break;
+    case 'open session':
+        ini_set( 'session.save_path', sys_get_temp_dir() );
+        ini_set( 'session.use_cookies', '0' );
+        session_cache_limiter( '' );
+        session_start();
+        break;
+    case 'status':
+        http_response_code( 403 );
+        break;
+    case 'header':
+        header( 'X-Test-Firewall: 1' );
+        break;
+}
 $levels = ob_get_level();
 $read = require dirname( __DIR__, 2 ) . '/templates/early-cache.php';
 $read( [
