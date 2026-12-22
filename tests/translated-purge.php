@@ -86,6 +86,33 @@ namespace {
     expect_same( 'https://store.example.test:8443/de/hallo/', YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $port, 'de_DE', 'https://store.example.test:8443/hello/' ),
         'Keep the scheme of the same host and port' );
 
+    // 固定網址結尾沒有斜線的網站（/%postname%）：TranslatePress 替各語言的網址一律補上結尾斜線，網站再把它轉址到沒有斜線的網址。
+    // 預載要排入、CDN 要清除的是轉址後的網址；各語言的首頁本來就有斜線。
+    $slashes = new class {
+        public function get_url_for_language( $language, $url, $tag ) {
+            [ $address, $query ] = array_pad( explode( '?', $url, 2 ), 2, '' );
+            return rtrim( (string) preg_replace( '~^(https://[^/]+(?:/blog)?)~', '$1/en', $address ), '/' ) . '/' . ( $query === '' ? '' : '?' . $query );
+        }
+    };
+    $variants = static fn ( array $urls ): array => array_map( static fn ( string $url ) => YangSheep\Cache\YSCacheIntegrations::urlForLanguage( $slashes, 'en_US', $url ), $urls );
+    $GLOBALS['home_option'] = 'https://store.example.test';
+    $GLOBALS['wp_rewrite'] = (object) [ 'pagination_base' => 'page', 'use_trailing_slashes' => false ];
+    expect_same( [ 'https://store.example.test/en/about', 'https://store.example.test/en/news/a.html', 'https://store.example.test/en/about?product=1' ],
+        $variants( [ 'https://store.example.test/about', 'https://store.example.test/news/a.html', 'https://store.example.test/about?product=1' ] ),
+        'A site without trailing slashes gets translated addresses without them' );
+    expect_same( [ 'https://store.example.test/en/', 'https://store.example.test/en/', 'https://store.example.test/en/feed/' ],
+        $variants( [ 'https://store.example.test/', 'https://store.example.test', 'https://store.example.test/feed/' ] ),
+        'The home page of a language and an address that already ends with a slash keep it' );
+    $GLOBALS['home_option'] = 'https://store.example.test/blog';
+    expect_same( [ 'https://store.example.test/blog/en/', 'https://store.example.test/blog/en/about' ],
+        $variants( [ 'https://store.example.test/blog', 'https://store.example.test/blog/about' ] ), 'The home page of a site in a subdirectory keeps its slash' );
+    $GLOBALS['home_option'] = 'https://store.example.test';
+    $GLOBALS['wp_rewrite']->use_trailing_slashes = true;
+    expect_same( [ 'https://store.example.test/en/about/' ], $variants( [ 'https://store.example.test/about' ] ), 'A site with trailing slashes keeps the address of TranslatePress' );
+    $GLOBALS['wp_rewrite'] = null;
+    expect_same( [ 'https://store.example.test/en/about/' ], $variants( [ 'https://store.example.test/about' ] ), 'Without rewrite rules the address stays as TranslatePress returns it' );
+    unset( $GLOBALS['home_option'] );
+
     // TranslatePress 停用後「不翻譯某些路徑」的設定仍留在資料庫，判斷它的函式已經不在：當成沒有這項設定。
     $GLOBALS['trp_advanced'] = [ 'translateable_content' => [ 'option' => 'include', 'paths' => '/about/' ] ];
     expect_same( null, YangSheep\Cache\YSCacheIntegrations::plainAddress( 'https://store.example.test/hello/' ), 'Ignore path rules left behind by a deactivated TranslatePress' );

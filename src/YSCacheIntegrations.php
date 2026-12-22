@@ -358,7 +358,21 @@ final class YSCacheIntegrations {
 				$variant = $from['scheme'] . substr( $variant, strlen( $to['scheme'] ) );
 			}
 		}
-		return $variant;
+		return is_string( $variant ) ? self::withoutAddedSlash( $variant, $url ) : $variant;
+	}
+
+	/**
+	 * 固定網址結尾沒有斜線的網站（/%postname%）：TranslatePress 替各語言的網址一律補上結尾斜線，網站再把它轉址到沒有斜線的網址。
+	 * 預載會只拿到轉址，CDN 清除的也不是訪客看到的網址，所以照原網址拿掉補上的斜線。各語言的首頁與原本就有斜線的網址不動。
+	 */
+	private static function withoutAddedSlash( string $variant, string $url ): string {
+		global $wp_rewrite;
+		$path = (string) parse_url( $url, PHP_URL_PATH );
+		if ( ( $wp_rewrite->use_trailing_slashes ?? true ) || str_ends_with( $path, '/' ) || $path === self::homePath() ) {
+			return $variant;
+		}
+		$address = substr( $variant, 0, strcspn( $variant, '?#' ) );
+		return rtrim( $address, '/' ) . substr( $variant, strlen( $address ) );
 	}
 
 	/**
