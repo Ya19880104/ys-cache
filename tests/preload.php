@@ -2386,15 +2386,16 @@ namespace {
 
         // 接力（FlyingPress 自我接力）：WP-Cron 跟不上、這一輪正常用完時間或頁數、還有工作、連續接力未滿 120 輪。平均 10 秒以內都接力。
         $now = time();
-        $relayState = static fn ( array $data ): array => Preload::normalize( $data + [ 'pending' => [ '/x/' => 1 ], 'cron_at' => $now - 900, 'cron_gap' => 900 ], $now );
+        $relayState = static fn ( array $data ): array => Preload::normalize( $data + [ 'pending' => [ '/x/' => 1 ], 'cron_at' => $now - 900, 'cron_starts' => 1 ], $now );
         foreach ( [
             [ [], 'budget', true, 'WP-Cron runs every 15 minutes' ],
             [ [], 'limit', true, 'The page limit was reached' ],
-            [ [ 'cron_at' => $now - 60, 'cron_gap' => 60 ], 'budget', false, 'WP-Cron runs every minute' ],
-            [ [ 'cron_at' => $now - 60, 'cron_gap' => 150 ], 'budget', false, 'WP-Cron runs every 150 seconds' ],
-            [ [ 'cron_at' => $now - 200, 'cron_gap' => 60 ], 'budget', true, 'WP-Cron stopped running' ],
-            [ [ 'cron_at' => $now - 30, 'cron_gap' => 0 ], 'budget', true, 'Only one WP-Cron run seen so far' ],
-            [ [ 'cron_at' => 0, 'cron_gap' => 0 ], 'budget', true, 'WP-Cron never started preload' ],
+            [ [ 'cron_at' => $now - 60, 'cron_starts' => 3 ], 'budget', false, 'WP-Cron runs every minute' ],
+            [ [ 'cron_at' => $now - 150, 'cron_starts' => 3 ], 'budget', false, 'WP-Cron runs every 150 seconds' ],
+            [ [ 'cron_at' => $now - 151, 'cron_starts' => 3 ], 'budget', true, 'WP-Cron stopped running' ],
+            [ [ 'cron_at' => $now - 30, 'cron_starts' => 1 ], 'budget', true, 'Only one WP-Cron run seen so far' ],
+            [ [ 'cron_at' => $now - 30, 'cron_starts' => 2 ], 'budget', true, 'Two WP-Cron runs close together' ],
+            [ [ 'cron_at' => 0, 'cron_starts' => 0 ], 'budget', true, 'WP-Cron never started preload' ],
             [ [], 'error', false, 'A server error ends the chain' ],
             [ [], 'slow', false, 'Slow responses end the chain' ],
             [ [], 'memory', false, 'Low memory ends the chain' ],
@@ -2408,8 +2409,8 @@ namespace {
         ] as [ $data, $stopped, $expected, $label ] ) {
             expect_same( $expected, Preload::shouldRelay( $relayState( $data ), [ 'stopped' => $stopped ], $now ), 'Relay: ' . $label );
         }
-        expect_same( [ 0, 0, 0, 120 ], [ Preload::normalize( [ 'cron_at' => 'x' ], $now )['cron_at'], Preload::normalize( [ 'cron_gap' => -5 ], $now )['cron_gap'],
-            Preload::normalize( [], $now )['relays'], Preload::normalize( [ 'relays' => 500 ], $now )['relays'] ], 'Keep only valid WP-Cron timing and relay counts' );
+        expect_same( [ 0, 0, 3, 0, 120 ], [ Preload::normalize( [ 'cron_at' => 'x' ], $now )['cron_at'], Preload::normalize( [ 'cron_starts' => -5 ], $now )['cron_starts'],
+            Preload::normalize( [ 'cron_starts' => 99 ], $now )['cron_starts'], Preload::normalize( [], $now )['relays'], Preload::normalize( [ 'relays' => 500 ], $now )['relays'] ], 'Keep only valid WP-Cron timing and relay counts' );
         // 實際執行：WP-Cron 每 15 分鐘才跑一次時，WP-Cron 開始的一輪用完頁數就接力，迴路請求開始的下一輪也接力；
         // WP-Cron 恢復每分鐘執行後不再接力，連續接力的輪數歸零。
         @unlink( $directory . '/preload.json' );
@@ -2425,7 +2426,7 @@ namespace {
         $GLOBALS['remote'] = [];
         Preload::run();
         $state = Preload::readState( $directory );
-        expect_same( [ 4, 1, 1, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_gap'] >= 900 ],
+        expect_same( [ 4, 1, 1, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_starts'] === 1 ],
             'A WP-Cron run that used up its pages relays when WP-Cron runs every 15 minutes' );
         expect_same( true, abs( $state['cron_at'] - time() ) <= 2, 'Record when WP-Cron started preload' );
         // 迴路請求開始的一輪（開始預載的端點、補作業）拿到鎖後再確認間隔：上一輪開始不到一分鐘就不跑。
@@ -2439,11 +2440,39 @@ namespace {
         Preload::run();
         $state = Preload::readState( $directory );
         expect_same( [ 8, 2, 2 ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'] ], 'The relayed run relays again' );
+        // 兩次 WP-Cron 剛好靠得很近不算跟得上（部署時手動執行 wp cron event run，前後正好有主機排程；訪客觸發的 WP-Cron 落在主機排程
+        // 旁邊）：不接力的話，佇列要停到下一次主機排程，可能是 15 分鐘或 1 小時。連續三次都在 150 秒內才交給 WP-Cron。
+        $noteCron = new ReflectionMethod( Preload::class, 'noteCron' );
+        $starts = static function ( int $before, int $gap ) use ( $noteCron, $directory, $now ): int {
+            $state = Preload::readState( $directory );
+            $state['cron_at'] = $gap === 0 ? 0 : $now - $gap;
+            $state['cron_starts'] = $before;
+            file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+            $noteCron->invoke( null, $directory, $now );
+            return Preload::readState( $directory )['cron_starts'];
+        };
+        expect_same( [ 1, 2, 3, 3, 1, 3 ], [ $starts( 0, 0 ), $starts( 1, 115 ), $starts( 2, 150 ), $starts( 3, 60 ), $starts( 3, 151 ), $starts( 3, 29 ) ],
+            'Count WP-Cron runs in a row: at most 150 seconds apart, repeats within 30 seconds left out, up to three' );
+        $GLOBALS['remote'] = [];
+        YSCacheCatchUp::$relays = 0;
+        $state = Preload::readState( $directory );
+        $state['cron_at'] = time() - 115;
+        $state['cron_starts'] = 1;
+        file_put_contents( $directory . '/preload.json', json_encode( $state ) );
+        Preload::run();
+        $state = Preload::readState( $directory );
+        expect_same( [ 4, 1, 1, 2 ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_starts'] ],
+            'A manual WP-Cron run next to the server cron job still relays' );
+        Preload::enqueuePaths( array_map( static fn ( int $i ): string => '/relay-again-' . $i . '/', range( 1, 8 ) ) );
+        Preload::persist();
+        $GLOBALS['remote'] = [];
+        YSCacheCatchUp::$relays = 0;
+        $state = Preload::readState( $directory );
         $state['cron_at'] = time() - 60;
         file_put_contents( $directory . '/preload.json', json_encode( $state ) );
         Preload::run();
         $state = Preload::readState( $directory );
-        expect_same( [ 12, 2, 0, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_gap'] <= 62 ],
+        expect_same( [ 4, 0, 0, 3 ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_starts'] ],
             'Leave the next run to WP-Cron once it runs every minute' );
 
         // 慢的伺服器：每一輪照樣用滿 40 秒，不論由誰開始。一次只送一個請求，頁面越慢，同樣的時間本來就做得越少；時間再減，慢的網站
@@ -2454,7 +2483,7 @@ namespace {
             Preload::enqueuePaths( array_map( static fn ( int $i ): string => '/slow-' . $i . '/', range( 1, 30 ) ) );
             Preload::persist();
             $state = Preload::readState( $directory );
-            $state = [ 'pace' => $seconds, 'last_run' => time(), 'run_at' => time() - 61, 'cron_at' => time() - 900, 'cron_gap' => 900, 'relays' => 0 ] + $state;
+            $state = [ 'pace' => $seconds, 'last_run' => time(), 'run_at' => time() - 61, 'cron_at' => time() - 900, 'cron_starts' => 1, 'relays' => 0 ] + $state;
             file_put_contents( $directory . '/preload.json', json_encode( $state ) );
             $GLOBALS['remote'] = [];
             $GLOBALS['page_seconds'] = $seconds;
@@ -2633,7 +2662,7 @@ namespace {
             $state = Preload::readState( $directory );
             $state['run_at'] = time() - 61;
             $state['cron_at'] = time() - 900;
-            $state['cron_gap'] = 900;
+            $state['cron_starts'] = 1;
             $state['relays'] = 0;
             file_put_contents( $directory . '/preload.json', json_encode( $state ) );
             $GLOBALS['doing_cron'] = $doingCron;

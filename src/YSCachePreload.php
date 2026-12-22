@@ -81,10 +81,11 @@ final class YSCachePreload {
     private const MAX_PACE = 120.0;
     private const MEMORY_SHARE = 0.9;
     /**
-     * 接力（shouldRelay()）：最近兩次由 WP-Cron 開始的預載相隔 150 秒以內、最近一次也在 150 秒內，就算 WP-Cron 跟得上，不接力；
+     * 接力（shouldRelay()）：WP-Cron 連續開始三次預載、每次相隔 150 秒以內，最近一次也在 150 秒內，就算 WP-Cron 跟得上，不接力；
      * 連續接力最多 120 輪（每輪至少隔一分鐘，約 2 小時），之後交回 WP-Cron。
      */
     private const CRON_HEALTHY_SECONDS = 150;
+    private const CRON_HEALTHY_STARTS = 3;
     public const MAX_RELAYS = 120;
     /** 迴路請求開始的一輪與上一輪開始至少相隔幾秒（loopbackWait()）：同 WP-Cron 的排程，設定的「每分鐘頁數」才成立。 */
     public const RUN_SPACING = 60;
@@ -634,8 +635,9 @@ final class YSCachePreload {
 
     /**
      * 這一輪結束後要不要直接派送下一輪（接力，YSCacheCatchUp::relay()）。全部符合才接力：
-     * - WP-Cron 跟不上：最近兩次由 WP-Cron 開始的預載相隔超過 150 秒，或最近一次已超過 150 秒（主機排程每 15 分鐘、
-     *   停用 WP-Cron 又沒有主機排程、快取命中太多而沒有請求觸發 WP-Cron）。WP-Cron 每分鐘都有跑時照每分鐘一輪，不額外加重負載。
+     * - WP-Cron 跟不上：還沒有連續三次在 150 秒內開始預載，或最近一次已超過 150 秒（主機排程每 15 分鐘、停用 WP-Cron 又沒有主機
+     *   排程、快取命中太多而沒有請求觸發 WP-Cron）。WP-Cron 每分鐘都有跑時照每分鐘一輪，不額外加重負載。只看兩次會誤判：手動執行
+     *   wp cron event run 或訪客觸發的 WP-Cron 剛好落在主機排程旁邊時，佇列會停到下一次主機排程。
      * - 佇列裡還有工作，而且這一輪是正常用完時間或頁數（不是錯誤、兩個回應超過 10 秒或記憶體不足，那些情況交給下一次 WP-Cron）。
      * - 平均回應時間 10 秒以內：更慢的伺服器不再加上每分鐘一輪。
      * - 連續接力不到 120 輪（約 2 小時）；WP-Cron 開始的一輪或佇列清空時重新計算。
@@ -646,7 +648,7 @@ final class YSCachePreload {
      */
     public static function shouldRelay( array $state, array $summary, int $now ): bool {
         $cronKeepsUp = $state['cron_at'] > 0 && $now - $state['cron_at'] <= self::CRON_HEALTHY_SECONDS
-            && $state['cron_gap'] > 0 && $state['cron_gap'] <= self::CRON_HEALTHY_SECONDS;
+            && $state['cron_starts'] >= self::CRON_HEALTHY_STARTS;
         return ! $cronKeepsUp && $state['pending'] !== [] && in_array( $summary['stopped'] ?? '', [ 'budget', 'limit' ], true )
             && ( $state['pace'] === null || $state['pace'] <= self::SLOW_SECONDS ) && $state['relays'] < self::MAX_RELAYS;
     }
@@ -728,14 +730,15 @@ final class YSCachePreload {
         return ! $free;
     }
 
-    /** 記下 WP-Cron 開始的這一輪：與上一次相隔多久（同一分鐘內重複的不算），並重新計算連續接力的輪數。 */
+    /** 記下 WP-Cron 開始的這一輪：連續第幾次在 150 秒內開始（30 秒內重複的不算），並重新計算連續接力的輪數。 */
     private static function noteCron( string $directory, int $now ): void {
         $state = self::readState( $directory );
         if ( $state['cron_at'] > 0 && $now - $state['cron_at'] < 30 ) {
             return;
         }
         self::mutate( $directory, static function ( array $state ) use ( $now ): array {
-            $state['cron_gap'] = $state['cron_at'] > 0 && $now > $state['cron_at'] ? $now - $state['cron_at'] : 0;
+            $inTime = $now - $state['cron_at'] <= self::CRON_HEALTHY_SECONDS;
+            $state['cron_starts'] = $inTime ? min( self::CRON_HEALTHY_STARTS, $state['cron_starts'] + 1 ) : 1;
             $state['cron_at'] = $now;
             $state['relays'] = 0;
             return $state;
@@ -2133,9 +2136,9 @@ final class YSCachePreload {
             // 學到的網址與平均回應時間不屬於某個外掛版本，升級後保留；淘汰舊網址由 absorbSeen() 與 visited() 負責。
             'seen'          => self::seenItems( $data['seen'] ?? null, $now ),
             'pace'          => self::paceValue( $data['pace'] ?? null ),
-            // WP-Cron 開始的上一輪（時間與再上一輪相隔的秒數）與連續接力的輪數（shouldRelay()）。
+            // WP-Cron 開始的上一輪、連續幾次在 150 秒內開始，與連續接力的輪數（shouldRelay()）。
             'cron_at'       => self::number( $data['cron_at'] ?? 0 ),
-            'cron_gap'      => self::number( $data['cron_gap'] ?? 0 ),
+            'cron_starts'   => min( self::CRON_HEALTHY_STARTS, self::number( $data['cron_starts'] ?? 0 ) ),
             'relays'        => min( self::MAX_RELAYS, self::number( $data['relays'] ?? 0 ) ),
             // 上一輪開始渲染的時間（loopbackWait()）。
             'run_at'        => self::number( $data['run_at'] ?? 0 ),
