@@ -166,7 +166,7 @@ namespace {
         function is_singular() { return false; }
         function is_front_page() { return false; }
         function post_password_required() { return false; }
-        function get_option( string $name, $default = false ) { return $GLOBALS['fixture_options'][ $name ] ?? $default; }
+        function get_option( string $name, $default = false ) { return $GLOBALS['fixture_options'][ $name ] ?? ( $name === 'home' ? 'https://' . FIXTURE_HOST : $default ); }
         function get_site_option( string $name, $default = false ) { return $default; }
         function wp_parse_url( string $url, int $component = -1 ) { return parse_url( $url, $component ); }
         // TranslatePress Multiple Domains 在語言網域的請求把 home_url() 換成語言網域（fixture_home_host）。
@@ -863,6 +863,13 @@ namespace {
                 }
             }
         }
+        // 流量來源外掛（HandL UTM Grabber）在 init 把這一頁與上一頁的網址寫進 $_COOKIE 與回應 cookie，之後印在連結與表單裡。
+        if ( str_starts_with( $path, '/remembers-' ) ) {
+            foreach ( [ 'fixture_url' => 'https://' . FIXTURE_HOST . $_SERVER['REQUEST_URI'], 'fixture_ref' => (string) ( $_SERVER['HTTP_REFERER'] ?? '' ) ] as $remembered => $value ) {
+                $_COOKIE[ $remembered ] = $value;
+                header( 'Set-Cookie: ' . $remembered . '=' . rawurlencode( $value ) . '; path=/', false );
+            }
+        }
         $cache->captureGeneration();
         // do_action( 'wp' )：查詢物件已知、PixelYourSite 開 session 之前。
         $cache->reviewSharedRender();
@@ -1167,6 +1174,9 @@ namespace {
                 . '<input type="hidden" name="wpforms[id]" value="6"><input type="hidden" name="url_referer" value="' . htmlspecialchars( (string) ( $_SERVER['HTTP_REFERER'] ?? '' ) ) . '"><button type="submit">送出</button></form>' );
         } elseif ( $path === '/member-printed/' ) {
             echo fixture_page( '<script>var member = {"session":"' . htmlspecialchars( (string) ( $_COOKIE['swpm_session'] ?? '' ) ) . '"};</script>' );
+        } elseif ( str_starts_with( $path, '/remembers-' ) ) {
+            echo fixture_page( '<link rel="canonical" href="' . htmlspecialchars( $_COOKIE['fixture_url'] ) . '"><input type="hidden" name="page" value="' . htmlspecialchars( $_COOKIE['fixture_url'] ) . '">'
+                . ( $path === '/remembers-referer/' ? '<a href="' . htmlspecialchars( $_COOKIE['fixture_ref'] ) . '">回上一頁</a>' : '' ) );
         } elseif ( $path === '/form-identity/' ) {
             echo fixture_page( '<form class="frm-fluent-form"><input type="hidden" name="ga" value="' . htmlspecialchars( (string) ( $_COOKIE['_ga'] ?? '' ) ) . '"></form>' );
         } elseif ( $path === '/fluent-form/' ) {
@@ -1301,8 +1311,8 @@ namespace {
     // 先快取：回應 cookie 一律不存入共用副本，只有代表這次渲染已個人化的 cookie 才讓回應不寫入。
     $state = [ 'wordpress_logged_in_', 'woocommerce_items_in_cart', 'fixture_private_' ];
     $plain = fixture_page( '<p>Shared page</p>' );
-    $shareable = static fn ( array $headers, string $html = '' ): ?array =>
-        Integrations::shareableResponseHeaders( $headers, $html === '' ? $plain : $html, $state, $now );
+    $shareable = static fn ( array $headers, string $html = '', array $server = [] ): ?array =>
+        Integrations::shareableResponseHeaders( $headers, $html === '' ? $plain : $html, $state, $now, $server );
     expect_same( $base, $shareable( [ $base[0], 'Set-Cookie: PHPSESSID=abc123; path=/; HttpOnly', $base[1] ] ), 'A new PHP session cookie is left out of the shared copy' );
     expect_same( $base, $shareable( [ $base[0], 'Set-Cookie: ys_ec_session=0f0e0d0c0b0a09080706050403020100; path=/', $base[1] ] ), 'An unrelated session identity is left out' );
     expect_same( $base, $shareable( [ $base[0], 'Set-Cookie: woocommerce_items_in_cart=deleted; Max-Age=0; path=/', $base[1] ] ), 'Deleting a state cookie is harmless' );
@@ -1330,12 +1340,6 @@ namespace {
     expect_same( true, Integrations::shareableHtml( fixture_page( $jetForm . '</form>' ) ), 'A JetFormBuilder form without CSRF protection is shared' );
     expect_same( false, Integrations::shareableHtml( fixture_page( $jetForm . '<input type="hidden" name="_jfb_csrf_token" value="7c1e"></form>' ) ), 'A JetFormBuilder CSRF token is bound to the visitor who loaded the page' );
 
-    // 有條件地宣告：網頁子程序用自己的替身。
-    if ( ! function_exists( 'get_option' ) ) {
-        function get_option( string $name, $default = false ) {
-            return $name === 'home' ? 'https://store.example.test' : $default;
-        }
-    }
     // 頁面印出這次請求帶來的訪客身分（分析 cookie、IP、PHP session 裡的值）時不共用，例如表單的智慧標籤。
     $identity = static fn ( string $body, array $cookies = [], array $server = [], array $session = [] ): bool =>
         Integrations::printsRequestIdentity( fixture_page( $body ), $cookies, $server, $session );
@@ -1377,23 +1381,30 @@ namespace {
     expect_same( true, $identity( '<input type="hidden" name="csrf" value="a8f3c2e9d1b7465f">', [], [], [ 'plugin' => [ 'csrf' => 'a8f3c2e9d1b7465f' ] ] ), 'A token kept in the PHP session and printed in the page belongs to one visitor' );
     expect_same( false, $identity( '<a href="https://store.example.test/landing/">Landing</a>', [], [], [ 'landing' => 'https://store.example.test/landing/' ] ), 'Session URLs are page addresses, not identities' );
     expect_same( false, $identity( '<p>Shared page</p>', [], [], [ 'csrf' => 'a8f3c2e9d1b7465f' ] ), 'Session values that are not printed do not matter' );
-    // 登入外掛把訪客上一頁的網址存進 cookie（登入後要回到的頁面）：選單、麵包屑與 canonical 本來就會印出這些網址，不是訪客身分。
-    // 印在表單欄位裡的（表單智慧標籤帶出的到達頁）才是這位訪客的值；這一頁自己的網址人人相同。
+    // 外掛常把目前這一頁的網址記進 cookie（流量來源、登入後要回到的頁面），而每一頁都印著自己的網址（canonical、選單、隱藏欄位）：這個值每位
+    // 訪客都一樣，不是訪客身分。別的頁面的網址是這位訪客去過的地方，印在哪裡都算。
     $address = 'https://store.example.test/product-category/soap/';
-    $last = [ 'login_redirect_url' => $address ];
-    $menu = '<nav><a href="' . $address . '">Soap</a></nav><script type="application/ld+json">{"@id":"https:\/\/store.example.test\/product-category\/soap\/"}</script>';
-    $field = '<input type="hidden" name="landing" value="' . $address . '">';
-    expect_same( [ false, false ], [ $identity( $menu, $last ), $identity( $menu, [ 'login_redirect_url' => rawurlencode( $address ) ] ) ],
-        'The address of a page of this site kept in a cookie is not a visitor identity' );
-    expect_same( true, $identity( $menu . $field, $last ), 'A page address from a cookie printed in a form field belongs to that visitor' );
-    expect_same( false, $identity( $menu . $field, $last, [ 'REQUEST_URI' => '/product-category/soap/?utm_source=fb' ] ), 'The address of the page itself is the same for every visitor' );
-    foreach ( [ 'with a query string' => $address . '?key=9f8e7d6c5b4a', 'with a fragment' => $address . '#9f8e7d6c5b4a', 'with credentials' => 'https://jo:secret@store.example.test/soap/',
-        'of another site' => 'https://profile.example.org/members/jo/', 'of another port' => 'https://store.example.test:8443/members/jo/' ] as $label => $value ) {
-        expect_same( true, $identity( '<a href="' . $value . '">Continue</a>', [ 'fixture_last' => $value ] ), 'An address ' . $label . ' can carry a visitor identity' );
+    $own = [ 'HTTP_HOST' => 'store.example.test', 'REQUEST_URI' => '/product-category/soap/?utm_source=fb' ];
+    $printed = '<link rel="canonical" href="' . $address . '"><input type="hidden" name="landing" value="' . $address . '">';
+    foreach ( [ 'as is' => $address, 'encoded' => rawurlencode( $address ), 'without the last slash' => rtrim( $address, '/' ) ] as $label => $value ) {
+        expect_same( [ false, [] ], [ $identity( $printed, [ 'fixture_last' => $value ], $own ), $shareable( [ 'Set-Cookie: fixture_last=' . $value . '; path=/' ], fixture_page( $printed ), $own ) ],
+            'The address of the page itself (' . $label . ') is the same for every visitor' );
     }
-    expect_same( [], $shareable( [ 'Set-Cookie: fixture_last=' . rawurlencode( $address ) . '; path=/' ], fixture_page( $menu ) ), 'A response cookie with the address of a page of this site does not make the render personal' );
-    expect_same( null, $shareable( [ 'Set-Cookie: fixture_last=' . rawurlencode( $address . '?key=9f8e7d6c5b4a' ) . '; path=/' ], fixture_page( '<a href="' . $address . '?key=9f8e7d6c5b4a">Continue</a>' ) ),
-        'A response cookie with an address that has a query string does' );
+    $chinese = 'https://store.example.test/%e8%82%a5%e7%9a%82/';
+    expect_same( false, $identity( '<link rel="canonical" href="' . $chinese . '">', [ 'fixture_last' => $chinese ], [ 'HTTP_HOST' => 'store.example.test', 'REQUEST_URI' => '/%E8%82%A5%E7%9A%82/' ] ),
+        'Browsers and WordPress write the percent-encoding of the same address in different cases' );
+    foreach ( [ 'a link' => '<a href="' . $address . '">Back</a>', 'a field' => '<input type="hidden" name="back" value="' . $address . '">', 'a text area' => '<textarea>From ' . $address . '</textarea>',
+        'a script' => '<script>var back = {"url":"https:\/\/store.example.test\/product-category\/soap\/"};</script>', 'a longer address' => '<a href="' . $address . '?login=ok">Back</a>' ] as $label => $body ) {
+        foreach ( [ 'on another page' => [ 'REQUEST_URI' => '/contact/' ] + $own, 'without the address of the request' => [] ] as $where => $server ) {
+            expect_same( [ true, null ], [ $identity( $body, [ 'fixture_last' => $address ], $server ), $shareable( [ 'Set-Cookie: fixture_last=' . rawurlencode( $address ) . '; path=/' ], fixture_page( $body ), $server ) ],
+                'An address printed in ' . $label . ' ' . $where . ' tells where that visitor was' );
+        }
+    }
+    foreach ( [ 'a query string' => $address . '?key=9f8e7d6c5b4a', 'a fragment' => $address . '#9f8e7d6c5b4a', 'credentials' => 'https://jo:secret@store.example.test/product-category/soap/',
+        'another host' => 'https://en.store.example.test/product-category/soap/', 'another port' => 'https://store.example.test:8443/product-category/soap/' ] as $label => $value ) {
+        expect_same( [ true, null ], [ $identity( '<a href="' . $value . '">Continue</a>', [ 'fixture_last' => $value ], $own ),
+            $shareable( [ 'Set-Cookie: fixture_last=' . rawurlencode( $value ) . '; path=/' ], fixture_page( '<a href="' . $value . '">Continue</a>' ), $own ) ], 'The path of the page itself with ' . $label . ' can carry a visitor identity' );
+    }
 
     echo "Early writer guard checks passed.\n";
 
@@ -1955,6 +1966,12 @@ namespace {
         expect_same( true, is_array( $stored( '/form-identity/' ) ), 'The cookieless render of that page is stored' );
         $bypassed( $fetch( '/form-ip/', [ 'CF-Connecting-IP: 198.51.100.23' ] ), 'A form that prints the visitor\'s IP address' );
         expect_same( null, $stored( '/form-ip/' ), 'A render with a printed client IP is not stored' );
+        // 外掛把這一頁自己的網址記進 cookie 再印出來：訪客與預載的渲染都照常寫入。印出這位訪客的上一頁時不寫入。
+        expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( '/remembers-page/' ), 'x-ys-cache' ), $header( $fetch( '/remembers-page/' ), 'x-ys-cache' ) ], 'A page that prints its own address from a cookie is cached' );
+        expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( '/remembers-page-preloaded/', [ 'X-YS-Cache-Preload: fixture' ] ), 'x-ys-cache' ), $header( $fetch( '/remembers-page-preloaded/' ), 'x-ys-cache' ) ],
+            'Preload stores a page that prints its own address from a cookie' );
+        $bypassed( $fetch( '/remembers-referer/', [ 'Referer: https://' . FIXTURE_HOST . '/members/jane-doe/' ] ), 'A page that prints the previous page of that visitor' );
+        expect_same( null, $stored( '/remembers-referer/' ), 'A render with the previous page of that visitor is not stored' );
         // 讀取端先關掉 session 的快取限制器，看到的禁止快取標頭一定是外掛自己送的，不論與 session_start() 的先後。
         foreach ( [
             '/reflected-cookie/' => 'A page that prints the new cookie value',
