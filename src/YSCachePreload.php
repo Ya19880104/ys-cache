@@ -75,11 +75,10 @@ final class YSCachePreload {
     private const SEEN_SECONDS = 2592000;
     /**
      * 依回應時間調速（WP Rocket 的負載保護）：平均回應時間（pace()）超過 5 分鐘沒有更新就重新量，與 WP Rocket 把平均存在 5 分鐘的
-     * 暫存裡相同。調速後每輪至少 10 秒；記憶體用到 memory_limit 的 90% 就結束這一輪（同 Action Scheduler）。
+     * 暫存裡相同。記憶體用到 memory_limit 的 90% 就結束這一輪（同 Action Scheduler）。
      */
     private const PACE_SECONDS = 300;
     private const MAX_PACE = 120.0;
-    private const MIN_BUDGET_SECONDS = 10.0;
     private const MEMORY_SHARE = 0.9;
     /**
      * 接力（shouldRelay()）：最近兩次由 WP-Cron 開始的預載相隔 150 秒以內、最近一次也在 150 秒內，就算 WP-Cron 跟得上，不接力；
@@ -87,11 +86,6 @@ final class YSCachePreload {
      */
     private const CRON_HEALTHY_SECONDS = 150;
     public const MAX_RELAYS = 120;
-    /**
-     * 頁面平均超過 2 秒時，迴路請求開始的一輪只用一半的時間（roundSeconds()）：WP-Cron 跟不上的網站原本每 5 到 15 分鐘才做一輪，
-     * 每分鐘接一輪時，伺服器大半的時間仍留給訪客。
-     */
-    private const SLOW_PACE = 2.0;
     /** 迴路請求開始的一輪與上一輪開始至少相隔幾秒（loopbackWait()）：同 WP-Cron 的排程，設定的「每分鐘頁數」才成立。 */
     public const RUN_SPACING = 60;
     /** 文章編輯畫面「不要快取這個頁面」存的 post meta（值是 '1'）；整批預載一次最多查 500 篇。 */
@@ -597,7 +591,7 @@ final class YSCachePreload {
                 $state['run_at'] = time();
                 return $state;
             } );
-            $budget = self::roundSeconds( self::recentPace( self::readState( $directory ) ), $loopback ) - ( microtime( true ) - $started );
+            $budget = self::BUDGET_SECONDS - ( microtime( true ) - $started );
             $summary = self::process( $directory, $fetch, $fresh, $budget, $maxPages, $delay, null, $exclude );
             // 整批預載跑完後檢查一次實際覆蓋率：每個候選路徑的桌機與手機版是否都有可送出的副本。等著重新檢查的路徑（withFull()）不必
             // 等：一直轉址的網址很多、又常清除全站時，佇列可能永遠清不空。全部查完後，略過的路徑比上次檢查時少（有頁面恢復了）再檢查一次。
@@ -645,8 +639,8 @@ final class YSCachePreload {
      * - 佇列裡還有工作，而且這一輪是正常用完時間或頁數（不是錯誤、兩個回應超過 10 秒或記憶體不足，那些情況交給下一次 WP-Cron）。
      * - 平均回應時間 10 秒以內：更慢的伺服器不再加上每分鐘一輪。
      * - 連續接力不到 120 輪（約 2 小時）；WP-Cron 開始的一輪或佇列清空時重新計算。
-     * 頁面慢（平均超過 2 秒）也接力，只是每一輪做得比較少（roundSeconds()、budgetFor()）：不接力的話，主機排程每 15 分鐘才做一輪，
-     * 幾百頁的網站要一整天才補得完，期間訪客一直遇到沒有快取的頁面。
+     * 頁面慢（平均超過 2 秒）也接力，每一輪的時間也不減：不接力的話，主機排程每 15 分鐘才做一輪，幾百頁的網站要一整天才補得完，
+     * 期間訪客一直遇到沒有快取的頁面。
      *
      * @param array{stopped:string} $summary process() 的結果
      */
@@ -655,11 +649,6 @@ final class YSCachePreload {
             && $state['cron_gap'] > 0 && $state['cron_gap'] <= self::CRON_HEALTHY_SECONDS;
         return ! $cronKeepsUp && $state['pending'] !== [] && in_array( $summary['stopped'] ?? '', [ 'budget', 'limit' ], true )
             && ( $state['pace'] === null || $state['pace'] <= self::SLOW_SECONDS ) && $state['relays'] < self::MAX_RELAYS;
-    }
-
-    /** 這一輪最多用幾秒（之後 budgetFor() 再依回應時間減少）：頁面平均超過 2 秒時，迴路請求開始的一輪只用一半。 */
-    private static function roundSeconds( ?float $pace, bool $loopback ): float {
-        return $loopback && $pace !== null && $pace > self::SLOW_PACE ? self::BUDGET_SECONDS / 2 : self::BUDGET_SECONDS;
     }
 
     /** 上一輪留下的平均回應時間；超過 5 分鐘沒有更新就當成沒有，重新量。 */
@@ -859,9 +848,10 @@ final class YSCachePreload {
      * 規則與對象，只看之後才勾選「不要快取這個頁面」的文章；兩份都沒有的（單頁清除排入的網址、之後才發布或改了網址的內容）依規則、
      * 內容類型與「不要快取這個頁面」判斷。
      *
-     * 依回應時間調速（WP Rocket 的負載保護）：上一輪留下的平均回應時間（pace()，5 分鐘內的才算）換算成這一輪的頁數與時間
-     * （pagesFor()、budgetFor()），伺服器越慢做得越少；這一輪每個請求的時間再併入平均。記憶體用到 memory_limit 的 90% 時，
-     * 送出下一個請求前結束這一輪（stopped 是 memory），佇列留到下一輪。
+     * 依回應時間調速（WP Rocket 的負載保護）：上一輪留下的平均回應時間（pace()，5 分鐘內的才算）換算成這一輪最多做幾頁
+     * （pagesFor()），伺服器越慢越少；這一輪每個請求的時間再併入平均。時間不跟著減：WP Rocket 的請求同時送出好幾個，這裡一次只送
+     * 一個，最多佔用一個 PHP 程序渲染，頁面越慢，同樣的時間本來就做得越少。記憶體用到 memory_limit 的 90% 時，送出下一個請求前
+     * 結束這一輪（stopped 是 memory），佇列留到下一輪。
      *
      * @param callable(int):void|null                                                               $sleep   等待微秒數，預設 usleep()。
      * @param callable(string,bool):bool|null                                                       $exclude 項目是否要移出佇列（第二個參數：在 listed 清單裡）。
@@ -874,7 +864,6 @@ final class YSCachePreload {
         $state = self::readState( $directory );
         $pace = self::recentPace( $state );
         $maxPages = self::pagesFor( $maxPages, $pace );
-        $budget = self::budgetFor( $budget, $pace );
         $memoryFull ??= static fn (): bool => self::memoryFull();
         $summary = [ 'checked' => 0, 'requests' => 0, 'rendered' => 0, 'skipped' => 0, 'error' => '', 'stopped' => '' ];
         $failure = null;
@@ -1089,17 +1078,6 @@ final class YSCachePreload {
             return $maxPages;
         }
         return min( $maxPages, max( 5, (int) round( $maxPages * self::paceShare( $pace ) ) ) );
-    }
-
-    /**
-     * 這一輪可用的時間：乘上同一個比例，最少 10 秒（剩下的時間本來就更少時照剩下的）。預載一次只送一個請求、每輪 40 秒，預設的 45 頁
-     * 在 40 秒內本來就做不完，伺服器變慢時只減頁數不會少做，所以時間也一起減。
-     */
-    public static function budgetFor( float $budget, ?float $pace ): float {
-        if ( $pace === null ) {
-            return $budget;
-        }
-        return min( $budget, max( self::MIN_BUDGET_SECONDS, round( $budget * self::paceShare( $pace ), 1 ) ) );
     }
 
     /** 併入一個請求的秒數後的平均回應時間：指數移動平均 0.7 × 舊平均 + 0.3 × 這次（同 WP Rocket），沒有舊平均時就是這次。 */

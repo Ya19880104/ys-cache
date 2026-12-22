@@ -307,7 +307,12 @@ namespace {
         return $GLOBALS['doing_cron'] ?? false;
     }
 
+    /** 每一輪在送出第一個請求前呼叫：$GLOBALS['prepare_seconds'] 模擬整理預載清單花掉的時間（只算一次）。 */
     function get_locale(): string {
+        if ( isset( $GLOBALS['prepare_seconds'] ) ) {
+            $GLOBALS['clock'] = ( $GLOBALS['clock'] ?? 0.0 ) + $GLOBALS['prepare_seconds'];
+            unset( $GLOBALS['prepare_seconds'] );
+        }
         return 'zh_TW';
     }
 
@@ -2201,11 +2206,6 @@ namespace {
             [ 200, 5.0, 133 ], [ 200, 20.0, 22 ], [ 3, 20.0, 3 ], [ 1, 5.0, 1 ], [ PHP_INT_MAX, 20.0, PHP_INT_MAX ] ] as [ $max, $pace, $expected ] ) {
             expect_same( $expected, Preload::pagesFor( $max, $pace ), 'Pages per run for ' . $max . ' at ' . var_export( $pace, true ) . ' seconds' );
         }
-        // 時間也乘上同一個比例（預設 45 頁在 40 秒內本來就做不完，只減頁數不會少做），最少 10 秒；剩下的時間本來就更少時照剩下的。
-        foreach ( [ [ 40.0, null, 40.0 ], [ 40.0, 2.0, 40.0 ], [ 40.0, 5.0, 26.7 ], [ 40.0, 8.0, 13.3 ], [ 40.0, 10.0, 10.0 ], [ 40.0, 20.0, 10.0 ],
-            [ 5.0, 10.0, 5.0 ], [ 0.0, 5.0, 0.0 ] ] as [ $budget, $pace, $expected ] ) {
-            expect_same( $expected, Preload::budgetFor( $budget, $pace ), 'Time budget for ' . $budget . ' seconds at ' . var_export( $pace, true ) . ' seconds' );
-        }
         expect_same( [ 2.0, 5.0, 0.1, 0.001, 120.0 ], [ Preload::pace( null, 2.0 ), Preload::pace( 2.0, 12.0 ), Preload::pace( null, 0.1 ), Preload::pace( null, 0.0 ), Preload::pace( null, 500.0 ) ],
             'Average response times like WP Rocket' );
         foreach ( [ 'x', -1, 0, 121, [ 1 ] ] as $bad ) {
@@ -2384,8 +2384,7 @@ namespace {
         YSCache::$settings['preload'] = true;
         expect_same( 1, YSCacheCatchUp::$kicks, 'Nothing is written or started while preloading is off' );
 
-        // 接力（FlyingPress 自我接力）：WP-Cron 跟不上、這一輪正常用完時間或頁數、還有工作、連續接力未滿 120 輪。頁面慢也接力，
-        // 只是接力的一輪做得比較少（見下面「慢的伺服器」）。
+        // 接力（FlyingPress 自我接力）：WP-Cron 跟不上、這一輪正常用完時間或頁數、還有工作、連續接力未滿 120 輪。平均 10 秒以內都接力。
         $now = time();
         $relayState = static fn ( array $data ): array => Preload::normalize( $data + [ 'pending' => [ '/x/' => 1 ], 'cron_at' => $now - 900, 'cron_gap' => 900 ], $now );
         foreach ( [
@@ -2447,8 +2446,8 @@ namespace {
         expect_same( [ 12, 2, 0, true ], [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays, $state['relays'], $state['cron_gap'] <= 62 ],
             'Leave the next run to WP-Cron once it runs every minute' );
 
-        // 慢的伺服器：頁面平均超過 2 秒時，迴路請求開始的一輪（接力、排入即開始、補作業）只用一半的時間，WP-Cron 開始的一輪照舊；
-        // 兩種都再依回應時間減少（budgetFor()），也都照常接力。平均 2 秒以下的網站不變。
+        // 慢的伺服器：每一輪照樣用滿 40 秒，不論由誰開始。一次只送一個請求，頁面越慢，同樣的時間本來就做得越少；時間再減，慢的網站
+        // 清空後要好幾小時才補得滿（0.2.0-beta.13：平均 4.5 秒、424 頁的網站每分鐘只做 2 頁）。
         YSCache::$settings['preload_pages'] = 45;
         $round = static function ( bool $loopback, float $seconds ) use ( $directory ): array {
             Store::invalidateAll( $directory );
@@ -2467,9 +2466,11 @@ namespace {
             unset( $GLOBALS['page_seconds'], $GLOBALS['clock'] );
             return [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays ];
         };
-        expect_same( [ [ 12, 1 ], [ 6, 1 ], [ 27, 1 ], [ 27, 1 ], [ 2, 1 ] ],
-            [ $round( false, 3.0 ), $round( true, 3.0 ), $round( false, 1.5 ), $round( true, 1.5 ), $round( true, 8.0 ) ],
-            'On a slow server a run that a loopback request starts takes half the time, and the next one still follows' );
+        expect_same( [ [ 14, 1 ], [ 14, 1 ], [ 27, 1 ], [ 27, 1 ], [ 5, 1 ], [ 5, 1 ] ],
+            [ $round( false, 3.0 ), $round( true, 3.0 ), $round( false, 1.5 ), $round( true, 1.5 ), $round( false, 8.0 ), $round( true, 8.0 ) ],
+            'A run takes its full 40 seconds on a slow server too, whoever starts it, and the next one follows' );
+        $GLOBALS['prepare_seconds'] = 25.0;
+        expect_same( [ 10, 1 ], $round( true, 1.5 ), 'The time a run spends on the list of pages counts toward its 40 seconds' );
         YSCache::$settings['preload_pages'] = 2;
         $state = Preload::readState( $directory );
         // 迴路請求開始的一輪與上一輪開始至少隔 60 秒，設定的每分鐘頁數才成立（loopbackWait()）。
