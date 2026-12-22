@@ -184,6 +184,13 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         return;
     }
 
+    if ( $path === '/__blocksy/' ) {
+        YangSheep\Cache\YSCache::instance();
+        $cb = $GLOBALS['fixture_filters']['blocksy:cache-manager:page-is-cached'][10][0] ?? null;
+        echo json_encode( [ 'cached' => is_callable( $cb ) ? [ $cb( false ), $cb( true ) ] : null ] );
+        return;
+    }
+
     register_shutdown_function( static function (): void {
         for ( $levels = ob_get_level(); $levels > 0; $levels-- ) {
             ob_end_flush();
@@ -401,5 +408,11 @@ expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: nginx' ] ), 'Delegated Nginx 
 expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: litespeed' ] ), 'LiteSpeed mode leaves comment cookie lifetime unchanged' );
 expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: enhance' ] ), 'Delegated YS CLOUD mode leaves comment cookie lifetime unchanged' );
 expect_same( 30000000, $cookie( [ 'X-Fixture-Mode: local', 'X-Fixture-Blocking: 1' ] ), 'Yielding to another cache plugin leaves comment cookie lifetime unchanged' );
+
+// ===== Blocksy 問網站有沒有頁面快取：有的話才在瀏覽器裡更新依訪客而不同的部分 =====
+foreach ( [ 'local' => true, 'early' => true, 'nginx' => true, 'enhance' => true, 'litespeed' => true, 'disabled' => false ] as $mode => $cached ) {
+    [ $body ] = http_get( $address, '/__blocksy/', [ 'X-Fixture-Mode: ' . $mode ] );
+    expect_same( [ $cached, true ], json_decode( $body, true )['cached'] ?? null, 'Tell Blocksy about page caching: ' . $mode );
+}
 
 echo "Never-cache, inline device variant, and comment cookie checks passed.\n";

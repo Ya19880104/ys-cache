@@ -60,6 +60,7 @@ namespace {
     function is_post_status_viewable( $status ) { return $status === 'publish'; }
     function is_customize_preview() { return false; }
     function doing_action( $name ) { return false; }
+    function is_admin() { return true; }
     function doing_filter( $name ) { return false; }
     function get_current_blog_id() { return 1; }
     function wp_parse_url( $url, $component = -1 ) { return parse_url( $url, $component ); }

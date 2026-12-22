@@ -21,6 +21,7 @@ defined( 'ABSPATH' ) || exit;
  *   不清前後篇。
  * - 其他顯示這些內容的頁面（短碼或頁面產生器列出商品的活動頁、相關商品、側欄的近期文章）推算不出來：把變更換成快取標籤（changedTags()），
  *   交給 YSCacheTagIndex 在排程裡查找、分批清除。
+ * - 沒有自己頁面的內容（常見問題、合作夥伴、彈出訊息）由後台人員改變時：清首頁，其他頁面同樣以快取標籤查找（embeddedTypeChanged()）。
  * - 請求期間只收集，shutdown 時送出；同時有全站清除時以全站為準，本身的網址超過 300 個也改為全站清除。
  */
 final class YSCacheInvalidation {
@@ -89,6 +90,8 @@ final class YSCacheInvalidation {
         'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
         // 彈窗、投影片與表格：Popup Maker、Spectra、MetaSlider、TablePress。
         'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
+        // 印在每一頁的程式碼與追蹤事件：WPCode、PixelYourSite。
+        'wpcode', 'pys_event',
     ];
     /** 沒有自己頁面的類型：變更時清除所屬文章。 */
     private const CHILD_POST_TYPES = [ 'attachment', 'product_variation' ];
@@ -99,6 +102,8 @@ final class YSCacheInvalidation {
         '_product_image_gallery', '_product_attributes', '_wc_average_rating', '_wc_review_count',
         // 共用版面只寫欄位、不儲存文章的設定：範本與浮動按鈕顯示在哪些頁面（Elementor 的「設為全站」、Happy Addons），MetaSlider 的投影片設定與佈景。
         '_elementor_conditions', '_ha_display_cond', 'ml-slider_settings', 'metaslider_slideshow_theme',
+        // PixelYourSite 的事件：內容、開關、觸發條件都是欄位，切換開關與批次操作不儲存文章。
+        '_pys_event_data', '_pys_event_state', '_pys_event_triggers', '_pys_event_conditions',
     ];
     /**
      * SEO 外掛印在頁首的欄位（文章與分類的 meta）：Rank Math 與 Yoast 的標題、描述、robots、canonical，加上 SEO_META_PREFIXES 的社群預覽。
@@ -172,6 +177,17 @@ final class YSCacheInvalidation {
     private const TRANSLATEPRESS_OPTIONS = [
         'trp_settings', 'trp_advanced_settings', 'trp_language_switcher_settings', 'trp_add_ons_settings', 'trp_ald_settings',
     ];
+    /**
+     * 其他外掛印在每一頁的設定：Google 代碼管理工具（GTM4WP）、WPCode 的頁首與頁尾、CAPTCHA 4WP、Chaty 的聯絡按鈕、Simple Cloudflare
+     * Turnstile。只算後台人員的變更（editing()），這些外掛自己寫下的紀錄、統計、提示與測試不印在頁面上。
+     */
+    private const PLUGIN_OPTIONS = '/\A(?:gtm4wp-options\z|ihaf_insert_(?:header|footer|body)\z|c4wp_admin_options\z|cht_|chaty_(?!views\z|intro_popup\z|contact_us_setting\z)'
+        . '|cfturnstile_(?!(?:log|analytics|invalid_secret_notice|soft_tested|do_activation_redirect|uninstall_remove)\z))/';
+    /**
+     * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine 的自訂內容類型與
+     * YS Chat Widgets。它們直接寫入，只能從 SQL 知道（tableWriting()）。
+     */
+    private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_cct_\w+|ys_chat_widgets_settings)\z/';
     /** TranslatePress 進階設定「Load legacy SEO Pack」改載的舊版把分類法與文章類型的基底 slug 翻譯存在這裡（baseSlugsSaved()）。 */
     private const TRANSLATEPRESS_BASE_SLUGS = [ 'trp_taxonomy_slug_translation', 'trp_post_type_base_slug_translation' ];
     /** Polylang 的設定：網址的寫法、預設語言、偵測瀏覽器語言、翻譯哪些內容。新增、編輯或刪除語言是分類變更（termChanged()）。 */
@@ -213,6 +229,8 @@ final class YSCacheInvalidation {
     private ?array $globalTypes = null;
     /** 立即算出的網址（變更前網址、已刪除文章、分類縮圖）。 */
     private array $urls = [];
+    /** 沒有自己頁面的內容：文章類型 => 改變的編號 => true（0 是分組等不屬於某一篇的改變）。 */
+    private array $embedded = [];
     /** shutdown 時再計算網址的文章 ID（取得最終的網址與分類）。 */
     private array $posts = [];
     /** 文章 ID => 改變的種類（LINK、SHOWN 等的位元和）。 */
@@ -375,8 +393,25 @@ final class YSCacheInvalidation {
             // taxRatesRequest()。不用 woocommerce_tax_rate_added／updated：WooCommerce Tax、TaxJar 等自動計稅外掛在顧客的購物車算稅時
             // 就會新增或更新稅率，每個新地址都會清除全站。
             'woocommerce_rest_insert_tax', 'woocommerce_rest_delete_tax', 'import_end',
+            // 拖曳排序文章與分類（Post Types Order、Taxonomy Terms Order）：直接改 menu_order 與 term_order，不經過文章與分類的掛鉤。
+            'PTO/order_update_complete', 'tto/update-order',
+            // 程式碼片段存在自己的資料表（Code Snippets）或檔案（FluentSnippets，切換開關也是 updated），可能改變任何一頁。
+            'code_snippets/create_snippet', 'code_snippets/update_snippet', 'code_snippets/delete_snippet',
+            'code_snippets/activate_snippet', 'code_snippets/activate_snippets', 'code_snippets/deactivate_snippet',
+            'fluent_snippets/snippet_created', 'fluent_snippets/snippet_updated', 'fluent_snippets/snippet_deleted',
+            // Disable Comments 改了設定（通知頁面快取的掛鉤）；WP Table Builder 的表格由短碼印出，看不出放在哪些頁面。
+            'disable_comments_purge_caches', 'wptb_after_table_save',
         ] as $hook ) {
             add_action( $hook, [ $this, 'mark' ], 10, 0 );
+        }
+        // 轉址規則：Rank Math 與 Redirection。
+        add_action( 'rank_math/redirection/saved', [ $this, 'rankMathRedirectSaved' ], 10, 2 );
+        add_action( 'redirection_redirect_updated', [ $this, 'redirectionSaved' ], 10, 2 );
+        add_action( 'redirection_redirect_enabled', [ $this, 'redirectionEnabled' ] );
+        add_action( 'jet-engine/options-pages/updated', [ $this, 'jetOptionsSaved' ] );
+        // 每個查詢都會經過這個篩選器：瀏覽前台的請求不接。
+        if ( self::editRequest() ) {
+            add_filter( 'query', [ $this, 'tableWriting' ] );
         }
         add_filter( 'rest_request_after_callbacks', [ $this, 'fluentFormsRequest' ], 10, 3 );
         // 在 WooCommerce 的處理器之前執行（處理器最後會 wp_die()，shutdown 的清除照常送出）。
@@ -387,6 +422,8 @@ final class YSCacheInvalidation {
         }
         // Woo Discount Rules 可以只切換規則狀態而不觸發儲存 hook，從後台 AJAX 請求判斷。
         add_action( 'admin_init', [ $this, 'discountRulesRequest' ], 10, 0 );
+        // 在 PixelYourSite 的處理器（優先序 11）之前：它存完就轉址。
+        add_action( 'admin_init', [ $this, 'pixelYourSiteRequest' ], 10, 0 );
         // ACF 選項頁（優先序 20：ACF 存完值之後）：選項頁常放頁首、頁尾與全站橫幅，不走文章 hook。
         add_action( 'acf/save_post', [ $this, 'acfSaved' ], 20, 1 );
         // SEO Pack 清空 slug 翻譯時刪掉資料後就略過 trp_update_*_slug，String Translation 的刪除鈕也沒有任何掛鉤：
@@ -643,6 +680,12 @@ final class YSCacheInvalidation {
             }
             if ( $what & ( self::PRICE | self::LISTED ) && $isProduct( $id ) ) {
                 $tags[] = '$product';
+            }
+        }
+        foreach ( $this->embedded as $type => $ids ) {
+            $tags[] = YSCacheTags::embeddedTag( (string) $type );
+            foreach ( array_slice( array_keys( array_diff_key( $ids, [ 0 => true ] ) ), 0, self::MAX_URLS ) as $id ) {
+                array_push( $tags, ...YSCacheTags::shownTags( $id ) );
             }
         }
         return array_values( array_unique( $tags ) );
@@ -1238,6 +1281,51 @@ final class YSCacheInvalidation {
         return in_array( $type, $this->globalTypes, true );
     }
 
+    /**
+     * 沒有自己的頁面、內容由短碼、區塊或佈景印在其他頁面裡的類型：常見問題、合作夥伴、彈出訊息。版面共用（GLOBAL_POST_TYPES）與附屬的
+     * 類型另有規則；折價券只在結帳時使用，不算。
+     */
+    public static function embeddedType( string $type ): bool {
+        $other = [ ...self::GLOBAL_POST_TYPES, ...self::CHILD_POST_TYPES, 'revision', 'shop_coupon' ];
+        $object = in_array( $type, $other, true ) ? null : get_post_type_object( $type );
+        return $object && ! is_post_type_viewable( $object );
+    }
+
+    /** 沒有自己頁面的內容改變（儲存、換欄位、換分組、換圖片）。$status 是它改變前或改變後的狀態：兩者都沒有公開時，沒有頁面印著它。 */
+    private function embeddedChanged( \WP_Post $post, ?string $status = null, bool $scheduled = false ): void {
+        if ( is_post_status_viewable( $status ?? $post->post_status ) ) {
+            $this->embeddedTypeChanged( $post->post_type, (int) $post->ID, $scheduled );
+        }
+    }
+
+    /**
+     * 清首頁（最常放這些內容；佈景或外掛可能存著查詢的結果，產生頁面時看不出來），其他頁面以快取標籤查找。只算後台人員的變更與排程發佈：
+     * 表單紀錄、訂單的附屬資料也常是這種類型，由訪客的請求寫入。沒有後台介面的類型（oEmbed 的快取等）是程式自己寫的，也不算。
+     */
+    private function embeddedTypeChanged( string $type, int $id = 0, bool $scheduled = false ): void {
+        if ( ! self::embeddedType( $type ) || empty( get_post_type_object( $type )->show_ui ) || ( ! $scheduled && ! self::editing() ) ) {
+            return;
+        }
+        $this->embedded[ $type ][ $id ] = true;
+        $this->addUrls( [ home_url( '/' ), ...self::languageUrls( 'post', $id, [] ) ] );
+    }
+
+    /**
+     * 這個請求是能編輯內容的人在改東西：WP-CLI，或登入的編輯者在後台、REST API 或送出表單。主機排程以 wp cron event run 執行的工作不算，
+     * 與 WP-Cron 相同。init 之前不問權限：提早決定使用者之後，REST 的應用程式密碼就認不得了。
+     */
+    private static function editing(): bool {
+        if ( defined( 'WP_CLI' ) && WP_CLI ) {
+            return ! wp_doing_cron();
+        }
+        return self::editRequest() && did_action( 'init' ) && current_user_can( 'edit_posts' );
+    }
+
+    /** 這個請求可能在改東西。瀏覽前台不算：外掛可能在每次瀏覽時寫入計數。 */
+    private static function editRequest(): bool {
+        return ( defined( 'WP_CLI' ) && WP_CLI ) || is_admin() || ! in_array( $_SERVER['REQUEST_METHOD'] ?? 'GET', [ 'GET', 'HEAD' ], true );
+    }
+
     /** 有自己公開網址的一般類型（不是版面共用、圖片或變體）。 */
     private function ownAddress( \WP_Post $post ): bool {
         return ! in_array( $post->post_type, self::CHILD_POST_TYPES, true ) && ! $this->isGlobalType( $post->post_type );
@@ -1399,6 +1487,11 @@ final class YSCacheInvalidation {
         if ( ! $post instanceof \WP_Post ) {
             return;
         }
+        foreach ( [ $post, $before ] as $version ) {
+            if ( $version instanceof \WP_Post ) {
+                $this->embeddedChanged( $version );
+            }
+        }
         $public = $this->publicPost( $post );
         $wasPublic = $before instanceof \WP_Post && $this->publicPost( $before );
         if ( ! $public && ! $wasPublic ) {
@@ -1445,6 +1538,9 @@ final class YSCacheInvalidation {
             $this->adjacentStatus[ (int) $post->ID ] ??= (string) $old;
             $this->adjacent[ (int) $post->ID ] ??= true;
         }
+        foreach ( [ $new, $old ] as $status ) {
+            $this->embeddedChanged( $post, (string) $status, $new === 'publish' && $old === 'future' );
+        }
         $public = $this->publicPost( $post, (string) $new );
         $wasPublic = $this->publicPost( $post, (string) $old );
         if ( $public || $wasPublic ) {
@@ -1460,6 +1556,9 @@ final class YSCacheInvalidation {
     /** 刪除前（分類關係仍在）立即計算；刪除後文章已查不到。 */
     public function postDeleting( $id, $post = null ): void {
         $post = $post instanceof \WP_Post ? $post : get_post( (int) $id );
+        if ( $post instanceof \WP_Post ) {
+            $this->embeddedChanged( $post );
+        }
         if ( ! $post instanceof \WP_Post || ! $this->publicPost( $post ) ) {
             return;
         }
@@ -1539,6 +1638,9 @@ final class YSCacheInvalidation {
         foreach ( $rows as $row ) {
             $postId = is_object( $row ) ? (int) ( $row->post_id ?? 0 ) : 0;
             $post = $postId > 0 && $postId !== $id ? get_post( $postId ) : null;
+            if ( $post instanceof \WP_Post && ! $resizing ) {
+                $this->embeddedChanged( $post );
+            }
             if ( ! $post instanceof \WP_Post || ! $this->publicPost( $post ) ) {
                 continue;
             }
@@ -1647,6 +1749,10 @@ final class YSCacheInvalidation {
             return;
         }
         $post = get_post( $postId );
+        // 沒有自己頁面的內容常把全部資料放在欄位裡。編輯鎖定與最後編輯者在打開編輯畫面時寫入，不是內容。
+        if ( $post instanceof \WP_Post && ! in_array( $key, [ '_edit_lock', '_edit_last' ], true ) ) {
+            $this->embeddedChanged( $post );
+        }
         if ( ! ( $post instanceof \WP_Post ) || ! $this->publicPost( $post ) ) {
             return;
         }
@@ -1831,6 +1937,12 @@ final class YSCacheInvalidation {
     public function termChanged( $termId, $taxonomyId, $taxonomy ): void {
         if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || $taxonomy === 'product_visibility' ) ) {
             $this->mark();
+            return;
+        }
+        // 沒有自己頁面的內容的分組（常見問題的分類）：名稱印在列出它們的頁面上。
+        $object = is_string( $taxonomy ) ? get_taxonomy( $taxonomy ) : false;
+        foreach ( $object ? (array) $object->object_type : [] as $type ) {
+            $this->embeddedTypeChanged( (string) $type );
         }
     }
 
@@ -1932,7 +2044,11 @@ final class YSCacheInvalidation {
     public function termRelationshipChanged( $postId, $taxonomyIds, $taxonomy ): void {
         $post = get_post( (int) $postId );
         $type = is_string( $taxonomy ) ? get_taxonomy( $taxonomy ) : false;
-        if ( ! ( $post instanceof \WP_Post ) || ! $type || ! in_array( $post->post_type, (array) $type->object_type, true ) || ! $this->publicPost( $post ) ) {
+        if ( ! ( $post instanceof \WP_Post ) || ! $type || ! in_array( $post->post_type, (array) $type->object_type, true ) ) {
+            return;
+        }
+        $this->embeddedChanged( $post );
+        if ( ! $this->publicPost( $post ) ) {
             return;
         }
         $ids = array_values( array_filter( array_map( 'intval', (array) $taxonomyIds ) ) );
@@ -2051,13 +2167,102 @@ final class YSCacheInvalidation {
     public function optionChanged( $option ): void {
         if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$)/', $option ) ||
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
-            || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true ) ) ) {
-            // 清除紀錄記下是哪個選項造成請求結束時的全站清除（YSCacheGuard::notePurge()）。
-            if ( class_exists( YSCacheGuard::class ) ) {
-                YSCacheGuard::setTrigger( $option );
-            }
-            $this->mark();
+            || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
+            || ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 && self::editing() ) ) ) {
+            $this->markFor( $option );
         }
+    }
+
+    /** 清除全站，清除紀錄記下是什麼造成的（YSCacheGuard::notePurge()）。 */
+    private function markFor( string $trigger ): void {
+        if ( class_exists( YSCacheGuard::class ) ) {
+            YSCacheGuard::setTrigger( $trigger );
+        }
+        $this->mark();
+    }
+
+    /** 寫入沒有掛鉤的外掛的資料表（PLUGIN_TABLES），只算後台人員的變更：JetEngine 的自訂內容類型也收訪客送出的表單。 */
+    public function tableWriting( $query ) {
+        global $wpdb;
+        if ( ! $this->dirty && is_string( $query )
+            && preg_match( '/\A\s*(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?(\w+)/i', $query, $match ) === 1
+            && str_starts_with( $match[1], $wpdb->prefix ) ) {
+            $table = substr( $match[1], strlen( $wpdb->prefix ) );
+            if ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() ) {
+                $this->markFor( $table );
+            }
+        }
+        return $query;
+    }
+
+    /** JetEngine 的選項頁（公司資料、頁首與頁尾的文字）。前台表單也能寫入，只算後台人員的變更。 */
+    public function jetOptionsSaved( $page = null ): void {
+        if ( self::editing() ) {
+            $this->markFor( 'jet-engine:' . ( is_object( $page ) && is_string( $page->slug ?? null ) ? $page->slug : '' ) );
+        }
+    }
+
+    /**
+     * PixelYourSite 把設定存在自己的資料表，其他時候也寫入：從它的設定表單判斷，條件與它的處理器相同（權限與它自己的 nonce），外站偽造的
+     * 請求不會觸發清除。
+     */
+    public function pixelYourSiteRequest(): void {
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- 下面以 wp_verify_nonce() 驗證。
+        $nonce = isset( $_REQUEST['pys'], $_REQUEST['_wpnonce'] ) && is_string( $_REQUEST['_wpnonce'] ) ? wp_unslash( $_REQUEST['_wpnonce'] ) : '';
+        if ( $nonce !== '' && current_user_can( 'manage_pys' ) && wp_verify_nonce( $nonce, 'pys_save_settings' ) ) {
+            $this->markFor( 'pixelyoursite' );
+        }
+    }
+
+    /** Rank Math 儲存了一條轉址規則：來源有好幾個，各有比對方式（沒有時是 exact）。 */
+    public function rankMathRedirectSaved( $redirection, $settings = null ): void {
+        if ( ! is_array( $settings ) || ( $settings['status'] ?? 'active' ) !== 'active' || ! is_array( $settings['sources'] ?? null ) ) {
+            return;
+        }
+        foreach ( $settings['sources'] as $source ) {
+            if ( is_array( $source ) && is_string( $source['pattern'] ?? null ) ) {
+                $this->redirectAdded( $source['pattern'], in_array( $source['comparison'] ?? '', [ '', 'exact' ], true ) );
+            }
+        }
+    }
+
+    /** Redirection 新增或修改了一條規則。 */
+    public function redirectionSaved( $id, $redirect = null ): void {
+        if ( $redirect instanceof \Red_Item && $redirect->is_enabled() ) {
+            $this->redirectAdded( (string) $redirect->get_url(), ! $redirect->is_regex() );
+        }
+    }
+
+    public function redirectionEnabled( $id ): void {
+        $this->redirectionSaved( $id, class_exists( '\Red_Item' ) ? \Red_Item::get_by_id( (int) $id ) : null );
+    }
+
+    /**
+     * 新的轉址規則：來源可能還是公開的內容，存著的頁面不清掉，訪客就一直看到它而不會被轉走。固定的來源清那個網址；以樣式比對的來源算不出
+     * 有哪些網址，清除全站。含查詢字串的來源不清：那些網址不送出存著的頁面。
+     */
+    private function redirectAdded( string $source, bool $exact ): void {
+        $source = trim( $source );
+        if ( $source === '' ) {
+            return;
+        }
+        if ( ! $exact ) {
+            $this->markFor( 'redirect' );
+            return;
+        }
+        $parts = wp_parse_url( $source );
+        if ( ! is_array( $parts ) || ! isset( $parts['path'] ) || isset( $parts['query'] ) ) {
+            return;
+        }
+        // 與 WordPress 產生的固定網址相同的寫法：非英文字以小寫十六進位編碼。
+        $path = trim( (string) preg_replace_callback( '/%[0-9A-Fa-f]{2}|[^\x21-\x7e]+/',
+            static fn ( array $part ): string => strtolower( $part[0][0] === '%' ? $part[0] : rawurlencode( $part[0] ) ), $parts['path'] ), '/' );
+        // WordPress 裝在子目錄時，Redirection 的來源包含子目錄，Rank Math 的不含。
+        $base = trim( (string) wp_parse_url( home_url( '/' ), PHP_URL_PATH ), '/' );
+        if ( $base !== '' && str_starts_with( $path . '/', $base . '/' ) ) {
+            $path = ltrim( substr( $path, strlen( $base ) ), '/' );
+        }
+        $this->addUrls( [ home_url( $path === '' ? '/' : user_trailingslashit( '/' . $path ) ) ] );
     }
 
     /**
@@ -2078,10 +2283,7 @@ final class YSCacheInvalidation {
                 return;
             }
         }
-        if ( class_exists( YSCacheGuard::class ) ) {
-            YSCacheGuard::setTrigger( 'acf:' . $id );
-        }
-        $this->mark();
+        $this->markFor( 'acf:' . $id );
     }
 
     /**

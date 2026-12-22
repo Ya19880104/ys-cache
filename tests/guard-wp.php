@@ -447,6 +447,10 @@ namespace {
     }
 
     /** 測試替身：Polylang 的 language 分類沒有公開的彙整頁。 */
+    /** @return object|false */
+    function get_taxonomy( string $taxonomy ) {
+        return false;
+    }
     function is_taxonomy_viewable( string $taxonomy ): bool {
         return false;
     }

@@ -102,6 +102,7 @@ final class YSCache {
         add_filter( 'template_include', [ $this, 'serveOrCapture' ], PHP_INT_MAX );
         // 提前快取或本機快取在用時，縮短留言者 cookie 壽命讓留過言或商品評價的訪客很快恢復命中快取。
         add_filter( 'comment_cookie_lifetime', [ self::class, 'commentCookieLifetime' ] );
+        add_filter( 'blocksy:cache-manager:page-is-cached', [ self::class, 'pagesCached' ] );
         // 購物車、結帳、帳戶頁與其他不快取的網址：預取可能建立 WooCommerce session 或多一次未快取的渲染（見 YSCachePrefetch）。
         add_filter( 'wp_speculation_rules_href_exclude_paths', [ YSCachePrefetch::class, 'excludeUncached' ] );
         add_filter( 'wp_speculation_rules_configuration', [ $this, 'speculationConfiguration' ] );
@@ -433,6 +434,14 @@ final class YSCache {
             return $lifetime;
         }
         return max( 0, (int) apply_filters( 'ys_cache_comment_cookie_lifetime', 180 ) );
+    }
+
+    /**
+     * Blocksy 只認得幾個快取外掛，其他的由這個篩選器回答。有頁面快取時，它才在瀏覽器裡更新依訪客而不同的部分：購物車保留倒數、
+     * 深淺色切換、評論投票與願望清單的數量。
+     */
+    public static function pagesCached( $cached ) {
+        return $cached || ! empty( self::settings()['enabled'] );
     }
 
     /**

@@ -1,7 +1,8 @@
 <?php
 // 快取標籤（YSCacheTags）：一次渲染顯示了哪些內容、列出哪一類清單、連到哪裡，以及變更時要找的標籤。這裡確認：
 // - 每個掛鉤記下的標籤，而且一律原值傳回；沒有開始記錄時什麼都不做。
-// - 次要查詢：指定的編號（目前沒顯示的也記）、清單、分類限制的各種寫法、特價與依價格排序、看不懂的條件當成沒有限制。
+// - 次要查詢：指定的編號（目前沒顯示的也記）、清單、分類限制的各種寫法、特價與依價格排序、看不懂的條件當成沒有限制；
+//   沒有自己頁面的類型（常見問題、合作夥伴）只記類型。
 // - 最後的 HTML：站內連結的各種寫法、不算的連結、連結之後有沒有價格、只有購買按鈕的商品。
 // - 變更那一端產生的標籤（shownTags、linkTags、listTags）與頁面記下的是同一種寫法：同一個詞彙以編號、slug、term_taxonomy_id 查詢都找得到。
 // 索引、排程與清除見 tests/tag-index.php；每一種變更對應到哪些標籤見 tests/invalidation.php。
@@ -79,7 +80,13 @@ namespace {
     }
 
     function is_post_type_viewable( $type ): bool {
-        return in_array( $type, [ 'post', 'page', 'product' ], true );
+        return in_array( is_object( $type ) ? $type->name : $type, [ 'post', 'page', 'product' ], true );
+    }
+
+    /** 登記過的類型。faq、partner：外掛登記的，沒有自己的頁面。 */
+    function get_post_type_object( string $type ): ?object {
+        return in_array( $type, [ 'post', 'page', 'product', 'product_variation', 'shop_coupon', 'revision', 'nav_menu_item', 'faq', 'partner' ], true )
+            ? (object) [ 'name' => $type ] : null;
     }
 
     function is_taxonomy_viewable( $taxonomy ): bool {
@@ -159,6 +166,7 @@ namespace {
         }
     }
 
+    require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
     require dirname( __DIR__ ) . '/src/YSCacheTags.php';
 
     /** 重新開始記錄，執行 $render 之後取得這一頁的標籤。 */
@@ -255,8 +263,18 @@ namespace {
         [ 'products', [ 'post_type' => 'product' ], null, '+product' ],
         [ 'several types', [ 'post_type' => [ 'post', 'product' ] ], null, '+post +product' ],
         [ 'any type', [ 'post_type' => 'any' ], null, '+*' ],
-        [ 'a type without pages of its own', [ 'post_type' => 'nav_menu_item' ], null, '' ],
-        [ 'a private type next to posts', [ 'post_type' => [ 'nav_menu_item', 'post' ] ], null, '+post' ],
+        [ 'a layout type, whose changes clear the whole site', [ 'post_type' => 'nav_menu_item' ], null, '' ],
+        [ 'a layout type next to posts', [ 'post_type' => [ 'nav_menu_item', 'post' ] ], null, '+post' ],
+        [ 'a type without pages of its own', [ 'post_type' => 'faq' ], null, '=faq' ],
+        [ 'two such types', [ 'post_type' => [ 'faq', 'partner' ] ], null, '=faq =partner' ],
+        [ 'such a type next to posts', [ 'post_type' => [ 'post', 'faq' ] ], null, '=faq +post' ],
+        [ 'one group of such a type', [ 'post_type' => 'faq' ], [ [ 'taxonomy' => 'category', 'terms' => [ 3 ] ] ], '=faq' ],
+        [ 'chosen items of such a type', [ 'post_type' => 'faq', 'post__in' => [ 5, 6 ], 'posts_per_page' => -1 ], null, '=faq' ],
+        [ 'one item of such a type by ID', [ 'post_type' => 'faq', 'p' => 12 ], null, '12' ],
+        [ 'one item of such a type by name', [ 'post_type' => 'faq', 'name' => 'shipping' ], null, '' ],
+        [ 'variations, images and revisions belong to a post', [ 'post_type' => [ 'product', 'product_variation', 'revision' ] ], null, '+product' ],
+        [ 'coupons are not shown', [ 'post_type' => 'shop_coupon' ], null, '' ],
+        [ 'a type that is not registered', [ 'post_type' => 'gone' ], null, '' ],
         [ 'one post by ID', [ 'p' => 12 ], null, '12' ],
         [ 'one page by ID', [ 'page_id' => '80', 'post_type' => 'page' ], null, '80' ],
         [ 'one post by name', [ 'name' => 'hello' ], null, '' ],

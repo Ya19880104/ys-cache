@@ -183,6 +183,10 @@ function maybe_unserialize( $value ) {
     return is_string( $value ) && ( $data = @unserialize( $value ) ) !== false ? $data : $value;
 }
 
+function is_admin(): bool {
+    return true;
+}
+
 function doing_action( string $name ): bool {
     return in_array( $name, $GLOBALS['action_stack'], true );
 }
@@ -611,9 +615,9 @@ function assert_lookups( int $expected, string $label ): void {
 }
 
 /** 計算前後文章之後：暫時掛上的篩選器都已移除，也沒有留下全域 $post。 */
-/** 暫時掛上的篩選器（register() 一直掛著的 rest_request_after_callbacks 不算）。 */
+/** 暫時掛上的篩選器（register() 一直掛著的兩個不算）。 */
 function temporary_filters(): array {
-    return array_diff_key( $GLOBALS['filters'] ?? [], [ 'rest_request_after_callbacks' => true ] );
+    return array_diff_key( $GLOBALS['filters'] ?? [], [ 'rest_request_after_callbacks' => true, 'query' => true ] );
 }
 
 function assert_clean( string $label ): void {

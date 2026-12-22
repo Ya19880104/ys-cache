@@ -13,6 +13,8 @@ defined( 'ABSPATH' ) || exit;
  * - ~雜湊、~雜湊p：最後的 HTML 裡有連到這個路徑的連結；p 表示連結之後、下一個連結之前有價格（商品卡片）。
  * - +product、+product:product_cat=59、+page^80、+*：列出這一類內容的清單（新內容上架時可能出現）。
  * - $product：依價格或評價決定的商品清單（特價，依價格或評價排序）。
+ * - =faq：查詢了沒有自己頁面的類型（常見問題、合作夥伴，見 YSCacheInvalidation::embeddedType()）。內容只印在這一頁裡，不看查詢的條件，
+ *   那個類型的任何一筆改變都要更新這一頁。
  */
 final class YSCacheTags {
     /** 一頁最多記幾篇內容、幾個連結、幾個清單。超過的不記：HTML 網站地圖、上千個連結的選單不會因此每次變更都被找到。 */
@@ -181,6 +183,7 @@ final class YSCacheTags {
      *   編號比要顯示的多時（隨機相關商品要 100 個只顯示 4 個）不記，實際顯示的由其他掛鉤記下。WooCommerce 的特價清單記 $product。
      * - 以名稱指定的單一內容不記。
      * - 其他是清單：新內容上架時可能出現。看不懂或寬鬆的條件（OR、NOT IN、名稱、meta）當成沒有限制，寧可多清。
+     * - 沒有自己頁面的類型只記類型（=faq）。
      */
     private static function noteQuery( array $vars, array $terms, bool $anyType = false ): void {
         foreach ( [ 'p', 'page_id' ] as $single ) {
@@ -196,6 +199,11 @@ final class YSCacheTags {
         }
         $types = array_filter( (array) ( $vars['post_type'] ?? '' ), static fn ( $type ): bool => is_string( $type ) && $type !== '' );
         $types = $types === [] ? [ $anyType ? '*' : 'post' ] : ( in_array( 'any', $types, true ) ? [ '*' ] : $types );
+        foreach ( $types as $type ) {
+            if ( YSCacheInvalidation::embeddedType( $type ) ) {
+                self::noteTag( self::embeddedTag( $type ) );
+            }
+        }
         $types = array_filter( $types, static fn ( string $type ): bool => $type === '*' || is_post_type_viewable( $type ) );
         if ( $types === [] ) {
             return;
@@ -285,6 +293,11 @@ final class YSCacheTags {
 
     private static function termLimit( string $taxonomy, string $term ): string {
         return ':' . $taxonomy . '=' . strtolower( (string) preg_replace( '/\s+/', '', $term ) );
+    }
+
+    /** 查詢了沒有自己頁面的類型的標籤。 */
+    public static function embeddedTag( string $type ): string {
+        return '=' . $type;
     }
 
     /**

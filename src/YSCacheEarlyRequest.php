@@ -48,7 +48,7 @@ final class YSCacheEarlyRequest {
     public const DENY_COOKIES = [
         'wordpress_logged_in_', 'wordpress_sec_', 'wp-postpass_', 'comment_author_', 'wordpressuser_', 'wordpresspass_',
         'ys_ec_session', 'ys_ec_tks_', '__Host-ys_ec_coupon_handoff',
-        'blc_products_wish_list', 'yith_wcwl_session_', 'tinv_wishlistkey',
+        'blc_products_wish_list', 'blc_products_compare_list', 'yith_wcwl_session_', 'tinv_wishlistkey',
         'woocommerce_current_currency', 'wmc_current_currency', 'woocs_current_currency', 'aelia_cs_selected_currency',
         'wcml_client_currency', 'trp_language', 'woo-share',
         // Weglot 的未公開語言：開過私人連結的訪客在語言切換選單看得到它。

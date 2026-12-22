@@ -257,7 +257,7 @@ expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc'
     'Do not store a render for a WooCommerce session when cart visitors are served' );
 foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc', 'comment_author_abc', 'comment_author_email_abc',
     'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session', 'ys_ec_tks_x',
-    'blc_products_wish_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share',
+    'blc_products_wish_list', 'blc_products_compare_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share',
     // Weglot 的未公開語言：開過私人連結的訪客看得到它，頁面與一般訪客不同。
     'weglot_allow_private',
     // Jetpack 電子報的付費訂閱者：看得到付費牆後面的內容（Jetpack 也替 WP Super Cache 登記這個 cookie）。
