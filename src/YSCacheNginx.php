@@ -49,13 +49,19 @@ final class YSCacheNginx {
         }
         $connection = self::connection();
         $paths = [];
-        if ( $connection !== null ) {
+        $leftOut = 0;
+        if ( $connection !== null && $urls !== [] ) {
+            // 一次清一批：清不了的網址（例如含 *）略過並註明，不連累同一批的其他頁面。背景佇列不重試這種錯誤，整批會就此消失。
             foreach ( $urls as $url ) {
                 $path = self::pagePath( $url, $connection['site'] );
                 if ( $path === null ) {
-                    return self::result( 'error', __( 'Use a valid same-site page URL to clear Nginx Cache.', 'ys-cache' ) );
+                    $leftOut++;
+                } else {
+                    $paths[ $path ] = true;
                 }
-                $paths[ $path ] = true;
+            }
+            if ( $paths === [] ) {
+                return self::result( 'error', __( 'Use a valid same-site page URL to clear Nginx Cache.', 'ys-cache' ) );
             }
         }
 
@@ -75,7 +81,14 @@ final class YSCacheNginx {
             }
         }
 
-        return self::result( 'ok', __( 'Nginx confirmed cache clearing.', 'ys-cache' ), $http );
+        $message = __( 'Nginx confirmed cache clearing.', 'ys-cache' );
+        if ( $leftOut > 0 ) {
+            /* translators: 1: number of addresses, 2: name of the web server, such as Nginx. */
+            $note = sprintf( _n( '%1$d address that %2$s cannot clear was left out.', '%1$d addresses that %2$s cannot clear were left out.', $leftOut, 'ys-cache' ), $leftOut, 'Nginx' );
+            /* translators: 1: the provider's purge result, 2: a note about paths that were left out. */
+            $message = sprintf( _x( '%1$s %2$s', 'purge result followed by a note', 'ys-cache' ), $message, $note );
+        }
+        return self::result( 'ok', $message, $http );
     }
 
     private static function credentials(): ?array {

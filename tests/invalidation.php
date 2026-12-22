@@ -364,7 +364,14 @@ function get_day_link( int $year, int $month, int $day ): string {
 }
 
 function home_url( string $path ): string {
-    return 'https://store.example.test' . $path;
+    return 'https://store.example.test' . ( $GLOBALS['home_base'] ?? '' ) . $path;
+}
+
+/** 與 WordPress 相同：看 $wp_rewrite->use_trailing_slashes，物件還不存在時會出現警告（這裡的錯誤處理器會讓測試失敗）。 */
+$GLOBALS['wp_rewrite'] = (object) [ 'use_trailing_slashes' => true ];
+function user_trailingslashit( string $url ): string {
+    $url = rtrim( $url, '/\\' );
+    return $GLOBALS['wp_rewrite']->use_trailing_slashes ? $url . '/' : $url;
 }
 
 function wp_parse_url( string $url ): array|false {
@@ -551,7 +558,7 @@ function request( bool $scoped = true ): void {
         if ( ! empty( $GLOBALS['tags_fail'] ) ) {
             throw new RuntimeException( 'Tag failure' );
         }
-    } );
+    }, $GLOBALS['always_purge'] ?? null, $GLOBALS['own_address'] ?? null );
     $GLOBALS['invalidation']->register();
 }
 
@@ -4046,10 +4053,24 @@ $purge = static function ( array $expected, string $label, ...$args ): void {
 };
 $purge( urls( '/models/', '/models/a100/' ), 'two addresses', urls( '/models/', '/models/a100/' ) );
 $purge( urls( '/models/' ), 'one address', home_url( '/models/' ) );
-$purge( urls( '/models/', '/' ), 'paths', [ '/models/', '/' ] );
+$purge( urls( '/' ), 'the site address without a path', [ home_url( '' ), home_url( '' ) . '?page=2' ] );
+$purge( urls( '/models/', '/' ), 'paths', [ ' /models/ ', "/\n" ] );
 $purge( urls( '/models/', '/models/a100/' ), 'query strings and fragments', [ home_url( '/models/?page=2' ), '/models/#top', '/models/a100/?a=/b/#c' ] );
-$purge( urls( '/%e5%9e%8b%e8%99%9f/', '/%e5%9e%8b%e8%99%9f/a%20b/' ), 'Chinese paths', [ '/型號/', home_url( '/%E5%9E%8B%E8%99%9F/' ), home_url( '/型號/a b/' ) ] );
+$purge( urls( '/%e5%9e%8b%e8%99%9f/', '/%e5%9e%8b%e8%99%9f/a100/' ), 'Chinese paths', [ '/型號/', home_url( '/%E5%9E%8B%E8%99%9F/' ), home_url( '/型號/a100/' ) ] );
 $purge( [], 'nothing to clear', [ '', ' ', '?x=1', '#top', 'models/', 'mailto:a@example.test', 12, null, [ '/models/' ], '//store.example.test/models/' ] );
+// 網域後面多一個斜線（home_url( '/' ) . '/models/'）是同一頁，不是首頁；路徑中間重複的斜線也只留一個，與 WordPress 的轉址相同。
+$purge( urls( '/models/', '/models/a100/' ), 'double slashes', [ home_url( '/' ) . '/models/', '/models//a100//' ] );
+// 少了結尾斜線：照網站的固定網址補上（主機層與 CDN 以完整網址清除，沒有斜線的網址只是轉址），檔名除外。固定網址沒有斜線的網站照給的寫法。
+$purge( urls( '/models/', '/models/a100/', '/models/list.html', '/models/v1.2/' ), 'missing trailing slashes',
+    [ '/models', home_url( '/models/a100' ), '/models/list.html', '/models/v1.2/' ] );
+$GLOBALS['wp_rewrite']->use_trailing_slashes = false;
+$purge( urls( '/models', '/models/a100/' ), 'permalinks without a trailing slash', [ '/models', '/models/a100/' ] );
+$GLOBALS['wp_rewrite']->use_trailing_slashes = true;
+// WordPress 還沒有建立固定網址物件時（外掛一載入就清除）：照給的寫法，不出現警告。
+$rewrite = $GLOBALS['wp_rewrite'];
+unset( $GLOBALS['wp_rewrite'] );
+$purge( urls( '/models' ), 'before WordPress has its permalink object', '/models' );
+$GLOBALS['wp_rewrite'] = $rewrite;
 $purge( [], 'no address', null );
 $purge( [], 'an empty list', [] );
 request();
@@ -4062,6 +4083,21 @@ request();
 fire( 'ys_cache_purge_urls', array_map( static fn ( int $i ): string => '/models/' . $i . '-x/', range( 1, 301 ) ) );
 fire( 'shutdown' );
 assert_count( 1, 'More than 300 addresses clear the whole site' );
+// 不是本站的網址（YSCache::ownAddress()）不算：不計入 300 個，單獨給時也不帶出「永遠清除」的頁面。
+$GLOBALS['own_address'] = static fn ( string $url ): ?string => preg_match( '~\Ahttps://(?:store|alias)\.example\.test(/.*)~', $url, $part ) === 1 ? home_url( $part[1] ) : null;
+$GLOBALS['always_purge'] = static fn (): array => [ '/always/' ];
+$purge( urls( '/models/', '/always/' ), 'addresses of other sites are not counted',
+    [ '/models/', ...array_map( static fn ( int $i ): string => 'https://other.example.test/' . $i . '/', range( 1, 301 ) ) ] );
+$purge( [], 'only an address of another site', 'https://other.example.test/models/' );
+$purge( urls( '/models/', '/always/' ), 'an alias of this site is written as the site itself', [ 'https://alias.example.test/models/', '/models/' ] );
+unset( $GLOBALS['own_address'], $GLOBALS['always_purge'] );
+// WordPress 裝在子目錄：完整網址與帶子目錄的路徑照舊，其他路徑從網站的根目錄算起。
+$GLOBALS['home_base'] = '/blog';
+$GLOBALS['options']['home'] = 'https://store.example.test/blog';
+$purge( urls( '/models/', '/models/a100/', '/files/', '/', '/blogger/' ), 'WordPress in a sub-directory',
+    [ home_url( '/models/' ), '/models/a100/', '/blog/files/', '/', '/blogger/' ] );
+unset( $GLOBALS['home_base'] );
+$GLOBALS['options']['home'] = 'https://store.example.test';
 
 // P2 有自己網址、但不是 WordPress 文章的內容改變（ys_cache_item_changed）：清它自己的頁面，再找出連到它的頁面。
 $tagCase( 'an item with its own address', [ 'links /models/a100' ], static fn () => fire( 'ys_cache_item_changed', home_url( '/models/a100/' ) ) );

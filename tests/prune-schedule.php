@@ -12,6 +12,11 @@ namespace YangSheep\Cache {
         return in_array( $path, $GLOBALS['strangers'] ?? [], true ) ? 1002 : 1001;
     }
 
+    /** 測試替身：$GLOBALS['links'] 的路徑當成 symlink（Windows 建立 symlink 要權限）。 */
+    function is_link( string $path ): bool {
+        return in_array( $path, $GLOBALS['links'] ?? [], true );
+    }
+
     final class YSCache {
         public static function settings(): array {
             return $GLOBALS['settings'];
@@ -88,6 +93,7 @@ namespace {
         return $GLOBALS['options'][ $name ] ?? $default;
     }
     function delete_option( string $name ): bool {
+        $GLOBALS['deleted'][] = $name;
         $known = isset( $GLOBALS['options'][ $name ] );
         unset( $GLOBALS['options'][ $name ] );
         return $known;
@@ -171,10 +177,20 @@ namespace {
         Prune::run();
         expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], 3 ], [ ...array_slice( $leftovers(), 0, 2 ), count( glob( $folder . '/{,*/}*.{json,tsv}', GLOB_BRACE ) ) ], 'A folder of another user is not ours' );
         $GLOBALS['strangers'] = [];
+        // 連結只刪掉連結本身，不走進它指向的地方：紀錄資料夾本身是連結，或裡面有連結。
+        foreach ( [ [ $folder, 3 ], [ $folder . '/cnt', 1 ] ] as [ $link, $left ] ) {
+            $GLOBALS['options']['ys_cache_guard'] = [ 'mode' => 'observe' ];
+            $GLOBALS['links'] = [ $link ];
+            Prune::run();
+            expect_same( $left, count( glob( $folder . '/{,*/}*.{json,tsv}', GLOB_BRACE ) ), 'A link is not followed: ' . basename( $link ) );
+        }
+        $GLOBALS['links'] = [];
         $GLOBALS['options'] += array_fill_keys( $guard, [ 'mode' => 'observe' ] );
         $GLOBALS['scheduled']['ys_cache_guard_hourly'] = 2;
+        $GLOBALS['deleted'] = [];
         Prune::run();
         expect_same( [ [ 'ys_cache_web_store' ], [ 'ys_cache_prune' ], false ], $leftovers(), 'The options, the hourly event and the folder are removed' );
+        expect_same( 'ys_cache_guard', end( $GLOBALS['deleted'] ), 'The setting goes last: a run that stops halfway is repeated' );
         expect_same( true, is_dir( $root . '/store' ), 'The cache storage stays' );
         // 只有選項、沒有資料夾（開過又關掉）；資料夾的位置是檔案時（不是我們的）不動它。
         $GLOBALS['options']['ys_cache_guard'] = [ 'mode' => 'off' ];

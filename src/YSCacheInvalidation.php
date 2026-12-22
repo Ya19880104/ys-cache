@@ -227,6 +227,7 @@ final class YSCacheInvalidation {
     private ?\Closure $invalidatePages;
     private ?\Closure $tagged;
     private ?\Closure $alwaysPurge;
+    private ?\Closure $ownAddress;
     private ?array $globalTypes = null;
     /** 立即算出的網址（變更前網址、已刪除文章、分類縮圖）。 */
     private array $urls = [];
@@ -303,12 +304,14 @@ final class YSCacheInvalidation {
      * @param callable|null $tagged          記下要找的快取標籤：( string[] $tags, string[] $embedded )，$embedded 是其中屬於沒有自己頁面的內容
      *                                       的。只在逐頁清除之後呼叫。回傳 true 表示它們印在大多數頁面上，要清全站。
      * @param callable|null $alwaysPurge     內容變更時永遠一併清除的本站路徑（回傳 string[]，庫存變更不加入）。
+     * @param callable|null $ownAddress      其他外掛給的絕對網址換成網站本身的寫法，不是本站的頁面時回傳 null（( string $url ): ?string）。
      */
-    public function __construct( callable $invalidate, ?callable $invalidatePages = null, ?callable $tagged = null, ?callable $alwaysPurge = null ) {
+    public function __construct( callable $invalidate, ?callable $invalidatePages = null, ?callable $tagged = null, ?callable $alwaysPurge = null, ?callable $ownAddress = null ) {
         $this->invalidate = \Closure::fromCallable( $invalidate );
         $this->invalidatePages = $invalidatePages === null ? null : \Closure::fromCallable( $invalidatePages );
         $this->tagged = $tagged === null ? null : \Closure::fromCallable( $tagged );
         $this->alwaysPurge = $alwaysPurge === null ? null : \Closure::fromCallable( $alwaysPurge );
+        $this->ownAddress = $ownAddress === null ? null : \Closure::fromCallable( $ownAddress );
     }
 
     public function register(): void {
@@ -558,7 +561,7 @@ final class YSCacheInvalidation {
 
     /** do_action( 'ys_cache_purge_urls', $urls )：只清除這些頁面（一個網址或一組，寫法見 givenUrls()）。 */
     public function urlsGiven( $urls = [] ): void {
-        $this->addUrls( self::givenUrls( $urls ) );
+        $this->addUrls( $this->givenUrls( $urls ) );
     }
 
     /**
@@ -566,25 +569,31 @@ final class YSCacheInvalidation {
      * 連到它的其他頁面（YSCacheTags 記下的連結），與文章改標題時相同。
      */
     public function itemsChanged( $urls = [] ): void {
-        $urls = self::givenUrls( $urls );
+        $urls = $this->givenUrls( $urls );
         $this->addUrls( $urls );
         $this->items += array_fill_keys( $urls, true );
     }
 
     /**
-     * 其他外掛給的網址換成本站的絕對網址。收完整網址與從網域根目錄算起的路徑（/models/）；查詢字串與片段去掉，同一個路徑的各種參數本來就
-     * 一起清除。看不懂的略過；別的網站的網址由 YSCache::pagePurgeTarget() 略過。
+     * 其他外掛給的網址換成本站的絕對網址。收完整網址與路徑（/models/）；查詢字串與片段去掉，同一個路徑的各種參數本來就一起清除。重複的
+     * 斜線只留一個（home_url( '/' ) . '/models/' 很常見），少了的結尾斜線照網站的固定網址補上（檔名除外），都與 WordPress 的轉址相同：
+     * 主機層與 CDN 以完整網址清除。看不懂的與別的網站的略過，不計入 MAX_URLS。
      *
      * @return string[]
      */
-    private static function givenUrls( $given ): array {
+    private function givenUrls( $given ): array {
         $urls = [];
         foreach ( is_array( $given ) ? $given : [ $given ] as $url ) {
-            if ( is_string( $url ) && preg_match( '~\A(https?://[^/?#]+)?(/(?!/)[^?#]*)?~i', trim( $url ), $part ) === 1 && $part !== [ '' ] ) {
-                $urls[] = $part[1] . self::encodedPath( $part[2] ?? '/' );
+            if ( is_string( $url ) && preg_match( '~\A(?|(https?://[^/?#]+)((?:/[^?#]*)?)|()(/(?!/)[^?#]*))~i', trim( $url ), $part ) === 1 ) {
+                $path = (string) preg_replace( '~/{2,}~', '/', $part[2] === '' ? '/' : $part[2] );
+                if ( preg_match( '~/[^/.]+\z~', $path ) === 1 && isset( $GLOBALS['wp_rewrite'] ) ) {
+                    $path = user_trailingslashit( $path );
+                }
+                $urls[] = $part[1] . self::encodedPath( $path );
             }
         }
-        return self::siteUrls( $urls );
+        $urls = self::siteUrls( $urls );
+        return $this->ownAddress === null ? $urls : array_values( array_filter( array_map( $this->ownAddress, $urls ) ) );
     }
 
     /** 「永遠清除」設定的路徑。 */
@@ -593,7 +602,10 @@ final class YSCacheInvalidation {
         return is_array( $paths ) ? self::siteUrls( $paths ) : [];
     }
 
-    /** 把本站路徑換成本站絕對網址（比照 YSCache::siteBase()，避免翻譯外掛改寫 home_url() 造成雙重前綴），完整網址照舊。 */
+    /**
+     * 把本站路徑換成本站絕對網址（比照 YSCache::siteBase()，避免翻譯外掛改寫 home_url() 造成雙重前綴），完整網址照舊。WordPress 裝在
+     * 子目錄時，路徑帶不帶子目錄都可以。
+     */
     private static function siteUrls( array $paths ): array {
         if ( $paths === [] ) {
             return [];
@@ -612,6 +624,7 @@ final class YSCacheInvalidation {
         if ( isset( $site['port'] ) && (int) $site['port'] !== $defaultPort ) {
             $authority .= ':' . (int) $site['port'];
         }
+        $base = rtrim( $site['path'] ?? '', '/' );
         $urls = [];
         foreach ( $paths as $entry ) {
             if ( ! is_string( $entry ) ) {
@@ -622,7 +635,7 @@ final class YSCacheInvalidation {
                 continue;
             }
             if ( str_starts_with( $entry, '/' ) ) {
-                $urls[] = $authority . $entry;
+                $urls[] = $authority . ( str_starts_with( $entry . '/', $base . '/' ) ? '' : $base ) . $entry;
             } elseif ( preg_match( '~\Ahttps?://~i', $entry ) ) {
                 $urls[] = $entry;
             }

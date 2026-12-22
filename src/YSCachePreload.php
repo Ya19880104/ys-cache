@@ -643,6 +643,7 @@ final class YSCachePreload {
      * - WP-Cron 跟不上：最近兩次由 WP-Cron 開始的預載相隔超過 150 秒，或最近一次已超過 150 秒（主機排程每 15 分鐘、
      *   停用 WP-Cron 又沒有主機排程、快取命中太多而沒有請求觸發 WP-Cron）。WP-Cron 每分鐘都有跑時照每分鐘一輪，不額外加重負載。
      * - 佇列裡還有工作，而且這一輪是正常用完時間或頁數（不是錯誤、兩個回應超過 10 秒或記憶體不足，那些情況交給下一次 WP-Cron）。
+     * - 平均回應時間 10 秒以內：更慢的伺服器不再加上每分鐘一輪。
      * - 連續接力不到 120 輪（約 2 小時）；WP-Cron 開始的一輪或佇列清空時重新計算。
      * 頁面慢（平均超過 2 秒）也接力，只是每一輪做得比較少（roundSeconds()、budgetFor()）：不接力的話，主機排程每 15 分鐘才做一輪，
      * 幾百頁的網站要一整天才補得完，期間訪客一直遇到沒有快取的頁面。
@@ -653,7 +654,7 @@ final class YSCachePreload {
         $cronKeepsUp = $state['cron_at'] > 0 && $now - $state['cron_at'] <= self::CRON_HEALTHY_SECONDS
             && $state['cron_gap'] > 0 && $state['cron_gap'] <= self::CRON_HEALTHY_SECONDS;
         return ! $cronKeepsUp && $state['pending'] !== [] && in_array( $summary['stopped'] ?? '', [ 'budget', 'limit' ], true )
-            && $state['relays'] < self::MAX_RELAYS;
+            && ( $state['pace'] === null || $state['pace'] <= self::SLOW_SECONDS ) && $state['relays'] < self::MAX_RELAYS;
     }
 
     /** 這一輪最多用幾秒（之後 budgetFor() 再依回應時間減少）：頁面平均超過 2 秒時，迴路請求開始的一輪只用一半。 */

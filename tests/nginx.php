@@ -47,6 +47,8 @@ namespace {
     require dirname( __DIR__ ) . '/src/YSCacheNginx.php';
 
     function __( string $message ): string { return $message; }
+    function _x( string $message ): string { return $message; }
+    function _n( string $one, string $many, int $count ): string { return $count === 1 ? $one : $many; }
     /** home_url() 隨請求改變（TranslatePress 語言網域、命令列看不出 HTTPS）；home 選項（$GLOBALS['home_option']）是網站本身的位址。 */
     function home_url( string $path ): string { return $GLOBALS['site'] . $path; }
     function get_option( string $name, $default = false ) { return $name === 'home' ? ( $GLOBALS['home_option'] ?? $default ) : $default; }
@@ -120,9 +122,15 @@ namespace {
         'https://example.test/wp/contact/#', 'https://name@example.test/wp/contact/', '/wp/contact/', 12,
     ] as $bad ) {
         prepare( [] );
-        check( Nginx::purge( [ 'https://example.test/wp/valid/', $bad ] )['status'], 'error', 'Invalid exact purge path fails before a partial dispatch' );
-        check( $GLOBALS['requests'], [], 'An invalid member prevents all outbound requests' );
+        check( Nginx::purge( [ $bad ] )['status'], 'error', 'An address that Nginx cannot clear fails' );
+        check( $GLOBALS['requests'], [], 'Nothing is sent for it' );
+        // 一次清一批：清不了的網址略過並註明，同一批的其他頁面照樣清除（背景佇列不重試這種錯誤，整批會就此消失）。
+        prepare( [ response( 204 ), response( 204 ) ] );
+        $result = Nginx::purge( [ $bad, 'https://example.test/wp/valid/' ] );
+        check( [ $result['status'], count( $GLOBALS['requests'] ), $GLOBALS['requests'][1]->options[CURLOPT_CUSTOMREQUEST] ], [ 'ok', 2, 'PURGE' ], 'The other page of the batch is cleared' );
+        check( str_contains( $result['message'], 'left out' ), true, 'The result says that an address was left out' );
     }
+    prepare( [] );
     check( Nginx::purge( array_fill( 0, 21, 'https://example.test/wp/contact/' ) )['status'], 'error', 'A page batch has a hard request limit' );
     check( $GLOBALS['requests'], [], 'An oversized batch never connects' );
 
@@ -130,6 +138,8 @@ namespace {
     $encoded = 'https://example.test/wp/%E8%81%AF%E7%B5%A1/';
     check( Nginx::purge( [ $encoded, $encoded ] )['status'], 'ok', 'Plus deduplicates paths and retains literal percent-encoded bytes' );
     check( count( $GLOBALS['requests'] ), 2, 'Only one authenticated purge follows status' );
+    prepare( [ response( 204 ), response( 204 ) ] );
+    check( Nginx::purge( [ $encoded ] )['message'], 'Nginx confirmed cache clearing.', 'Nothing was left out' );
     $request = $GLOBALS['requests'][1];
     check( $request->url, 'http://127.0.0.1:19081/_ys-cache-nginx/page', 'Exact target cannot change the transport URL' );
     check( $request->options[CURLOPT_CUSTOMREQUEST], 'PURGE', 'Clearing uses the PURGE method' );

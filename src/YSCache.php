@@ -114,7 +114,7 @@ final class YSCache {
         add_filter( 'litespeed_buffer_finalize', [ $this, 'protectLiteSpeedBody' ], PHP_INT_MAX );
         add_action( 'litespeed_control_finalize', [ $this, 'limitLiteSpeedTtl' ], PHP_INT_MAX, 0 );
 
-        ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ] ) )->register();
+        ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ], [ self::class, 'ownAddress' ] ) )->register();
         YSCacheEnhancePurge::register();
         YSCacheTagIndex::register();
         // 排程的清理、遲到時由後台補跑的作業，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。
@@ -1287,6 +1287,19 @@ final class YSCache {
             $site['scheme'] = $request['scheme'];
         }
         return $site;
+    }
+
+    /**
+     * 本站頁面的網址，寫成網站本身的樣子（設定的網域別名、:443 換成網站的主機；語言網域照舊）；不是本站的頁面時是 null。
+     * 其他外掛給的網址由此判斷（YSCacheInvalidation::givenUrls()）。
+     */
+    public static function ownAddress( string $url ): ?string {
+        $target = self::pagePurgeTarget( $url, (array) ( self::settings()['providers']['alias_hosts'] ?? [] ) );
+        if ( $target !== null ) {
+            return $target['url'];
+        }
+        $languages = YSCacheIntegrations::languageHosts();
+        return $languages !== [] && self::pagePurgeTarget( $url, $languages, true ) !== null ? $url : null;
     }
 
     /**

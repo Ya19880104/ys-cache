@@ -338,8 +338,8 @@ namespace {
     Index::remember( '/b/', 'm', (int) NOW + 900, '5' );
     expect_same( "0.000\t1800000900\tm\t/b/\t5\n", file_text( 'tags.tsv' ), 'without a start time every change counts' );
 
-    // 網址：只記 WordPress 固定網址會有的字元。清除佇列一次送一批，裡面有一個 Nginx 或 LiteSpeed 不接受的網址，整批都清不掉（連同內容變更
-    // 本身的頁面），而這裡的網址是訪客要求過的。每一個字元都試，原樣與編碼過的：記下的，兩邊都要接受。
+    // 網址：只記 WordPress 固定網址會有的字元。這裡的網址是訪客要求過的，Nginx 或 LiteSpeed 不接受的就清不掉。每一個字元都試，原樣與編碼過
+    // 的：記下的，兩邊都要接受。
     unlink( $folder . '/tags.tsv' );
     define( 'LSWCP_TAG_PREFIX', 'abc' );
     $nginx = new ReflectionMethod( YangSheep\Cache\YSCacheNginx::class, 'pagePath' );
@@ -361,7 +361,7 @@ namespace {
             $encoded[ $i ][] = $byte;
             $url = 'https://example.test/a' . $character . 'b/';
             expect_same( '/a' . $character . 'b/', $nginx->invoke( null, $url, [ 'scheme' => 'https', 'host' => 'example.test', 'port' => 443, 'path' => '' ] ), 'Nginx takes ' . $url );
-            expect_same( [ 'abc_URL./a' . $character . 'b/' ], $liteSpeed->invoke( null, [ $url ], [ 'scheme' => 'https', 'host' => 'example.test', 'path' => '/' ] ), 'LiteSpeed takes ' . $url );
+            expect_same( [ $url => 'abc_URL./a' . $character . 'b/' ], $liteSpeed->invoke( null, [ $url ], [ 'scheme' => 'https', 'host' => 'example.test', 'path' => '/' ] ), 'LiteSpeed takes ' . $url );
         }
     }
     expect_same( '-./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz~', $plain, 'the characters that are recorded' );
@@ -371,7 +371,7 @@ namespace {
         expect_same( true, $recorded( $page ), 'recorded: ' . $page );
         $path = explode( '?', $page )[0];
         expect_same( $path, $nginx->invoke( null, 'https://example.test' . $path, [ 'scheme' => 'https', 'host' => 'example.test', 'port' => 443, 'path' => '' ] ), 'Nginx takes ' . $path );
-        expect_same( [ 'abc_URL.' . $path ], $liteSpeed->invoke( null, [ 'https://example.test' . $path ], [ 'scheme' => 'https', 'host' => 'example.test', 'path' => '/' ] ), 'LiteSpeed takes ' . $path );
+        expect_same( [ 'https://example.test' . $path => 'abc_URL.' . $path ], $liteSpeed->invoke( null, [ 'https://example.test' . $path ], [ 'scheme' => 'https', 'host' => 'example.test', 'path' => '/' ] ), 'LiteSpeed takes ' . $path );
     }
     foreach ( [ 'a/', '', '/a/%', '/a/%4', '/a/%zz/', '/a/?b c', '/a#b', '//a/', '/a//b/', '/a//', '/./a/', '/a/../b/', '/a/..', '/a/.', '/a/..?b=1', $longest . 'a', $longest . 'a?b=1' ] as $page ) {
         expect_same( false, $recorded( $page ), 'not recorded: ' . $page );

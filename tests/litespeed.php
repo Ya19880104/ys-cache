@@ -79,6 +79,8 @@ namespace {
     define( 'LITESPEED_ON', true );
 
     function __( $message, $domain ) { return $message; }
+    function _x( $message, $context, $domain ) { return $message; }
+    function _n( $one, $many, $count, $domain ) { return $count === 1 ? $one : $many; }
     function get_option( $name, $default ) {
         return $name === 'active_plugins' ? $GLOBALS['fixture']['plugins'] : ( $name === 'home' ? ( $GLOBALS['fixture']['home'] ?? $default ) : $default );
     }
@@ -188,7 +190,8 @@ namespace {
     reset_fixture();
     $_SERVER['SERVER_SOFTWARE'] = 'OpenLiteSpeed';
     $url = 'https://shop.example.com/store/en/page/';
-    verify( YSCacheLiteSpeed::purge( [ $url ] )['status'] === 'ok', 'OpenLiteSpeed targeted tag dispatch' );
+    $result = YSCacheLiteSpeed::purge( [ $url ] );
+    verify( $result['status'] === 'ok' && $result['message'] === 'LiteSpeed origin purge dispatch confirmed.', 'OpenLiteSpeed targeted tag dispatch' );
     verify( $events === [ [ 'litespeed_purge_url', $url ] ], 'only the requested page is sent to the origin' );
 
     // WordPress 的 HTTP 函式庫（Requests 以 empty() 判斷本體）把 admin-ajax.php 的「0」丟成空字串：空本體加上 admin-ajax 送出的
@@ -242,6 +245,13 @@ namespace {
     reset_fixture();
     foreach ( [ 'https://other.example.com/store/page/', 'https://shop.example.com/other-install/', 'https://shop.example.com/store/a%0ab/' ] as $url ) {
         verify( YSCacheLiteSpeed::purge( [ $url ] )['status'] === 'error' && ! $events, 'reject an unsafe or out-of-site target' );
+    }
+    // 一次清一批：LiteSpeed 收不了的網址（標籤以逗號分隔）略過並註明，同一批的其他頁面照樣清除。
+    foreach ( [ 'https://shop.example.com/store/a100,b200/', 'https://shop.example.com/store/a;b/', 'https://other.example.com/store/page/', 12 ] as $bad ) {
+        reset_fixture();
+        $result = YSCacheLiteSpeed::purge( [ $bad, 'https://shop.example.com/store/en/page/' ] );
+        verify( $result['status'] === 'ok' && $events === [ [ 'litespeed_purge_url', 'https://shop.example.com/store/en/page/' ] ], 'the other page of the batch is cleared' );
+        verify( str_contains( $result['message'], 'left out' ), 'the result says that an address was left out' );
     }
     reset_fixture( [ 'ajax' => 'https://other.example.com/wp-admin/admin-ajax.php' ] );
     verify( YSCacheLiteSpeed::purge()['status'] === 'error' && ! $events, 'no external loopback' );

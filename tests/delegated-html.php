@@ -36,6 +36,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         if ( $args[0] === 'trp_translateable_information' ) {
             $GLOBALS['fixture_slug_hooks'][] = $args[1];
         }
+        // 其他外掛的清除動作，與送出它們的 shutdown（YSCacheInvalidation）。
+        if ( $args[0] === 'ys_cache_purge_urls' || ( $args[0] === 'shutdown' && is_array( $args[1] ) && $args[1][0] instanceof YangSheep\Cache\YSCacheInvalidation ) ) {
+            $GLOBALS['fixture_given'][ $args[0] ] = $args[1];
+        }
         if ( $args[0] === 'ys_cache_tagged_pages' ) {
             // 依執行的順序列出。
             $GLOBALS['fixture_tag_job'][ $args[2] ?? 10 ] = implode( '::', $args[1] );
@@ -56,6 +60,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         return true;
     }
     function has_action( ...$args ) { return false; }
+    // 背景清除的排程都已登記。
+    function wp_next_scheduled( ...$args ) { return time(); }
     function apply_filters( $name, $value, ...$args ) {
         if ( $name === 'nonce_life' ) {
             // 一般的動作在這個測試裡不會到期；樣板裡外掛自己的動作用 $GLOBALS['fixture_plugin_life']。主檔把 sawNonce() 掛在最後。
@@ -125,6 +131,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             return [];
         }
         public static function seen( string $path, string $query = '' ): void {}
+        public static function checkpoint(): void {}
         // 補作業（YSCacheCatchUp::register()）不在預載請求登記：這裡都是訪客請求。
         public static function isPreloadRequest(): bool {
             return false;
@@ -177,6 +184,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             return (int) file_put_contents( YS_CACHE_STORAGE_ROOT . '/generations.json', json_encode( $data ) );
         }
         public function query( string $query ): int { return 0; }
+        // 主機層與 CDN 的清除佇列：不在這裡檢查，當成寫入成功。
+        public function update( ...$args ): int { return 1; }
     };
 
     foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAliases', 'YSCacheAssetOptimization', 'YSCacheCatchUp', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCachePrune', 'YSCacheProviders', 'YSCacheSiteHealth', 'YSCacheSitemaps', 'YSCacheStorage', 'YSCacheTagIndex', 'YSCacheTags' ] as $class ) {
@@ -216,7 +225,19 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         if ( $path === '/alias-test-purge/' ) {
             $sameSite = $cache::purgePage( 'http://store-alias.example.test:' . $_SERVER['SERVER_PORT'] . '/local-stock/' );
             $unknown = $cache::purgePage( 'http://unconfigured.example.test:' . $_SERVER['SERVER_PORT'] . '/local-stock/' );
-            echo json_encode( [ $sameSite[0]['status'], $unknown[0]['status'] ] );
+            // 其他外掛給的網址（ys_cache_purge_urls）：網站本身與設定的網域別名是本站的頁面，其他網域與看不懂的路徑不是。
+            $own = array_map( [ $cache, 'ownAddress' ], [ home_url() . '/local-stock/', 'http://store-alias.example.test:' . $_SERVER['SERVER_PORT'] . '/local-stock/',
+                'http://unconfigured.example.test:' . $_SERVER['SERVER_PORT'] . '/local-stock/', home_url() . '/local/../stock/', home_url() . '/local%2Fstock/' ] );
+            echo json_encode( [ $sameSite[0]['status'], $unknown[0]['status'], $own ] );
+            return;
+        }
+        if ( $path === '/given-purge/' ) {
+            // do_action( 'ys_cache_purge_urls' ) 走真正的接線：別名網域的網址是本站的頁面；別的網站的網址不算，超過 300 個也不清全站。
+            $generation = YangSheep\Cache\Database\YSCacheSettingsRepo::generation();
+            $GLOBALS['fixture_given']['ys_cache_purge_urls']( [ 'http://store-alias.example.test:' . $_SERVER['SERVER_PORT'] . '/local-stock/',
+                ...array_map( static fn ( int $i ): string => 'https://unconfigured.example.test/' . $i . '/', range( 1, 301 ) ) ] );
+            $GLOBALS['fixture_given']['shutdown']();
+            echo json_encode( $generation === YangSheep\Cache\Database\YSCacheSettingsRepo::generation() );
             return;
         }
         if ( $path === '/settings-roundtrip-purge/' ) {
@@ -754,7 +775,19 @@ try {
         check( $headers['x-ys-cache'] ?? '', $label, 'Inventory purge retains unrelated HTML ' . $path );
     }
     [ $alias ] = request( $address, '/alias-test-purge/', [], 'POST' );
-    check( json_decode( $alias, true ), [ 'ok', 'error' ], 'Manual page clearing accepts only known aliases' );
+    check( json_decode( $alias, true ), [ 'ok', 'error', [ 'http://' . $address . '/local-stock/', 'http://' . $address . '/local-stock/', null, null, null ] ],
+        'Page clearing accepts only known aliases, also from other plugins' );
+    foreach ( [ '/local-stock/', '/local-stock-other/' ] as $path ) {
+        request( $address, $path );
+        [ , $headers ] = request( $address, $path );
+        check( $headers['x-ys-cache'] ?? '', 'HIT', 'Warm the page that another plugin clears ' . $path );
+    }
+    [ $given ] = request( $address, '/given-purge/', [], 'POST' );
+    check( $given, 'true', 'Addresses of other sites never lead to clearing the whole site' );
+    foreach ( [ '/local-stock/' => 'MISS', '/local-stock-other/' => 'HIT' ] as $path => $label ) {
+        [ , $headers ] = request( $address, $path );
+        check( $headers['x-ys-cache'] ?? '', $label, 'Another plugin clears only the page it names ' . $path );
+    }
     [ $nginxReceipt ] = request( $address, '/nginx-page-purge/', [], 'POST' );
     [ $results, $sameSite, $pageMoved ] = json_decode( $nginxReceipt, true );
     check( array_column( $results, 'status' ), [ 'skipped', 'ok' ], 'A single-page purge can reach standard Nginx without local files' );

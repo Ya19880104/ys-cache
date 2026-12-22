@@ -107,7 +107,7 @@ final class YSCacheLiteSpeed {
             if ( $urls === [] ) {
                 do_action( 'litespeed_purge', '*' );
             } else {
-                foreach ( $urls as $url ) {
+                foreach ( array_keys( $tags ) as $url ) {
                     do_action( 'litespeed_purge_url', $url );
                 }
             }
@@ -165,7 +165,15 @@ final class YSCacheLiteSpeed {
             return self::pending( $http );
         }
 
-        return self::result( 'ok', __( 'LiteSpeed origin purge dispatch confirmed.', 'ys-cache' ), $http );
+        $message = __( 'LiteSpeed origin purge dispatch confirmed.', 'ys-cache' );
+        $leftOut = count( array_filter( $urls, static fn ( $url ): bool => ! is_string( $url ) || ! isset( $tags[ $url ] ) ) );
+        if ( $leftOut > 0 ) {
+            /* translators: 1: number of addresses, 2: name of the web server, such as Nginx. */
+            $note = sprintf( _n( '%1$d address that %2$s cannot clear was left out.', '%1$d addresses that %2$s cannot clear were left out.', $leftOut, 'ys-cache' ), $leftOut, 'LiteSpeed' );
+            /* translators: 1: the provider's purge result, 2: a note about paths that were left out. */
+            $message = sprintf( _x( '%1$s %2$s', 'purge result followed by a note', 'ys-cache' ), $message, $note );
+        }
+        return self::result( 'ok', $message, $http );
     }
 
     public static function limitTtl( int $remaining ): bool {
@@ -187,6 +195,10 @@ final class YSCacheLiteSpeed {
         return true;
     }
 
+    /**
+     * 要清除的標籤：網址 => 標籤，清整站時是整站的前綴。一次清一批：清不了的網址（標籤以逗號分隔，路徑不能有逗號）不在結果裡，不連累同一批
+     * 的其他頁面。背景佇列不重試這種錯誤，整批會就此消失。
+     */
     private static function requestedTags( array $urls, array $site ): array {
         $prefix = LSWCP_TAG_PREFIX . '_';
         if ( $urls === [] ) {
@@ -197,24 +209,23 @@ final class YSCacheLiteSpeed {
         $tags = [];
         foreach ( $urls as $url ) {
             if ( ! is_string( $url ) || strlen( $url ) > 2048 || preg_match( '~[\x00-\x20\x7f]~', $url ) ) {
-                return [];
+                continue;
             }
             $parts = wp_parse_url( $url );
             if ( ! self::samePageSite( $site, $parts ) ) {
-                return [];
+                continue;
             }
             $path = $parts['path'] ?? '/';
             if ( ( $path !== $base && ! str_starts_with( $path, $base . '/' ) ) ||
                 preg_match( '~[\x00-\x20\x7f,;\\\\]|(?:^|/)\.{1,2}(?:/|$)~', rawurldecode( $path ) ) ) {
-                return [];
+                continue;
             }
             $tag = \LiteSpeed\Tag::get_uri_tag( $path );
-            if ( ! is_string( $tag ) || $tag === '' ) {
-                return [];
+            if ( is_string( $tag ) && $tag !== '' ) {
+                $tags[ $url ] = $prefix . $tag;
             }
-            $tags[] = $prefix . $tag;
         }
-        return array_unique( $tags );
+        return $tags;
     }
 
     /**
