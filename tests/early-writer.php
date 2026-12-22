@@ -517,8 +517,13 @@ namespace {
             return;
         }
 
-        // WordPress 在 shutdown 動作（wp_ob_end_flush_all）清空輸出緩衝，早於 PHP 結束時釋放全域物件。
+        // WordPress 在 shutdown 動作（wp_ob_end_flush_all，優先序 1）清空輸出緩衝，早於 PHP 結束時釋放全域物件。
         register_shutdown_function( static function (): void {
+            foreach ( $GLOBALS['fixture_actions']['shutdown'] ?? [] as [ $callback, $priority ] ) {
+                if ( $priority < 1 ) {
+                    $callback();
+                }
+            }
             for ( $levels = ob_get_level(); $levels > 0; $levels-- ) {
                 ob_end_flush();
             }
@@ -749,6 +754,13 @@ namespace {
             final class FixtureYsCartHandler {
                 public static function get_instance(): self { return new self(); }
                 public function peek_cart_count(): int { return $GLOBALS['path'] === '/ys-cart-session-items/' ? 2 : 0; }
+                /** 與 YS CART 相同：標頭還沒送出才送 cookie，都寫進 $_COOKIE 給這次請求使用。 */
+                public static function mint(): void {
+                    if ( ! headers_sent() ) {
+                        header( 'Set-Cookie: ys_ec_session=0f0e0d0c0b0a09080706050403020100; path=/; HttpOnly', false );
+                    }
+                    $_COOKIE['ys_ec_session'] = '0f0e0d0c0b0a09080706050403020100';
+                }
             }
             class_alias( FixtureYsCartHandler::class, 'YangSheep\Ecommerce\Handlers\YSCartHandler' );
         }
@@ -1013,6 +1025,12 @@ namespace {
             return;
         }
         $cache->protectPrivateResponse();
+        if ( str_starts_with( $path, '/ys-cart-session' ) ) {
+            // WP::send_headers()，早於頁面渲染。
+            foreach ( $GLOBALS['fixture_actions']['send_headers'] as [ $callback ] ) {
+                $callback();
+            }
+        }
         $cache->serveOrCapture( 'fixture-template.php' );
         if ( isset( $_SERVER['HTTP_X_FIXTURE_NONCE'] ) ) {
             [ $nonceAction, $nonceLife ] = explode( '=', (string) $_SERVER['HTTP_X_FIXTURE_NONCE'] );
@@ -1036,8 +1054,8 @@ namespace {
         if ( $path === '/state-cookie/' ) {
             header( 'Set-Cookie: woocommerce_items_in_cart=1; path=/', false );
         }
-        if ( str_starts_with( $path, '/ys-cart-session' ) ) {
-            header( 'Set-Cookie: ys_ec_session=0f0e0d0c0b0a09080706050403020100; path=/; HttpOnly', false );
+        if ( str_starts_with( $path, '/ys-cart-session' ) && $path !== '/ys-cart-session-footer/' ) {
+            FixtureYsCartHandler::mint();
         }
         if ( str_starts_with( $path, '/woo-minted-' ) ) {
             WC()->session->minted = true;
@@ -1137,6 +1155,12 @@ namespace {
             echo fixture_page( '<script type="application/ld+json">{"name":"原始內容"}</script><p>原始內容</p>' );
         } elseif ( $path === '/reflected-cookie/' ) {
             echo fixture_page( '<input type="hidden" name="visitor" value="9f8e7d6c5b4a39281706">' );
+        } elseif ( $path === '/ys-cart-session-footer/' ) {
+            // 頁尾的迷你購物車才建立工作階段。
+            [ $page, $footer ] = explode( '</body>', fixture_page( '<p>原始內容</p>' . str_repeat( '<p>0123456789abcdef</p>', 1000 ) ), 2 );
+            echo $page;
+            FixtureYsCartHandler::mint();
+            echo '</body>' . $footer;
         } elseif ( $path === '/wpforms-page/' ) {
             // WPForms prints this request's Referer into url_referer on the server.
             echo fixture_page( '<form id="wpforms-form-6" class="wpforms-validate wpforms-form" data-formid="6" method="post" data-token="53a4719a6f6b748701a53cebbac09451" data-token-time="1795843668">'
@@ -1903,6 +1927,26 @@ namespace {
             $again = $fetch( $path );
             expect_same( [ 'HIT', '' ], [ $header( $again, 'x-ys-cache' ), $header( $again, 'set-cookie' ) ], $label . ' is served early without a cookie' );
         }
+
+        // 寫入端留住整頁：渲染中才建立的 YS CART 工作階段，同一個回應就拿到空購物車標記，訪客的下一頁由讀取器送出。
+        $session = '0f0e0d0c0b0a09080706050403020100';
+        $marked = [ 'ys_ec_session=' . $session, 'ys_cache_empty_cart=' . YangSheep\Cache\YSCacheEarlyRequest::emptyCartMarker( $session ) ];
+        $sent = static fn ( array $response ): array => array_map( static fn ( string $line ): string => explode( ';', $line )[0], $response['headers']['set-cookie'] ?? [] );
+        foreach ( [
+            '/ys-cart-session-header/' => [ 'MISS', $marked, 'A session made in the header' ],
+            '/ys-cart-session-footer/' => [ 'MISS', $marked, 'A session made in the footer' ],
+            '/ys-cart-session-items/' => [ 'BYPASS', [ $marked[0] ], 'A session that already has items' ],
+            // 不寫入的頁面沒有留住：標頭在渲染途中就送出，標記由下一個回應補上。
+            '/ys-cart-session-header/?ysck=1' => [ 'BYPASS', [ $marked[0] ], 'A page that is not held back' ],
+        ] as $url => [ $state, $cookies, $label ] ) {
+            $response = $fetch( $url );
+            expect_same( [ $state, $cookies ], [ $header( $response, 'x-ys-cache' ), $sent( $response ) ], $label );
+        }
+        foreach ( [ '/ys-cart-session-header/', '/ys-cart-session-footer/' ] as $url ) {
+            $next = $fetch( $url, [ 'Cookie: ' . implode( '; ', $marked ) ] );
+            expect_same( [ 'HIT', [] ], [ $header( $next, 'x-ys-cache' ), $sent( $next ) ], 'The next page of that visitor comes from the cache, without cookies' );
+        }
+        $bypassed( $fetch( '/ys-cart-session-header/', [ 'Cookie: ' . $marked[0] ] ), 'A session without the marker' );
 
         // 請求帶來的訪客身分印在頁面上時不寫入；沒有這些值的渲染（無 cookie 的訪客或預載）照常寫入。
         $bypassed( $fetch( '/form-identity/', [ 'Cookie: _ga=GA1.1.111111111.1700000000' ] ), 'A form that prints the visitor\'s analytics cookie' );

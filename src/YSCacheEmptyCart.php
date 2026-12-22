@@ -9,10 +9,10 @@ defined( 'ABSPATH' ) || exit;
  *
  * YS CART 只有訪客工作階段 cookie（ys_ec_session），沒有 WooCommerce 那種「購物車有商品」的 cookie，
  * 所以逛過購物車頁、沒有加購的訪客原本一律交給 WordPress 渲染。YS CACHE 在三種經過 WordPress 的回應裡
- * （頁面開始渲染前的 send_headers、REST 回應、轉址）以 YS CART 不會建立新身分的唯讀查詢確認購物車：
+ * （頁面、REST 回應、轉址）以 YS CART 不會建立新身分的唯讀查詢確認購物車：
  *
  * - 購物車是空的：發出綁定這個工作階段的標記（YSCacheEarlyRequest::emptyCartMarker()），讀取器看到相符的標記就送出快取。
- *   在頁面渲染中才建立的工作階段（例如購物車頁），要到下一個回應才拿到標記。
+ *   頁面在開始渲染前（send_headers）確認；渲染中才建立的工作階段（例如頁首的購物車圖示）見 maintainCreated()。
  * - 有商品、查詢丟出錯誤、或換了工作階段：移除標記，讀取器回到交給 WordPress，頁首的購物車數量由 WordPress 照常渲染。
  * - 早期快取未作用，或 YS CART 在執行卻沒有唯讀查詢：移除標記（見 plan()）。
  *
@@ -23,9 +23,13 @@ final class YSCacheEmptyCart {
     private const HANDLER = 'YangSheep\Ecommerce\Handlers\YSCartHandler';
     /** 與 YS CART 訪客工作階段的預設壽命相同（7 天）；工作階段先到期時，留下的標記不會再相符。 */
     private const LIFETIME = 604800;
+    /** 這次請求最近確認過的工作階段（maintain()）；null 是還沒有確認過。 */
+    private static ?string $checked = null;
 
     public static function register(): void {
         add_action( 'send_headers', [ self::class, 'maintain' ], PHP_INT_MAX, 0 );
+        // WordPress 在 shutdown 優先序 1 才送出緩衝裡的頁面。
+        add_action( 'shutdown', [ self::class, 'maintainCreated' ], PHP_INT_MIN, 0 );
         // REST 請求在 parse_request 就送出回應，不會經過 send_headers；購物車的增減都走 REST。
         // rest_pre_serve_request 每個 HTTP 請求只套用一次（批次請求在全部子請求之後），嵌入連結的內部請求不會重複查詢購物車。
         add_filter( 'rest_pre_serve_request', [ self::class, 'passThrough' ], PHP_INT_MAX, 1 );
@@ -95,11 +99,28 @@ final class YSCacheEmptyCart {
         return $running ? 'delete' : 'keep';
     }
 
+    /**
+     * 頁面渲染中才建立的工作階段，send_headers 時還沒有。寫入端留住了整頁，這時標頭還沒送出：標記和 YS CART 的 cookie 在同一個回應送出，
+     * 訪客的下一頁就由讀取器送出。沒有留住的頁面標頭已經送出，標記由下一個回應補上。工作階段沒有變時不再查購物車。
+     */
+    public static function maintainCreated(): void {
+        if ( self::$checked !== null && self::session() !== self::$checked ) {
+            self::maintain();
+        }
+    }
+
+    /** 這次請求的工作階段：訪客帶來的，或 YS CART 剛建立的（它也寫進 $_COOKIE）；沒有時是空字串。 */
+    private static function session(): string {
+        $session = $_COOKIE[ self::SESSION_COOKIE ] ?? '';
+        return is_string( $session ) ? $session : '';
+    }
+
     /** 依購物車狀態發出、更新或移除標記。只在訪客未登入、且是 YS CART 預設購物車範圍時確認購物車。 */
     public static function maintain(): void {
         if ( headers_sent() || is_user_logged_in() ) {
             return;
         }
+        self::$checked = self::session();
         $cookies = wp_unslash( $_COOKIE );
         $cookies = is_array( $cookies ) ? $cookies : [];
         $plan = self::plan( YSCacheEarly::active( YSCache::settings() ), defined( 'YS_ECOMMERCE_VERSION' ), self::sessions() !== [] );
@@ -113,8 +134,7 @@ final class YSCacheEmptyCart {
         if ( self::scope() !== 'default' ) {
             return;
         }
-        $session = $cookies[ self::SESSION_COOKIE ] ?? null;
-        $value = self::decide( $cookies, is_string( $session ) && $session !== '' ? self::cartCount() : null );
+        $value = self::decide( $cookies, self::$checked !== '' ? self::cartCount() : null );
         if ( $value !== null ) {
             self::send( $value );
         }

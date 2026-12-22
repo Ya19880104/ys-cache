@@ -126,8 +126,15 @@ namespace {
 
     // maintain()：依 YS CART 的唯讀查詢更新本次請求的 $_COOKIE（實際送出的 Set-Cookie 由 setcookie() 處理）。
     EmptyCart::register();
+    $priorities = array_column( $GLOBALS['hooks'], 3, 1 );
     $hooks = array_map( static fn ( array $hook ): string => $hook[0] . ':' . $hook[1], $GLOBALS['hooks'] );
-    expect_same( [ 'action:send_headers', 'filter:rest_pre_serve_request', 'filter:wp_redirect' ], $hooks, 'Check the cart on page responses, once per REST request, and before redirects' );
+    expect_same( [ 'action:send_headers', 'action:shutdown', 'filter:rest_pre_serve_request', 'filter:wp_redirect' ], $hooks, 'Check the cart on page responses, once per REST request, and before redirects' );
+    expect_same( [ PHP_INT_MAX, PHP_INT_MIN ], [ $priorities['send_headers'], $priorities['shutdown'] ], 'Check after other code changed the cart, and before WordPress sends the page it held back' );
+
+    // 沒有經過 send_headers 的請求（後台、admin-ajax.php）結束時不查購物車。
+    $_COOKIE = [ 'ys_ec_session' => $session ];
+    EmptyCart::maintainCreated();
+    expect_same( [ 0, false ], [ YSCartHandler::$calls, isset( $_COOKIE[ $cookie ] ) ], 'Requests that are not pages cost no cart lookup' );
     expect_same( 'response', EmptyCart::passThrough( 'response' ), 'Filters keep their value' );
 
     $_COOKIE = [ 'ys_ec_session' => $session ];
@@ -193,6 +200,30 @@ namespace {
     EmptyCart::maintain();
     expect_same( $marker, $_COOKIE[ $cookie ] ?? null, 'A campaign cart scope leaves the default cart marker alone' );
     $GLOBALS['scope'] = null;
+
+    // 頁面渲染中才建立的工作階段（例如頁首的購物車圖示）：頁面送出之前補上標記。工作階段沒有變時不再查購物車。
+    $other = 'fedcba9876543210fedcba9876543210';
+    foreach ( [
+        'made while the page renders' => [ [ '_ga' => 'GA1.1.1.1' ], $session, 0, $marker, 1 ],
+        'made together with its first item' => [ [], $session, 2, null, 1 ],
+        'replaced while the page renders' => [ [ 'ys_ec_session' => $other, $cookie => Request::emptyCartMarker( $other ) ], $session, 0, $marker, 2 ],
+        'replaced by a cart with items' => [ [ 'ys_ec_session' => $other, $cookie => Request::emptyCartMarker( $other ) ], $session, 1, null, 2 ],
+        'not made' => [ [ '_ga' => 'GA1.1.1.1' ], null, 0, null, 0 ],
+        'already checked' => [ [ 'ys_ec_session' => $session ], null, 0, $marker, 1 ],
+        'already checked, with items' => [ [ 'ys_ec_session' => $session ], null, 3, null, 1 ],
+        'an array' => [ [ 'ys_ec_session' => [ $session ] ], null, 0, null, 0 ],
+    ] as $label => [ $before, $made, $count, $expected, $lookups ] ) {
+        $_COOKIE = $before;
+        YSCartHandler::$count = isset( $before[ $cookie ] ) ? 0 : $count;
+        YSCartHandler::$calls = 0;
+        EmptyCart::maintain();
+        if ( $made !== null ) {
+            $_COOKIE['ys_ec_session'] = $made;
+        }
+        YSCartHandler::$count = $count;
+        EmptyCart::maintainCreated();
+        expect_same( [ $expected, $lookups ], [ $_COOKIE[ $cookie ] ?? null, YSCartHandler::$calls ], 'A session ' . $label );
+    }
 
     echo "Empty cart marker checks passed.\n";
 }
