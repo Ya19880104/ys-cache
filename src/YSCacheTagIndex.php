@@ -451,10 +451,15 @@ final class YSCacheTagIndex {
         usort( $latest, static fn ( array $a, array $b ): int => $b[0] <=> $a[0] );
         $size = 0;
         $kept = [];
-        foreach ( $latest as [ , , , , , $offset, $length ] ) {
-            $size += $length;
-            if ( $length > 0 && $size <= self::KEEP_SIZE ) {
-                $kept[ $offset ] = true;
+        // 先留頁面，再留搜尋結果，各從最新的開始：大量不同的搜尋（例如機器人）不能把頁面擠出索引，內容變更時才找得到它們。
+        foreach ( [ false, true ] as $searches ) {
+            foreach ( $latest as [ , , , $page, , $offset, $length ] ) {
+                if ( $length > 0 && YSCacheEarlyStore::searches( explode( '?', $page, 2 )[1] ?? '' ) === $searches ) {
+                    $size += $length;
+                    if ( $size <= self::KEEP_SIZE ) {
+                        $kept[ $offset ] = true;
+                    }
+                }
             }
         }
         unset( $latest );

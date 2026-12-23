@@ -1055,6 +1055,21 @@ namespace {
     expect_same( [ true, true ], [ filesize( $folder . '/tags.tsv' ) <= 8388608, filesize( $folder . '/tags.tsv' ) > 8388608 - 2 * 28100 ], 'at most 8 MB' );
     expect_same( [ '/last/', '/n-650/' ], [ explode( "\t", end( $lines ) )[3], explode( "\t", $lines[ count( $lines ) - 2 ] )[3] ], 'the newest pages are kept' );
     expect_same( [], $GLOBALS['scheduled'], 'no further run without changes' );
+    // 大量不同的搜尋（例如機器人）比頁面新：頁面的行全部留著，內容變更時才找得到它們。剩下的空間留給最新的搜尋。
+    reset_site();
+    $GLOBALS['now'] = NOW - 10;
+    $handle = fopen( $folder . '/tags.tsv', 'wb' );
+    foreach ( range( 1, 650 ) as $n ) {
+        fwrite( $handle, sprintf( "%.3F\t%d\td\t%s\t5%s\n", NOW - 5000 + $n, NOW + 9999, $n <= 20 ? "/n-$n/" : "/?s=word-$n", $wide ) );
+    }
+    fclose( $handle );
+    store_page( '/last/', '5', 0 );
+    run_job( 0 );
+    clearstatcache();
+    $kept = array_map( static fn ( string $line ): string => explode( "\t", $line )[3], explode( "\n", rtrim( file_text( 'tags.tsv' ), "\n" ) ) );
+    expect_same( [ 20, true, true, false ], [ count( preg_grep( '~^/n-~', $kept ) ), in_array( '/last/', $kept, true ), in_array( '/?s=word-650', $kept, true ), in_array( '/?s=word-21', $kept, true ) ],
+        'many searches do not push the pages out of the index' );
+    expect_same( [ true, true ], [ filesize( $folder . '/tags.tsv' ) <= 8388608, filesize( $folder . '/tags.tsv' ) > 8388608 - 2 * 28100 ], 'searches fill the rest of the 8 MB' );
 
     // 清除全站：索引與變更都清掉；沒有索引、沒有儲存區或拿不到鎖時不做事。
     reset_site();

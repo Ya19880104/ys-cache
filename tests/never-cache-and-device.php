@@ -54,10 +54,16 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     function post_password_required() { return false; }
     // 與 WordPress 相同：結果可以由 wp_is_mobile 篩選器改變。
     function wp_is_mobile() { return (bool) apply_filters( 'wp_is_mobile', isset( $_SERVER['HTTP_X_FIXTURE_PHONE'] ) ); }
-    function is_singular() { return ( $_SERVER['HTTP_X_FIXTURE_SINGULAR'] ?? '1' ) === '1'; }
+    // WordPress 的 _doing_it_wrong()：主查詢建立之前呼叫條件標籤時，除錯模式把提示印在頁面上。
+    function before_query( string $name ): void {
+        if ( isset( $_SERVER['HTTP_X_FIXTURE_DEBUG'] ) && ! isset( $GLOBALS['wp_query'] ) ) {
+            echo '<b>Notice</b>: Function ' . $name . ' was called <strong>incorrectly</strong>.';
+        }
+    }
+    function is_singular() { before_query( __FUNCTION__ ); return ( $_SERVER['HTTP_X_FIXTURE_SINGULAR'] ?? '1' ) === '1'; }
     // 「文章頁面」（查詢對象是那個頁面）與 WooCommerce 商店頁（商品彙整，商店頁是 42）。
-    function is_home() { return ( $_SERVER['HTTP_X_FIXTURE_POSTS_PAGE'] ?? '0' ) === '1'; }
-    function is_shop() { return ( $_SERVER['HTTP_X_FIXTURE_SHOP'] ?? '0' ) === '1'; }
+    function is_home() { before_query( __FUNCTION__ ); return ( $_SERVER['HTTP_X_FIXTURE_POSTS_PAGE'] ?? '0' ) === '1'; }
+    function is_shop() { before_query( __FUNCTION__ ); return ( $_SERVER['HTTP_X_FIXTURE_SHOP'] ?? '0' ) === '1'; }
     function wc_get_page_id( $page ) { return $page === 'shop' && is_shop() ? 42 : -1; }
     function get_queried_object_id() { return (int) ( $_SERVER['HTTP_X_FIXTURE_POST_ID'] ?? 0 ); }
     function get_queried_object() {
@@ -214,8 +220,14 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     } );
     // 佈景的 functions.php、init、主查詢（pre_get_posts）與 wp 階段的程式問到的裝置。
     $seen = [ wp_is_mobile() ? 'P' : 'D' ];
+    // 別的外掛載入時就決定這次請求不要快取。
+    if ( isset( $_SERVER['HTTP_X_FIXTURE_FIRST_NOCACHE'] ) ) {
+        define( 'DONOTCACHEPAGE', true );
+    }
     $cache = YangSheep\Cache\YSCache::instance();
     $seen[] = wp_is_mobile() ? 'P' : 'D';
+    // 外掛都載入之後，WordPress 才建立主查詢。
+    $GLOBALS['wp_query'] = new stdClass();
     if ( isset( $_SERVER['HTTP_X_FIXTURE_LOGIN'] ) ) {
         // WPS Hide Login 這類外掛把登入頁放在別的網址：wp_loaded 時載入 wp-login.php。
         foreach ( $GLOBALS['fixture_actions']['login_init'][0] ?? [] as $cb ) {
@@ -455,14 +467,14 @@ expect_same( [ 'MISS', 'PDDD DESKTOP' ], $see( '/shared-local/', [ ...$local, ..
 expect_same( [ 'HIT', 'PDDD DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$desktop ] ), 'Computers get the same copy' );
 expect_same( [ 'HIT', 'PDDD DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$phone ] ), 'Phones too' );
 $never = [ $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ];
-expect_same( [ 'BYPASS', 'PHONE' ], [ $see( '/shared-local-never/', [ ...$local, ...$never ] )[0], explode( ' ', $see( '/shared-local-never/', [ ...$local, ...$never ] )[1] )[1] ],
-    'A page that is not cached still knows that the visitor uses a phone' );
+expect_same( [ 'BYPASS', 'PDDP PHONE' ], $see( '/shared-local-never/', [ ...$local, ...$never ] ), 'A page that is not cached knows the phone as soon as WordPress has found it' );
 expect_same( [ 'BYPASS', 'PDDD PHONE' ], $see( '/shared-local-late/', [ ...$local, ...$phone, 'X-Fixture-Late-Nocache: 1' ] ), 'also when another plugin decides that late' );
 // 看請求本身就知道不會寫入的，從頭到尾都是手機：有查詢字串、登入或購物車的 cookie、排除的路徑。
 foreach ( [ 'a query string' => [ '/shared-local/?color=red', [] ], 'a login cookie' => [ '/shared-local/', [ 'Cookie: wordpress_logged_in_abc=1' ] ],
     'a cart cookie' => [ '/shared-local/', [ 'Cookie: woocommerce_items_in_cart=1' ] ], 'an excluded path' => [ '/excluded/page/', [] ] ] as $what => [ $path, $headers ] ) {
     expect_same( 'PPPP PHONE', $see( $path, [ ...$local, ...$phone, ...$headers ] )[1], 'a phone stays a phone with ' . $what );
 }
+expect_same( 'PPPP PHONE', $see( '/shared-local-first/', [ ...$local, ...$phone, 'X-Fixture-First-Nocache: 1' ] )[1], 'a phone stays a phone when another plugin has already refused caching' );
 // 檔案與 PHP 程式的網址不是頁面：要等 WordPress 走到 wp 階段、確定是頁面才當成電腦。
 foreach ( [ '/wp-signup.php', '/feed.xml' ] as $path ) {
     expect_same( 'PPPD DESKTOP', $see( $path, [ ...$local, ...$phone ] )[1], 'A phone stays a phone until WordPress shows a page at ' . $path );
@@ -473,6 +485,9 @@ foreach ( [ 'local', 'early' ] as $mode ) {
     http_get( $address, '/__sync-early/', [ 'X-Fixture-Mode: ' . $mode, 'X-Fixture-Share: 1' ] );
     expect_same( 'LOGIN PHONE', $body( '/my-login/', [ 'X-Fixture-Mode: ' . $mode, 'X-Fixture-Share: 1', ...$phone, 'X-Fixture-Login: 1' ] ), 'A login page at another address knows the phone: ' . $mode );
     expect_same( 'REST PHONE', $body( '/wp-json/popup/v1/list', [ 'X-Fixture-Mode: ' . $mode, 'X-Fixture-Share: 1', ...$phone ] ), 'So does the REST API: ' . $mode );
+    // 除錯模式的提示會跟著頁面存進快取，每位訪客都看得到。
+    expect_same( '<!doctype html>', substr( $body( '/shared-debug/', [ 'X-Fixture-Mode: ' . $mode, 'X-Fixture-Share: 1', 'X-Fixture-Debug: 1', ...$phone ] ), 0, 15 ),
+        'Nothing asks which page this is before WordPress knows: ' . $mode );
 }
 expect_same( [ 'MISS', 'PPPP PHONE' ], $see( '/separate-local/', [ 'X-Fixture-Mode: local', ...$phone ] ), 'Without the option nothing changes' );
 expect_same( 'PPPP PHONE', $see( '/shared-disabled/', [ 'X-Fixture-Mode: disabled', 'X-Fixture-Share: 1', ...$phone ] )[1], 'Neither does the option while the cache is off' );

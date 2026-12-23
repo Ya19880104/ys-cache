@@ -1686,7 +1686,7 @@ final class YSCache {
             ! empty( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) || isset( $_SERVER['PHP_AUTH_USER'] ) ||
             ! empty( $_SERVER['HTTP_RANGE'] ) || ! empty( $_SERVER['HTTP_ORIGIN'] ) ||
             ! empty( $_SERVER['HTTP_X_REQUESTED_WITH'] ) || ! empty( $_SERVER['HTTP_X_WP_NONCE'] ) ||
-            self::doNotCache() ) {
+            ( defined( 'DONOTCACHEPAGE' ) && DONOTCACHEPAGE ) ) {
             return null;
         }
         $decoded = rawurldecode( $uri );
@@ -1717,7 +1717,7 @@ final class YSCache {
 
     private static function cachePath( array $settings, bool &$localContactForm ): ?string {
         $uri = self::plainRequest( $settings );
-        if ( $uri === null ) {
+        if ( $uri === null || self::isNeverCachePost() ) {
             return null;
         }
         $decoded = rawurldecode( $uri );
@@ -2016,7 +2016,12 @@ final class YSCache {
      */
     private function earlyRequestEligible( array $settings ): bool {
         if ( $this->earlyRequest === null || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' || is_user_logged_in() || is_404() ||
-            is_search() !== $this->cachedSearch( $settings ) || ( is_singular() && post_password_required() ) || self::doNotCache() ) {
+            ( is_singular() && post_password_required() ) || self::doNotCache() ) {
+            return false;
+        }
+        // 網址有搜尋字詞的副本放在搜尋結果的群組，清除頁面時清不到：WordPress 顯示的不是搜尋結果時（文章網址後面加 ?s=字詞、
+        // 外掛關掉搜尋功能）不寫入，就算網站把 s 列為另外快取的參數也一樣。固定網址的搜尋（/search/字詞/）沒有 s 參數，也不寫入。
+        if ( is_search() !== YSCacheEarlyStore::searches( (string) ( $this->earlyRequest['query'] ?? '' ) ) || ( is_search() && ! $this->cachedSearch( $settings ) ) ) {
             return false;
         }
         $path = $this->earlyRequest['path'];
@@ -2041,9 +2046,8 @@ final class YSCache {
     }
 
     /**
-     * 可以寫入的搜尋：開啟了「搜尋結果也快取」，而且網址有搜尋字詞，每個字詞各存一份。固定網址的搜尋（/search/字詞/）不算。
-     * 只看網址：WordPress 顯示的不是搜尋結果時（文章網址後面加 ?s=字詞、外掛關掉搜尋功能）由 earlyRequestEligible() 擋下，
-     * 清除那一頁時清不到搜尋結果的副本。
+     * 可以寫入的搜尋：開啟了「搜尋結果也快取」，而且網址有搜尋字詞，每個字詞各存一份。只看設定與網址；WordPress 顯示的是不是搜尋結果由
+     * earlyRequestEligible() 檢查。
      */
     private function cachedSearch( array $settings ): bool {
         return ! empty( $settings['cache_search'] ) && YSCacheEarlyStore::searches( (string) ( $this->earlyRequest['query'] ?? '' ) );

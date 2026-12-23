@@ -2397,9 +2397,9 @@ namespace {
         $plainSearch = $fetch( $soapSearch );
         $bypassed( $plainSearch, 'A search while the option is off' );
         expect_same( [ 'query', null ], [ $header( $plainSearch, 'x-ys-cache-early' ), $stored( '/', 'd', $soapQuery ) ], 'Searches are not cached by default' );
-        $cacheSearches = static function ( bool $on ) use ( $root, $fetch, $nextSecond ): void {
+        $cacheSearches = static function ( bool $on, array $more = [] ) use ( $root, $fetch, $nextSecond ): void {
             $rows = json_decode( (string) file_get_contents( $root . '/db.json' ), true );
-            $rows['settings'] = json_encode( [ 'cache_search' => $on ] + json_decode( $rows['settings'], true ) );
+            $rows['settings'] = json_encode( [ 'cache_search' => $on ] + $more + json_decode( $rows['settings'], true ) );
             file_put_contents( $root . '/db.json', json_encode( $rows ) );
             expect_same( true, json_decode( $fetch( '/__setup/' )['body'], true )['synced'] ?? null, 'Sync the reader after changing the search option' );
             $nextSecond();
@@ -2431,6 +2431,14 @@ namespace {
         expect_same( [ 'BYPASS', 'BYPASS', null ], [ $header( $fetch( '/search/soap/' ), 'x-ys-cache' ), $header( $fetch( '/search/soap/' ), 'x-ys-cache' ), $stored( '/search/soap/' ) ], 'A search at /search/words/ is not stored' );
         $cacheSearches( false );
         expect_same( 'query', $header( $fetch( $soapSearch ), 'x-ys-cache-early' ), 'Searches go to WordPress again' );
+        // 沒有開啟搜尋快取，卻把 s 列為另外快取的參數：帶 ?s= 的文章或頁面也不存，清除那一頁時清不到搜尋結果的副本。
+        $listed = json_decode( (string) json_decode( (string) file_get_contents( $root . '/db.json' ), true )['settings'], true )['cache_query_params'];
+        $cacheSearches( false, [ 'cache_query_params' => $listed . "\ns" ] );
+        $noSearch = [ 'X-Fixture-No-Search: 1' ];
+        expect_same( [ 'miss', 'BYPASS', 'BYPASS', null ], [ $header( $first = $fetch( '/about-us/?s=word', $noSearch ), 'x-ys-cache-early' ), $header( $first, 'x-ys-cache' ), $header( $fetch( '/about-us/?s=word', $noSearch ), 'x-ys-cache' ), $stored( '/about-us/', 'd', 's=word' ) ],
+            'A page with search words is not stored where clearing the page does not reach it' );
+        expect_same( [ 'BYPASS', null ], [ $header( $fetch( '/?s=word' ), 'x-ys-cache' ), $stored( '/', 'd', 's=word' ) ], 'Searches still need their own option' );
+        $cacheSearches( false, [ 'cache_query_params' => $listed ] );
 
         // 清過的頁面很多時，找過期的世代比清除本身慢得多：一次請求清除很多頁，只找一次。
         expect_same( [ 'searches' => 1, 'left' => [ false, false, true ], 'cleared' => 3 ], json_decode( $fetch( '/__purge-pages/' )['body'], true ),
