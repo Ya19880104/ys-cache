@@ -29,6 +29,15 @@ namespace YangSheep\Ecommerce\Handlers {
     final class YSCartHandler {
         public static ?int $count = 0;
         public static int $calls = 0;
+        /** 有沒有訪客身分：沒有時讀購物車內容會建立一個。 */
+        public static bool $identity = true;
+        /** 購物車內容；null 是讀不到（資料庫查詢失敗、資料列毀損），這時 peek_cart_count() 也回 0。 */
+        public static ?array $items = [];
+        /** 多溫層：legacy_default（沒有開）、active，或 unavailable（開著，附加外掛卻不能用；peek_cart_count() 只數預設溫層）。 */
+        public static string $zones = 'legacy_default';
+        public static array $snapshot = [ 'cart' => [ 'items' => [] ], 'count' => 0, 'retry' => false ];
+        /** 確認是否真的是空的讀了幾次。 */
+        public static int $reads = 0;
 
         public static function get_instance(): self {
             return new self();
@@ -40,6 +49,24 @@ namespace YangSheep\Ecommerce\Handlers {
                 throw new \RuntimeException( 'cart storage unavailable' );
             }
             return self::$count;
+        }
+
+        public function has_existing_cart_identity(): bool {
+            return self::$identity;
+        }
+
+        public function try_get_items_raw(): ?array {
+            self::$reads++;
+            return self::$items;
+        }
+
+        public static function partition_policy_state(): array {
+            return [ 'state' => self::$zones, 'policy' => null ];
+        }
+
+        public function coherent_snapshot(): array {
+            self::$reads++;
+            return self::$snapshot;
         }
     }
 }
@@ -107,6 +134,33 @@ namespace {
     expect_same( $marker, EmptyCart::decide( [ 'ys_ec_session' => $session, $cookie => [ 'x' ] ], 0 ), 'Replace a malformed marker for an empty cart' );
     expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => [ $session ] ], 0 ), 'An array session cookie is not a session' );
     expect_same( null, EmptyCart::decide( [ 'ys_ec_session' => '' ], 0 ), 'An empty session cookie is not a session' );
+
+    // YS CART 讀不到購物車時，peek_cart_count() 也回 0：0 要再確認一次，不能確定就當成查不到，否則有商品的訪客七天都看到空的購物車。
+    $retry = [ 'cart' => null, 'count' => 0, 'retry' => true ];
+    foreach ( [
+        'an empty cart'                                  => [ 0, [], 'legacy_default', null, 0, 1 ],
+        'items, counted once'                            => [ 2, [ 'a' => [] ], 'legacy_default', null, 2, 0 ],
+        'a cart that cannot be read'                     => [ 0, null, 'legacy_default', null, null, 1 ],
+        'items that were not counted'                    => [ 0, [ 'a' => [] ], 'legacy_default', null, null, 1 ],
+        'temperature zones, all empty'                   => [ 0, [], 'active', null, 0, 1 ],
+        'temperature zones that cannot be read'          => [ 0, [], 'active', $retry, null, 1 ],
+        'temperature zones with items not counted'       => [ 0, [], 'active', [ 'cart' => [], 'count' => 1, 'retry' => false ], null, 1 ],
+        'temperature zones while their add-on is off'    => [ 0, [], 'unavailable', $retry, null, 1 ],
+    ] as $label => [ $count, $items, $zones, $snapshot, $expected, $reads ] ) {
+        $empty = YSCartHandler::$snapshot;
+        YSCartHandler::$count = $count;
+        YSCartHandler::$items = $items;
+        YSCartHandler::$zones = $zones;
+        YSCartHandler::$snapshot = $snapshot ?? $empty;
+        YSCartHandler::$reads = 0;
+        expect_same( [ $expected, $reads ], [ EmptyCart::cartCount(), YSCartHandler::$reads ], 'The number of items: ' . $label );
+        [ YSCartHandler::$count, YSCartHandler::$items, YSCartHandler::$zones, YSCartHandler::$snapshot ] = [ 0, [], 'legacy_default', $empty ];
+    }
+    YSCartHandler::$identity = false;
+    YSCartHandler::$reads = 0;
+    expect_same( [ 0, 0 ], [ EmptyCart::cartCount(), YSCartHandler::$reads ], 'Without a cart identity nothing is read: reading would create one' );
+    YSCartHandler::$identity = true;
+    YSCartHandler::$calls = 0;
 
     // 不查購物車時的處理：早期快取未作用或 YS CART 執行中卻沒有唯讀查詢就移除；這次請求沒有執行 YS CART 就保持原樣。
     expect_same( 'check', EmptyCart::plan( true, true, true ), 'Check the cart while YS CART runs with its read-only lookup' );

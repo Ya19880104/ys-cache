@@ -13,7 +13,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * - 購物車是空的：發出綁定這個工作階段的標記（YSCacheEarlyRequest::emptyCartMarker()），讀取器看到相符的標記就送出快取。
  *   頁面在開始渲染前（send_headers）確認；渲染中才建立的工作階段（例如頁首的購物車圖示）見 maintainCreated()。
- * - 有商品、查詢丟出錯誤、或換了工作階段：移除標記，讀取器回到交給 WordPress，頁首的購物車數量由 WordPress 照常渲染。
+ * - 有商品、讀不到購物車（readAsEmpty()）、或換了工作階段：移除標記，讀取器回到交給 WordPress，頁首的購物車數量由 WordPress 照常渲染。
  * - 早期快取未作用，或 YS CART 在執行卻沒有唯讀查詢：移除標記（見 plan()）。
  *
  * 標記不含工作階段本身；偽造標記只會讓偽造者自己看到公開頁面，不會影響其他訪客。
@@ -49,17 +49,39 @@ final class YSCacheEmptyCart {
             ? [ self::SESSION_COOKIE ] : [];
     }
 
-    /** YS CART 這次請求看到的購物車商品數；YS CART 不在、沒有唯讀查詢或查詢失敗時回傳 null。 */
+    /** YS CART 這次請求看到的購物車商品數；YS CART 不在、沒有唯讀查詢、查詢失敗，或不能確定是空的時回傳 null。 */
     public static function cartCount(): ?int {
         if ( self::sessions() === [] ) {
             return null;
         }
         try {
             $handler = ( self::HANDLER )::get_instance();
-            return is_object( $handler ) && is_callable( [ $handler, 'peek_cart_count' ] ) ? max( 0, (int) $handler->peek_cart_count() ) : null;
+            if ( ! is_object( $handler ) || ! is_callable( [ $handler, 'peek_cart_count' ] ) ) {
+                return null;
+            }
+            $count = max( 0, (int) $handler->peek_cart_count() );
+            return $count === 0 && ! self::readAsEmpty( $handler ) ? null : $count;
         } catch ( \Throwable $failure ) {
             return null;
         }
+    }
+
+    /**
+     * YS CART 讀不到購物車時（資料庫查詢失敗、資料列毀損），peek_cart_count() 也回 0；多溫層的附加外掛停用或出錯時，它只數預設溫層。
+     * 把這種 0 當成空的，有商品的訪客會拿到標記，七天都看到空的購物車（YS CART 的腳本載入頁面時不會重新讀取購物車）。
+     * 所以 0 要再讀一次：多溫層開著時以整台購物車的快照（讀不到時 retry 是 true），其他時候以分得出「空的」和「讀不到」的內容查詢。
+     * 沒有訪客身分就是空的，不必再讀（讀取會建立一個新身分）；舊版 YS CART 沒有這些查詢時照舊相信 0。
+     */
+    private static function readAsEmpty( object $handler ): bool {
+        if ( is_callable( [ $handler, 'has_existing_cart_identity' ] ) && ! $handler->has_existing_cart_identity() ) {
+            return true;
+        }
+        $zones = is_callable( [ $handler, 'partition_policy_state' ] ) ? $handler::partition_policy_state() : [];
+        if ( ( $zones['state'] ?? 'legacy_default' ) !== 'legacy_default' && is_callable( [ $handler, 'coherent_snapshot' ] ) ) {
+            $cart = $handler->coherent_snapshot();
+            return empty( $cart['retry'] ) && (int) ( $cart['count'] ?? 1 ) === 0;
+        }
+        return ! is_callable( [ $handler, 'try_get_items_raw' ] ) || $handler->try_get_items_raw() === [];
     }
 
     /**
