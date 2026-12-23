@@ -159,6 +159,11 @@ namespace {
     YSCartHandler::$identity = false;
     YSCartHandler::$reads = 0;
     expect_same( [ 0, 0 ], [ EmptyCart::cartCount(), YSCartHandler::$reads ], 'Without a cart identity nothing is read: reading would create one' );
+    // 看不出訪客有沒有身分的版本：不讀，照舊相信 0。
+    $older = new class {
+        public function try_get_items_raw(): ?array { throw new RuntimeException( 'Reading the cart creates an identity' ); }
+    };
+    expect_same( true, ( new ReflectionMethod( EmptyCart::class, 'readAsEmpty' ) )->invoke( null, $older ), 'A version that cannot tell whether there is an identity is not read' );
     YSCartHandler::$identity = true;
     YSCartHandler::$calls = 0;
 

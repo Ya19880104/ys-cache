@@ -70,10 +70,10 @@ final class YSCacheEmptyCart {
      * YS CART 讀不到購物車時（資料庫查詢失敗、資料列毀損），peek_cart_count() 也回 0；多溫層的附加外掛停用或出錯時，它只數預設溫層。
      * 把這種 0 當成空的，有商品的訪客會拿到標記，七天都看到空的購物車（YS CART 的腳本載入頁面時不會重新讀取購物車）。
      * 所以 0 要再讀一次：多溫層開著時以整台購物車的快照（讀不到時 retry 是 true），其他時候以分得出「空的」和「讀不到」的內容查詢。
-     * 沒有訪客身分就是空的，不必再讀（讀取會建立一個新身分）；舊版 YS CART 沒有這些查詢時照舊相信 0。
+     * 沒有訪客身分就是空的，不必再讀（讀取會建立一個新身分）；舊版 YS CART 看不出有沒有身分，或沒有這些查詢時，照舊相信 0。
      */
     private static function readAsEmpty( object $handler ): bool {
-        if ( is_callable( [ $handler, 'has_existing_cart_identity' ] ) && ! $handler->has_existing_cart_identity() ) {
+        if ( ! is_callable( [ $handler, 'has_existing_cart_identity' ] ) || ! $handler->has_existing_cart_identity() ) {
             return true;
         }
         $zones = is_callable( [ $handler, 'partition_policy_state' ] ) ? $handler::partition_policy_state() : [];
