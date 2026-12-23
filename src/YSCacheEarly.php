@@ -12,6 +12,12 @@ defined( 'ABSPATH' ) || exit;
  */
 final class YSCacheEarly {
     private const MARK = "<?php\n// YS CACHE guest reader v1";
+    /**
+     * 從這一版起存下的頁面，在目前這一版仍然正確：只有版本號不同的更新不清全站（maybeUpgrade()）。
+     * 新版改變了存下的 HTML、或「可不可以存」的規則變嚴時，改成新版的版本號，更新時就會清除。
+     */
+    public const KEEPS_PAGES_FROM = '0.2.0-beta.15';
+
     /** drop-in 的 catch 這一行：開頭到這一行（含）的 md5 是這份 drop-in 的編號（dropinId()）。 */
     private const CATCH_LINE = "} catch ( \\Throwable \$ysError ) {\n";
     private const NONCE_MARGIN = 300;
@@ -1015,14 +1021,29 @@ final class YSCacheEarly {
         }
         self::ensureStore();
         $code = self::wanted( $settings ) ? self::dropinCode( $settings ) : null;
-        if ( $code !== null && (string) @file_get_contents( WP_CONTENT_DIR . '/advanced-cache.php' ) === $code ) {
+        $installed = (string) @file_get_contents( WP_CONTENT_DIR . '/advanced-cache.php' );
+        if ( $code !== null && $installed === $code ) {
             return;
         }
         // 設定或版本變了（語言、排除規則、外掛更新），舊項目的變體與內容可能不再正確：同步成功後清除全站，交給預載補回。
         // 只在同步真的成功時清除，避免寫不進 drop-in 時每個請求都在清快取。
-        if ( self::sync( $settings ) && $code !== null && self::owned() ) {
+        // 外掛更新而舊頁面仍然正確時不清除：整站同時重做每一頁，忙碌的網站在更新後的幾分鐘記憶體會不夠。
+        if ( self::sync( $settings ) && $code !== null && self::owned() && ! self::keepsPages( $installed, $code ) ) {
             \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
         }
+    }
+
+    /** 兩份 drop-in 只差版本號（與由它算出的編號，見 dropinId()），而且是從 KEEPS_PAGES_FROM 以後的版本往新版更新。 */
+    private static function keepsPages( string $old, string $new ): bool {
+        $versions = $plain = [];
+        foreach ( [ $old, $new ] as $code ) {
+            if ( preg_match( '~^// YS CACHE early cache v4 (.+)$~m', $code, $line ) !== 1 ) {
+                return false;
+            }
+            $versions[] = $line[1];
+            $plain[] = str_replace( [ $line[0], self::dropinId( $code ) ], '', $code );
+        }
+        return $plain[0] === $plain[1] && version_compare( $versions[0], self::KEEPS_PAGES_FROM, '>=' ) && version_compare( $versions[0], $versions[1], '<' );
     }
 
     /**

@@ -269,6 +269,12 @@ The `ys_cache_post_is_global` filter can mark more posts as site-wide.
 
 Activating, deactivating or updating a plugin clears the site. Apart from the plugins named above, YS CACHE cannot tell when the settings of another plugin change. After you change a plugin that alters every page, such as a consent, image, CDN or translation plugin, or the site-wide settings of Yoast SEO, use **Purge entire site**.
 
+### While a page is rebuilt
+
+When several visitors open a page that has just been cleared or has expired, WordPress renders it once. The first visitor waits for the new page. The others get the previous copy at once, with `X-YS-Cache: STALE`, until the new page is stored, and for at most 15 seconds after the first attempt began. If the attempt fails, the next visitor takes over. If the page now gives an answer that is not stored, such as a 404 or a redirect, nobody gets the previous copy any more.
+
+Visitors who never get cached pages, such as logged-in users, do not get the previous copy either. A copy made more than 12 hours ago is not used, and shared caches do not store it. A page that was never stored, or whose previous copy the hourly cleanup has deleted, has no copy to send: then WordPress renders the page for every visitor until the first rendering is stored.
+
 ### Other pages that show the content
 
 When WordPress renders a page for the cache, YS CACHE also records which posts and products the page shows, what kind of content its lists show, and which addresses of the site it links to. When content changes, YS CACHE looks it up in these records and clears the other pages it appears on, for example:
@@ -331,6 +337,7 @@ The three actions follow **Automatic purge**: while it is off, they clear nothin
 | Header | Meaning |
 | --- | --- |
 | `X-YS-Cache: HIT` and `X-YS-Cache-Engine: early` | YS CACHE sent the page before WordPress loaded. |
+| `X-YS-Cache: STALE` and `X-YS-Cache-Engine: early` | The page has just been cleared or has expired, and WordPress is rendering it for another visitor. YS CACHE sent the previous copy. |
 | `Cache-Control: private, no-cache` | The browser revalidates on each visit and shared caches do not store the page. Without `no-store`, back and forward navigation stays instant. |
 | `ETag` and `Last-Modified` | A request with a matching `If-None-Match` gets `304 Not Modified` without a body. Some servers remove conditional headers before PHP runs, for example Nginx with a FastCGI cache zone on Enhance hosts. There the hit is a fast `200` with the full page. |
 | `X-YS-Cache-Early` | The request went to WordPress. The value gives the reason. |
@@ -725,6 +732,12 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 啟用、停用或更新外掛會清除全站。除了上面列出的外掛，YS CACHE 無法得知其他外掛的設定何時改變。更改會影響每一頁的外掛（例如 Cookie 同意、圖片、CDN 或翻譯外掛，以及 Yoast SEO 的全站設定）之後，請按「清除全站快取」。
 
+#### 重做頁面期間
+
+剛清除或過期的頁面同時有好幾位訪客時，WordPress 只重做一次。第一位訪客等新頁面；其他人馬上拿到舊頁（`X-YS-Cache: STALE`），直到新頁面存好為止，從第一次開始重做算起最多 15 秒。重做失敗時，由下一位訪客接手。頁面現在的結果不能存時（例如 404 或轉址），就不再有人看到舊頁。
+
+本來就不使用快取頁面的訪客（例如已登入的使用者）也不會拿到舊頁。超過 12 小時前產生的舊頁不使用，共用快取也不會儲存它。從來沒存過的頁面，或舊頁已被每小時的清理刪除時，沒有舊頁可以送出：第一次的結果存好之前，每位訪客都由 WordPress 產生頁面。
+
 #### 顯示這些內容的其他頁面
 
 WordPress 替快取產生頁面時，YS CACHE 也會記下這一頁顯示了哪些文章與商品、頁面上的清單列出哪一類內容，以及連到哪些站內網址。內容改變時，YS CACHE 從這些紀錄查出它還出現在哪些頁面並清除，例如：
@@ -787,6 +800,7 @@ do_action( 'ys_cache_content_changed' );
 | 標頭 | 意義 |
 | --- | --- |
 | `X-YS-Cache: HIT` 與 `X-YS-Cache-Engine: early` | 頁面在 WordPress 載入前由 YS CACHE 送出。 |
+| `X-YS-Cache: STALE` 與 `X-YS-Cache-Engine: early` | 頁面剛被清除或過期，WordPress 正在為另一位訪客重做。這次送出的是舊頁。 |
 | `Cache-Control: private, no-cache` | 瀏覽器每次造訪都會重新驗證，共用快取不會儲存頁面。由於沒有 `no-store`，上一頁與下一頁仍可立即顯示。 |
 | `ETag` 與 `Last-Modified` | `If-None-Match` 相符的請求會收到不含內容的 `304 Not Modified`。部分主機會在 PHP 執行前移除條件請求標頭，例如 Enhance 主機上啟用 FastCGI 快取區的 Nginx；這時命中會是快速的 `200`，內容為完整頁面。 |
 | `X-YS-Cache-Early` | 請求已交給 WordPress，值為原因。 |
