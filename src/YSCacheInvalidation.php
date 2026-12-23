@@ -1350,11 +1350,15 @@ final class YSCacheInvalidation {
 
     /**
      * 沒有自己的頁面、內容由短碼、區塊或佈景印在其他頁面裡的類型：常見問題、合作夥伴、彈出訊息。版面共用（GLOBAL_POST_TYPES）與附屬的
-     * 類型另有規則；折價券只在結帳時使用，不算。
+     * 類型另有規則；折價券只在結帳時使用，不算。WooCommerce 的訂單（含 Subscriptions 等外掛加的類型）也不算：店員整天都在改，狀態又可能由
+     * 外掛登記成公開（YITH Custom Order Status），否則每改一張訂單就清一次首頁。
      */
     public static function embeddedType( string $type ): bool {
         $other = [ ...self::GLOBAL_POST_TYPES, ...self::CHILD_POST_TYPES, 'revision', 'shop_coupon' ];
-        $object = in_array( $type, $other, true ) ? null : get_post_type_object( $type );
+        if ( in_array( $type, $other, true ) || ( function_exists( 'wc_get_order_types' ) && in_array( $type, (array) wc_get_order_types(), true ) ) ) {
+            return false;
+        }
+        $object = get_post_type_object( $type );
         return $object && ! is_post_type_viewable( $object );
     }
 

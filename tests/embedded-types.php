@@ -4,6 +4,7 @@
 //   （由標籤索引判斷，見 tests/tag-index.php）才清全站。
 // - 儲存、發佈、下架、刪除、改欄位、換分組、分組改名、換圖片都算；排程發佈由 WP-Cron 執行，沒有登入的使用者，也算。
 // - 訪客的請求（表單紀錄、折價券）、後台人員瀏覽前台、草稿、編輯鎖定、沒有後台介面的類型不算。
+// - WooCommerce 的訂單不算：店員整天都在改訂單，它們不會印在頁面上。
 
 namespace YangSheep\Cache {
     /** 測試替身：Polylang 的語言首頁。 */
@@ -139,10 +140,10 @@ namespace {
 
     /**
      * faq、partner：沒有自己的頁面，後台可以編輯。logo：外掛依目前使用者的權限決定要不要顯示後台介面（Easy Accordion、Logo Carousel）。
-     * entry：表單紀錄，沒有後台介面。gone 沒有登記。
+     * entry：表單紀錄，沒有後台介面。shop_order、shop_subscription：訂單與定期訂單，後台可以編輯。gone 沒有登記。
      */
     function get_post_type_object( string $type ): ?object {
-        return in_array( $type, [ 'post', 'faq', 'partner', 'logo', 'entry', 'shop_coupon', 'product_variation', 'attachment', 'revision', 'popup' ], true )
+        return in_array( $type, [ 'post', 'faq', 'partner', 'logo', 'entry', 'shop_coupon', 'shop_order', 'shop_subscription', 'product_variation', 'attachment', 'revision', 'popup' ], true )
             ? (object) [ 'name' => $type, 'show_ui' => $type === 'logo' ? $GLOBALS['editor'] : $type !== 'entry' ] : null;
     }
 
@@ -150,8 +151,14 @@ namespace {
         return in_array( $type->name, [ 'post', 'attachment' ], true );
     }
 
+    /** wc-shipped：外掛加的訂單狀態，登記成公開（YITH Custom Order Status 的做法）。WooCommerce 自己的訂單狀態不公開。 */
     function is_post_status_viewable( string $status ): bool {
-        return $status === 'publish';
+        return in_array( $status, [ 'publish', 'wc-shipped' ], true );
+    }
+
+    /** WooCommerce 登記的訂單類型，Subscriptions 等外掛會再加。 */
+    function wc_get_order_types(): array {
+        return [ 'shop_order', 'shop_order_refund', 'shop_subscription' ];
     }
 
     function is_post_type_hierarchical( string $type ): bool {
@@ -242,6 +249,8 @@ namespace {
             36 => new WP_Post( 36, 'gone' ),
             37 => new WP_Post( 37, 'product_variation' ),
             38 => new WP_Post( 38, 'logo' ),
+            39 => new WP_Post( 39, 'shop_order', 'wc-shipped' ),
+            40 => new WP_Post( 40, 'shop_subscription', 'wc-shipped' ),
             88 => new WP_Post( 88, 'attachment', 'inherit' ),
         ];
     }
@@ -358,6 +367,19 @@ namespace {
         'a coupon' => static fn () => fire( 'wp_after_insert_post', 34, $GLOBALS['posts'][34], true, $GLOBALS['posts'][34] ),
         'a type that is not registered' => static fn () => fire( 'wp_after_insert_post', 36, $GLOBALS['posts'][36], true, $GLOBALS['posts'][36] ),
         'a variation without a product' => static fn () => fire( 'wp_after_insert_post', 37, $GLOBALS['posts'][37], true, $GLOBALS['posts'][37] ),
+        'an order is shipped' => static function (): void {
+            $before = new WP_Post( 39, 'shop_order', 'wc-processing' );
+            fire( 'transition_post_status', 'wc-shipped', 'wc-processing', $GLOBALS['posts'][39] );
+            fire( 'wp_after_insert_post', 39, $GLOBALS['posts'][39], true, $before );
+            fire( 'updated_post_meta', 1, 39, '_tracking_number', '907' );
+        },
+        'a shipped order is completed, then deleted' => static function (): void {
+            $after = new WP_Post( 39, 'shop_order', 'wc-completed' );
+            fire( 'transition_post_status', 'wc-completed', 'wc-shipped', $after );
+            fire( 'wp_after_insert_post', 39, $after, true, $GLOBALS['posts'][39] );
+            fire( 'before_delete_post', 39, $GLOBALS['posts'][39] );
+        },
+        'an order type of another plugin' => static fn () => fire( 'updated_post_meta', 1, 40, '_schedule_next_payment', '2026-12-24' ),
         'a user or link with the same number joins a group' => static fn () => fire( 'added_term_relationship', 31, 8, 'level' ),
     ] as $what => $change ) {
         defaults();
