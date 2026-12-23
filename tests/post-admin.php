@@ -133,7 +133,8 @@ namespace {
             : (object) [ 'public' => false, 'name' => $type ];
     }
     function is_post_type_viewable( $obj ) { return is_object( $obj ) && ! empty( $obj->public ); }
-    function is_post_publicly_viewable( $post ) { return $post instanceof WP_Post && $post->post_status === 'publish' && $post->post_type !== 'private_cpt'; }
+    // 和 WordPress 相同：沒有給文章（null）時看的是正在顯示的那一篇。
+    function is_post_publicly_viewable( $post ) { $post ??= $GLOBALS['post'] ?? null; return $post instanceof WP_Post && $post->post_status === 'publish' && $post->post_type !== 'private_cpt'; }
     function get_taxonomies( $args, $output ) {
         return [
             'category' => (object) [ 'name' => 'category', 'public' => true ],
@@ -148,6 +149,7 @@ namespace {
     function get_post( $id ) { return $GLOBALS['posts'][ (int) $id ] ?? null; }
     function get_post_type( $id ) { return isset( $GLOBALS['posts'][ (int) $id ] ) ? $GLOBALS['posts'][ (int) $id ]->post_type : false; }
     function get_permalink( $post ) {
+        $post ??= $GLOBALS['post'] ?? null;
         $post = $post instanceof WP_Post ? $post : ( $GLOBALS['posts'][ (int) $post ] ?? null );
         if ( ! $post ) { return false; }
         if ( $post->post_name === 'plain-query' ) { return 'https://store.example.test/?p=' . $post->ID; }
@@ -318,6 +320,7 @@ namespace {
     update_post_meta( 11, '_ys_cache_never_cache', '0' );
     update_post_meta( 11, '_ys_cache_never_cache', [ '1' ] );
     update_post_meta( 11, '_other_field', '1' );
+    $GLOBALS['post'] = $GLOBALS['posts'][10];
     foreach ( [ 12, 13, 15, 999 ] as $id ) {
         unset( $GLOBALS['meta'][ $id ] );
         update_post_meta( $id, '_ys_cache_never_cache', '1' );
