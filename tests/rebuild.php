@@ -224,9 +224,19 @@ try {
         fclose( $probe );
         return $address;
     };
-    [ $slow, $quick ] = [ $free(), $free() ];
-    foreach ( [ $slow, $quick ] as $address ) {
-        $servers[] = proc_open( [ PHP_BINARY, '-S', $address, __DIR__ . '/fixtures/early-router.php' ],
+    // 更新外掛的那一兩秒，OPcache 裡可能還是舊版的儲存區類別：第三個伺服器的類別與舊版相同，不回傳失效的副本，副本也沒有 old。
+    $mixed = $root . '/mixed';
+    foreach ( [ 'src', 'templates', 'tests/fixtures' ] as $folder ) {
+        mkdir( $mixed . '/' . $folder, 0700, true );
+        foreach ( glob( dirname( __DIR__ ) . '/' . $folder . '/*.php' ) ?: [] as $source ) {
+            copy( $source, $mixed . '/' . $folder . '/' . basename( $source ) );
+        }
+    }
+    $class = str_replace( [ "            'old' => \$old,\n", '$variant, $query ), $visitor );' ], [ '', '$variant, $query ) );' ], (string) file_get_contents( $mixed . '/src/YSCacheEarlyStore.php' ), $found );
+    expect_same( [ 2, true ], [ $found, file_put_contents( $mixed . '/src/YSCacheEarlyStore.php', $class ) !== false ], 'Prepare the class of the previous version' );
+    [ $slow, $quick, $updating ] = [ $free(), $free(), $free() ];
+    foreach ( [ $slow => dirname( __DIR__ ), $quick => dirname( __DIR__ ), $updating => $mixed ] as $address => $plugin ) {
+        $servers[] = proc_open( [ PHP_BINARY, '-d', 'display_errors=1', '-d', 'error_reporting=-1', '-S', $address, $plugin . '/tests/fixtures/early-router.php' ],
             [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $root . '/server.log', 'a' ], 2 => [ 'file', $root . '/server.log', 'a' ] ], $pipes, __DIR__,
             array_merge( getenv(), [ 'YS_TEST_ABSPATH' => ABSPATH, 'YS_TEST_DIRECTORY' => $directory, 'YS_TEST_HOST' => $host, 'YS_TEST_POLICY' => $policy,
                 'YS_TEST_CACHE_QUERY' => 'product', 'YS_TEST_NEVER_STORE' => '/members/*' ] ) );
@@ -338,6 +348,13 @@ try {
         expect_same( [ 200, null, 'header', 'WORDPRESS' ], $fetch( '/actor/', [ 'Accept: application/activity+json, text/html;q=0.1' ] ), 'A JSON request for a page that negotiates goes to WordPress' );
         expect_same( 'STALE', $fetch( '/actor/' )[1], 'Browsers get the old page' );
     } );
+    // 新的讀取器加上舊版的儲存區類別：有效的頁面照常送出，沒有警告；失效的交給 WordPress。
+    $seed( '/updating/', 'Old' );
+    $curl = $request( $updating, '/updating/' );
+    expect_same( [ 200, null, 'miss', 'WORDPRESS' ], $answer( $curl, (string) curl_exec( $curl ) ), 'A cleared page during the update' );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/updated/', (array) YSCacheEarlyStore::snapshot( $directory, '/updated/' ), $headers, $page( 'New' ), 600, 'd', $digest ), 'Store the page' );
+    $curl = $request( $updating, '/updated/' );
+    expect_same( [ 200, 'HIT', null, $page( 'New' ) ], $answer( $curl, (string) curl_exec( $curl ) ), 'A valid page during the update' );
     // 安全政策改變後，舊頁帶著舊的標頭：不送。
     $seed( '/secure/', 'Old' );
     file_put_contents( $policy, "<?php // changed security policy\n" );
