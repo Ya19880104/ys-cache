@@ -218,7 +218,9 @@ final class YSCache {
         $settings = self::settings();
         $settings['resume'] = ! empty( $settings['enabled'] ) || ! empty( $settings['resume'] );
         $settings['enabled'] = false;
-        return YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
+        $done = YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
+        YSCacheStorage::forgetWeb();
+        return $done;
     }
 
     public static function save( array $input ): bool {

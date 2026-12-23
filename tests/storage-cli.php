@@ -246,6 +246,22 @@ namespace {
         expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
             'It neither creates a store there nor trusts that the web store is missing' );
 
+        // 停用外掛時忘掉網頁的紀錄：停用期間沒有網頁請求更新它，之後以命令列啟用，才用得了自己看到的儲存根目錄。同一個請求之後不再記下。
+        $record = $GLOBALS['options'][ $storage::WEB_OPTION ];
+        $webChecked = new ReflectionProperty( $storage, 'webChecked' );
+        if ( PHP_VERSION_ID < 80100 ) {
+            $webChecked->setAccessible( true );
+        }
+        $webChecked->setValue( null, false );
+        $sapi->setValue( null, 'fpm-fcgi' );
+        $storage::forgetWeb();
+        $storage::directory();
+        expect_same( false, isset( $GLOBALS['options'][ $storage::WEB_OPTION ] ), 'The web record is forgotten and the same request does not write it again' );
+        $sapi->setValue( null, null );
+        $wipe();
+        expect_same( [ true, 1 ], [ $storage::directory() !== '', count( $stores() ) ], 'A command line can then use the storage root it sees' );
+        $GLOBALS['options'][ $storage::WEB_OPTION ] = $record;
+
         // 命令列連儲存根目錄都用不了（例如 YS_CACHE_STORAGE_ROOT 不存在），網頁記下過可用的儲存區：記下原因 location。
         $wipe();
         rmdir( YS_CACHE_STORAGE_ROOT );

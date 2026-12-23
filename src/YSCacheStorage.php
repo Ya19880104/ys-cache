@@ -399,6 +399,17 @@ final class YSCacheStorage {
         }
     }
 
+    /**
+     * 停用外掛時忘掉網頁的紀錄：停用期間沒有網頁請求更新它。儲存根目錄在這段期間換了（主機重開機清空 /tmp，或資料夾刪掉重建），
+     * 命令列就會把自己看到的當成別的那一個（foreignRoot()），以 WP-CLI 重新啟用時快取開不起來。啟用後的第一個網頁請求會重新記下。
+     */
+    public static function forgetWeb(): void {
+        self::$webChecked = true;
+        if ( function_exists( 'delete_option' ) ) {
+            delete_option( self::WEB_OPTION );
+        }
+    }
+
     private static function bucket( string $directory, string $key, bool $create ): string {
         // One hexadecimal digit limits the maximum disk use across this site.
         $bucket = $directory . DIRECTORY_SEPARATOR . $key[0];

@@ -47,8 +47,13 @@ namespace YangSheep\Cache {
     }
 
     final class YSCacheStorage {
+        /** 命令列看到的儲存根目錄（root）與網頁記下的（web_root）不同時拿到空字串。 */
         public static function directory(): string {
-            return __DIR__;
+            return in_array( $GLOBALS['web_root'] ?? '', [ '', $GLOBALS['root'] ?? 'a' ], true ) ? __DIR__ : '';
+        }
+
+        public static function forgetWeb(): void {
+            unset( $GLOBALS['web_root'] );
         }
     }
 
@@ -204,6 +209,12 @@ namespace {
     expect_same( [ false, false ], $activate(), 'An unfinished import is rolled back first' );
     $GLOBALS['pending'] = false;
     expect_same( [ true, true ], $activate(), 'After that, the next activation brings the cache back' );
+
+    // 停用期間儲存根目錄換了（主機重開機清空 /tmp，或資料夾刪掉重建），沒有網頁請求更新紀錄：以命令列啟用時照樣恢復。
+    $GLOBALS['web_root'] = 'a';
+    YSCache::disable();
+    $GLOBALS['root'] = 'b';
+    expect_same( [ true, true ], $activate(), 'A storage root replaced while the plugin was off does not keep the cache off' );
 
     // 恢復不了、之後在設定頁儲存成關閉：那次的設定算數。
     YSCache::enable();
