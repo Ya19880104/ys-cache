@@ -12,6 +12,14 @@ defined( 'ABSPATH' ) || exit;
  */
 final class YSCacheEarly {
     private const MARK = "<?php\n// YS CACHE guest reader v1";
+    /**
+     * 已存頁面的版本，寫在 drop-in 的第三行。快取檔的格式、鍵、存下的 HTML（後處理）或「可不可以存」的規則改變時一定要加 1：更新外掛後就會
+     * 清除全站。沒有加時，只差外掛版本號的更新保留已存的頁面（maybeUpgrade()）。
+     * 5：YS CART 的溫層屬性緊接在前一個屬性後面的頁面不再存（YSCacheEarlyStore::validHtml()）。
+     */
+    public const PAGES_VERSION = 5;
+    /** 上面的數字從這一版起才照規則維護：從更舊的版本更新一律清除全站。 */
+    private const PAGES_VERSION_SINCE = '0.2.0-beta.15';
     /** drop-in 的 catch 這一行：開頭到這一行（含）的 md5 是這份 drop-in 的編號（dropinId()）。 */
     private const CATCH_LINE = "} catch ( \\Throwable \$ysError ) {\n";
     private const NONCE_MARGIN = 300;
@@ -880,7 +888,7 @@ final class YSCacheEarly {
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $restoreEmpty = is_file( $file ) && ( filesize( $file ) === 0 || str_contains( (string) file_get_contents( $file ), "// Restore empty drop-in\n" ) );
         $version = defined( 'YS_CACHE_VERSION' ) ? (string) YS_CACHE_VERSION : '';
-        $head = self::MARK . "\n// YS CACHE early cache v4 " . preg_replace( '~[^A-Za-z0-9._-]~', '', $version ) . "\n"
+        $head = self::MARK . "\n// YS CACHE early cache v" . self::PAGES_VERSION . ' ' . preg_replace( '~[^A-Za-z0-9._-]~', '', $version ) . "\n"
             . ( $restoreEmpty ? "// Restore empty drop-in\n" : '' )
             . "if ( ! defined( 'ABSPATH' ) || defined( 'MULTISITE' ) && MULTISITE ) return;\n"
             . "// opcache 不重新檢查檔案（validate_timestamps=0）時，清空或刪除這個檔案之後仍會執行已編譯的版本：檔案是空的或不在就不送出。\n"
@@ -1015,14 +1023,29 @@ final class YSCacheEarly {
         }
         self::ensureStore();
         $code = self::wanted( $settings ) ? self::dropinCode( $settings ) : null;
-        if ( $code !== null && (string) @file_get_contents( WP_CONTENT_DIR . '/advanced-cache.php' ) === $code ) {
+        $installed = (string) @file_get_contents( WP_CONTENT_DIR . '/advanced-cache.php' );
+        if ( $code !== null && $installed === $code ) {
             return;
         }
         // 設定或版本變了（語言、排除規則、外掛更新），舊項目的變體與內容可能不再正確：同步成功後清除全站，交給預載補回。
         // 只在同步真的成功時清除，避免寫不進 drop-in 時每個請求都在清快取。
-        if ( self::sync( $settings ) && $code !== null && self::owned() ) {
+        // 外掛更新而舊頁面仍然正確時不清除：整站同時重做每一頁，忙碌的網站在更新後的幾分鐘記憶體會不夠。
+        if ( self::sync( $settings ) && $code !== null && self::owned() && ! self::keepsPages( $installed, $code ) ) {
             \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
         }
+    }
+
+    /** 往新版更新，已存頁面的版本相同，兩份 drop-in 除了外掛版本號與由它算出的編號（dropinId()）之外也完全相同。 */
+    private static function keepsPages( string $old, string $new ): bool {
+        $versions = $plain = [];
+        foreach ( [ $old, $new ] as $code ) {
+            if ( preg_match( '~^// YS CACHE early cache v' . self::PAGES_VERSION . ' (.+)$~m', $code, $line ) !== 1 ) {
+                return false;
+            }
+            $versions[] = $line[1];
+            $plain[] = str_replace( [ $line[0], self::dropinId( $code ) ], '', $code );
+        }
+        return $plain[0] === $plain[1] && version_compare( $versions[0], self::PAGES_VERSION_SINCE, '>=' ) && version_compare( $versions[0], $versions[1], '<' );
     }
 
     /**

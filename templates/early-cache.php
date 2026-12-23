@@ -148,7 +148,14 @@ return static function ( $config = null ): void {
             YSCacheEarlyRequest::restoreRedirects( $stripped, (string) $config['host'] );
         }
     };
-    $entry = YSCacheEarlyStore::read( (string) ( $config['directory'] ?? '' ), (string) $config['host'], $request['path'], $request['variant'], (string) ( $request['query'] ?? '' ) );
+    $copy = [ (string) ( $config['directory'] ?? '' ), (string) $config['host'], (string) $request['path'], (string) $request['variant'], (string) ( $request['query'] ?? '' ) ];
+    $entry = YSCacheEarlyStore::read( ...[ ...$copy, true ] );
+    // 剛失效的頁面只讓一個請求重做，其他人先看舊頁（X-YS-Cache: STALE）。渲染不會存下來的請求不佔用重做的資格。
+    // empty()：更新外掛的那幾秒，OPcache 裡可能還是舊版的儲存區類別，它的副本沒有 old。
+    if ( ! empty( $entry['old'] ) ) {
+        $entry = YSCacheEarlyStore::whileRebuilding( ...[ ...$copy, $entry, empty( $request['alias'] ) && ! YSCacheEarlyRequest::dataRequest( $_SERVER ) &&
+            YSCacheEarlyRequest::storablePage( $_SERVER, $config, (string) $request['path'] ) && YSCacheEarlyRequest::strippable( $_SERVER, $_COOKIE, $config, (string) $request['path'] ) ] );
+    }
     if ( $entry === null ) {
         $handoff( 'miss' );
         return;
@@ -202,7 +209,7 @@ return static function ( $config = null ): void {
     // 公開 HTML 只要求每次重新驗證，不送 no-store，瀏覽器的上一頁快取（bfcache）才能運作。
     header( 'Cache-Control: private, no-cache', true );
     header( 'X-Accel-Expires: 0', true );
-    header( 'X-YS-Cache: HIT', true );
+    header( 'X-YS-Cache: ' . ( empty( $entry['old'] ) ? 'HIT' : 'STALE' ), true );
     header( 'X-YS-Cache-Engine: early', true );
     header( 'ETag: ' . $etag, true );
     header( 'Last-Modified: ' . gmdate( 'D, d M Y H:i:s', $entry['created'] ) . ' GMT', true );

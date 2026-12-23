@@ -184,6 +184,7 @@ namespace {
         expect_same( [ true, [ false, false ], false ], [ YSCacheEarlyStore::invalidateAll( $directory ), $found( 'soap' ), $search( 'late', $snapshot ) ], 'clearing the site clears the searches' );
         expect_same( true, $search( 'soap' ), 'stored again' );
         array_map( 'unlink', glob( $directory . '/' . $bucketOf( 'soap' ) . '/filler-*.page' ) ?: [] );
+        array_map( static fn ( string $file ): bool => touch( $file, time() - 60 ), glob( $directory . '/s[0-9a-f]/*.page' ) );
         YSCacheEarlyStore::prune( $directory, 30.0 );
         expect_same( [ 1, [ true, true ] ], [ count( glob( $directory . '/s[0-9a-f]/*.page' ) ), $found( 'soap' ) ], 'the hourly cleanup removes searches that nobody can get any more' );
         // 一般頁面不能用這個方法刪：它們的世代標記還在，正在渲染的舊內容才擋得住。

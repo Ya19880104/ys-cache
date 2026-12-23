@@ -96,6 +96,9 @@ namespace {
         exit;
     }
 
+    // 目前的版本（ys-cache.php）：寫進 drop-in 的第三行。
+    define( 'YS_CACHE_VERSION', preg_match( "~define\( 'YS_CACHE_VERSION', '([^']+)' \)~", (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' ), $found ) ? $found[1] : '' );
+
     /** 與 TranslatePress 相同：非預設語言的前台請求會在 home_url() 加上語言前綴（$GLOBALS['home_url_prefix']）。 */
     function home_url( string $path ): string {
         return ( $GLOBALS['home_url_scheme'] ?? 'https' ) . '://' . ( $GLOBALS['home_url_host'] ?? 'store.example.test' ) . ( $GLOBALS['home_url_prefix'] ?? '' ) . $path;
@@ -865,6 +868,30 @@ namespace {
         Early::maybeUpgrade( array_replace( $settings, [ 'exclude_cookies' => "another_session_*\n" ] ) );
         expect_same( true, str_contains( (string) file_get_contents( $dropin ), "'another_session_'" ), 'A settings change reaches the drop-in without a manual save' );
         Early::maybeUpgrade( $settings );
+        // 更新外掛：drop-in 只差外掛版本號，已存頁面的版本（PAGES_VERSION）相同時，只改寫 drop-in，不清全站。其他情況照樣清除。
+        $line = static fn ( int $pages, string $version ): string => "// YS CACHE early cache v$pages $version\n";
+        expect_same( 1, substr_count( $code, "\n" . $line( Early::PAGES_VERSION, YS_CACHE_VERSION ) ), 'The drop-in names the version of the stored pages and of the plugin' );
+        $written = static function ( string $version, string $more = '', int $pages = Early::PAGES_VERSION ) use ( $code, $line ): string {
+            $other = str_replace( $line( Early::PAGES_VERSION, YS_CACHE_VERSION ), $line( $pages, $version ) . $more, $code );
+            return str_replace( Early::dropinId( $code ), Early::dropinId( $other ), $other );
+        };
+        foreach ( [
+            'that stores the same pages'                     => [ $written( '0.2.0-beta.15' ), 0 ],
+            'that stores other pages than before'            => [ $written( '0.2.0-beta.15', '', Early::PAGES_VERSION - 1 ), 1 ],
+            'from before the pages had a version of their own' => [ $written( '0.2.0-beta.14' ), 1 ],
+            'back from a newer version'                      => [ $written( '99.0.0' ), 1 ],
+            'back from a newer version with other pages'     => [ $written( '99.0.0', '', Early::PAGES_VERSION + 1 ), 1 ],
+            'from an unknown version'                        => [ $written( '' ), 1 ],
+            'with another difference besides the version'    => [ $written( '0.2.0-beta.15', "// Another line\n" ), 1 ],
+            'with a difference after the reader call'        => [ $written( '0.2.0-beta.15' ) . "// Another line\n", 1 ],
+        ] as $label => [ $older, $cleared ] ) {
+            file_put_contents( $dropin, $older );
+            $before = Store::snapshot( $directory, $path );
+            $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
+            Early::maybeUpgrade( $settings );
+            expect_same( [ true, $cleared, $cleared === 0 ], [ file_get_contents( $dropin ) === $code, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges - $purges,
+                Store::snapshot( $directory, $path ) === $before ], 'An update ' . $label );
+        }
 
         // 語言建議清單：這次請求沒有載入 TranslatePress 或 YS TP Addons 時沿用最近一次算出的清單，drop-in 不會來回改寫、清除全站。
         $GLOBALS['options']['trp_settings'] = [ 'publish-languages' => [ 'zh_HK', 'en_US' ], 'default-language' => 'zh_HK', 'url-slugs' => [ 'zh_HK' => 'zh-hk', 'en_US' => 'en' ] ];

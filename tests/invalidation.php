@@ -2641,18 +2641,20 @@ $scenario( static function () use ( $news, $save ): void {
     fire( 'wp_after_insert_post', 12, $news, true, $tome );
 }, $newsNeighbours, 'post type change from a type without neighbours' );
 
-// A40 只是補產生缺少的圖片尺寸（不換檔案，舊尺寸的檔案也還在）：照舊清除用到這張圖片的頁面，不查前後篇。
-// - WooCommerce 在前台補產生：wp_get_attachment_image_src 篩選器裡的 maybe_resize_image() 寫入 _wp_attachment_metadata
-//   （class-wc-regenerate-images.php:39、379-463），每個訪客請求都可能遇到，訪客的請求不多做查詢。掛在 image_downsize 篩選器的即時縮圖
-//   外掛也一樣（media.php:220，在 wp_get_attachment_image_src 篩選器之前）。
+// A40 只是補產生缺少的圖片尺寸（不換檔案，舊尺寸的檔案也還在）。
+// - 訪客打開頁面時補產生：WooCommerce 在 wp_get_attachment_image_src 篩選器裡的 maybe_resize_image() 寫入 _wp_attachment_metadata
+//   （class-wc-regenerate-images.php:39、379-463），掛在 image_downsize 篩選器的即時縮圖外掛也一樣（media.php:220，在
+//   wp_get_attachment_image_src 篩選器之前）。什麼都不清，也不查引用：正在產生的這一頁用的就是新的尺寸，其他頁面引用的檔案都還在。
+//   商品圖都缺一種尺寸的商店，否則每個商品第一次被打開，就清一次首頁、商店頁與它的分類。
 // - WooCommerce 的背景重新產生：改圖片尺寸或換佈景之後，每張圖片一個 admin-ajax（登入或未登入）或 WP-Cron 請求，掛鉤名稱帶著網站 ID
-//   （wp-async-request.php:57-60、wp-background-process.php:58-61）。
+//   （wp-async-request.php:57-60、wp-background-process.php:58-61）。照舊清除用到這張圖片的頁面，不查前後篇。
 // 同樣的寫入不在這些掛鉤裡（例如後台編輯圖片）時照樣清除前後篇（A22）。
 foreach ( [ 'resizing for a visitor' => 'wp_get_attachment_image_src', 'resizing in image_downsize' => 'image_downsize',
     'regenerating in the background' => 'wp_ajax_wp_1_wc_regenerate_images', 'regenerating through a request without login' => 'wp_ajax_nopriv_wp_1_wc_regenerate_images',
     'regenerating from WP-Cron' => 'wp_1_wc_regenerate_images_cron', 'regenerating on site 7' => 'wp_ajax_wp_7_wc_regenerate_images',
     'editing the image' => null ] as $label => $hook ) {
     $resizing = $hook !== null;
+    $visitor = in_array( $hook, [ 'wp_get_attachment_image_src', 'image_downsize' ], true );
     $adjacentReset();
     $GLOBALS['db'] = [ 'thumbnails' => [ 18 => [ 12 ] ], 'galleries' => [ 18 => [ 603 ] ] ];
     $GLOBALS['blog_id'] = $hook === 'wp_ajax_wp_7_wc_regenerate_images' ? 7 : 1;
@@ -2670,20 +2672,23 @@ foreach ( [ 'resizing for a visitor' => 'wp_get_attachment_image_src', 'resizing
     $GLOBALS['db'] = [];
     unset( $GLOBALS['blog_id'] );
     assert_count( 0, $label );
-    assert_scoped( [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ], ...( $resizing ? [] : [ $newsNeighbours ] ) ],
-        $label . ' clears the pages that show the image' . ( $resizing ? ', not their neighbours' : ' and their neighbours' ) );
+    assert_scoped( $visitor ? [] : [ [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ], ...( $resizing ? [] : [ $newsNeighbours ] ) ],
+        $label . ( $visitor ? ' clears nothing' : ' clears the pages that show the image' . ( $resizing ? ', not their neighbours' : ' and their neighbours' ) ) );
     assert_lookups( $resizing ? 0 : 4, $label );
+    if ( $visitor && $GLOBALS['queries'] !== [] ) {
+        throw new RuntimeException( $label . ' looks up no references: ' . json_encode( $GLOBALS['queries'] ) );
+    }
 }
 
 // A59 Customizer 預覽裡 WooCommerce 補產生圖片尺寸：改產生只在預覽使用的 <尺寸>_preview，寫進 _wp_attachment_metadata
-// （class-wc-regenerate-images.php:406-457），正式頁面用不到。圖片的上層商品與用到圖片的頁面都不清，也不查引用；真正改尺寸要等發佈，
-// customize_save_after 清除全站。預覽裡其他的寫入照 A40：image_downsize 的即時縮圖外掛產生的是正式尺寸，換檔案（_wp_attached_file，
-// 例如核心產生尺寸時順便轉換圖片格式，image.php:294-349）是正式的改變，不在篩選器裡的寫入照樣清除前後篇。
+// （class-wc-regenerate-images.php:406-457），正式頁面用不到。與 A40 相同，什麼都不清，也不查引用；真正改尺寸要等發佈，
+// customize_save_after 清除全站。補產生尺寸時換了檔案（_wp_attached_file，例如核心順便轉換圖片格式，image.php:294-349）是正式的改變，
+// 不在篩選器裡的寫入照樣清除前後篇。
 $imagePages = [ ...$newsUrls, ...urls( '/product/soap-c/', '/shop/', '/product_cat/9/', '/product_cat/11/' ) ];
 foreach ( [
     'a preview size of a library image' => [ 'wp_get_attachment_image_src', $media, '_wp_attachment_metadata', [] ],
     'a preview size of a product image' => [ 'wp_get_attachment_image_src', $productImage, '_wp_attachment_metadata', [] ],
-    'a size from image_downsize' => [ 'image_downsize', $media, '_wp_attachment_metadata', [ $imagePages ] ],
+    'a size from image_downsize' => [ 'image_downsize', $media, '_wp_attachment_metadata', [] ],
     'a new file while resizing' => [ 'wp_get_attachment_image_src', $media, '_wp_attached_file', [ $imagePages ] ],
     'editing the image' => [ null, $media, '_wp_attachment_metadata', [ $imagePages, $newsNeighbours ] ],
 ] as $label => [ $hook, $image, $key, $expected ] ) {

@@ -12,6 +12,7 @@ defined( 'ABSPATH' ) || exit;
  * - 全站世代（.epoch）與「群組」世代標記：群組是去掉結尾 /page/N/ 的路徑，清除分類時連同分頁一起失效。
  * - 搜尋結果（網址有 s=，見 searches()）放在自己的桶，字詞再多也擠不掉一般頁面；不屬於路徑的群組，首頁清除時留著。
  * - 讀取不加鎖（所有寫入都以 rename 原子替換）；寫入與清除使用排他鎖，寫入前重新比對渲染前的世代快照。
+ * - 頁面失效後只讓一個請求重做，其他人這段時間先看舊頁（whileRebuilding()）。副本檔案的修改時間是最後一次確定有效的時間，舊頁以它為限。
  */
 final class YSCacheEarlyStore {
     public const MAX_TTL = 43200;
@@ -36,6 +37,16 @@ final class YSCacheEarlyStore {
     private const TEMPORARY_LIMITS = [ 'pages' => 32, 'bytes' => 4194304, 'markers' => 64 ];
     private const OWN_ROOT_LIMITS = [ 'pages' => 256, 'bytes' => 33554432, 'markers' => 256 ];
     private const FIRST_PAGE_GENERATION = '00000000000000000000000000000000';
+    /** 失效的頁面最多再給人看幾秒：從最後一次確定有效算起，也只在有人重做時（whileRebuilding()）。 */
+    private const OLD_COPY_SECONDS = 15;
+    /** 訪客命中時，隔這麼多秒才更新一次副本的修改時間。 */
+    private const VALID_AGAIN_SECONDS = 5;
+    /**
+     * 這個請求正在重做的頁面：握著鎖的記號檔、副本的檔案、頁面的鍵與開始時的世代；refused 表示頁面可以存，只是這次沒寫成。
+     *
+     * @var array{handle:resource,mark:string,page:string,key:string,path:string,query:string,directory:string,generation:?array,refused:bool}|null
+     */
+    private static ?array $rebuild = null;
 
     private const PUBLIC_HEADERS = [
         'content-type'                        => 'Content-Type',
@@ -168,7 +179,7 @@ final class YSCacheEarlyStore {
             return false;
         }
         [ $path, $key, $metadata, $body ] = $record;
-        return self::locked( $directory, LOCK_EX | LOCK_NB, static function ( string $directory ) use ( $path, $query, $snapshot, $key, $metadata, $body, $startedAt ): bool {
+        $written = self::locked( $directory, LOCK_EX | LOCK_NB, static function ( string $directory ) use ( $path, $query, $snapshot, $key, $metadata, $body, $startedAt ): bool {
             if ( self::generations( $directory, $path, $query ) !== $snapshot ||
                 ( $startedAt !== null && self::changedSince( $directory, $path, $query, $startedAt ) ) ) {
                 return false;
@@ -181,6 +192,13 @@ final class YSCacheEarlyStore {
             $record = $metadata . "\n" . $body;
             return self::makeRoom( $bucket, $target, strlen( $record ) ) && self::replace( $target, $record );
         } ) === true;
+        if ( self::$rebuild !== null && self::$rebuild['key'] === $key ) {
+            self::$rebuild['refused'] = ! $written;
+            if ( $written ) {
+                self::releaseRebuild();
+            }
+        }
+        return $written;
     }
 
     /** 一份副本放在哪個桶：一般頁面依鍵的前兩個字元，搜尋結果是 s 加上第一個字元。 */
@@ -188,7 +206,7 @@ final class YSCacheEarlyStore {
         return $directory . '/' . ( self::searches( $query ) ? 's' . $key[0] : substr( $key, 0, 2 ) );
     }
 
-    /** 桶裡的份數或合計大小放不下 $target 時，從最舊的副本開始刪到放得下為止；它自己的舊版本會被換掉，不算。刪不掉時不寫入。 */
+    /** 桶裡的份數或合計大小放不下 $target 時，從最久沒人看的副本開始刪到放得下為止；它自己的舊版本會被換掉，不算。刪不掉時不寫入。 */
     private static function makeRoom( string $bucket, string $target, int $size ): bool {
         $limits = self::limits();
         $files = [];
@@ -283,10 +301,12 @@ final class YSCacheEarlyStore {
 
     /**
      * 讀取可送出的項目。negotiated：這一頁依請求的類型協商（寫入時的 Vary 列出 Accept 或 Content-Type，見 negotiatedVary()）。
+     * $visitor：替訪客讀取。有效的副本記下「現在還有效」；失效不到 OLD_COPY_SECONDS 秒的副本也回傳（old 是 true），只能交給
+     * whileRebuilding() 決定要不要送出。
      *
-     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int,policy:string,language:array,negotiated:bool}|null
+     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int,policy:string,language:array,negotiated:bool,old:bool}|null
      */
-    public static function read( string $directory, string $host, string $path, string $variant, string $query = '' ): ?array {
+    public static function read( string $directory, string $host, string $path, string $variant, string $query = '', bool $visitor = false ): ?array {
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) || ! self::validCacheQuery( $query ) ) {
             return null;
         }
@@ -296,7 +316,90 @@ final class YSCacheEarlyStore {
         }
         $host = strtolower( $host );
         $path = self::canonicalPath( $path );
-        return self::readEntry( $directory, $host, $path, $variant, $query, self::entryKey( $host, $path, $variant, $query ) );
+        return self::readEntry( $directory, $host, $path, $variant, $query, self::entryKey( $host, $path, $variant, $query ), $visitor );
+    }
+
+    /**
+     * 頁面失效（被清除或過期）之後只讓一個請求重做，其他人先看舊頁：一群人同時開剛被清掉的首頁時，若每個人都各自重做一次，PHP 會用完
+     * 主機的記憶體。回傳要送給這位訪客的副本：
+     * - 別人正在重做：舊副本。read() 只給 OLD_COPY_SECONDS 秒內還有效的，所以沒有人會看到失效更久的頁面；超過之後照一般的未命中。
+     * - 讀到舊副本之後剛好有人寫好：新的副本。
+     * - null：交給 WordPress。$able（這次渲染可能存下來）的請求同時拿到重做的資格，直到寫好（write()）或請求結束（endRebuild()）。
+     * 副本旁邊的 .rebuild 檔上鎖表示有人正在重做；那個請求死在半路時由系統立刻放開，下一個請求接手。沒有人等這把鎖。
+     * 沒有舊副本、不能上鎖時不保護，與以前相同。
+     *
+     * @param array $old read() 回傳的舊副本（old 是 true）。
+     */
+    public static function whileRebuilding( string $directory, string $host, string $path, string $variant, string $query, array $old, bool $able ): ?array {
+        $directory = self::directory( $directory );
+        if ( $directory === null ) {
+            return null;
+        }
+        $host = strtolower( $host );
+        $path = self::canonicalPath( $path );
+        $key = self::entryKey( $host, $path, $variant, $query );
+        $file = self::bucket( $directory, $key, $query ) . '/' . $key;
+        $mark = $file . '.rebuild';
+        if ( self::stat( $mark ) !== false && ! self::safeEntry( $mark, 0100000 ) ) {
+            return null;
+        }
+        $mask = umask( 0077 );
+        // 只有能存這一頁的請求建立記號（c+）；其他請求在沒有記號時打不開，就是沒有人在重做。
+        // e：渲染期間啟動的外部程式（例如圖片壓縮）不會連同檔案代碼把鎖帶走，在請求結束之後還握著。
+        $handle = @fopen( $mark, $able ? 'c+be' : 'r+be' );
+        umask( $mask );
+        if ( $handle === false ) {
+            return null;
+        }
+        $busy = 0;
+        if ( ! @flock( $handle, ( $able ? LOCK_EX : LOCK_SH ) | LOCK_NB, $busy ) ) {
+            fclose( $handle );
+            return $busy === 1 ? $old : null;
+        }
+        if ( ! $able ) {
+            fclose( $handle );
+            return null;
+        }
+        self::$rebuild = [ 'handle' => $handle, 'mark' => $mark, 'page' => $file . '.page', 'key' => $key, 'path' => $path, 'query' => $query,
+            'directory' => $directory, 'generation' => self::generations( $directory, $path, $query ), 'refused' => false ];
+        $entry = self::readEntry( $directory, $host, $path, $variant, $query, $key );
+        if ( $entry !== null ) {
+            self::releaseRebuild();
+            return $entry;
+        }
+        // 寫入在 WordPress 的 shutdown（送出輸出緩衝）才發生：結束時再登記一次，排到它後面。
+        register_shutdown_function( static function (): void {
+            register_shutdown_function( [ self::class, 'endRebuild' ] );
+        } );
+        return null;
+    }
+
+    /**
+     * 請求結束，重做的頁面沒有存下來。頁面回答了、但這個答案不能存（找不到、永久轉址、只給這位訪客的內容）：舊頁不對了，不再給任何人看。
+     * 其他情況不知道頁面現在的樣子（伺服器錯誤、安全外掛擋下這位訪客、只有他被轉到別的語言、渲染期間又被清除、剛好寫不進去）：由下一個
+     * 請求接手，其他人繼續看舊頁，仍以 OLD_COPY_SECONDS 為限。
+     */
+    public static function endRebuild(): void {
+        if ( self::$rebuild === null ) {
+            return;
+        }
+        [ 'page' => $page, 'path' => $path, 'query' => $query, 'directory' => $directory, 'generation' => $generation, 'refused' => $refused ] = self::$rebuild;
+        $error = error_get_last();
+        $broken = $error !== null && ( $error['type'] & ( E_ERROR | E_PARSE | E_CORE_ERROR | E_COMPILE_ERROR | E_USER_ERROR | E_RECOVERABLE_ERROR ) ) !== 0;
+        if ( ! $refused && ! $broken && in_array( http_response_code(), [ 200, 301, 308, 404, 410 ], true ) &&
+            self::generations( $directory, $path, $query ) === $generation ) {
+            // 改成很久以前就失效。剛好有別人換成新的副本也無妨：下一次命中會更新回來。
+            @touch( $page, 1 );
+        }
+        self::releaseRebuild();
+    }
+
+    /** 放開重做的資格，刪掉記號。 */
+    private static function releaseRebuild(): void {
+        [ 'handle' => $handle, 'mark' => $mark ] = (array) self::$rebuild;
+        self::$rebuild = null;
+        @unlink( $mark );
+        fclose( $handle );
     }
 
     /**
@@ -324,20 +427,24 @@ final class YSCacheEarlyStore {
             && ( $policy === null || ( $data['policy'] ?? null ) === $policy );
     }
 
-    private static function readEntry( string $directory, string $host, string $path, string $variant, string $query, string $key ): ?array {
-        $record = self::readFile( self::bucket( $directory, $key, $query ) . '/' . $key . '.page', self::MAX_METADATA + self::MAX_STORED + 1 );
+    private static function readEntry( string $directory, string $host, string $path, string $variant, string $query, string $key, bool $visitor = false ): ?array {
+        $file = self::bucket( $directory, $key, $query ) . '/' . $key . '.page';
+        // 最後一次確定有效的時間；不是替訪客讀取時是 0，失效的副本就不會回傳。時間都在讀取內容之前取得：這之後才被清除或換掉的，只會算得
+        // 比較舊，不會把失效的內容當成剛剛還有效。
+        $now = time();
+        $valid = $visitor ? ( self::stat( $file ) ?: [ 'mtime' => 0 ] )['mtime'] : 0;
+        $record = self::readFile( $file, self::MAX_METADATA + self::MAX_STORED + 1 );
         $newline = $record === null ? false : strpos( $record, "\n" );
         if ( $newline === false || $newline > self::MAX_METADATA ) {
             return null;
         }
         $data = json_decode( substr( $record, 0, $newline ), true, 8 );
-        $now = time();
-        if ( ! is_array( $data ) || ( $data['format'] ?? null ) !== self::FORMAT ||
+        $generation = self::generations( $directory, $path, $query );
+        if ( ! is_array( $data ) || $generation === null || ( $data['format'] ?? null ) !== self::FORMAT ||
             ( $data['host'] ?? null ) !== $host || ( $data['path'] ?? null ) !== $path || ( $data['query'] ?? '' ) !== $query ||
             ( $data['variant'] ?? null ) !== $variant ||
             ! is_int( $data['created'] ?? null ) || ! is_int( $data['expires'] ?? null ) ||
-            $data['expires'] <= $now || $data['expires'] > $now + self::MAX_TTL || $data['created'] > $now + 60 ||
-            ! is_array( $data['generation'] ?? null ) || $data['generation'] !== self::generations( $directory, $path, $query ) ||
+            $data['expires'] > $now + self::MAX_TTL || $data['created'] > $now + 60 || ! is_array( $data['generation'] ?? null ) ||
             ! is_array( $data['headers'] ?? null ) || self::safeHeaders( $data['headers'], $query === self::FRAGMENTS_QUERY ) !== $data['headers'] ||
             ! in_array( $data['encoding'] ?? null, [ 'gzip' ], true ) ||
             ! is_string( $data['etag'] ?? null ) || ! preg_match( '~\A[a-f0-9]{32}\z~', $data['etag'] ) ||
@@ -345,9 +452,16 @@ final class YSCacheEarlyStore {
             ! is_string( $data['policy'] ?? null ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $data['policy'] ) ) {
             return null;
         }
+        $old = $data['expires'] <= $now || $data['generation'] !== $generation;
+        if ( $old && $valid < $now - self::OLD_COPY_SECONDS ) {
+            return null;
+        }
         $body = substr( $record, $newline + 1 );
         if ( $body === '' || ! hash_equals( $data['body_hash'], hash( 'sha256', $body ) ) ) {
             return null;
+        }
+        if ( $visitor && ! $old && $valid < $now - self::VALID_AGAIN_SECONDS ) {
+            @touch( $file, $now );
         }
         return [
             'headers' => $data['headers'],
@@ -359,6 +473,7 @@ final class YSCacheEarlyStore {
             'policy' => $data['policy'],
             'language' => $data['language'] ?? [],
             'negotiated' => ( $data['negotiated'] ?? false ) === true,
+            'old' => $old,
         ];
     }
 
@@ -454,7 +569,10 @@ final class YSCacheEarlyStore {
         } ) === true;
     }
 
-    /** 刪除過期或世代失效的項目，以及殘留的暫存檔；在時間預算內盡量完成。看不完時，每次從隨機的桶開始，後面的桶才輪得到。 */
+    /**
+     * 刪除過期或世代失效的項目，以及殘留的暫存檔；在時間預算內盡量完成。看不完時，每次從隨機的桶開始，後面的桶才輪得到。
+     * 失效不到 OLD_COPY_SECONDS 秒的留到下一次：有人重做時還要給其他訪客看（whileRebuilding()）。
+     */
     public static function prune( string $directory, float $budgetSeconds = 5.0 ): int {
         $directory = self::directory( $directory );
         if ( $directory === null ) {
@@ -484,7 +602,14 @@ final class YSCacheEarlyStore {
                     ! is_string( $data['path'] ?? null ) || ! self::validRequestPath( $data['path'] ) ||
                     ! is_string( $data['query'] ?? '' ) || ! self::validCacheQuery( $data['query'] ?? '' ) ||
                     $data['generation'] !== self::generations( $directory, $data['path'], $data['query'] ?? '' );
-                if ( $stale && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
+                if ( $stale && ( self::stat( $file ) ?: [ 'mtime' => 0 ] )['mtime'] < time() - self::OLD_COPY_SECONDS && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
+                    $removed++;
+                }
+            }
+            // 重做到一半就中斷的請求留下的記號（whileRebuilding()）。
+            foreach ( glob( $bucket . '/*.rebuild' ) ?: [] as $marker ) {
+                $info = self::stat( $marker );
+                if ( $info !== false && $info['mtime'] < time() - 3600 && @unlink( $marker ) ) {
                     $removed++;
                 }
             }
