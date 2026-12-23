@@ -588,7 +588,7 @@ final class YSCacheEarlyStore {
     /**
      * 只存完整 HTML 文件。CSP nonce 屬於單次回應，不能共用（responseNonce()）。
      * YS CART 開多溫層的網站，每一頁的迷你購物車都印分區屬性：還沒有購物車的訪客一律是 default 與 0（購物車一建立，世代就從 1 開始），
-     * 人人相同，可以共用；其他的值屬於單一訪客。
+     * 人人相同，可以共用；其他的值屬於單一訪客。壓縮 HTML 的外掛可能拿掉屬性之間的空白，前一個屬性的引號後面緊接著也算。
      * data-*nonce 屬性允許共用：寫入端只接受無 session 請求，這些都是所有訪客相同的 uid 0 nonce，壽命也低於 12 小時。
      */
     private static function validHtml( string $html ): bool {
@@ -596,7 +596,7 @@ final class YSCacheEarlyStore {
             preg_match( '~<!doctype\s+html|<html(?:\s|>)~i', substr( $html, 0, 4096 ) ) === 1 &&
             preg_match( '~</html\s*>~i', substr( $html, -8192 ) ) === 1 &&
             ! self::responseNonce( $html ) &&
-            preg_match( '~\sdata-ys-ec-partition-(?:key(?!="default")|generation(?!="0"))\s*=~i', $html ) === 0;
+            preg_match( '~["\'\s]data-ys-ec-partition-(?:key(?!="default")|generation(?!="0"))\s*=~i', $html ) === 0;
     }
 
     /**

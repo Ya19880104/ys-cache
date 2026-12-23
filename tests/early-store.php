@@ -164,6 +164,8 @@ try {
         '<!doctype html><html><body><div data-ys-ec-partition-key="default" data-ys-ec-partition-generation="01"></div></body></html>',
         '<!doctype html><html><body><div data-ys-ec-partition-key=default data-ys-ec-partition-generation=3></div></body></html>',
         '<!doctype html><html><body><div data-ys-ec-partition-key="default" data-ys-ec-partition-generation="0"></div><div data-ys-ec-partition-key="default" data-ys-ec-partition-generation="7"></div></body></html>',
+        '<!doctype html><html><body><div data-ys-ec-partition-key="default"data-ys-ec-partition-generation="7"></div></body></html>',
+        "<!doctype html><html><body><div id='m'data-ys-ec-partition-key=\"frozen\"></div></body></html>",
         '<!doctype html><html><body>truncated',
     ] as $unsafe ) {
         expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/unsafe/', YSCacheEarlyStore::snapshot( $directory, '/unsafe/' ), $headers, $unsafe, 60, 'd' ), 'Reject response-specific or incomplete HTML: ' . $unsafe );
@@ -174,6 +176,9 @@ try {
      data-ys-ec-partition-key="default" data-ys-ec-partition-generation="0"><span>0</span></div></body></html>';
     expect_same( [ true, $emptyCart ], [ YSCacheEarlyStore::write( $directory, $host, '/no-cart-yet/', YSCacheEarlyStore::snapshot( $directory, '/no-cart-yet/' ), $headers, $emptyCart, 60, 'd' ),
         (string) gzdecode( (string) ( YSCacheEarlyStore::read( $directory, $host, '/no-cart-yet/', 'd' )['body'] ?? '' ) ) ], 'Store the page of a visitor who has no cart yet on a shop with temperature zones' );
+    // 內嵌的樣式與程式提到這兩個屬性（人人相同），不是某位訪客的值。
+    $mentions = str_replace( '</body>', '<style>[data-ys-ec-partition-key="frozen"]{color:blue}</style><script>document.querySelector("[data-ys-ec-partition-generation]")</script></body>', $emptyCart );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/no-cart-yet/', YSCacheEarlyStore::snapshot( $directory, '/no-cart-yet/' ), $headers, $mentions, 60, 'd' ), 'Styles and scripts that mention the attributes are the same for everybody' );
     // storable()：寫入失敗時分辨原因。內容、標頭或大小讓這份回應永遠不能存時是 false（寫入端標成 BYPASS）；渲染期間被清除、鎖被占住是暫時的，
     // 仍是 true（維持 MISS，下一次請求再寫入）。
     expect_same( true, YSCacheEarlyStore::storable( $host, $path, $snapshot, $headers, $html, 60, 'd' ), 'A page that can be stored' );
