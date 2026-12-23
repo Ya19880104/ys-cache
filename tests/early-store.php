@@ -159,10 +159,21 @@ try {
         '<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="script-src \'nonce-AbCdEf12\'"></head><body>' . $facebook . '</body></html>',
         '<!doctype html><html><head><meta content="script-src \'nonce-x\'" http-equiv=content-security-policy></head><body></body></html>',
         '<!doctype html><html><body><div data-ys-ec-partition-key="abc"></div></body></html>',
+        '<!doctype html><html><body><div data-ys-ec-partition-key="frozen" data-ys-ec-partition-generation="0"></div></body></html>',
+        '<!doctype html><html><body><div data-ys-ec-partition-key="default" data-ys-ec-partition-generation="1"></div></body></html>',
+        '<!doctype html><html><body><div data-ys-ec-partition-key="default" data-ys-ec-partition-generation="01"></div></body></html>',
+        '<!doctype html><html><body><div data-ys-ec-partition-key=default data-ys-ec-partition-generation=3></div></body></html>',
+        '<!doctype html><html><body><div data-ys-ec-partition-key="default" data-ys-ec-partition-generation="0"></div><div data-ys-ec-partition-key="default" data-ys-ec-partition-generation="7"></div></body></html>',
         '<!doctype html><html><body>truncated',
     ] as $unsafe ) {
         expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/unsafe/', YSCacheEarlyStore::snapshot( $directory, '/unsafe/' ), $headers, $unsafe, 60, 'd' ), 'Reject response-specific or incomplete HTML: ' . $unsafe );
     }
+    // YS CART 開多溫層的網站，每一頁的迷你購物車都印分區屬性。還沒有購物車的訪客一律是 default 與 0（購物車一建立，世代就從 1 開始），
+    // 人人相同，不能因此讓整個網站都沒有快取（ys-cart#32）；上面其他的值屬於單一訪客。
+    $emptyCart = '<!doctype html><html><body><div class="ys-ec-mini-cart" id="ys-ec-mini-cart" data-nonce="a1b2c3d4e5"
+     data-ys-ec-partition-key="default" data-ys-ec-partition-generation="0"><span>0</span></div></body></html>';
+    expect_same( [ true, $emptyCart ], [ YSCacheEarlyStore::write( $directory, $host, '/no-cart-yet/', YSCacheEarlyStore::snapshot( $directory, '/no-cart-yet/' ), $headers, $emptyCart, 60, 'd' ),
+        (string) gzdecode( (string) ( YSCacheEarlyStore::read( $directory, $host, '/no-cart-yet/', 'd' )['body'] ?? '' ) ) ], 'Store the page of a visitor who has no cart yet on a shop with temperature zones' );
     // storable()：寫入失敗時分辨原因。內容、標頭或大小讓這份回應永遠不能存時是 false（寫入端標成 BYPASS）；渲染期間被清除、鎖被占住是暫時的，
     // 仍是 true（維持 MISS，下一次請求再寫入）。
     expect_same( true, YSCacheEarlyStore::storable( $host, $path, $snapshot, $headers, $html, 60, 'd' ), 'A page that can be stored' );
