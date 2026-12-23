@@ -250,8 +250,8 @@ try {
         return $answer( $curl, (string) curl_exec( $curl ) );
     };
     /** 開始一個很慢的渲染，$meanwhile 執行時它還沒結束；回傳它自己的回應。 */
-    $during = static function ( string $uri, int|string $status, callable $meanwhile ) use ( $request, $answer, $slow, $root ): array {
-        $curl = $request( $slow, $uri, [ 'X-Test-Render: 1500', 'X-Test-Status: ' . $status ] );
+    $during = static function ( string $uri, int|string $status, callable $meanwhile, array $extra = [], bool $head = false, int $milliseconds = 1500 ) use ( $request, $answer, $slow, $root ): array {
+        $curl = $request( $slow, $uri, [ 'X-Test-Render: ' . $milliseconds, 'X-Test-Status: ' . $status, ...$extra ], $head );
         $multi = curl_multi_init();
         curl_multi_add_handle( $multi, $curl );
         $running = 1;
@@ -306,16 +306,13 @@ try {
     expect_same( [ 200, null, 'miss', $rendered ], $first, 'The first visitor gets the page that WordPress rendered' );
     expect_same( [ [ 200, 'HIT', null, $rendered ], [] ], [ $fetch( '/hot/' ), $markers() ], 'Then everybody gets the new page' );
 
-    // 沒有人在重做：第一個可以存的請求進 WordPress；渲染不會存下來的請求不佔用資格。
-    $seed( '/calm/', 'Old' );
+    // 渲染不會存下來的請求不佔用重做的資格：它還在渲染時，下一個可以存的請求照樣自己重做，而不是看舊頁。
     foreach ( [ 'a consent cookie' => [ '/calm/', [ 'Cookie: cookieyes-consent=consent:yes' ], false ], 'HEAD' => [ '/calm/', [], true ], 'a JSON request' => [ '/calm/', [ 'Accept: text/html, application/json' ], false ],
-        'an encoded alias' => [ '/shop/?%70roduct=soap', [], false ] ] as $label => $visit ) {
-        if ( $label === 'an encoded alias' ) {
-            $seed( '/shop/', 'Old product', [], 'product=soap' );
-        }
-        expect_same( [ 'miss', [] ], [ $fetch( ...$visit )[2], $markers() ], 'Not stored, so it does not take the turn: ' . $label );
+        'an encoded alias' => [ '/shop/?%70roduct=soap', [], false ] ] as $label => [ $uri, $extra, $head ] ) {
+        $seed( '/calm/', 'Old' );
+        $seed( '/shop/', 'Old product', [], 'product=soap' );
+        $during( $uri, 500, static fn () => expect_same( [ [], 'miss' ], [ $markers(), $fetch( str_replace( '%70', 'p', $uri ) )[2] ], 'Not stored, so it does not take the turn: ' . $label ), $extra, $head, 500 );
     }
-    expect_same( [ 200, null, 'miss', 'WORDPRESS' ], $fetch( '/calm/' ), 'The first visitor goes to WordPress' );
 
     // 重做失敗：同時來的人看舊頁，下一個人接手。
     $seed( '/failing/', 'Old' );

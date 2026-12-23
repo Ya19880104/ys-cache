@@ -429,7 +429,8 @@ final class YSCacheEarlyStore {
 
     private static function readEntry( string $directory, string $host, string $path, string $variant, string $query, string $key, bool $visitor = false ): ?array {
         $file = self::bucket( $directory, $key, $query ) . '/' . $key . '.page';
-        // 時間都在讀取內容之前取得：這之後才被清除或換掉的，只會算得比較舊，不會把失效的內容當成剛剛還有效。
+        // 最後一次確定有效的時間；不是替訪客讀取時是 0，失效的副本就不會回傳。時間都在讀取內容之前取得：這之後才被清除或換掉的，只會算得
+        // 比較舊，不會把失效的內容當成剛剛還有效。
         $now = time();
         $valid = $visitor ? ( self::stat( $file ) ?: [ 'mtime' => 0 ] )['mtime'] : 0;
         $record = self::readFile( $file, self::MAX_METADATA + self::MAX_STORED + 1 );
@@ -452,7 +453,7 @@ final class YSCacheEarlyStore {
             return null;
         }
         $old = $data['expires'] <= $now || $data['generation'] !== $generation;
-        if ( $old && ( ! $visitor || $valid < $now - self::OLD_COPY_SECONDS ) ) {
+        if ( $old && $valid < $now - self::OLD_COPY_SECONDS ) {
             return null;
         }
         $body = substr( $record, $newline + 1 );
