@@ -240,7 +240,7 @@ try {
         return $answer( $curl, (string) curl_exec( $curl ) );
     };
     /** 開始一個很慢的渲染，$meanwhile 執行時它還沒結束；回傳它自己的回應。 */
-    $during = static function ( string $uri, int $status, callable $meanwhile ) use ( $request, $answer, $slow, $root ): array {
+    $during = static function ( string $uri, int|string $status, callable $meanwhile ) use ( $request, $answer, $slow, $root ): array {
         $curl = $request( $slow, $uri, [ 'X-Test-Render: 1500', 'X-Test-Status: ' . $status ] );
         $multi = curl_multi_init();
         curl_multi_add_handle( $multi, $curl );
@@ -314,6 +314,12 @@ try {
     $seed( '/failing/', 'Old' );
     $failed = $during( '/failing/', 500, static fn () => expect_same( [ 200, 'STALE', null, $page( 'Old' ) ], $fetch( '/failing/' ), 'The others see the old page while the rendering fails' ) );
     expect_same( [ 500, null, 'miss', 'WORDPRESS' ], [ $failed[0], $failed[1], $failed[2], $fetch( '/failing/' )[3] ], 'After a failure the next visitor takes over' );
+    // 送出一部分之後才發生致命錯誤：狀態碼仍是 200，也算失敗。
+    $seed( '/fatal/', 'Old' );
+    $fatal = $during( '/fatal/', 'fatal', static fn () => expect_same( 'STALE', $fetch( '/fatal/' )[1], 'The others see the old page before the fatal error' ) );
+    expect_same( [ 200, true ], [ $fatal[0], str_starts_with( $fatal[3], 'Partial' ) ], 'The visitor whose rendering broke got the first part' );
+    $during( '/fatal/', 200, static fn () => expect_same( 'STALE', $fetch( '/fatal/' )[1], 'After a fatal error the next visitor takes over and the others still see the old page' ) );
+    expect_same( 'HIT', $fetch( '/fatal/' )[1], 'The second rendering is stored' );
     // 文章已經下架（404）：第一個人看到 404 之後，再也沒有人看到舊頁。
     $seed( '/gone/', 'Old' );
     $during( '/gone/', 404, static fn () => expect_same( 'STALE', $fetch( '/gone/' )[1], 'Before the answer is known, the others see the old page' ) );
