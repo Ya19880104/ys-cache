@@ -385,11 +385,18 @@ final class YSCacheEarlyRequest {
     }
 
     /**
+     * 搜尋結果也快取（cache_search）時依值各存一份的參數：WordPress 的搜尋字詞，以及 WooCommerce（post_type）與 Blocksy（ct_post_type）的
+     * 搜尋表單另外帶的內容類型。
+     */
+    private const SEARCH_QUERY_KEYS = [ 's', 'post_type', 'ct_post_type' ];
+
+    /**
      * 查詢字串怎麼處理，比照 WP Rocket 與 WP Fastest Cache 的允許清單：
      * - 追蹤參數（內建清單與設定的 ignore_params）不影響快取鍵。讀取器在 WordPress 載入前把它們拿掉，
      *   未命中時渲染的是乾淨網址，存進去的頁面不會印出這位訪客的追蹤值；瀏覽器網址列仍保留參數。
      * - 另外快取的參數（cache_query：YS CART 的 product 等，以及設定的參數）依參數值各存一份。
      *   同一參數同時列在兩邊時，以另外快取為準（內容參數不能被當成追蹤參數送錯頁）。
+     * - 搜尋結果也快取（cache_search）時，搜尋字詞與跟著它的內容類型（SEARCH_QUERY_KEYS）和另外快取的參數相同。
      * - 其他參數一律交給 WordPress，不讀也不寫：可能是加入購物車、搜尋、預覽或一次性權杖。
      * - 空段落（/foo/?、?&&、廣告平台在 ? 後面接 &fbclid=）不影響內容：與追蹤參數一起拿掉，WordPress 渲染的是整理後的網址。
      * - 另外快取的參數名稱是編碼過的寫法（%63olor=red），或值把英數字與 - . _ ~ 編碼（product=abc%2Dsoap）時標記 alias：
@@ -406,6 +413,7 @@ final class YSCacheEarlyRequest {
             return null;
         }
         $keys = array_values( array_filter( (array) ( $config['cache_query'] ?? [] ), 'is_string' ) );
+        $search = empty( $config['cache_search'] ) ? [] : array_diff( self::SEARCH_QUERY_KEYS, $keys );
         $extra = (array) ( $config['ignore_params'] ?? [] );
         $cached = [];
         $strip = [];
@@ -419,7 +427,7 @@ final class YSCacheEarlyRequest {
             [ $rawName, $rawValue ] = array_pad( explode( '=', $pair, 2 ), 2, '' );
             // 與 PHP 填入 $_GET 相同的解碼方式（+ 為空白、解 %XX），應用程式看到相同參數的網址才對應同一份快取。
             $name = urldecode( $rawName );
-            if ( in_array( $name, $keys, true ) ) {
+            if ( in_array( $name, $keys, true ) || in_array( $name, $search, true ) ) {
                 $value = urldecode( $rawValue );
                 // 同一參數出現兩次（PHP 取最後一個）、值過長、不是 UTF-8 或含控制字元時不快取。
                 if ( isset( $cached[ $name ] ) || strlen( $value ) > 512 || preg_match( '//u', $value ) !== 1 || preg_match( '~[\x00-\x1f\x7f]~', $value ) ) {
@@ -439,6 +447,10 @@ final class YSCacheEarlyRequest {
                 }
                 continue;
             }
+            return null;
+        }
+        // 單獨出現的內容類型不是搜尋：WordPress 以它決定頁面（?post_type=product 是商店頁的別名）。
+        if ( ! isset( $cached['s'] ) && array_intersect_key( $cached, array_flip( $search ) ) !== [] ) {
             return null;
         }
         ksort( $cached, SORT_STRING );
@@ -539,6 +551,23 @@ final class YSCacheEarlyRequest {
     public static function storablePage( array $server, array $config, string $path ): bool {
         return ( $server['REQUEST_METHOD'] ?? '' ) === 'GET' && ! preg_match( self::NOT_PAGE, rtrim( $path, '/' ) )
             && ! self::pathListed( (array) ( $config['never_store_paths'] ?? [] ), $path );
+    }
+
+    /**
+     * 電腦與手機共用一份（share_devices）時，$path 這一頁從現在起一律當成電腦。讀取器把請求交給 WordPress 時、比外掛與佈景都早就掛上：佈景的
+     * functions.php、init 與主查詢也會問 wp_is_mobile()，晚一點它們已經替手機挑好內容，存下來的就成了手機版。PHP 程式（wp-login.php）與檔案的
+     * 網址不是頁面。之後確定不寫入時由 YSCache::endSharedRender() 撤掉。
+     */
+    public static function shareDevice( string $path ): void {
+        $path = rtrim( $path, '/' );
+        if ( ! preg_match( '~\.php\z~i', $path ) && ! preg_match( self::NOT_PAGE, $path ) ) {
+            add_filter( 'wp_is_mobile', [ self::class, 'sharedDevice' ], PHP_INT_MAX );
+        }
+    }
+
+    /** wp_is_mobile 篩選器：電腦與手機共用的那一份是電腦版。 */
+    public static function sharedDevice(): bool {
+        return false;
     }
 
     /** 路徑符合規則清單（與 YSCache 的路徑規則相同：* 為萬用字元，/path/* 也包含 /path 本身，原始與解碼後的路徑都比對，不分大小寫）。 */

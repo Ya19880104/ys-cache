@@ -5,6 +5,7 @@
 //   也不算；兩個按鈕各清各的，不動頁面快取。只改整理的設定時，頁面照常留著、也不重新預載、不清 CDN；看不懂的值存成預設。
 //   設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
 // - 電腦與手機共用一份（share_devices）：預設關閉；改變時清除頁面與 CDN。
+// - 搜尋結果也快取（cache_search）：預設關閉；只在提前快取，改變時不清 CDN。
 
 namespace YangSheep\Cache {
     function opcache_reset(): bool {
@@ -14,8 +15,11 @@ namespace YangSheep\Cache {
     function opcache_get_status( bool $scripts = true ) {
         return $GLOBALS['opcache_status'];
     }
+    function fpm_get_status(): array {
+        return [ 'active-processes' => 1 ];
+    }
     function function_exists( string $name ): bool {
-        return str_starts_with( $name, 'opcache_' ) || \function_exists( $name );
+        return $name === 'fpm_get_status' ? $GLOBALS['fpm'] : str_starts_with( $name, 'opcache_' ) || \function_exists( $name );
     }
 }
 
@@ -195,6 +199,7 @@ namespace {
     $GLOBALS['options'] = [];
     $GLOBALS['cleared'] = [];
     $GLOBALS['opcache_allowed'] = true;
+    $GLOBALS['fpm'] = true;
     $GLOBALS['flush_works'] = true;
     $GLOBALS['external_cache'] = true;
     $GLOBALS['opcache_status'] = [
@@ -204,7 +209,6 @@ namespace {
     ];
 
     YSCache::instance();
-    expect_same( true, in_array( [ YSCacheUpkeep::class, 'maybeRun' ], $GLOBALS['actions']['shutdown'][90] ?? [], true ), 'the plugin checks both caches at the end of web requests' );
     expect_same( true, YSCache::save( [ 'enabled' => true ] ), 'the page cache is on' );
     expect_same( true, YSCacheEarly::owned(), 'with the early cache attached' );
 
@@ -285,6 +289,11 @@ namespace {
     expect_same( [ true, true, true ], $change( [ 'share_devices' => true ] ), 'one copy for computers and phones: the pages and the CDN are cleared' );
     expect_same( true, YSCache::settings( true )['share_devices'], 'the option is stored' );
     expect_same( [ true, true, true ], $change( [ 'share_devices' => false ] ), 'and again when it is turned off' );
+    // 搜尋結果只存在提前快取：CDN 與主機快取沒有副本，不必清。
+    expect_same( [ false, false ], [ YSCacheSettingsRepo::defaults()['cache_search'], YSCacheEarly::config( YSCache::settings(), true )['cache_search'] ], 'searches are not cached by default' );
+    expect_same( [ true, true, false ], $change( [ 'cache_search' => true ] ), 'caching searches leaves the CDN alone' );
+    expect_same( [ true, true ], [ YSCache::settings( true )['cache_search'], YSCacheEarly::config( YSCache::settings(), true )['cache_search'] ], 'the option reaches the early cache' );
+    expect_same( [ true, true, false ], $change( [ 'cache_search' => false ] ), 'and again when it is turned off' );
 
     // 設定頁的說明。
     $GLOBALS['options'][ YSCacheUpkeep::OPTION ] = [
@@ -296,6 +305,11 @@ namespace {
     foreach ( [ '128 MB', '2,700', '55.3%', 'opcache.memory_consumption', '117 mins' ] as $part ) {
         expect_same( true, str_contains( $html, $part ), 'the OPcache part of the settings page shows ' . $part . ': ' . $html );
     }
+    expect_same( false, str_contains( $html, 'PHP-FPM' ), 'nothing about the server: ' . $html );
+    $GLOBALS['fpm'] = false;
+    $html = YSCacheAdmin::upkeepStatusHtml( 'opcache' );
+    expect_same( true, str_contains( $html, 'only under PHP-FPM' ), 'a server without PHP-FPM: the page says why nothing is reset: ' . $html );
+    $GLOBALS['fpm'] = true;
     $html = YSCacheAdmin::upkeepStatusHtml( 'object' );
     expect_same( true, str_contains( $html, 'Example Object Cache Drop-In' ), 'an object cache whose usage is unknown is shown by name: ' . $html );
     $GLOBALS['external_cache'] = false;

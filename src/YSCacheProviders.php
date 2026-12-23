@@ -220,7 +220,7 @@ final class YSCacheProviders
         }
         // 與頁面快取各自獨立，只有點名時才清。
         if ($scope === 'opcache') {
-            $reset = function_exists('opcache_reset') && @opcache_reset();
+            $reset = YSCacheUpkeep::resetOpcache();
             return [self::result('OPcache', $reset ? 'ok' : 'error', $reset
                 ? __('This PHP runtime accepted the OPcache reset.', 'ys-cache')
                 : __('OPcache reset is unavailable in this PHP runtime.', 'ys-cache'))];
@@ -472,17 +472,26 @@ final class YSCacheProviders
             || ($kind === 'code' && in_array($scope, ['code', 'html_code'], true));
     }
 
+    /**
+     * 這個標籤裡放資源網址的屬性 => 資源種類。延遲載入、相簿、燈箱與縮圖列把圖片網址放在各種標籤的 data-* 屬性（data-src、data-large_image、
+     * data-thumb），或連到圖檔的連結：點開的大圖是最大的檔案。只有整個值就是一個圖片網址（或 srcset）的才改寫。
+     *
+     * @return array<string,string>
+     */
     private static function assetAttributes(\WP_HTML_Tag_Processor $tag): array
     {
-        return match ($tag->get_tag()) {
-            'IMG' => array_fill_keys(['src', 'srcset', 'data-src', 'data-srcset', 'data-lazy-src', 'data-lazy-srcset', 'data-original'], 'image'),
-            'SOURCE' => ['srcset' => 'image', 'data-srcset' => 'image', 'data-lazy-srcset' => 'image', 'src' => 'media'],
+        $attributes = match ($tag->get_tag()) {
+            'IMG' => ['src' => 'image', 'srcset' => 'image'],
+            'SOURCE' => ['srcset' => 'image', 'src' => 'media'],
             'SCRIPT' => ['src' => 'code'],
             'VIDEO' => ['src' => 'media', 'poster' => 'image'],
             'AUDIO', 'TRACK' => ['src' => 'media'],
             'LINK' => self::linkAttributes($tag),
+            // 換了網域，瀏覽器就不理 download 屬性，會開啟圖片而不是下載。
+            'A' => $tag->get_attribute('download') === null ? ['href' => 'image'] : [],
             default => [],
         };
+        return $attributes + array_fill_keys($tag->get_attribute_names_with_prefix('data-') ?? [], 'image');
     }
 
     private static function linkAttributes(\WP_HTML_Tag_Processor $tag): array

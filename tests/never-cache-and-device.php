@@ -22,6 +22,13 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     if ( $mode === 'litespeed' ) {
         define( 'LSCWP_V', '7.9.2' );
     }
+    // 掛鉤的函式在 advanced-cache.php 之前就有（wp-includes/plugin.php）。
+    function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_actions'][ $hook ][ $prio ][] = $cb; }
+    function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_filters'][ $hook ][ $prio ][] = $cb; }
+    function remove_filter( $hook, $cb, $prio = 10 ) {
+        $GLOBALS['fixture_filters'][ $hook ][ $prio ] = array_values( array_filter( $GLOBALS['fixture_filters'][ $hook ][ $prio ] ?? [], static fn ( $added ): bool => $added !== $cb ) );
+        return true;
+    }
     if ( $mode === 'early' ) {
         $_SERVER['HTTPS'] = 'on';
         if ( is_file( WP_CONTENT_DIR . '/advanced-cache.php' ) ) {
@@ -37,7 +44,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     function is_multisite() { return false; }
     function is_ssl() { return ( $_SERVER['HTTPS'] ?? '' ) === 'on'; }
     function is_user_logged_in() { return false; }
-    function is_404() { return false; }
+    function is_404() { return isset( $_SERVER['HTTP_X_FIXTURE_MISSING'] ); }
     function is_search() { return false; }
     function is_feed() { return false; }
     function is_preview() { return false; }
@@ -60,12 +67,6 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     function get_post_meta( $id, $key, $single = false ) {
         $marked = ( $_SERVER['HTTP_X_FIXTURE_NEVER_CACHE'] ?? '0' ) === '1' && $key === '_ys_cache_never_cache' && (int) $id === 42;
         return $single ? ( $marked ? '1' : '' ) : ( $marked ? [ '1' ] : [] );
-    }
-    function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_actions'][ $hook ][ $prio ][] = $cb; }
-    function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_filters'][ $hook ][ $prio ][] = $cb; }
-    function remove_filter( $hook, $cb, $prio = 10 ) {
-        $GLOBALS['fixture_filters'][ $hook ][ $prio ] = array_values( array_filter( $GLOBALS['fixture_filters'][ $hook ][ $prio ] ?? [], static fn ( $added ): bool => $added !== $cb ) );
-        return true;
     }
     function remove_action( ...$args ) { return true; }
     function has_filter( ...$args ) { return false; }
@@ -153,6 +154,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         'auto_purge' => true,
         'early' => $mode === 'early',
         'share_devices' => isset( $_SERVER['HTTP_X_FIXTURE_SHARE'] ),
+        'exclude_paths' => '/excluded/*',
+        'public_cf7_paths' => "/public-form/\n/public-form-proxy/",
         'providers' => [
             'nginx' => [ 'enabled' => $mode === 'nginx', 'rules_verified' => true ],
             'litespeed' => [ 'enabled' => $mode === 'litespeed', 'rules_verified' => true ],
@@ -209,15 +212,41 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
             ob_end_flush();
         }
     } );
+    // 佈景的 functions.php、init、主查詢（pre_get_posts）與 wp 階段的程式問到的裝置。
+    $seen = [ wp_is_mobile() ? 'P' : 'D' ];
     $cache = YangSheep\Cache\YSCache::instance();
+    $seen[] = wp_is_mobile() ? 'P' : 'D';
+    if ( isset( $_SERVER['HTTP_X_FIXTURE_LOGIN'] ) ) {
+        // WPS Hide Login 這類外掛把登入頁放在別的網址：wp_loaded 時載入 wp-login.php。
+        foreach ( $GLOBALS['fixture_actions']['login_init'][0] ?? [] as $cb ) {
+            $cb();
+        }
+        echo 'LOGIN ' . ( wp_is_mobile() ? 'PHONE' : 'DESKTOP' );
+        return;
+    }
     if ( $mode === 'litespeed' ) {
         header( 'X-LiteSpeed-Cache-Control: public,max-age=300' );
         ob_start( static fn ( string $html ): string => $cache->protectLiteSpeedBody( $html ) );
     }
     header( 'Content-Type: text/html; charset=UTF-8' );
     $cache->holdExternalHtml();
+    if ( str_starts_with( $path, '/wp-json/' ) ) {
+        // REST API 在 parse_request 優先序 10 回應，不會到 wp 階段。
+        $GLOBALS['wp'] = (object) [ 'query_vars' => [ 'rest_route' => substr( $path, 8 ) ] ];
+        $cache->captureGeneration();
+        echo 'REST ' . ( wp_is_mobile() ? 'PHONE' : 'DESKTOP' );
+        return;
+    }
     $cache->captureGeneration();
+    $seen[] = wp_is_mobile() ? 'P' : 'D';
     $cache->reviewSharedRender();
+    $seen[] = wp_is_mobile() ? 'P' : 'D';
+    // 別的外掛在 template_redirect 才決定這一頁不要快取。
+    if ( isset( $_SERVER['HTTP_X_FIXTURE_LATE_NOCACHE'] ) ) {
+        add_action( 'template_redirect', static function (): void {
+            define( 'DONOTCACHEPAGE', true );
+        } );
+    }
     // 模擬 WordPress 依序觸發 template_redirect（含優先序 0 的 applyNeverCachePost 與 PHP_INT_MAX 的 protectPrivateResponse）。
     $redirects = $GLOBALS['fixture_actions']['template_redirect'] ?? [];
     ksort( $redirects );
@@ -232,7 +261,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         include $template;
         return;
     }
-    $device = wp_is_mobile() ? 'PHONE-VIEW' : 'DESKTOP-VIEW';
+    $device = implode( '', $seen ) . ' ' . ( wp_is_mobile() ? 'PHONE-VIEW' : 'DESKTOP-VIEW' );
     echo '<!doctype html><html><head><title>F689</title></head><body><main>' . $device . ':' . $path . '</main></body></html>';
     return;
 }
@@ -395,19 +424,19 @@ expect_same( true, str_contains( $h['cache-control'] ?? '', 'public, max-age=0, 
 
 // ===== F8：內嵌本機快取分電腦與手機 =====
 [ $d1, $hd1 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
-expect_same( [ 'MISS', true ], [ $hd1['x-ys-cache'] ?? '', str_contains( $d1, 'DESKTOP-VIEW:/local-device/' ) ], 'Desktop inline first load is MISS with desktop markup' );
+expect_same( [ 'MISS', true ], [ $hd1['x-ys-cache'] ?? '', str_contains( $d1, 'DDDD DESKTOP-VIEW:/local-device/' ) ], 'Desktop inline first load is MISS with desktop markup' );
 
 [ $d2, $hd2 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
-expect_same( [ 'HIT', true ], [ $hd2['x-ys-cache'] ?? '', str_contains( $d2, 'DESKTOP-VIEW:/local-device/' ) ], 'Desktop inline second load is HIT with desktop markup' );
+expect_same( [ 'HIT', true ], [ $hd2['x-ys-cache'] ?? '', str_contains( $d2, 'DDDD DESKTOP-VIEW:/local-device/' ) ], 'Desktop inline second load is HIT with desktop markup' );
 
 [ $m1, $hm1 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Phone: 1' ] );
-expect_same( [ 'MISS', true ], [ $hm1['x-ys-cache'] ?? '', str_contains( $m1, 'PHONE-VIEW:/local-device/' ) ], 'Phone inline first load misses desktop key and renders phone markup' );
+expect_same( [ 'MISS', true ], [ $hm1['x-ys-cache'] ?? '', str_contains( $m1, 'PPPP PHONE-VIEW:/local-device/' ) ], 'Phone inline first load misses desktop key and renders phone markup' );
 
 [ $m2, $hm2 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Phone: 1' ] );
-expect_same( [ 'HIT', true ], [ $hm2['x-ys-cache'] ?? '', str_contains( $m2, 'PHONE-VIEW:/local-device/' ) ], 'Phone inline second load hits phone cache' );
+expect_same( [ 'HIT', true ], [ $hm2['x-ys-cache'] ?? '', str_contains( $m2, 'PPPP PHONE-VIEW:/local-device/' ) ], 'Phone inline second load hits phone cache' );
 
 [ $d3, $hd3 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
-expect_same( [ 'HIT', true ], [ $hd3['x-ys-cache'] ?? '', str_contains( $d3, 'DESKTOP-VIEW:/local-device/' ) ], 'Desktop cache remains separate from phone cache' );
+expect_same( [ 'HIT', true ], [ $hd3['x-ys-cache'] ?? '', str_contains( $d3, 'DDDD DESKTOP-VIEW:/local-device/' ) ], 'Desktop cache remains separate from phone cache' );
 
 // ===== 電腦與手機共用一份（share_devices）=====
 // 共用的那一份是電腦版：手機訪客先來時，佈景與外掛問 wp_is_mobile() 也得到「不是手機」，存下的內容才不會隨第一個訪客而變。
@@ -417,30 +446,62 @@ $phone = [ $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixtur
 $desktop = [ $desktopAgent, 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ];
 $see = static function ( string $path, array $headers ) use ( $address ): array {
     [ $body, $h ] = http_get( $address, $path, $headers );
-    return [ $h['x-ys-cache'] ?? '', preg_match( '~(PHONE|DESKTOP)-VIEW~', $body, $match ) === 1 ? $match[1] : '' ];
+    // 佈景的 functions.php 與 init 之後、主查詢、wp 階段問到的裝置（D 電腦、P 手機），以及頁面本身的。
+    return [ $h['x-ys-cache'] ?? '', preg_match( '~([DP]{4}) (PHONE|DESKTOP)-VIEW~', $body, $match ) === 1 ? $match[1] . ' ' . $match[2] : '' ];
 };
 $local = [ 'X-Fixture-Mode: local', 'X-Fixture-Share: 1' ];
-expect_same( [ 'MISS', 'DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$phone ] ), 'A phone that comes first renders the version for computers' );
-expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$desktop ] ), 'Computers get the same copy' );
-expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$phone ] ), 'Phones too' );
-expect_same( [ 'BYPASS', 'PHONE' ], $see( '/shared-local-never/', [ ...$local, $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ),
+// WordPress 內的快取沒有讀取器：從 YS CACHE 載入起（第一個字母之後）就當成電腦。
+expect_same( [ 'MISS', 'PDDD DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$phone ] ), 'A phone that comes first renders the version for computers' );
+expect_same( [ 'HIT', 'PDDD DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$desktop ] ), 'Computers get the same copy' );
+expect_same( [ 'HIT', 'PDDD DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$phone ] ), 'Phones too' );
+$never = [ $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ];
+expect_same( [ 'BYPASS', 'PHONE' ], [ $see( '/shared-local-never/', [ ...$local, ...$never ] )[0], explode( ' ', $see( '/shared-local-never/', [ ...$local, ...$never ] )[1] )[1] ],
     'A page that is not cached still knows that the visitor uses a phone' );
+expect_same( [ 'BYPASS', 'PDDD PHONE' ], $see( '/shared-local-late/', [ ...$local, ...$phone, 'X-Fixture-Late-Nocache: 1' ] ), 'also when another plugin decides that late' );
+// 看請求本身就知道不會寫入的，從頭到尾都是手機：有查詢字串、登入或購物車的 cookie、排除的路徑。
+foreach ( [ 'a query string' => [ '/shared-local/?color=red', [] ], 'a login cookie' => [ '/shared-local/', [ 'Cookie: wordpress_logged_in_abc=1' ] ],
+    'a cart cookie' => [ '/shared-local/', [ 'Cookie: woocommerce_items_in_cart=1' ] ], 'an excluded path' => [ '/excluded/page/', [] ] ] as $what => [ $path, $headers ] ) {
+    expect_same( 'PPPP PHONE', $see( $path, [ ...$local, ...$phone, ...$headers ] )[1], 'a phone stays a phone with ' . $what );
+}
+// 檔案與 PHP 程式的網址不是頁面：要等 WordPress 走到 wp 階段、確定是頁面才當成電腦。
+foreach ( [ '/wp-signup.php', '/feed.xml' ] as $path ) {
+    expect_same( 'PPPD DESKTOP', $see( $path, [ ...$local, ...$phone ] )[1], 'A phone stays a phone until WordPress shows a page at ' . $path );
+}
+// 不是頁面的請求：外掛換過網址的登入頁，REST。
+$body = static fn ( string $path, array $headers ): string => trim( http_get( $address, $path, $headers )[0] );
+foreach ( [ 'local', 'early' ] as $mode ) {
+    http_get( $address, '/__sync-early/', [ 'X-Fixture-Mode: ' . $mode, 'X-Fixture-Share: 1' ] );
+    expect_same( 'LOGIN PHONE', $body( '/my-login/', [ 'X-Fixture-Mode: ' . $mode, 'X-Fixture-Share: 1', ...$phone, 'X-Fixture-Login: 1' ] ), 'A login page at another address knows the phone: ' . $mode );
+    expect_same( 'REST PHONE', $body( '/wp-json/popup/v1/list', [ 'X-Fixture-Mode: ' . $mode, 'X-Fixture-Share: 1', ...$phone ] ), 'So does the REST API: ' . $mode );
+}
+expect_same( [ 'MISS', 'PPPP PHONE' ], $see( '/separate-local/', [ 'X-Fixture-Mode: local', ...$phone ] ), 'Without the option nothing changes' );
+expect_same( 'PPPP PHONE', $see( '/shared-disabled/', [ 'X-Fixture-Mode: disabled', 'X-Fixture-Share: 1', ...$phone ] )[1], 'Neither does the option while the cache is off' );
+// WordPress 找到內容之後才知道不寫入的：從 wp 階段起恢復成手機，佈景選樣板時（template_redirect 之前）已經知道。
+expect_same( 'PDDP PHONE', $see( '/shared-missing/', [ ...$local, ...$phone, 'X-Fixture-Missing: 1' ] )[1], 'A missing page knows the phone as soon as WordPress finds nothing' );
 
 $early = [ 'X-Fixture-Mode: early', 'X-Fixture-Share: 1' ];
 [ $syncBody ] = http_get( $address, '/__sync-early/', $early );
 expect_same( true, json_decode( $syncBody, true )['synced'] ?? null, 'The early reader learns the option' );
 @touch( $earlyDir . '/.epoch', time() - 2 );
-expect_same( [ 'MISS', 'DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$phone ] ), 'Early cache: a phone that comes first renders the version for computers' );
+// 提前快取的讀取器比所有外掛都早：從頭到尾都是電腦。
+expect_same( [ 'MISS', 'DDDD DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$phone ] ), 'Early cache: a phone that comes first renders the version for computers' );
 $copies = count_files( $earlyDir, '.page' );
-expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$desktop ] ), 'Early cache: computers get the same copy' );
-expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$phone ] ), 'Early cache: phones too' );
+expect_same( [ 'HIT', 'DDDD DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$desktop ] ), 'Early cache: computers get the same copy' );
+expect_same( [ 'HIT', 'DDDD DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$phone ] ), 'Early cache: phones too' );
 expect_same( $copies, count_files( $earlyDir, '.page' ), 'Early cache: one copy' );
-expect_same( [ 'BYPASS', 'PHONE' ], $see( '/shared-early-never/', [ ...$early, $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ),
+expect_same( [ 'BYPASS', 'PHONE' ], [ $see( '/shared-early-never/', [ ...$early, ...$never ] )[0], explode( ' ', $see( '/shared-early-never/', [ ...$early, ...$never ] )[1] )[1] ],
     'Early cache: a page that is not cached still knows that the visitor uses a phone' );
+expect_same( [ 'BYPASS', 'DDDD PHONE' ], $see( '/shared-early-late/', [ ...$early, ...$phone, 'X-Fixture-Late-Nocache: 1' ] ), 'Early cache: also when another plugin decides that late' );
+expect_same( 'PPPP PHONE', $see( '/shared-early/', [ ...$early, ...$phone, 'Cookie: wordpress_logged_in_abc=1' ] )[1], 'Early cache: a member who uses a phone' );
+expect_same( 'PPPP PHONE', $see( '/wp-signup.php', [ ...$early, ...$phone ] )[1], 'Early cache: a PHP file' );
+// 公開表單頁由 WordPress 內的快取寫入，不經過讀取器；提前快取不寫入的請求（要 JSON 的）在 WordPress 解析網址時就恢復成手機。
+expect_same( 'PDDD DESKTOP', $see( '/public-form/', [ ...$early, ...$phone ] )[1], 'Early cache: a form page has one copy too' );
+expect_same( 'PDDD DESKTOP', $see( '/public-form-proxy/', [ ...$early, ...$phone, 'X-Forwarded-Port: 8443' ] )[1], 'Early cache: also when only the cache inside WordPress can store it' );
+expect_same( 'PDPP PHONE', $see( '/shared-json/', [ ...$early, ...$phone, 'Accept: application/json' ] )[1], 'Early cache: a request that is never stored knows the phone again' );
 // 關掉之後恢復各存一份。
 http_get( $address, '/__sync-early/', [ 'X-Fixture-Mode: early' ] );
 @touch( $earlyDir . '/.epoch', time() - 2 );
-expect_same( [ [ 'MISS', 'PHONE' ], [ 'MISS', 'DESKTOP' ], [ 'HIT', 'PHONE' ] ], [ $see( '/split-early/', [ 'X-Fixture-Mode: early', ...$phone ] ),
+expect_same( [ [ 'MISS', 'PPPP PHONE' ], [ 'MISS', 'DDDD DESKTOP' ], [ 'HIT', 'PPPP PHONE' ] ], [ $see( '/split-early/', [ 'X-Fixture-Mode: early', ...$phone ] ),
     $see( '/split-early/', [ 'X-Fixture-Mode: early', ...$desktop ] ), $see( '/split-early/', [ 'X-Fixture-Mode: early', ...$phone ] ) ], 'Early cache: separate copies when the option is off' );
 
 // ===== F9：留言者 cookie 縮短為 3 分鐘 =====

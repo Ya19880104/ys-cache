@@ -472,6 +472,9 @@ final class YSCacheAdmin {
                 if ( $usage['full'] ) {
                     $lines[] = __( 'It is full: PHP compiles the files that do not fit again on every request.', 'ys-cache' );
                 }
+                if ( ! $usage['fpm'] ) {
+                    $lines[] = __( 'Automatic resets take place only under PHP-FPM, at a moment when no other request is running. This server runs PHP in another way.', 'ys-cache' );
+                }
             }
         } elseif ( $usage === [] ) {
             $lines[] = __( 'This site does not use an object cache such as Redis.', 'ys-cache' );

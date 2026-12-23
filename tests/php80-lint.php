@@ -94,6 +94,10 @@ foreach ( $listed as $file ) {
         for ( $next = $index + 1; isset( $tokens[ $next ] ) && $tokens[ $next ] !== ';'; $next++ ) {
             $statement .= is_array( $tokens[ $next ] ) ? $tokens[ $next ][1] : $tokens[ $next ];
         }
+        // 類別載入器：平常由外掛載入；讀取器只在 Redis 拒絕寫入時用它，載入哪些檔案由類別名稱決定。
+        if ( $file === 'src/autoload.php' && $statement === '$file' ) {
+            continue;
+        }
         $matched = preg_match( "~\A(dirname\(__DIR__\)|__DIR__)\.'(/[A-Za-z0-9_/.-]+\.php)'\z~", $statement, $path );
         expect_same( 1, $matched, 'Recognize the path ' . $file . ' loads: ' . $statement );
         $base = $path[1] === '__DIR__' ? dirname( $file ) : dirname( $file, 2 );

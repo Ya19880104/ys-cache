@@ -8,8 +8,8 @@ defined( 'ABSPATH' ) || exit;
 
 /**
  * 快取標籤的索引與排程：頁面存進快取之後附加它的標籤（YSCacheTags），內容改變時只記下要找的標籤，由單次排程 ys_cache_tagged_pages
- * 掃一次索引，清除在改變之前開始渲染、而且顯示了它的頁面。讓顧客等的請求只多一次檔案附加；一次最多清 PAGES_PER_RUN 頁，其餘一分鐘後
- * 再清。只有沒有自己頁面的內容（常見問題、公告）印在大多數頁面上時改清全站（onMostPages()），文章與商品永遠不會。
+ * 掃一次索引，清除在改變之前開始渲染、而且顯示了它的頁面。讓顧客等的請求只多一次檔案附加；一次清 PAGES_PER_RUN 頁（等著的頁面很多時多一些），
+ * 其餘一分鐘後再清。只有沒有自己頁面的內容（常見問題、公告）印在大多數頁面上時改清全站（onMostPages()），文章與商品永遠不會。
  *
  * 沒有顧客在等的變更（能編輯內容的使用者、WP-Cron、WP-CLI）另外當場清一次索引裡已經有的頁面（changed()）：停用 WP-Cron 的網站靠主機
  * 排程，常見每 15 分鐘才跑一次，列出文章的頁面（自訂文章類型的列表頁、首頁以外的區塊）原本要等到那時才清。排程照樣執行，補清變更當下
@@ -32,9 +32,13 @@ final class YSCacheTagIndex {
     /** 變更記下這麼多秒之後才查：那時還在渲染、讀到舊資料的頁面已經存好、記進索引。 */
     private const SETTLE = 30;
     private const INTERVAL = 60;
-    /** 每次最多清幾頁：符合再多頁，也不會讓很多頁同時要重新產生。 */
+    /**
+     * 每次清幾頁：符合再多頁，也不會讓很多頁同時要重新產生。大量匯入之後等著的頁面可能有幾千頁，每分鐘 20 頁要好幾個小時：等著的超過 80 頁時
+     * 排程一次清四分之一，最多 MOST_PER_RUN 頁。
+     */
     private const PAGES_PER_RUN = 20;
-    /** 清單標籤符合超過這麼多個頁面時是版面共用的清單（側欄、頁尾的最新文章）：不為了新內容重做整個網站。 */
+    private const MOST_PER_RUN = 300;
+    /** 標籤符合超過這麼多個頁面時是版面共用的（側欄、頁尾的最新文章，選單裡的連結）：不為了它趕著重做整個網站。見 ordered()。 */
     private const LAYOUT_PAGES = 100;
     /** 效期不超過這麼多秒的頁面不記：查到的時候也差不多到期了。 */
     private const SHORT_LIFETIME = 300;
@@ -50,11 +54,11 @@ final class YSCacheTagIndex {
     private const COMPACT_SIZE = 16777216;
     private const KEEP_SIZE = 8388608;
     private const MAX_INDEX = 33554432;
-    /** 變更檔的大小上限（只有排程沒有在跑時才會碰到）。 */
-    private const MAX_EVENTS = 1048576;
+    /** 變更檔的大小上限。分類與標籤是中文的商品一次變更超過 1 KB，每分鐘匯入八百筆時將近 1 MB；排程沒有在跑時才會一直變大。 */
+    private const MAX_EVENTS = 4194304;
     /** 一分鐘內當場掃描的索引總量上限（大約半秒的 CPU），以及算這一分鐘有幾次變更時看變更檔的最後多少位元組。見 affordable()。 */
     private const SCAN_BYTES = 33554432;
-    private const EVENTS_TAIL = 8192;
+    private const EVENTS_TAIL = 262144;
     /** 頁面與內容變更的請求最多等鎖幾秒（平常只持有不到一毫秒，壓縮時較久）；排程自己等久一點。 */
     private const WAIT_SECONDS = 0.1;
     private const JOB_WAIT_SECONDS = 2.0;
@@ -112,9 +116,10 @@ final class YSCacheTagIndex {
             return false;
         }
         $time = microtime( true );
-        self::append( $directory, self::EVENTS, self::event( $time, implode( ' ', $tags ) ), self::MAX_EVENTS );
+        $recorded = self::append( $directory, self::EVENTS, self::event( $time, implode( ' ', $tags ) ), self::MAX_EVENTS ) > 0;
         self::schedule( self::SETTLE + 1 );
-        if ( ! self::now() || ! self::affordable( $directory ) ) {
+        // 可以留給排程的只有已經記下的變更，而且不是沒有自己頁面的內容：它們要不要清全站，只有這裡會查。
+        if ( ! self::now() || ( $recorded && $embedded === [] && ! self::affordable( $directory ) ) ) {
             return false;
         }
         $latest = self::latest( $directory, array_fill_keys( $tags, $time ) );
@@ -123,7 +128,7 @@ final class YSCacheTagIndex {
         }
         // 排程正在跑時不等它：變更已經記下，由它或下一輪清除。
         self::locked( $directory, self::RUN_LOCK, static function () use ( $directory, $settings, $latest ): void {
-            $gone = self::purgePages( self::ordered( $latest ), $settings )[1];
+            $gone = self::purgePages( self::ordered( $latest )[0], $settings, self::PAGES_PER_RUN )[1];
             if ( $gone !== '' ) {
                 self::append( $directory, self::INDEX, $gone, self::MAX_INDEX );
             }
@@ -143,14 +148,16 @@ final class YSCacheTagIndex {
 
     /**
      * 大量匯入每存一筆就掃一次很大的索引，會拖慢整個網站：最近一分鐘的變更次數乘上索引大小超過 SCAN_BYTES 時不當場清，變更已經記下，由排程
-     * 一次掃完。只看變更檔的最後一段：排程停了很久的網站，變更檔可能很大，裡面舊的變更也不算。
+     * 一次掃完。只看變更檔的最後一段：排程停了很久的網站，變更檔可能很大，裡面舊的變更也不算。排程把一次變更剩下的標籤一行一個寫回去，
+     * 時間相同的算同一次。
      */
     private static function affordable( string $directory ): bool {
         [ $index, $events ] = [ $directory . self::INDEX, $directory . self::EVENTS ];
         clearstatcache();
         $tail = is_file( $events ) ? (string) @file_get_contents( $events, false, null, max( 0, (int) filesize( $events ) - self::EVENTS_TAIL ) ) : '';
         $since = microtime( true ) - self::INTERVAL;
-        $changes = count( array_filter( explode( "\n", $tail ), static fn ( string $line ): bool => (float) $line > $since ) );
+        preg_match_all( '~^\d+\.\d{3}(?=\t)~m', $tail, $times );
+        $changes = count( array_filter( array_unique( $times[0] ), static fn ( string $time ): bool => (float) $time > $since ) );
         return $changes * ( is_file( $index ) ? (int) filesize( $index ) : 0 ) <= self::SCAN_BYTES;
     }
 
@@ -227,8 +234,8 @@ final class YSCacheTagIndex {
     }
 
     /**
-     * 讀出 SETTLE 秒以前的變更，掃一次索引，清除最多 PAGES_PER_RUN 頁，再把還沒完的變更寫回去。中途失敗時變更都還在，已經清掉的頁面下一次
-     * 會略過。回傳還有沒有要處理的變更。
+     * 讀出 SETTLE 秒以前的變更，掃一次索引，清除一部分頁面（見 PAGES_PER_RUN），再把還沒完的變更寫回去。中途失敗時變更都還在，已經清掉的
+     * 頁面下一次會略過。回傳還有沒有要處理的變更。
      */
     private static function purge( string $directory, array $settings ): bool {
         $settled = microtime( true ) - self::SETTLE;
@@ -240,8 +247,9 @@ final class YSCacheTagIndex {
         }
         $latest = self::latest( $directory, $changes );
         $useful = array_sum( array_column( $latest, 6 ) );
-        [ $left, $gone ] = self::purgePages( self::ordered( $latest ), $settings );
+        [ $pages, $waiting ] = self::ordered( $latest );
         unset( $latest );
+        [ $left, $gone ] = self::purgePages( $pages, $settings, max( self::PAGES_PER_RUN, min( self::MOST_PER_RUN, (int) ceil( $waiting / 4 ) ) ) );
         if ( $gone !== '' ) {
             self::append( $directory, self::INDEX, $gone, self::MAX_INDEX );
         }
@@ -273,20 +281,25 @@ final class YSCacheTagIndex {
      * - 副本已經不在的註記（與那一行的渲染開始相同、沒有標籤）：附加到索引之後，下一次不必再問同一頁。
      *
      * @param list<array{0:float,1:int,2:string,3:string,4:string[]}> $pages
+     * @param int                                                    $limit 這一次最多清幾頁。
      * @return array{0:array<int|string,true>,1:string}
      */
-    private static function purgePages( array $pages, array $settings ): array {
+    private static function purgePages( array $pages, array $settings, int $limit ): array {
         $early = YSCacheEarly::activeOnSite( $settings ) || YSCacheEarly::possible( $settings );
         $store = $early ? YSCacheEarly::directory() : '';
         $external = YSCache::usesNginx( $settings ) || YSCache::usesLiteSpeed( $settings ) || YSCache::hasEdgeHtml( $settings );
         $host = YSCacheEarly::storeHost();
-        $limit = $pages === [] ? 0 : min( self::PAGES_PER_RUN, YSCacheEnhancePurge::room( $settings ) );
+        $limit = $pages === [] ? 0 : min( $limit, YSCacheEnhancePurge::room( $settings ) );
         $left = [];
         $gone = '';
         $urls = [];
         foreach ( $pages as [ $start, $expires, $variant, $page, $tags ] ) {
-            if ( $limit > 0 ) {
-                [ $path, $query ] = explode( '?', $page, 2 ) + [ '', '' ];
+            [ $path, $query ] = explode( '?', $page, 2 ) + [ '', '' ];
+            if ( YSCacheEarlyStore::searches( $query ) ) {
+                // 搜尋結果只在提前快取，也不跟著首頁清除：刪掉這一份就好，沒有人再搜尋就不會重新產生，不佔名額。
+                YSCacheEarlyStore::remove( $store, $host, $path, $variant, $query );
+                $gone .= self::line( $start, $expires, $variant, $page, '' );
+            } elseif ( $limit > 0 ) {
                 $site = ( $variant[0] === 'h' ? 'http://' : 'https://' ) . $host;
                 // 提前快取的網站也有不在提前快取裡的副本：純 http 的請求、語言網域，或 drop-in 接不上的時候。
                 $current = $early && ( $variant[0] === 'd' || $variant[0] === 'm' ) ? YSCacheEarlyStore::cached( $store, $host, $path, $variant, null, $query )
@@ -317,34 +330,42 @@ final class YSCacheTagIndex {
     }
 
     /**
-     * 要更新的頁面，依清除的順序：顯示或連到它的在前，只是列出這一類內容的在後；同一類先清最早產生的。清單標籤符合超過 LAYOUT_PAGES 個
-     * 頁面時是版面共用的清單，不算。
+     * 要更新的頁面，依清除的順序：顯示或連到它的在前，只是列出這一類內容的在後；同一類先清最早產生的。
      *
-     * @return list<array{0:float,1:int,2:string,3:string,4:string[]}>
+     * 標籤符合超過 LAYOUT_PAGES 個頁面時是版面共用的：清單（側欄的最新文章）不算；連結與商品（選單、熱門商品）仍然要清，但只因為它們而符合的
+     * 頁面排在最後，也不算進等著的頁數，每次照舊清 PAGES_PER_RUN 頁。
+     *
+     * @return array{0:list<array{0:float,1:int,2:string,3:string,4:string[]}>,1:int} 頁面，以及等著的頁數（裝置、參數與分頁算同一頁）。
      */
     private static function ordered( array $latest ): array {
-        $lists = static fn ( string $tag ): bool => $tag[0] === '+' || $tag[0] === '$';
         $groups = [];
         foreach ( $latest as [ , , , $page, $tags ] ) {
-            foreach ( array_filter( $tags, $lists ) as $tag ) {
-                $groups[ $tag ][ YSCacheEarlyStore::groupPath( explode( '?', $page, 2 )[0] ) ] = true;
+            $group = $tags === [] ? '' : YSCacheEarlyStore::groupPath( explode( '?', $page, 2 )[0] );
+            foreach ( $tags as $tag ) {
+                $groups[ $tag ][ $group ] = true;
             }
         }
-        $layout = array_keys( array_filter( $groups, static fn ( array $found ): bool => count( $found ) > self::LAYOUT_PAGES ) );
-        $direct = [];
-        $listed = [];
+        $layout = array_filter( $groups, static fn ( array $found ): bool => count( $found ) > self::LAYOUT_PAGES );
+        $isList = static fn ( string $tag ): bool => $tag[0] === '+' || $tag[0] === '$';
+        $order = [ 'direct' => [], 'listed' => [], 'layout' => [] ];
+        $waiting = [];
         foreach ( $latest as [ $start, $expires, $variant, $page, $tags ] ) {
-            $tags = array_diff( $tags, $layout );
-            if ( $tags !== [] && array_filter( $tags, $lists ) === $tags ) {
-                $listed[] = [ $start, $expires, $variant, $page, $tags ];
-            } elseif ( $tags !== [] ) {
-                $direct[] = [ $start, $expires, $variant, $page, $tags ];
+            $tags = array_filter( $tags, static fn ( string $tag ): bool => ! isset( $layout[ $tag ] ) || ! $isList( $tag ) );
+            if ( $tags === [] ) {
+                continue;
+            }
+            $own = array_filter( $tags, static fn ( string $tag ): bool => ! isset( $layout[ $tag ] ) );
+            $kind = $own === [] ? 'layout' : ( array_filter( $own, $isList ) === $own ? 'listed' : 'direct' );
+            $order[ $kind ][] = [ $start, $expires, $variant, $page, $tags ];
+            if ( $kind !== 'layout' ) {
+                $waiting[ YSCacheEarlyStore::groupPath( explode( '?', $page, 2 )[0] ) ] = true;
             }
         }
-        $oldest = static fn ( array $a, array $b ): int => $a[0] <=> $b[0];
-        usort( $direct, $oldest );
-        usort( $listed, $oldest );
-        return [ ...$direct, ...$listed ];
+        foreach ( $order as &$pages ) {
+            usort( $pages, static fn ( array $a, array $b ): int => $a[0] <=> $b[0] );
+        }
+        unset( $pages );
+        return [ array_merge( ...array_values( $order ) ), count( $waiting ) ];
     }
 
     /**
@@ -470,7 +491,7 @@ final class YSCacheTagIndex {
     }
 
     /**
-     * 附加到檔案最後，回傳附加後的大小；檔案已經超過 $limit 或打不開時不附加，回傳 0。
+     * 附加到檔案最後，回傳附加後的大小；檔案已經超過 $limit、打不開或寫不進去（磁碟滿）時回傳 0。
      * 在鎖裡附加，才不會寫進正要被 replace() 換掉的檔案。機器很忙、等不到鎖時照樣附加：那時多半沒有在換檔案，放棄則一定會少一行。
      */
     private static function append( string $directory, string $name, string $line, int $limit ): int {
@@ -491,7 +512,7 @@ final class YSCacheTagIndex {
                     // 上一次寫到一半就中斷（磁碟滿、程序被中止）：補上換行，這一行才不會接在它後面。
                     $line = "\n" . $line;
                 }
-                return $size + (int) @fwrite( $handle, $line );
+                return @fwrite( $handle, $line ) === strlen( $line ) ? $size + strlen( $line ) : 0;
             } finally {
                 fclose( $handle );
             }

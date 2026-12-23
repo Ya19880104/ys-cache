@@ -95,6 +95,7 @@ $mainFiles = @(
     'src/YSCacheTags.php',
     'src/YSCacheUpkeep.php',
     'src/YSCacheWpConfig.php',
+    'src/autoload.php',
     'templates/admin/settings.php',
     'templates/cached-page.php',
     'templates/early-cache.php',

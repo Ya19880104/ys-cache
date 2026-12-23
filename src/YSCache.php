@@ -64,6 +64,8 @@ final class YSCache {
     private string $earlyPolicy = '';
     /** 這次渲染由最外層的輸出緩衝寫入提前快取（captureEarly()）。 */
     private bool $earlyCapture = false;
+    /** 這次渲染寫入 WordPress 內的快取，或交給伺服器、CDN 的快取（captureHtml()）。 */
+    private bool $htmlCapture = false;
     /** wp 階段已檢查過別名與 YS CART 參數形狀（reviewSharedRender()）。 */
     private bool $sharedRenderReviewed = false;
 
@@ -90,6 +92,7 @@ final class YSCache {
         if ( defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
             add_filter( 'wp_redirect', [ self::class, 'restoreStrippedQuery' ], PHP_INT_MAX );
         }
+        self::expectSharedRender();
         add_action( 'init', [ $this, 'holdExternalHtml' ], 0, 0 );
         // 最先執行：記下 request 篩選器之後、其他外掛在 parse_request 改值之前的查詢變數（別名判斷用，見 YSCacheAliases::unshortened()）。
         add_action( 'parse_request', [ YSCacheAliases::class, 'recordRequest' ], PHP_INT_MIN );
@@ -117,10 +120,9 @@ final class YSCache {
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ], [ self::class, 'ownAddress' ] ) )->register();
         YSCacheEnhancePurge::register();
         YSCacheTagIndex::register();
-        // 排程的清理、遲到時由後台補跑的作業、OPcache 與物件快取的整理，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。
+        // 排程的清理、遲到時由後台補跑的作業，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。
         YSCachePrune::register();
         YSCacheCatchUp::register();
-        YSCacheUpkeep::register();
         YSCacheSiteHealth::register();
     }
 
@@ -326,6 +328,7 @@ final class YSCache {
         ] + YSCacheUpkeep::sanitize( $settings ) + [
             'ignore_params'   => self::lines( $settings['ignore_params'] ?? '' ),
             'cache_query_params' => self::queryNames( $settings['cache_query_params'] ?? '' ),
+            'cache_search'    => ! empty( $settings['cache_search'] ),
             // 0.1 版的路徑清單、pixel shell 與 guest template 已停用，只保留欄位供遷移判斷。
             'early_paths'     => '',
             'early_pixel_shell' => false,
@@ -860,7 +863,8 @@ final class YSCache {
             }
             // 帶預載標頭卻沒有有效簽章的請求可以跳過讀取器，但不能覆寫共用快取。
             $forged = isset( $_SERVER[ YSCacheEarlyRequest::PRELOAD_HEADER ] ) && ! YSCachePreload::isPreloadRequest();
-            $snapshot = ( $request === null || $forged || is_user_logged_in() ) ? null : YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $request['path'] );
+            $snapshot = ( $request === null || $forged || is_user_logged_in() ) ? null
+                : YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $request['path'], (string) ( $request['query'] ?? '' ) );
             if ( $snapshot !== null ) {
                 $this->earlyRequest = $request;
                 $this->earlySnapshot = $snapshot;
@@ -895,13 +899,24 @@ final class YSCache {
                 add_action( 'wc_ajax_get_refreshed_fragments', [ $this, 'captureFragments' ], 0, 0 );
             }
         }
+        // 這時已經知道不會寫入的請求：REST API（在 parse_request 優先序 10 回應，不會到 wp 階段），以及提前快取不寫入、也不由 WordPress 內的快取
+        // 寫入（公開表單頁）的。
+        if ( ! empty( $GLOBALS['wp']->query_vars['rest_route'] ) ||
+            ( $early && $this->earlyRequest === null && $this->fragmentsRequest === null && ! self::publicFormPath( $settings ) ) ) {
+            self::endSharedRender();
+        }
         // 早期快取的另外快取參數（例如 ?product=）與路徑共用群組世代，同樣要記下渲染開始時的世代。
         if ( in_array( $_SERVER['REQUEST_METHOD'] ?? '', [ 'GET', 'HEAD' ], true ) && ( empty( $_SERVER['QUERY_STRING'] ) || $this->earlyRequest !== null ) ) {
             // A render that began before a save can never repopulate the new generation.
             if ( self::delegatesToCloud( $settings ) ) {
                 $this->requestGeneration = YSCacheSettingsRepo::generation();
             } elseif ( self::usesLocalHtml( $settings ) || self::usesLiteSpeed( $settings ) || self::usesNginx( $settings ) || self::hasEdgeHtml( $settings ) ) {
-                $this->requestPageGenerations = YSCacheSettingsRepo::pageGenerations( self::requestPath() );
+                // 搜尋結果不屬於路徑的群組（YSCacheEarlyStore::generations()）：渲染期間清除首頁不影響它。
+                if ( $this->cachedSearch( $settings ) ) {
+                    $this->requestGeneration = YSCacheSettingsRepo::generation();
+                } else {
+                    $this->requestPageGenerations = YSCacheSettingsRepo::pageGenerations( self::requestPath() );
+                }
                 // 這次渲染可能存進共用快取：記下它顯示了哪些內容。提前快取運作時只有它的寫入候選，其他請求不會寫入。
                 if ( $_SERVER['REQUEST_METHOD'] === 'GET' && ( ! $early || $this->earlyRequest !== null ) && ! is_user_logged_in() &&
                     YSCacheTagIndex::wanted( $settings ) ) {
@@ -950,6 +965,8 @@ final class YSCache {
         }
         if ( $shared ) {
             self::skipLegacyPixelSession();
+        } else {
+            self::endSharedRender();
         }
     }
 
@@ -1001,25 +1018,37 @@ final class YSCache {
     }
 
     /**
+     * 電腦與手機共用一份（share_devices）時，存進 WordPress 內、伺服器或 CDN 快取的頁面沒有讀取器先替它掛上（templates/early-cache.php），從外掛
+     * 載入起就當成電腦。這時只看得到請求本身；之後確定不寫入的，由 captureGeneration()、reviewSharedRender() 與 serveOrCapture() 恢復。
+     */
+    private static function expectSharedRender(): void {
+        $settings = self::settings();
+        if ( empty( $settings['enabled'] ) || empty( $settings['share_devices'] ) ) {
+            return;
+        }
+        // 登入頁依裝置輸出 viewport；WPS Hide Login 這類外掛把它放在別的網址，看網址分不出來。
+        add_action( 'login_init', [ self::class, 'endSharedRender' ], 0, 0 );
+        $uri = self::plainRequest( $settings );
+        if ( $uri !== null ) {
+            YSCacheEarlyRequest::shareDevice( $uri );
+        }
+    }
+
+    /**
      * 這次渲染會給所有訪客共用：不讓 PixelYourSite 開 session；電腦與手機共用一份（share_devices）時一律當成電腦，存下的內容才不會隨
      * 第一個訪客的裝置而變。
      */
     private static function startSharedRender( array $settings ): void {
         add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
         if ( ! empty( $settings['share_devices'] ) ) {
-            add_filter( 'wp_is_mobile', [ self::class, 'sharedDevice' ], PHP_INT_MAX );
+            add_filter( 'wp_is_mobile', [ YSCacheEarlyRequest::class, 'sharedDevice' ], PHP_INT_MAX );
         }
     }
 
-    /** 後來確定不會寫入的請求：恢復原狀，頁面照常依訪客的裝置與 session 產生。 */
-    private static function endSharedRender(): void {
+    /** 確定不會寫入的請求：恢復原狀，頁面照常依訪客的裝置與 session 產生。 */
+    public static function endSharedRender(): void {
         remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
-        remove_filter( 'wp_is_mobile', [ self::class, 'sharedDevice' ], PHP_INT_MAX );
-    }
-
-    /** wp_is_mobile 篩選器：電腦與手機共用的那一份是電腦版。 */
-    public static function sharedDevice(): bool {
-        return false;
+        remove_filter( 'wp_is_mobile', [ YSCacheEarlyRequest::class, 'sharedDevice' ], PHP_INT_MAX );
     }
 
     /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */
@@ -1639,7 +1668,11 @@ final class YSCache {
         return $lifetime;
     }
 
-    private static function cachePath( array $settings, bool &$localContactForm ): ?string {
+    /**
+     * 不帶查詢字串、沒有訪客 cookie、不在排除清單裡的 GET 或 HEAD：回傳訪客的網址，否則是 null。只看請求本身與設定，外掛一載入就能判斷
+     * （expectSharedRender()）。
+     */
+    private static function plainRequest( array $settings ): ?string {
         // 排除路徑、公開表單路徑與本機快取鍵都以訪客請求的網址解讀（與早期讀取器、earlyEligible() 一致）。
         $uri = self::visitorUri();
         $method = $_SERVER['REQUEST_METHOD'] ?? '';
@@ -1675,10 +1708,15 @@ final class YSCache {
                 }
             }
         }
-        if ( empty( $_COOKIE ) && ! empty( $_SERVER['HTTP_COOKIE'] ) ) {
+        return empty( $_COOKIE ) && ! empty( $_SERVER['HTTP_COOKIE'] ) ? null : $uri;
+    }
+
+    private static function cachePath( array $settings, bool &$localContactForm ): ?string {
+        $uri = self::plainRequest( $settings );
+        if ( $uri === null ) {
             return null;
         }
-
+        $decoded = rawurldecode( $uri );
         $paths = $settings['public_cf7_paths'];
         $fragments = ! empty( $settings['public_form_fragments'] );
         $localContactForm = $paths !== '' && self::usesLocalHtml( $settings ) &&
@@ -1780,6 +1818,15 @@ final class YSCache {
     }
 
     public function serveOrCapture( string $template ): string {
+        $template = $this->chooseTemplate( $template );
+        // 到這裡才確定不寫入的頁面（例如別的外掛在 template_redirect 設了 DONOTCACHEPAGE）：樣板照常依訪客的裝置輸出。
+        if ( ! $this->earlyCapture && ! $this->htmlCapture && ! $this->liteSpeedCandidate ) {
+            self::endSharedRender();
+        }
+        return $template;
+    }
+
+    private function chooseTemplate( string $template ): string {
         $settings = self::settings();
         if ( headers_sent() || is_feed() || is_preview() || is_trackback() || is_embed() || is_customize_preview() ) {
             $this->excludeLiteSpeedResponse();
@@ -1964,8 +2011,8 @@ final class YSCache {
      * 語言與 nonce 身分。reviewSharedRender() 在 PixelYourSite 開 session 之前用同一套條件，找出一定不會寫入的請求。
      */
     private function earlyRequestEligible( array $settings ): bool {
-        if ( $this->earlyRequest === null || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' || is_user_logged_in() || is_404() || is_search() ||
-            ( is_singular() && post_password_required() ) || self::doNotCache() ) {
+        if ( $this->earlyRequest === null || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' || is_user_logged_in() || is_404() ||
+            ( is_search() && ! $this->cachedSearch( $settings ) ) || ( is_singular() && post_password_required() ) || self::doNotCache() ) {
             return false;
         }
         $path = $this->earlyRequest['path'];
@@ -1987,6 +2034,11 @@ final class YSCache {
         }
         return YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::languageVariant() !== null &&
             YSCacheIntegrations::languagePreference() !== null && self::blockingCache( $settings ) === '';
+    }
+
+    /** 可以寫入的搜尋：開啟了「搜尋結果也快取」，而且網址有搜尋字詞，每個字詞各存一份。固定網址的搜尋（/search/字詞/）不算。 */
+    private function cachedSearch( array $settings ): bool {
+        return ! empty( $settings['cache_search'] ) && YSCacheEarlyStore::searches( (string) ( $this->earlyRequest['query'] ?? '' ) );
     }
 
     /** 這次請求的路徑是否列在「公開表單路徑」（不含查詢字串，原始與解碼後都比對）。 */
@@ -2219,7 +2271,8 @@ final class YSCache {
             $headers = array_values( array_filter( $headers, static fn ( string $header ): bool => stripos( $header, 'Set-Cookie:' ) !== 0 ) );
         }
         $path = $this->earlyRequest['path'];
-        $ttl = YSCacheEarly::ttl( $settings, $path, $html );
+        $search = $this->cachedSearch( $settings );
+        $ttl = min( YSCacheEarly::ttl( $settings, $path, $html ), $search ? YSCacheEarlyStore::SEARCH_TTL : YSCacheEarlyStore::MAX_TTL );
         $language = YSCacheIntegrations::languagePreference();
         if ( $hold === false || $headers === null || ! self::headersAllowCache( $headers ) || self::headersProhibitSharedCache( $headers ) ||
             $ttl <= 0 || $language === null || is_user_logged_in() ) {
@@ -2237,8 +2290,10 @@ final class YSCache {
             // 不要一直顯示 MISS。鎖被占住、渲染期間被清除是暫時的，維持 MISS，下一次請求再寫入。
             if ( $written ) {
                 YSCacheTagIndex::remember( $path . ( $query === '' ? '' : '?' . $query ), $variant, time() + $ttl, $html );
-                // 訪客看過的網址記給預載（清單裡沒有的分頁、篩選結果也會在整批預載時補上；預載自己的請求不記）。
-                YSCachePreload::seen( $path, $query );
+                // 訪客看過的網址記給預載（清單裡沒有的分頁、篩選結果也會在整批預載時補上；預載自己的請求不記）。搜尋結果不預載。
+                if ( ! $search ) {
+                    YSCachePreload::seen( $path, $query );
+                }
             } elseif ( ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language ) ) {
                 $this->abandonEarly();
             }
@@ -2249,6 +2304,7 @@ final class YSCache {
         if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' ) {
             return;
         }
+        $this->htmlCapture = true;
         $baseline = $this->htmlResponseHeaders();
         $fragments = $localContactForm;
         if ( $fragments ) {

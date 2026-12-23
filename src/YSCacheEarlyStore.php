@@ -10,6 +10,7 @@ defined( 'ABSPATH' ) || exit;
  * - 位於網站目錄外，目錄 0700、檔案 0600，並檢查擁有者與硬連結數。
  * - 每個 (主機, 路徑, 變體, 另外快取的參數) 一份 gzip 壓縮的完整 HTML，連同允許重播的安全標頭與完整性雜湊。
  * - 全站世代（.epoch）與「群組」世代標記：群組是去掉結尾 /page/N/ 的路徑，清除分類時連同分頁一起失效。
+ * - 搜尋結果（網址有 s=，見 searches()）放在自己的桶，字詞再多也擠不掉一般頁面；不屬於路徑的群組，首頁清除時留著。
  * - 讀取不加鎖（所有寫入都以 rename 原子替換）；寫入與清除使用排他鎖，寫入前重新比對渲染前的世代快照。
  */
 final class YSCacheEarlyStore {
@@ -19,6 +20,8 @@ final class YSCacheEarlyStore {
      * 與該路徑的頁面同一個清除群組。
      */
     public const FRAGMENTS_QUERY = 'wc-ajax=get_refreshed_fragments';
+    /** 搜尋結果的副本最多放這麼久：新上架的內容最晚這時會出現在搜尋結果裡。 */
+    public const SEARCH_TTL = 3600;
     /** 另外快取參數正規化後的長度上限（見 YSCacheEarlyRequest::queryParts()）。 */
     public const MAX_QUERY_LENGTH = 1024;
     private const FORMAT = 4;
@@ -27,7 +30,7 @@ final class YSCacheEarlyStore {
     private const MAX_STORED = 1048576;
     private const MAX_METADATA = 16384;
     /**
-     * 每個桶（最多 256 個）放幾份副本、合計多少位元組、幾個清除的標記。預設的儲存區在系統暫存目錄，主機上多半是記憶體：合計約 8,000 份、
+     * 每個桶（一般頁面最多 256 個，搜尋結果 16 個）放幾份副本、合計多少位元組、幾個清除的標記。預設的儲存區在系統暫存目錄，主機上多半是記憶體：合計約 8,000 份、
      * 1 GB。網站指定了自己的儲存根目錄（YS_CACHE_STORAGE_ROOT，磁碟上的資料夾）時約 65,000 份、8 GB，頁面上萬的商店才放得下。
      */
     private const TEMPORARY_LIMITS = [ 'pages' => 32, 'bytes' => 4194304, 'markers' => 64 ];
@@ -100,6 +103,11 @@ final class YSCacheEarlyStore {
         return $names === $sorted && count( array_unique( $names ) ) === count( $names );
     }
 
+    /** 正規化的查詢字串有搜尋字詞（s）：WordPress 一律顯示搜尋結果。 */
+    public static function searches( string $query ): bool {
+        return preg_match( '~(?:\A|&)s=~', $query ) === 1;
+    }
+
     /** 這個路徑可能有快取項目（能被清除）；不合格的路徑從來不會被寫入。 */
     public static function purgeablePath( string $path ): bool {
         return self::validPathForInvalidation( $path );
@@ -141,9 +149,9 @@ final class YSCacheEarlyStore {
     }
 
     /** 渲染前擷取世代，讓同時發生的清除不會被稍後寫入的舊 HTML 蓋回去。 */
-    public static function snapshot( string $directory, string $path ): ?array {
+    public static function snapshot( string $directory, string $path, string $query = '' ): ?array {
         $directory = self::directory( $directory );
-        return $directory === null || ! self::validRequestPath( $path ) ? null : self::generations( $directory, $path );
+        return $directory === null || ! self::validRequestPath( $path ) ? null : self::generations( $directory, $path, $query );
     }
 
     /**
@@ -151,7 +159,7 @@ final class YSCacheEarlyStore {
      *
      * @param string     $policy    渲染開始時的主機安全政策檔雜湊；讀取時與當下的政策比對，政策改變後舊項目自動失效。
      * @param float|null $startedAt 請求開始時間（REQUEST_TIME_FLOAT）。之後若有清除，WordPress 可能已讀入清除前的設定，不寫入。
-     * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組。
+     * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組（搜尋結果除外）。
      * @param array      $language  這一頁的語言依訪客的偏好決定時，讀取器送出前要比對的資料（YSCacheIntegrations::languagePreference()）。
      */
     public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [] ): bool {
@@ -160,12 +168,12 @@ final class YSCacheEarlyStore {
             return false;
         }
         [ $path, $key, $metadata, $body ] = $record;
-        return self::locked( $directory, LOCK_EX | LOCK_NB, static function ( string $directory ) use ( $path, $snapshot, $key, $metadata, $body, $startedAt ): bool {
-            if ( self::generations( $directory, $path ) !== $snapshot ||
-                ( $startedAt !== null && self::changedSince( $directory, $path, $startedAt ) ) ) {
+        return self::locked( $directory, LOCK_EX | LOCK_NB, static function ( string $directory ) use ( $path, $query, $snapshot, $key, $metadata, $body, $startedAt ): bool {
+            if ( self::generations( $directory, $path, $query ) !== $snapshot ||
+                ( $startedAt !== null && self::changedSince( $directory, $path, $query, $startedAt ) ) ) {
                 return false;
             }
-            $bucket = $directory . '/' . substr( $key, 0, 2 );
+            $bucket = self::bucket( $directory, $key, $query );
             if ( ! self::createBucket( $bucket ) ) {
                 return false;
             }
@@ -173,6 +181,11 @@ final class YSCacheEarlyStore {
             $record = $metadata . "\n" . $body;
             return self::makeRoom( $bucket, $target, strlen( $record ) ) && self::replace( $target, $record );
         } ) === true;
+    }
+
+    /** 一份副本放在哪個桶：一般頁面依鍵的前兩個字元，搜尋結果是 s 加上第一個字元。 */
+    private static function bucket( string $directory, string $key, string $query ): string {
+        return $directory . '/' . ( self::searches( $query ) ? 's' . $key[0] : substr( $key, 0, 2 ) );
     }
 
     /** 桶裡的份數或合計大小放不下 $target 時，從最舊的副本開始刪到放得下為止；它自己的舊版本會被換掉，不算。刪不掉時不寫入。 */
@@ -301,19 +314,18 @@ final class YSCacheEarlyStore {
         $host = strtolower( $host );
         $path = self::canonicalPath( $path );
         $key = self::entryKey( $host, $path, $variant, $query );
-        $line = self::readHead( $directory . '/' . substr( $key, 0, 2 ) . '/' . $key . '.page' );
+        $line = self::readHead( self::bucket( $directory, $key, $query ) . '/' . $key . '.page' );
         $data = $line === null || strlen( $line ) > self::MAX_METADATA ? null : json_decode( $line, true, 8 );
         $now = time();
         return is_array( $data ) && ( $data['format'] ?? null ) === self::FORMAT && ( $data['host'] ?? null ) === $host
             && ( $data['path'] ?? null ) === $path && ( $data['query'] ?? '' ) === $query && ( $data['variant'] ?? null ) === $variant
             && is_int( $data['expires'] ?? null ) && $data['expires'] > $now && $data['expires'] <= $now + self::MAX_TTL
-            && is_array( $data['generation'] ?? null ) && $data['generation'] === self::generations( $directory, $path )
+            && is_array( $data['generation'] ?? null ) && $data['generation'] === self::generations( $directory, $path, $query )
             && ( $policy === null || ( $data['policy'] ?? null ) === $policy );
     }
 
     private static function readEntry( string $directory, string $host, string $path, string $variant, string $query, string $key ): ?array {
-        $bucket = $directory . '/' . substr( $key, 0, 2 );
-        $record = self::readFile( $bucket . '/' . $key . '.page', self::MAX_METADATA + self::MAX_STORED + 1 );
+        $record = self::readFile( self::bucket( $directory, $key, $query ) . '/' . $key . '.page', self::MAX_METADATA + self::MAX_STORED + 1 );
         $newline = $record === null ? false : strpos( $record, "\n" );
         if ( $newline === false || $newline > self::MAX_METADATA ) {
             return null;
@@ -325,7 +337,7 @@ final class YSCacheEarlyStore {
             ( $data['variant'] ?? null ) !== $variant ||
             ! is_int( $data['created'] ?? null ) || ! is_int( $data['expires'] ?? null ) ||
             $data['expires'] <= $now || $data['expires'] > $now + self::MAX_TTL || $data['created'] > $now + 60 ||
-            ! is_array( $data['generation'] ?? null ) || $data['generation'] !== self::generations( $directory, $path ) ||
+            ! is_array( $data['generation'] ?? null ) || $data['generation'] !== self::generations( $directory, $path, $query ) ||
             ! is_array( $data['headers'] ?? null ) || self::safeHeaders( $data['headers'], $query === self::FRAGMENTS_QUERY ) !== $data['headers'] ||
             ! in_array( $data['encoding'] ?? null, [ 'gzip' ], true ) ||
             ! is_string( $data['etag'] ?? null ) || ! preg_match( '~\A[a-f0-9]{32}\z~', $data['etag'] ) ||
@@ -350,11 +362,12 @@ final class YSCacheEarlyStore {
         ];
     }
 
-    /** 這次請求開始之後，全站或此路徑群組被清除過（標記檔修改時間不早於請求開始的那一秒）。 */
-    private static function changedSince( string $directory, string $path, float $startedAt ): bool {
+    /** 這次請求開始之後，全站或此路徑群組（搜尋結果只看全站）被清除過（標記檔修改時間不早於請求開始的那一秒）。 */
+    private static function changedSince( string $directory, string $path, string $query, float $startedAt ): bool {
         $second = (int) floor( $startedAt );
         $key = self::groupKey( $path );
-        foreach ( [ $directory . '/.epoch', $directory . '/' . substr( $key, 0, 2 ) . '/' . $key . '.generation' ] as $marker ) {
+        $markers = [ $directory . '/.epoch', ...( self::searches( $query ) ? [] : [ $directory . '/' . substr( $key, 0, 2 ) . '/' . $key . '.generation' ] ) ];
+        foreach ( $markers as $marker ) {
             $info = self::stat( $marker );
             if ( $info !== false && $info['mtime'] >= $second ) {
                 return true;
@@ -378,6 +391,18 @@ final class YSCacheEarlyStore {
             }
         }
         return true;
+    }
+
+    /**
+     * 刪掉一份搜尋結果：它顯示的內容改變了（YSCacheTagIndex）。沒有世代標記擋住還在渲染的那一份，標籤索引等它存好之後會再查一次。
+     * 其他頁面只能以 invalidatePath() 清除，回傳 false。
+     */
+    public static function remove( string $directory, string $host, string $path, string $variant, string $query = '' ): bool {
+        $key = self::entryKey( strtolower( $host ), self::canonicalPath( $path ), $variant, $query );
+        return self::searches( $query ) && self::locked( $directory, LOCK_EX, static function ( string $directory ) use ( $key, $query ): bool {
+            $file = self::bucket( $directory, $key, $query ) . '/' . $key . '.page';
+            return self::stat( $file ) === false || ( self::safeEntry( $file, 0100000 ) && @unlink( $file ) );
+        } ) === true;
     }
 
     /**
@@ -437,7 +462,7 @@ final class YSCacheEarlyStore {
         }
         $deadline = microtime( true ) + max( 0.1, $budgetSeconds );
         $removed = 0;
-        $buckets = glob( $directory . '/[0-9a-f][0-9a-f]', GLOB_ONLYDIR ) ?: [];
+        $buckets = glob( $directory . '/[0-9a-fs][0-9a-f]', GLOB_ONLYDIR ) ?: [];
         $start = random_int( 0, max( 0, count( $buckets ) - 1 ) );
         foreach ( [ ...array_slice( $buckets, $start ), ...array_slice( $buckets, 0, $start ) ] as $bucket ) {
             if ( ! self::safeEntry( $bucket, 0040000 ) ) {
@@ -458,7 +483,7 @@ final class YSCacheEarlyStore {
                     ! is_int( $data['expires'] ?? null ) || $data['expires'] <= time() ||
                     ! is_string( $data['path'] ?? null ) || ! self::validRequestPath( $data['path'] ) ||
                     ! is_string( $data['query'] ?? '' ) || ! self::validCacheQuery( $data['query'] ?? '' ) ||
-                    $data['generation'] !== self::generations( $directory, $data['path'] );
+                    $data['generation'] !== self::generations( $directory, $data['path'], $data['query'] ?? '' );
                 if ( $stale && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
                     $removed++;
                 }
@@ -499,7 +524,7 @@ final class YSCacheEarlyStore {
         $entries = 0;
         $bytes = 0;
         if ( $directory !== null ) {
-            foreach ( glob( $directory . '/[0-9a-f][0-9a-f]/*.page' ) ?: [] as $file ) {
+            foreach ( glob( $directory . '/[0-9a-fs][0-9a-f]/*.page' ) ?: [] as $file ) {
                 $entries++;
                 $bytes += (int) @filesize( $file );
             }
@@ -507,14 +532,15 @@ final class YSCacheEarlyStore {
         return [ 'entries' => $entries, 'bytes' => $bytes ];
     }
 
-    private static function generations( string $directory, string $path ): ?array {
+    /** 首頁幾乎每次改內容都會清除，搜尋網址（/?s=…）的路徑也是首頁：搜尋結果只跟著全站世代，不看路徑的群組。 */
+    private static function generations( string $directory, string $path, string $query = '' ): ?array {
         $key = self::groupKey( $path );
         $bucket = $directory . '/' . substr( $key, 0, 2 );
         if ( self::stat( $bucket ) !== false && ! self::safeEntry( $bucket, 0040000 ) ) {
             return null;
         }
         $epoch = self::token( $directory . '/.epoch' );
-        $page = self::token( $bucket . '/' . $key . '.generation', self::FIRST_PAGE_GENERATION );
+        $page = self::searches( $query ) ? self::FIRST_PAGE_GENERATION : self::token( $bucket . '/' . $key . '.generation', self::FIRST_PAGE_GENERATION );
         return $epoch === null || $page === null ? null : [ 'epoch' => $epoch, 'page' => $page ];
     }
 

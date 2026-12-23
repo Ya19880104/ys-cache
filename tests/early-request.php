@@ -124,6 +124,30 @@ expect_same( 'query', $variantOf( '/shop/?x=' . str_repeat( 'a', 4100 ) ), 'Bypa
 expect_same( Request::MAX_STRIPPED, count( $variantOf( '/shop/?' . implode( '&', array_fill( 0, Request::MAX_STRIPPED, '_ga=1' ) ) )['strip'] ?? [] ), 'Strip up to the limit of tracking segments' );
 expect_same( 'query', $variantOf( '/shop/?' . implode( '&', array_fill( 0, Request::MAX_STRIPPED + 1, '_ga=1' ) ) ), 'Bypass requests with more tracking segments than the limit' );
 
+// 搜尋結果（cache_search）：有搜尋字詞的網址依字詞各存一份，WooCommerce 與 Blocksy 的搜尋表單另外帶內容類型。沒有開啟時照舊交給 WordPress。
+$searchConfig = $queryConfig + [ 'cache_search' => true ];
+foreach ( [ '/?s=soap' => 's=soap', '/?s=' => 's=', '/page/2/?s=soap' => 's=soap', '/?s=%E6%89%8B%E5%B7%A5+%E7%A6%AE%E7%9B%92' => 's=%e6%89%8b%e5%b7%a5%20%e7%a6%ae%e7%9b%92',
+    '/?s=soap&post_type=product' => 'post_type=product&s=soap', '/?s=soap&ct_post_type=post%3Aproduct' => 'ct_post_type=post%3aproduct&s=soap',
+    '/?s=soap&color=red' => 'color=red&s=soap' ] as $uri => $key ) {
+    expect_same( $key, $variantOf( $uri, $searchConfig )['query'] ?? null, 'Cache each search on its own: ' . $uri );
+    expect_same( 'query', $variantOf( $uri ), 'Leave searches to WordPress while the option is off: ' . $uri );
+}
+expect_same( [ 'utm_source=fb' ], $variantOf( '/?s=soap&utm_source=fb', $searchConfig )['strip'] ?? null, 'Strip tracking parameters from a search' );
+// 網站自己列入「另外快取的查詢參數」的內容類型，沒有搜尋字詞也照舊快取。
+expect_same( 'post_type=product', $variantOf( '/?post_type=product', [ 'cache_query' => [ 'post_type' ] ] + $searchConfig )['query'] ?? null, 'A content type that the site lists itself is still cached on its own' );
+expect_same( true, $variantOf( '/?s=s%6Fap', $searchConfig )['alias'] ?? null, 'An encoded alias of a search is not stored' );
+foreach ( [
+    '/?post_type=product' => 'A content type without a search',
+    '/?ct_post_type=post%3Aproduct' => 'A Blocksy content type without a search',
+    '/?s=soap&s=oil' => 'A repeated search',
+    '/?s[]=soap' => 'A search in array syntax',
+    '/?S=soap' => 'Another name',
+    '/?s=soap&orderby=price' => 'A search with any other parameter',
+    '/?s=' . str_repeat( 'a', 513 ) => 'A search over 512 bytes',
+] as $uri => $reason ) {
+    expect_same( 'query', $variantOf( $uri, $searchConfig ), 'Bypass: ' . $reason );
+}
+
 // 只拿掉追蹤參數的原始段落，其他段落保留原本的順序與位元組。
 expect_same( 'product=abc', Request::withoutSegments( 'utm_source=fb&product=abc&utm_medium=x', [ 'utm_source=fb', 'utm_medium=x' ] ), 'Remove tracking segments' );
 expect_same( 'b=2&a=%41', Request::withoutSegments( 'b=2&utm_source=fb&a=%41', [ 'utm_source=fb' ] ), 'Keep the other segments untouched' );

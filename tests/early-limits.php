@@ -3,6 +3,7 @@
 // - 每個桶的份數與合計大小都有上限（預設的儲存區在暫存目錄，多半是記憶體）。放不下時從最舊的開始刪，刪到放得下為止；改寫已有的那一份
 //   不擠掉別的。
 // - 網站自己指定了儲存根目錄（YS_CACHE_STORAGE_ROOT，磁碟上的資料夾）時放寬：常數定義後收不回來，由另一個程序再跑一次。
+// - 搜尋結果另外放：字詞再多也擠不掉一般頁面。清除首頁時留著，清除全站時一起失效，也能只刪一份。
 // - 清理的時間不夠看完時，每次從不同的桶開始，後面的桶也輪得到。
 
 namespace YangSheep\Cache {
@@ -152,6 +153,41 @@ namespace {
             expect_same( [ 3, 0, 0, 0 ], $prune( 2, 60.0 ), 'with enough time every bucket is cleaned' );
             expect_same( 9, count( glob( $directory . '/00/*.page' ) ), 'the valid copies stay' );
         }
+
+        // 搜尋結果（網址有 s=）：放在自己的桶裡，份數與大小的上限相同。
+        $query = static fn ( string $word ): string => 'ct_post_type=post%3aproduct&s=' . $word;
+        $bucketOf = static fn ( string $word ): string => 's' . hash( 'sha256', $host . "\n/\nd\n?" . $query( $word ) )[0];
+        $search = static function ( string $word, ?array $snapshot = null ) use ( $directory, $host, $query ): bool {
+            return YSCacheEarlyStore::write( $directory, $host, '/', $snapshot ?? YSCacheEarlyStore::snapshot( $directory, '/', $query( $word ) ), [ 'Content-Type: text/html; charset=UTF-8' ],
+                '<!doctype html><html><body>' . $word . '</body></html>', 600, 'd', '', null, $query( $word ) );
+        };
+        $found = static fn ( string $word ): array => [ YSCacheEarlyStore::read( $directory, $host, '/', 'd', $query( $word ) ) !== null,
+            YSCacheEarlyStore::cached( $directory, $host, '/', 'd', null, $query( $word ) ) ];
+        expect_same( [ true, true ], [ $write( '/' ), $read( '/' ) ], 'the home page' );
+        $fill( $bucketOf( 'soap' ), $maxPages, 100 );
+        $before = glob( $directory . '/[0-9a-f][0-9a-f]/*.page' );
+        expect_same( [ true, range( 1, $maxPages - 1 ), [ true, true ] ], [ $search( 'soap' ), $left( $bucketOf( 'soap' ) ), $found( 'soap' ) ], 'a search only takes the place of an older search' );
+        for ( $i = 0; $i < 40; $i++ ) {
+            $search( 'word-' . $i );
+        }
+        expect_same( $before, glob( $directory . '/[0-9a-f][0-9a-f]/*.page' ), 'however many words are searched, the other pages stay' );
+        expect_same( [ [ true, true ], [ true, true ] ], [ $found( 'word-0' ), $found( 'word-39' ) ], 'each search has its own copy' );
+        expect_same( [ true, true, false, false ], array_map( [ YSCacheEarlyStore::class, 'searches' ], [ 's=soap', 'ct_post_type=x&s=', 'colors=red', '' ] ), 'only the parameter s makes a search' );
+        expect_same( count( $before ) + count( glob( $directory . '/s[0-9a-f]/*.page' ) ), YSCacheEarlyStore::stats( $directory )['entries'], 'the settings page counts searches too' );
+        // 首頁幾乎每次改內容都會清除：搜尋結果不跟著清，也不影響還在渲染的搜尋。
+        $snapshot = YSCacheEarlyStore::snapshot( $directory, '/', $query( 'slow' ) );
+        expect_same( [ true, false, [ true, true ] ], [ YSCacheEarlyStore::invalidatePath( $directory, '/' ), $read( '/' ), $found( 'soap' ) ], 'clearing the home page keeps the searches' );
+        expect_same( [ true, [ true, true ] ], [ $search( 'slow', $snapshot ), $found( 'slow' ) ], 'a search that was rendering meanwhile is stored' );
+        expect_same( [ true, [ false, false ], [ true, true ] ], [ YSCacheEarlyStore::remove( $directory, $host, '/', 'd', $query( 'word-0' ) ), $found( 'word-0' ), $found( 'word-1' ) ], 'one search can be removed on its own' );
+        expect_same( true, YSCacheEarlyStore::remove( $directory, $host, '/', 'd', $query( 'word-0' ) ), 'removing it again changes nothing' );
+        $snapshot = YSCacheEarlyStore::snapshot( $directory, '/', $query( 'late' ) );
+        expect_same( [ true, [ false, false ], false ], [ YSCacheEarlyStore::invalidateAll( $directory ), $found( 'soap' ), $search( 'late', $snapshot ) ], 'clearing the site clears the searches' );
+        expect_same( true, $search( 'soap' ), 'stored again' );
+        array_map( 'unlink', glob( $directory . '/' . $bucketOf( 'soap' ) . '/filler-*.page' ) ?: [] );
+        YSCacheEarlyStore::prune( $directory, 30.0 );
+        expect_same( [ 1, [ true, true ] ], [ count( glob( $directory . '/s[0-9a-f]/*.page' ) ), $found( 'soap' ) ], 'the hourly cleanup removes searches that nobody can get any more' );
+        // 一般頁面不能用這個方法刪：它們的世代標記還在，正在渲染的舊內容才擋得住。
+        expect_same( [ true, false, true ], [ $write( '/kept/' ), YSCacheEarlyStore::remove( $directory, $host, '/kept/', 'd' ), $read( '/kept/' ) ], 'pages are cleared, not removed' );
 
         if ( ! $own ) {
             exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __FILE__ ) . ' own 2>&1', $output, $code );

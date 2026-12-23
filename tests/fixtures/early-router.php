@@ -26,6 +26,21 @@ switch ( $_SERVER['HTTP_X_TEST_STATE'] ?? '' ) {
         header( 'X-Test-Firewall: 1' );
         break;
 }
+// 外部物件快取出錯（X-Test-Object-Cache 是錯誤訊息）：請求在 WordPress 載入外掛之前就結束。這時 WordPress 只載入了最前面的檔案，
+// 例如還沒有 plugins_url()。
+if ( isset( $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] ) ) {
+    $hooks = [];
+    function add_action( string $hook, $callback, int $priority = 10, int $args = 1 ): bool {
+        $GLOBALS['hooks'][ $hook ][] = $callback;
+        return true;
+    }
+    function doing_action( string $hook ): bool {
+        return false;
+    }
+    if ( isset( $_SERVER['HTTP_X_TEST_PLUGIN_LOADED'] ) ) {
+        require dirname( __DIR__, 2 ) . '/src/YSCacheUpkeep.php';
+    }
+}
 $levels = ob_get_level();
 $read = require dirname( __DIR__, 2 ) . '/templates/early-cache.php';
 $read( [
@@ -36,6 +51,22 @@ $read( [
     'never_store_paths' => array_values( array_filter( explode( ',', (string) getenv( 'YS_TEST_NEVER_STORE' ) ) ) ),
     'woo_fragments' => true,
 ] );
+if ( isset( $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] ) ) {
+    foreach ( $hooks['redis_object_cache_error'] ?? [] as $callback ) {
+        $callback( new Exception( $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] ), $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] );
+    }
+    $upkeep = 'YangSheep\Cache\YSCacheUpkeep';
+    $loaded = class_exists( $upkeep, false );
+    header( 'Content-Type: application/json' );
+    echo json_encode( [
+        'loaded'   => $loaded,
+        'refused'  => $loaded && ( new ReflectionProperty( $upkeep, 'refused' ) )->getValue(),
+        // 清理時用到的類別都載入得到。
+        'classes'  => $loaded ? array_map( static fn ( string $class ): bool => class_exists( 'YangSheep\\Cache\\' . $class ), [ 'YSCacheCatchUp', 'YSCachePreload', 'Database\\YSCacheSettingsRepo' ] ) : [],
+        'shutdown' => array_map( static fn ( $callback ) => is_array( $callback ) ? $callback[1] : '?', $hooks['shutdown'] ?? [] ),
+    ] );
+    exit;
+}
 // 外掛不用 wp_redirect()，直接送出 Location 就結束（Weglot 與 GTranslate 依瀏覽器語言轉址）。
 $moved = [
     '/moved/'        => [ 'https://' . getenv( 'YS_TEST_HOST' ) . '/fr/', 302 ],

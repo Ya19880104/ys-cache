@@ -3,6 +3,7 @@
 use YangSheep\Cache\YSCacheEarlyOutput;
 use YangSheep\Cache\YSCacheEarlyRequest;
 use YangSheep\Cache\YSCacheEarlyStore;
+use YangSheep\Cache\YSCacheUpkeep;
 
 if ( ! defined( 'ABSPATH' ) ) {
     return null;
@@ -25,6 +26,18 @@ return static function ( $config = null ): void {
     }
     if ( PHP_SAPI === 'cli' || ( defined( 'WP_CLI' ) && WP_CLI ) ) {
         return;
+    }
+    // Redis 滿了、拒絕寫入，而 WordPress 的選項正好不在 Redis 裡時，每個請求都在載入外掛之前就結束，網站不會自己好：這時載入清理用的類別，
+    // 請求結束時清理（YSCacheUpkeep::refused()）。外掛載入之後由它自己處理。不載入 ys-cache.php：WordPress 這時還沒有它需要的函式。
+    if ( function_exists( 'add_action' ) ) {
+        add_action( 'redis_object_cache_error', static function ( $failure = null ): void {
+            if ( class_exists( YSCacheUpkeep::class, false ) || ! $failure instanceof \Throwable || strpos( $failure->getMessage(), 'OOM ' ) !== 0 ) {
+                return;
+            }
+            require_once dirname( __DIR__ ) . '/src/autoload.php';
+            YSCacheUpkeep::register();
+            YSCacheUpkeep::refused( $failure );
+        } );
     }
     if ( ( defined( 'DOING_CRON' ) && DOING_CRON ) || headers_sent() ) {
         return;
@@ -126,6 +139,9 @@ return static function ( $config = null ): void {
         // 比所有外掛更早開啟輸出緩衝：寫入端存下的是其他外掛都處理完、訪客實際收到的頁面。
         if ( YSCacheEarlyRequest::storablePage( $_SERVER, $config, (string) $request['path'] ) ) {
             YSCacheEarlyOutput::open();
+            if ( ! empty( $config['share_devices'] ) && function_exists( 'add_filter' ) ) {
+                YSCacheEarlyRequest::shareDevice( (string) $request['path'] );
+            }
         }
         // 補回轉址追蹤參數的那一層開在它裡面：YSCacheEarlyOutput::open() 要看得到 php.ini 的 output_buffering 開的那一層。
         if ( $restore ) {

@@ -462,7 +462,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,share_devices:bool,never_store_paths:array,languages:array,language_hosts:array,translation_headers:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,cache_search:bool,share_devices:bool,never_store_paths:array,languages:array,language_hosts:array,translation_headers:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -510,6 +510,7 @@ final class YSCacheEarly {
             'deny_agents'      => self::lines( $settings['exclude_agents'] ?? '' ),
             'ignore_params'    => array_values( array_unique( $ignore ) ),
             'cache_query'      => self::cacheQueryKeys( $settings ),
+            'cache_search'     => ! empty( $settings['cache_search'] ),
             'share_devices'    => ! empty( $settings['share_devices'] ),
             // 寫入端一律不存的路徑（排除路徑、公開表單路徑與商店私人頁）：讀取器交給 WordPress 時不拿掉這些頁面的追蹤參數。
             'never_store_paths' => array_values( array_unique( [ ...self::lines( $settings['exclude_paths'] ?? '' ), ...self::lines( $settings['public_cf7_paths'] ?? '' ),
@@ -859,6 +860,7 @@ final class YSCacheEarly {
             'deny_agents'      => $config['deny_agents'],
             'ignore_params'    => $config['ignore_params'],
             'cache_query'      => $config['cache_query'],
+            'cache_search'     => $config['cache_search'],
             'share_devices'    => $config['share_devices'],
             'never_store_paths' => $config['never_store_paths'],
             'home_path'        => $config['home_path'],

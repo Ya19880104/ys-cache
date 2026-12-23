@@ -130,7 +130,7 @@ if ($core !== '') {
         '<picture><source srcset="/wp-content/uploads/zh/large.webp 2x"><img src="/wp-content/uploads/zh/hero.jpg" alt="翻譯後的圖片"></picture>' .
         '<img data-src="/wp-content/plugins/ys-cart/assets/cart.svg" src="/wp-content/uploads/zh/fallback.png">' .
         '<video preload="none" src="/wp-content/uploads/media/video.mp4"></video>' .
-        '<a href="/zh/account/">會員</a><a href="/wp-content/uploads/zh/download.jpg">Download</a>' .
+        '<a href="/zh/account/">會員</a><a href="/wp-content/uploads/zh/download.jpg" download>Download</a>' .
         '<img src="https://elsewhere.example.net/wp-content/uploads/third-party.jpg">' .
         '<img src="/wp-content/uploads/zh/verify.jpg?token=unit">' .
         '<img src="/wp-content/uploads/ys-cart-files/restricted.jpg">' .
@@ -151,7 +151,8 @@ if ($core !== '') {
         check(substr_count($rendered, 'https://assets.example.com/'), $count, 'Asset URLs for ' . $scope);
         check(str_contains($rendered, 'href="https://dev.example.com/zh/card/"'), true, 'Canonical URL retained');
         check(str_contains($rendered, 'href="/zh/account/"'), true, 'Account navigation retained');
-        check(str_contains($rendered, 'href="/wp-content/uploads/zh/download.jpg"'), true, 'Download link retained');
+        // 換了網域，瀏覽器就不理 download 屬性，會開啟圖片而不是下載。
+        check(str_contains($rendered, 'href="/wp-content/uploads/zh/download.jpg" download'), true, 'Download link retained');
         check(str_contains($rendered, 'alt="翻譯後的圖片"'), true, 'Translated caption retained');
         check(str_contains($rendered, 'src="/wp-content/uploads/ys-cart-files/restricted.jpg"'), true, 'Private commerce uploads retained');
         check(str_contains($rendered, 'src="/wp-content/themes/example/verified.js"'), true, 'Integrity source retained');
@@ -168,6 +169,26 @@ if ($core !== '') {
     check(substr_count($rendered, 'https://code.example.com/'), 2, 'Code goes through the first applicable CNAME');
     check(substr_count($rendered, 'https://media.example.com/'), 7, 'Static images, fonts and video go through their CNAME');
     check(substr_count($rendered, 'https://last.example.com/'), 0, 'Only the first applicable CNAME rewrites a resource');
+
+    // 商品相簿、燈箱與縮圖列把圖片網址放在各種標籤的 data-* 屬性，或連到圖檔的連結：點開的大圖是最大的檔案，也要走圖片的 CDN。
+    $gallery = '<html><figure data-src="/wp-content/uploads/zh/full.webp" data-width="1500"></figure>' .
+        '<div data-thumb="https://dev.example.com/wp-content/uploads/zh/thumb.jpg" data-thumb-srcset="/wp-content/uploads/zh/thumb.jpg 100w, /wp-content/uploads/zh/thumb-2.jpg 200w"></div>' .
+        '<a href="/wp-content/uploads/zh/full.jpg"><img src="/wp-content/uploads/zh/small.jpg" data-large_image="/wp-content/uploads/zh/full.jpg" data-caption="A &amp; B"></a>';
+    $kept = '<a href="/wp-content/uploads/zh/price.jpg" download="price.jpg">下載</a><a href="/wp-content/uploads/zh/catalog.pdf">PDF</a><a href="/zh/full.jpg/">頁面</a>' .
+        '<a href="/wp-content/uploads/zh/full.jpg#zoom">放大</a><a href="https://dev.example.com/?image=/wp-content/uploads/zh/full.jpg">分享</a>' .
+        '<div data-settings="{&quot;image&quot;:&quot;/wp-content/uploads/zh/a.jpg&quot;}" data-folder="/wp-content/uploads/zh/" data-empty="" data-flag></div>' .
+        '<div data-image="/wp-content/uploads/ys-cart-files/restricted.jpg"></div><div data-image="https://elsewhere.example.net/wp-content/uploads/a.jpg"></div>' .
+        '<div title="/wp-content/uploads/zh/a.jpg" id="/wp-content/uploads/zh/a.jpg"></div></html>';
+    foreach (['rewrite_images', 'rewrite_urls'] as $option) {
+        $config = Providers::sanitize(['cdn' => [['provider' => 'cname', 'hostname' => 'images.example.com', 'scope' => 'static', 'rewrite_images' => false, $option => true]]]);
+        $rendered = Providers::rewriteHtml($gallery . $kept, $config);
+        check(substr_count($rendered, 'https://images.example.com/wp-content/uploads/zh/'), 7, 'Every image of a gallery: ' . $option);
+        check(str_ends_with($rendered, $kept), true, 'Everything else stays as it is: ' . $option);
+        check(str_contains($rendered, 'data-thumb-srcset="https://images.example.com/wp-content/uploads/zh/thumb.jpg 100w, https://images.example.com/wp-content/uploads/zh/thumb-2.jpg 200w"'), true, 'A list of sizes: ' . $option);
+        check(Providers::rewriteHtml($rendered, $config), $rendered, 'Rewriting twice changes nothing: ' . $option);
+    }
+    $code = Providers::sanitize(['cdn' => [['provider' => 'cname', 'hostname' => 'code.example.com', 'scope' => 'code', 'rewrite_urls' => true]]]);
+    check(Providers::rewriteHtml($gallery . $kept, $code), $gallery . $kept, 'A CDN for code leaves images alone');
     echo "Native WordPress HTML Tag Processor checks passed.\n";
 }
 

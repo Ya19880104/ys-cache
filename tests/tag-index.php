@@ -49,6 +49,11 @@ namespace YangSheep\Cache {
         $GLOBALS['now'] += $microseconds / 1000000;
     }
 
+    /** $GLOBALS['disk_full'] 為真時寫不進去。 */
+    function fwrite( $handle, string $data ): int|false {
+        return empty( $GLOBALS['disk_full'] ) ? \fwrite( $handle, $data ) : false;
+    }
+
     final class YSCache {
         public static function settings(): array {
             return $GLOBALS['settings'];
@@ -126,6 +131,20 @@ namespace YangSheep\Cache {
                 $callback();
             }
             return in_array( end( $GLOBALS['asked'] ), $GLOBALS['cached'], true );
+        }
+
+        public static function searches( string $query ): bool {
+            return str_starts_with( $query, 's=' ) || str_contains( $query, '&s=' );
+        }
+
+        /** 只刪一份搜尋結果。 */
+        public static function remove( string $directory, string $host, string $path, string $variant, string $query = '' ): bool {
+            if ( $directory !== $GLOBALS['storage'] . '/early' || $host !== 'example.test:8443' ) {
+                throw new \RuntimeException( 'Unexpected store' );
+            }
+            $GLOBALS['removed'][] = $variant . ' ' . $path . '?' . $query;
+            $GLOBALS['cached'] = array_diff( $GLOBALS['cached'], [ end( $GLOBALS['removed'] ) ] );
+            return true;
         }
 
         /** 與 src/YSCacheEarlyStore.php 相同的規則。 */
@@ -245,7 +264,7 @@ namespace {
         $GLOBALS['recording'] = true;
         $GLOBALS['room'] = PHP_INT_MAX;
         $GLOBALS['scheduled'] = [];
-        foreach ( [ 'cached', 'asked', 'invalidated', 'queued', 'purged_at' ] as $name ) {
+        foreach ( [ 'cached', 'asked', 'invalidated', 'queued', 'purged_at', 'removed' ] as $name ) {
             $GLOBALS[ $name ] = [];
         }
         $GLOBALS['database_down'] = false;
@@ -253,7 +272,7 @@ namespace {
         $GLOBALS['editor'] = false;
         $GLOBALS['doing_cron'] = false;
         $GLOBALS['filters'] = [];
-        unset( $GLOBALS['during_scan'], $GLOBALS['after_clear'] );
+        unset( $GLOBALS['during_scan'], $GLOBALS['after_clear'], $GLOBALS['disk_full'] );
     }
 
     function file_text( string $name ): ?string {
@@ -268,11 +287,27 @@ namespace {
         $GLOBALS['cached'][] = $variant . ' ' . $page;
     }
 
+    /**
+     * 很多份頁面，一次寫好（格式與 store_page() 寫出來的相同，見「寫入端」）。
+     *
+     * @param array<array{0:string,1:string,2?:float,3?:string}> $pages 頁面、標籤、幾秒前開始渲染、變體。
+     */
+    function store_pages( array $pages ): void {
+        $lines = '';
+        foreach ( $pages as $page ) {
+            [ $path, $tags, $ago, $variant ] = $page + [ 2 => 1000, 3 => 'd' ];
+            $lines .= sprintf( "%.3F\t%d\t%s\t%s\t%s\n", $GLOBALS['now'] - $ago, (int) $GLOBALS['now'] + 28800, $variant, $path, $tags );
+            $GLOBALS['cached'][] = $variant . ' ' . $path;
+        }
+        file_put_contents( $GLOBALS['storage'] . '/tags.tsv', $lines, FILE_APPEND );
+    }
+
     /** 內容改變，過了 $later 秒之後執行排程；回傳這一次清掉的路徑。 */
     function run_job( float $later = 31 ): array {
         $GLOBALS['now'] += $later;
         $GLOBALS['scheduled'] = [];
         $GLOBALS['invalidated'] = [];
+        $GLOBALS['removed'] = [];
         Index::run();
         return $GLOBALS['invalidated'];
     }
@@ -394,6 +429,15 @@ namespace {
     clearstatcache();
     expect_same( 33554433, filesize( $folder . '/tags.tsv' ), 'an index that nobody processes stops growing' );
 
+    // 測試用的 store_pages() 寫出來的與實際的相同。
+    reset_site();
+    store_page( '/a/', '12 ~abcdef', 1.5 );
+    store_page( '/b/?c=1', '+post', 1000, 'm' );
+    $written = [ file_text( 'tags.tsv' ), $GLOBALS['cached'] ];
+    reset_site();
+    store_pages( [ [ '/a/', '12 ~abcdef', 1.5 ], [ '/b/?c=1', '+post', 1000, 'm' ] ] );
+    expect_same( $written, [ file_text( 'tags.tsv' ), $GLOBALS['cached'] ], 'the helper of this test writes the same lines' );
+
     // 變更端。
     reset_site();
     Index::changed( [] );
@@ -411,9 +455,11 @@ namespace {
     while_locked( 'tags.lock', static fn () => Index::changed( [ '13' ] ) );
     expect_same( 2, substr_count( file_text( 'tags.events' ), "\n" ), 'a change is kept even without the lock' );
     expect_same( [ HOOK => (int) NOW + 31 ], $GLOBALS['scheduled'], 'scheduled once' );
-    file_put_contents( $folder . '/tags.events', str_repeat( 'x', 1048577 ) );
+    file_put_contents( $folder . '/tags.events', str_repeat( 'x', 4194304 ) );
     Index::changed( [ '14' ] );
-    expect_same( 1048577, strlen( file_text( 'tags.events' ) ), 'events that nobody processes stop growing' );
+    expect_same( 4194304 + strlen( "\n1800000005.000\t14\n" ), strlen( file_text( 'tags.events' ) ), 'room for the changes of a large import' );
+    Index::changed( [ '15' ] );
+    expect_same( 4194304 + strlen( "\n1800000005.000\t14\n" ), strlen( file_text( 'tags.events' ) ), 'events that nobody processes stop growing' );
 
     // 當場清除：能編輯內容的使用者（後台、區塊編輯器與 MCP 走的 REST）、WP-Cron 與 WP-CLI 造成的變更沒有顧客在等。停用 WP-Cron、
     // 主機排程 15 分鐘才跑一次的網站，排程裡的查找也要等 15 分鐘；這些變更當場清掉索引裡已經有的頁面，變更照樣留給排程，
@@ -461,7 +507,7 @@ namespace {
 
     // 大量匯入：每存一筆就掃一次很大的索引會拖慢網站。一分鐘內當場掃描的總量有上限，超過時只記下變更，由排程一次掃完；過了一分鐘又能當場清。
     // 索引小的網站連續存很多筆，照樣每一筆都當場清。
-    $import = static function ( int $size, int $changes ) use ( $folder ): int {
+    $import = static function ( int $size, int $changes, int $length = 0 ) use ( $folder ): int {
         reset_site();
         $GLOBALS['editor'] = true;
         file_put_contents( $folder . '/tags.tsv', str_repeat( "1.000\t1\td\t/old/\t" . str_repeat( '9', 9982 ) . "\n", intdiv( $size, 10000 ) ) );
@@ -470,11 +516,14 @@ namespace {
         }
         for ( $i = 1; $i <= $changes; $i++ ) {
             $GLOBALS['now'] += 0.1;
-            Index::changed( [ (string) $i ] );
+            Index::changed( [ (string) $i, ...( $length === 0 ? [] : [ '~' . str_repeat( 'x', $length ) ] ) ] );
         }
         return count( $GLOBALS['invalidated'] );
     };
     expect_same( 60, $import( 100000, 60 ), 'a small index is searched at every change' );
+    // 分類與標籤是中文的商品，一次變更的標籤超過 1 KB：每一次都要算到。
+    expect_same( 8, $import( 4000000, 12, 1100 ), 'a large index is searched only a few times a minute when every change is long' );
+    expect_same( 41, $import( 800000, 60, 1100 ), 'dozens of long changes are all counted' );
     expect_same( 8, $import( 4000000, 12 ), 'a large index is searched only a few times a minute' );
     expect_same( [ '/item-9/', '/item-10/', '/item-11/', '/item-12/' ], run_job(), 'the job finds the pages of all the other changes in one go' );
     $GLOBALS['now'] += 60;
@@ -490,6 +539,31 @@ namespace {
     file_put_contents( $folder . '/tags.events', str_repeat( sprintf( "%.3F\t99\n", NOW - 61 ), 20000 ) );
     Index::changed( [ '12' ] );
     expect_same( [ '/list/' ], $GLOBALS['invalidated'], 'old changes that no job has processed do not count' );
+    // 排程把一次變更剩下的標籤一行一個寫回去：時間相同，仍是一次變更。
+    reset_site();
+    $GLOBALS['editor'] = true;
+    store_page( '/list/', '12' );
+    file_put_contents( $folder . '/tags.tsv', str_repeat( "1.000\t1\td\t/old/\t" . str_repeat( '9', 9982 ) . "\n", 400 ), FILE_APPEND );
+    file_put_contents( $folder . '/tags.events', implode( '', array_map( static fn ( int $n ): string => sprintf( "%.3F\t%d\n", NOW - 40, $n ), range( 1000, 1050 ) ) ) );
+    Index::changed( [ '12' ] );
+    expect_same( [ '/list/' ], $GLOBALS['invalidated'], 'the tags that are left of one change count as one change' );
+    // 變更記不下來（變更檔滿了、磁碟滿了）：排程不會知道，所以不管索引多大都當場清，變更才不會遺失。
+    foreach ( [ 'the file with the changes is full', 'the disk is full' ] as $why ) {
+        reset_site();
+        $GLOBALS['editor'] = true;
+        store_page( '/list/', '12' );
+        file_put_contents( $folder . '/tags.tsv', str_repeat( "1.000\t1\td\t/old/\t" . str_repeat( '9', 9982 ) . "\n", 400 ), FILE_APPEND );
+        $lines = implode( '', array_map( static fn ( int $n ): string => sprintf( "%.3F\t99\n", NOW - $n / 1000 ), range( 1, 500 ) ) );
+        file_put_contents( $folder . '/tags.events', $lines );
+        Index::changed( [ '12' ] );
+        expect_same( [ [], $lines . "1800000000.000\t12\n" ], [ $GLOBALS['invalidated'], file_text( 'tags.events' ) ], 'during an import the change is left to the job' );
+        $full = $why === 'the disk is full' ? $lines : str_repeat( '9', 4194305 - strlen( $lines ) - 1 ) . "\n" . $lines;
+        file_put_contents( $folder . '/tags.events', $full );
+        $GLOBALS['disk_full'] = $why === 'the disk is full';
+        Index::changed( [ '12' ] );
+        $GLOBALS['disk_full'] = false;
+        expect_same( [ [ '/list/' ], true ], [ $GLOBALS['invalidated'], file_text( 'tags.events' ) === $full ], 'a change that cannot be recorded clears at once: ' . $why );
+    }
 
     // 沒有自己頁面的內容（第二個參數是它們的標籤）印在大多數頁面上：一次 20 頁要很多輪，期間有的頁面是新的、有的是舊的。這時回傳 true，
     // 由呼叫端清全站。超過一輪，而且超過 100 個頁面或記下的頁面一半以上才算；裝置、參數與分頁算同一個頁面，其中一份顯示了它就算。
@@ -503,15 +577,14 @@ namespace {
     ] as $what => [ $showing, $others, $everywhere ] ) {
         foreach ( [ '=faq', '31cp' ] as $tag ) {
             reset_site();
+            $pages = [];
             foreach ( range( 1, $showing ) as $n ) {
-                store_page( '/p-' . $n . '/', $tag . ' 5', 2000 - $n );
-                store_page( '/p-' . $n . '/page/2/', $tag, 500, 'm' );
-                store_page( '/p-' . $n . '/page/3/', '5', 500 );
+                array_push( $pages, [ '/p-' . $n . '/', $tag . ' 5', 2000 - $n ], [ '/p-' . $n . '/page/2/', $tag, 500, 'm' ], [ '/p-' . $n . '/page/3/', '5', 500 ] );
             }
             foreach ( $others === 0 ? [] : range( 1, $others ) as $n ) {
-                store_page( '/o-' . $n . '/', '5', 400 );
-                store_page( '/o-' . $n . '/?color=red', '5', 400 );
+                array_push( $pages, [ '/o-' . $n . '/', '5', 400 ], [ '/o-' . $n . '/?color=red', '5', 400 ] );
             }
+            store_pages( $pages );
             $GLOBALS['editor'] = true;
             expect_same( [ $everywhere, $everywhere ? 0 : 20 ], [ Index::changed( [ '=faq', '31cp' ], [ '=faq', '31cp' ] ), count( $GLOBALS['invalidated'] ) ], 'content (' . $tag . ') ' . $what );
             expect_same( "1800000000.000\t=faq 31cp\n", file_text( 'tags.events' ), 'the change is there until the site is really cleared' );
@@ -525,6 +598,16 @@ namespace {
     }
     $GLOBALS['editor'] = true;
     expect_same( true, Index::changed( [ '=faq' ], [ '=faq' ] ), 'on every page that is still cached' );
+    // 大量匯入時、索引很大也一樣：只有當場查才知道要不要清全站，排程一次只清一部分。
+    reset_site();
+    foreach ( range( 1, 60 ) as $n ) {
+        store_page( '/p-' . $n . '/', '=faq', 1000 );
+    }
+    file_put_contents( $folder . '/tags.tsv', str_repeat( "1.000\t1\td\t/old/\t" . str_repeat( '9', 9982 ) . "\n", 400 ), FILE_APPEND );
+    file_put_contents( $folder . '/tags.events', implode( '', array_map( static fn ( int $n ): string => sprintf( "%.3F\t99\n", NOW - $n / 1000 ), range( 1, 500 ) ) ) );
+    $GLOBALS['editor'] = true;
+    expect_same( [ true, [] ], [ Index::changed( [ '=faq' ], [ '=faq' ] ), $GLOBALS['invalidated'] ], 'on every page during an import' );
+    expect_same( [ false, [] ], [ Index::changed( [ '=faq' ] ), $GLOBALS['invalidated'] ], 'and other content waits for the job' );
     // 其他情形：一般文章即使印在每一頁也不清全站；顧客的請求與關閉當場清除時只記下；排程正在跑時照樣清全站。
     reset_site();
     foreach ( range( 1, 40 ) as $n ) {
@@ -667,7 +750,7 @@ namespace {
             file_put_contents( $folder . '/tags.tsv', preg_replace( '~^.*\t/direct/\t.*\n~m', '', file_text( 'tags.tsv' ) ) );
         }
         Index::changed( [ '12', '+post' ] );
-        expect_same( $count === 100 ? 20 : 1, count( run_job() ), $count . ' pages with the same list' );
+        expect_same( $count === 100 ? 25 : 1, count( run_job() ), $count . ' pages with the same list' );
         expect_same( $count === 100, str_contains( file_text( 'tags.events' ), '+post' ), 'the list is ' . ( $count === 100 ? 'kept' : 'dropped' ) );
     }
 
@@ -679,6 +762,35 @@ namespace {
     }
     Index::changed( [ '+post' ] );
     expect_same( 20, count( run_job() ), '40 pages in three versions are still 40 pages' );
+
+    // 等著的頁面很多時（大量匯入：很多商品，每個只在幾頁上）一次清四分之一，最多 300 頁：每分鐘 20 頁的話，兩千頁要兩個小時。
+    foreach ( [ [ '', 80, [ 20 ] ], [ '', 81, [ 21, 20 ] ], [ '+t', 81, [ 21, 20 ] ], [ '', 402, [ 101, 76, 57, 42 ] ], [ '', 1300, [ 300, 250 ] ] ] as [ $kind, $count, $expected ] ) {
+        reset_site();
+        store_pages( array_merge( ...array_map( static fn ( int $n ): array => [ [ '/p-' . $n . '/', $kind . $n, 9000 - $n ],
+            ...( $count < 100 ? [ [ '/p-' . $n . '/page/2/', $kind . $n, 9000 - $n, 'm' ] ] : [] ) ], range( 1, $count ) ) ) );
+        Index::changed( array_map( static fn ( int $n ): string => $kind . $n, range( 1, $count ) ) );
+        $runs = [];
+        foreach ( $expected as $run => $pages ) {
+            $runs[] = count( run_job( $run === 0 ? 31 : 60 ) );
+        }
+        expect_same( $expected, $runs, 'the pages cleared a minute when ' . $count . ' are waiting' );
+    }
+    reset_site();
+    store_pages( array_map( static fn ( int $n ): array => [ '/p-' . $n . '/', (string) $n, 9000 - $n ], range( 1, 200 ) ) );
+    $GLOBALS['editor'] = true;
+    Index::changed( array_map( 'strval', range( 1, 200 ) ) );
+    expect_same( 20, count( $GLOBALS['invalidated'] ), 'the request of an editor clears at most 20 pages itself' );
+    // 只因為選單、側欄這類版面共用的連結或商品而符合的頁面（每個標籤都符合超過 100 個頁面）不算等著的頁數，也排在最後：改一篇選單裡的文章，
+    // 不必趕著重做整個網站，也不該擋住其他頁面。
+    reset_site();
+    store_pages( array_map( static fn ( int $n ): array => [ '/p-' . $n . '/', '12 ~menu12 +post', 9000 - $n ], range( 1, 500 ) ) );
+    foreach ( range( 1, 5 ) as $n ) {
+        store_pages( [ [ '/listed-' . $n . '/', '12 $product', 1000 - $n ], [ '/shown-' . $n . '/', '12 13', 900 - $n ] ] );
+    }
+    Index::changed( [ '12', '~menu12', '13', '$product' ] );
+    $names = static fn ( string $name, int $from, int $to ): array => array_map( static fn ( int $n ): string => '/' . $name . '-' . $n . '/', range( $from, $to ) );
+    expect_same( [ ...$names( 'shown', 1, 5 ), ...$names( 'listed', 1, 5 ), ...$names( 'p', 1, 10 ) ], run_job(), 'pages that share a link in the layout come last' );
+    expect_same( $names( 'p', 11, 30 ), run_job( 60 ), 'and are cleared 20 a minute' );
 
     // 清除佇列的空位（CDN 或主機快取）：不超過它；沒有空位時整批留著。
     reset_site();
@@ -692,6 +804,27 @@ namespace {
     $GLOBALS['room'] = 4;
     expect_same( [ '/q-1/', '/q-2/', '/q-3/', '/q-4/' ], run_job( 60 ), 'as many as fit' );
     expect_same( [ '/q-5/', '/q-6/' ], run_job( 60 ), 'the rest' );
+
+    // 搜尋結果（網址有 s=）：只刪那一份，不清它的路徑（首頁）、不佔名額，也不送到 CDN。
+    reset_site( [ 'auto_purge' => true, 'local' => true, 'early' => true, 'edge' => true ] );
+    store_page( '/', '99' );
+    store_page( '/?s=oil', '13' );
+    foreach ( [ '/?s=soap', '/?ct_post_type=post%3aproduct&s=soap', '/page/2/?s=soap' ] as $search ) {
+        store_page( $search, '12' );
+        store_page( $search, '12', 1000, 'm' );
+    }
+    for ( $i = 0; $i < 25; $i++ ) {
+        store_page( '/product-' . $i . '/', '12', 500 );
+    }
+    Index::changed( [ '12' ] );
+    $searches = [ 'd /?s=soap', 'm /?s=soap', 'd /?ct_post_type=post%3aproduct&s=soap', 'm /?ct_post_type=post%3aproduct&s=soap', 'd /page/2/?s=soap', 'm /page/2/?s=soap' ];
+    expect_same( [ 20, $searches, 20, [] ], [ count( run_job() ), $GLOBALS['removed'], count( $GLOBALS['queued'] ), preg_grep( '~s=|/$~', array_filter( $GLOBALS['queued'], static fn ( string $url ): bool => ! str_contains( $url, 'product-' ) ) ) ],
+        'every search that shows the product is removed without taking a turn' );
+    expect_same( [ 'd /', 'd /?s=oil' ], array_values( preg_grep( '~ /(?!product-)~', $GLOBALS['cached'] ) ), 'the home page and other searches stay' );
+    // 變更當下還在渲染的搜尋，存好之後下一次才看得到。
+    store_page( '/?s=late', '12', 61 + 5 );
+    expect_same( [ 5, [ 'd /?s=late' ] ], [ count( run_job( 60 ) ), $GLOBALS['removed'] ], 'a search that was rendering during the change is removed a minute later' );
+    expect_same( [ [], [] ], [ run_job( 60 ), $GLOBALS['removed'] ], 'and nothing is left' );
 
     // 提前快取以外的快取：看頁面世代的時間；同一秒清掉的不確定，再清一次；協定取自變體。
     foreach ( [ [ 'auto_purge' => true, 'local' => true ], [ 'auto_purge' => true, 'nginx' => true ] ] as $settings ) {

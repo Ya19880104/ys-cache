@@ -69,6 +69,8 @@ final class YSCacheSettingsRepo {
             'ignore_params'   => '',
             // 另外快取的查詢參數（每行一個）：依參數值各存一份；YS CART 啟用時，它的商品、分類與分頁參數固定列入。
             'cache_query_params' => '',
+            // 搜尋結果也快取：每個字詞各存一份，最多一小時（YSCacheEarlyStore::SEARCH_TTL）。
+            'cache_search'    => false,
             // 0.1 版設定，只在遷移時讀取。
             'early_paths'     => '',
             'early_pixel_shell' => false,

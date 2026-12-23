@@ -25,16 +25,7 @@ if ( ! defined( 'YS_CACHE_LOADED_REQUEST_URI' ) && isset( $_SERVER['REQUEST_URI'
     define( 'YS_CACHE_LOADED_REQUEST_URI', $_SERVER['REQUEST_URI'] );
 }
 
-spl_autoload_register( static function ( string $class ): void {
-    $prefix = 'YangSheep\\Cache\\';
-    if ( strpos( $class, $prefix ) !== 0 ) {
-        return;
-    }
-    $file = YS_CACHE_DIR . 'src/' . str_replace( '\\', '/', substr( $class, strlen( $prefix ) ) ) . '.php';
-    if ( is_file( $file ) ) {
-        require_once $file;
-    }
-} );
+require_once __DIR__ . '/src/autoload.php';
 
 if ( is_file( YS_CACHE_DIR . 'vendor/autoload.php' ) ) {
     require_once YS_CACHE_DIR . 'vendor/autoload.php';
@@ -99,3 +90,6 @@ if ( ! is_admin() ) {
 }
 
 add_action( 'plugins_loaded', [ \YangSheep\Cache\YSCache::class, 'instance' ], 11 );
+
+// OPcache 與物件快取的整理。在這裡就掛上：Redis 滿了、拒絕寫入時，請求可能在其他外掛的 plugins_loaded 就結束了，那時也要能清。
+\YangSheep\Cache\YSCacheUpkeep::register();

@@ -127,6 +127,18 @@ try {
         }
     }
 
+    // Redis 滿了、拒絕寫入，WordPress 的選項又不在 Redis 裡：每個請求都在載入外掛之前就結束，網站不會自己好。讀取器先掛上通知，
+    // 這時載入清理用的類別，請求結束時清理（tests/upkeep.php）。其他錯誤，或外掛已經載入（它自己也掛了）時不必。
+    $error = static fn ( string $uri, string ...$extra ): ?array => json_decode( $fetch( $uri, $extra )['body'], true );
+    $full = "X-Test-Object-Cache: OOM command not allowed when used memory > 'maxmemory'.";
+    $rescue = [ 'loaded' => true, 'refused' => true, 'classes' => [ true, true, true ], 'shutdown' => [ 'maybeRun' ] ];
+    $nothing = [ 'loaded' => false, 'refused' => false, 'classes' => [], 'shutdown' => [] ];
+    expect_same( $rescue, $error( '/not-cached/', $full ), 'Redis is full before the plugins are loaded: it is cleaned at the end of the request' );
+    expect_same( $rescue, $error( '/not-cached/?s=x', $full ), 'Also for a page that is never cached' );
+    expect_same( $nothing, $error( '/not-cached/', 'X-Test-Object-Cache: Connection refused' ), 'Other errors do not load it' );
+    expect_same( [ true, false, [] ], array_values( array_intersect_key( $error( '/not-cached/', $full, 'X-Test-Plugin-Loaded: 1' ), [ 'loaded' => 1, 'refused' => 1, 'shutdown' => 1 ] ) ),
+        'The plugin itself takes care once it is loaded' );
+
     $etag = (string) $header( $gzip, 'etag' );
     $revalidated = $fetch( '/hello/', [ 'If-None-Match: ' . $etag, 'Cache-Control: max-age=0' ] );
     expect_same( 304, $revalidated['status'], 'Answer a reload with a matching ETag with 304' );

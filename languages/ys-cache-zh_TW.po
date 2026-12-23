@@ -2110,8 +2110,12 @@ msgstr "這個 Redis 沒有設定記憶體上限，可能會用光整台伺服�
 
 #: src/YSCacheUpkeep.php:343
 #, php-format
-msgid "When this Redis server reaches its limit, it refuses new data instead of removing old data (policy: %s). Ask your host to set the policy allkeys-lru."
-msgstr "這個 Redis 到達上限後會拒絕新資料，不會移除舊資料（淘汰政策：%s）。請主機商把淘汰政策改成 allkeys-lru。"
+msgid "When this Redis server reaches its limit, it can refuse new data instead of removing old data (policy: %s), and the site may then show an error page. Ask your host to set the policy allkeys-lru."
+msgstr "這個 Redis 到達上限後可能會拒絕新資料，而不是移除舊資料（淘汰政策：%s），網站可能因此顯示錯誤頁。請主機商把淘汰政策改成 allkeys-lru。"
+
+#: src/YSCacheUpkeep.php:433
+msgid "The object cache could not be cleared automatically. Check its connection, and whether your host allows clearing it."
+msgstr "物件快取無法自動清除。請檢查它的連線，以及主機是否允許清除。"
 
 #: src/YSCacheUpkeep.php:348
 msgid "PHP sessions may be stored in the same Redis server, so YS CACHE does not clean it automatically: visitors could be logged out or lose their cart."
@@ -2145,6 +2149,12 @@ msgstr "OPcache 與 Redis"
 msgid "Clear object cache"
 msgstr "清除物件快取"
 
+msgid "Cache search results too"
+msgstr "搜尋結果也快取"
+
+msgid "Off by default. Turn it on when searches are slow: each search gets its own copy for up to one hour, so the next visitor who searches for the same words does not wait. Results that show a changed product or post are cleared. Newly published content can take up to an hour to appear in results that are already cached. Logged-in members always search live. Search results have their own space and never push other pages out of the cache."
+msgstr "預設關閉。搜尋很慢的網站可以開啟：每組字詞各存一份，最多一小時，下一位搜尋相同字詞的訪客不用等。結果裡的商品或文章改變時會清除；新上架的內容最多一小時後才會出現在已經存好的結果裡。登入的會員一律即時搜尋。搜尋結果另外放，不會擠掉其他頁面。"
+
 #: templates/admin/settings.php:318
 msgid "Use one copy of each page for computers and phones"
 msgstr "電腦與手機共用同一份頁面"
@@ -2162,8 +2172,8 @@ msgid "Quiet hours start at"
 msgstr "離峰時段開始時間"
 
 #: templates/admin/settings.php:579
-msgid "Automatic cleaning takes place within three hours from this time (site time zone), at most once a day."
-msgstr "自動清理只在這個時間之後的三小時內進行（依網站時區），一天最多一次。"
+msgid "Automatic cleaning takes place within three hours from this time (site time zone), at most once a day, except when Redis is about to run out of memory."
+msgstr "自動清理在這個時間之後的三小時內進行（依網站時區），一天最多一次；只有 Redis 快要用完記憶體時例外。"
 
 #: templates/admin/settings.php:583
 msgid "OPcache keeps compiled PHP files in memory. The first requests after a reset are slower, because PHP compiles the files again."
@@ -2190,9 +2200,18 @@ msgid "Size that counts as full (MB)"
 msgstr "多大算滿（MB）"
 
 #: templates/admin/settings.php:608
-msgid "Only for a Redis server without a memory limit. With a limit, 90% of it counts as full. Redis that is about to run out of memory (97% of its limit, or four times this size) is cleaned at once, without waiting for the quiet hours."
-msgstr "只用於沒有設定記憶體上限的 Redis。有上限時，用到 90% 就算滿。快要用完（上限的 97%，或這個大小的四倍）時會立刻清理，不等離峰時段。"
+msgid "Only for a Redis server without a memory limit. With a limit, 90% of it counts as full. Redis that is about to run out of memory (97% of its limit, or four times this size) or already refuses new data is cleaned without waiting for the quiet hours."
+msgstr "只用於沒有設定記憶體上限的 Redis。有上限時，用到 90% 就算滿。記憶體快要用完（上限的 97%，或這個大小的四倍），或已經拒絕新資料時，不等離峰時段就會清理。"
 
 #: templates/admin/settings.php:663
 msgid "Detect server cache integrations already available for this site. Application exclusions remain active."
 msgstr "偵測本站已有的伺服器快取整合。應用程式排除規則會持續生效。"
+
+#: src/YSCacheUpkeep.php:361
+#, php-format
+msgid "OPcache is full. Ask your host to raise %1$s (now %2$s)."
+msgstr "OPcache 已經滿了。請主機商調高 %1$s（目前 %2$s）。"
+
+#: src/Admin/YSCacheAdmin.php:476
+msgid "Automatic resets take place only under PHP-FPM, at a moment when no other request is running. This server runs PHP in another way."
+msgstr "只有在 PHP-FPM 上、沒有其他請求的時候才會自動重設。這台伺服器用其他方式執行 PHP，所以不會自動重設。"

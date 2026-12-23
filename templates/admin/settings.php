@@ -319,6 +319,12 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             </label>
             <p class="description" id="ys-cache-share-devices-help"><?php esc_html_e( 'Off by default, because some themes and plugins print a different page for phones. Turn it on when your site is responsive and prints the same page for every device: each page is then rendered and stored once instead of twice, and phones get the version for computers. It helps most on sites with thousands of pages.', 'ys-cache' ); ?></p>
             <label class="ys-cache-switch">
+                <input name="cache_search" type="checkbox" role="switch" aria-describedby="ys-cache-search-help" <?php checked( ! empty( $settings['cache_search'] ) ); ?>>
+                <span class="ys-cache-switch-track" aria-hidden="true"></span>
+                <?php esc_html_e( 'Cache search results too', 'ys-cache' ); ?>
+            </label>
+            <p class="description" id="ys-cache-search-help"><?php esc_html_e( 'Off by default. Turn it on when searches are slow: each search gets its own copy for up to one hour, so the next visitor who searches for the same words does not wait. Results that show a changed product or post are cleared. Newly published content can take up to an hour to appear in results that are already cached. Logged-in members always search live. Search results have their own space and never push other pages out of the cache.', 'ys-cache' ); ?></p>
+            <label class="ys-cache-switch">
                 <input name="preload" type="checkbox" role="switch" aria-describedby="ys-cache-preload-help<?php echo $preloadStatus !== null || $earlyStats !== null ? ' ys-cache-preload-status' : ''; ?>" <?php checked( ! empty( $settings['preload'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Preload public pages (desktop and phone)', 'ys-cache' ); ?>
@@ -576,7 +582,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                             <option value="<?php echo (int) $hour; ?>" <?php selected( $hour, $upkeep['upkeep_hour'] ); ?>><?php echo esc_html( sprintf( '%02d:00', $hour ) ); ?></option>
                         <?php endfor; ?>
                     </select>
-                    <span class="description" id="ys-cache-upkeep-hour-help"><?php esc_html_e( 'Automatic cleaning takes place within three hours from this time (site time zone), at most once a day.', 'ys-cache' ); ?></span>
+                    <span class="description" id="ys-cache-upkeep-hour-help"><?php esc_html_e( 'Automatic cleaning takes place within three hours from this time (site time zone), at most once a day, except when Redis is about to run out of memory.', 'ys-cache' ); ?></span>
                 </label>
             </div>
             <h3>OPcache</h3>
@@ -605,7 +611,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <label><?php esc_html_e( 'Size that counts as full (MB)', 'ys-cache' ); ?>
                     <input name="object_limit_mb" type="number" min="<?php echo (int) \YangSheep\Cache\YSCacheUpkeep::MIN_LIMIT_MB; ?>" max="<?php echo (int) \YangSheep\Cache\YSCacheUpkeep::MAX_LIMIT_MB; ?>" step="1"
                         value="<?php echo (int) $upkeep['object_limit_mb']; ?>" aria-describedby="ys-cache-object-limit-help">
-                    <span class="description" id="ys-cache-object-limit-help"><?php esc_html_e( 'Only for a Redis server without a memory limit. With a limit, 90% of it counts as full. Redis that is about to run out of memory (97% of its limit, or four times this size) is cleaned at once, without waiting for the quiet hours.', 'ys-cache' ); ?></span>
+                    <span class="description" id="ys-cache-object-limit-help"><?php esc_html_e( 'Only for a Redis server without a memory limit. With a limit, 90% of it counts as full. Redis that is about to run out of memory (97% of its limit, or four times this size) or already refuses new data is cleaned without waiting for the quiet hours.', 'ys-cache' ); ?></span>
                 </label>
             </div>
         </section>

@@ -54,6 +54,13 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             $GLOBALS['fixture_pys_skip'][] = $args[1];
         }
     }
+    // 確定不寫入的請求撤掉它（YSCache::endSharedRender()）。
+    function remove_filter( $hook, $callback, $priority = 10 ) {
+        if ( $hook === 'pys_skip_session' ) {
+            $GLOBALS['fixture_pys_skip'] = array_filter( $GLOBALS['fixture_pys_skip'] ?? [], static fn ( $added ): bool => $added !== $callback );
+        }
+        return true;
+    }
     // 記下拿掉的動作（舊版 PixelYourSite 開 session 的 controllSessionStart）。
     function remove_action( ...$args ) {
         $GLOBALS['fixture_removed_actions'][] = $args;

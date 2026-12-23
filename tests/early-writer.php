@@ -157,7 +157,7 @@ namespace {
         function is_user_logged_in() { return $GLOBALS['path'] === '/logged-in/'; }
         function wp_is_mobile() { return false; }
         function is_404() { return $GLOBALS['path'] === '/missing/'; }
-        function is_search() { return false; }
+        function is_search() { return isset( $_GET['s'] ) || str_starts_with( $GLOBALS['path'], '/search/' ); }
         function is_feed() { return false; }
         function is_preview() { return false; }
         function is_trackback() { return false; }
@@ -2360,6 +2360,41 @@ namespace {
         $bypassed( $large, 'A page over the size limit' );
         expect_same( [ true, true, null ], [ strlen( $large['body'] ) > 2097152, str_ends_with( rtrim( $large['body'] ), '</html>' ), $stored( '/outer-large/' ) ], 'A page over the size limit is delivered whole and not stored' );
 
+        // 搜尋結果：預設不快取。開啟「搜尋結果也快取」後每個字詞各存一份，最多一小時；不記給預載。首頁清除時留著，也不影響還在渲染的搜尋。
+        $soapSearch = '/?s=%E8%82%A5%E7%9A%82&ct_post_type=post%3Aproduct';
+        $soapQuery = 'ct_post_type=post%3aproduct&s=%e8%82%a5%e7%9a%82';
+        $plainSearch = $fetch( $soapSearch );
+        $bypassed( $plainSearch, 'A search while the option is off' );
+        expect_same( [ 'query', null ], [ $header( $plainSearch, 'x-ys-cache-early' ), $stored( '/', 'd', $soapQuery ) ], 'Searches are not cached by default' );
+        $cacheSearches = static function ( bool $on ) use ( $root, $fetch, $nextSecond ): void {
+            $rows = json_decode( (string) file_get_contents( $root . '/db.json' ), true );
+            $rows['settings'] = json_encode( [ 'cache_search' => $on ] + json_decode( $rows['settings'], true ) );
+            file_put_contents( $root . '/db.json', json_encode( $rows ) );
+            expect_same( true, json_decode( $fetch( '/__setup/' )['body'], true )['synced'] ?? null, 'Sync the reader after changing the search option' );
+            $nextSecond();
+        };
+        $cacheSearches( true );
+        $seenBefore = (string) @file_get_contents( $root . '/seen.log' );
+        $searchMiss = $fetch( $soapSearch );
+        $searchHit = $fetch( '/?s=%e8%82%a5%e7%9a%82&ct_post_type=post:product&utm_source=line' );
+        expect_same( [ 'MISS', 'HIT', $searchMiss['body'], 3600 ], [ $header( $searchMiss, 'x-ys-cache' ), $header( $searchHit, 'x-ys-cache' ), $searchHit['body'], $stored( '/', 'd', $soapQuery )['ttl'] ?? null ],
+            'The next visitor who searches for the same words gets the same page for up to an hour' );
+        expect_same( $seenBefore, (string) @file_get_contents( $root . '/seen.log' ), 'Searches are not preloaded' );
+        expect_same( [ 'MISS', 'MISS', 'HIT' ], [ $header( $fetch( '/?s=oil' ), 'x-ys-cache' ), $header( $fetch( '/page/2/?s=oil' ), 'x-ys-cache' ), $header( $fetch( '/page/2/?s=oil' ), 'x-ys-cache' ) ],
+            'Every search and every page of its results has its own copy' );
+        expect_same( 60, ( $fetch( '/%E6%B8%85%E6%BD%94%E7%94%A8%E5%93%81/?s=oil' ) ? $stored( '/%e6%b8%85%e6%bd%94%e7%94%a8%e5%93%81/', 'd', 's=oil' )['ttl'] ?? null : null ), 'A shorter lifetime for the address still counts' );
+        $bypassed( $fetch( '/?post_type=product' ), 'A content type without a search' );
+        $bypassed( $fetch( '/?s=oil&orderby=price' ), 'A search with another parameter' );
+        $bypassed( $fetch( '/logged-in/?s=oil' ), 'A search of a member' );
+        expect_same( [ 'cookie', null ], [ $header( $fetch( $soapSearch, [ 'Cookie: wordpress_logged_in_x=1' ] ), 'x-ys-cache-early' ), $stored( '/logged-in/', 'd', 's=oil' ) ], 'Members always search themselves' );
+        expect_same( [ 'MISS', 'ok', null, 'HIT' ], [ $header( $fetch( '/' ), 'x-ys-cache' ), $fetch( '/__purge-page/?path=/' )['body'], $stored( '/' ), $header( $fetch( $soapSearch ), 'x-ys-cache' ) ],
+            'Clearing the home page keeps the searches' );
+        expect_same( [ 'MISS', true ], [ $header( $fetch( '/purged-during-render/?s=soap' ), 'x-ys-cache' ), is_array( $stored( '/purged-during-render/', 'd', 's=soap' ) ) ], 'A page that is cleared while a search renders does not stop the search from being stored' );
+        // 固定網址的搜尋沒有 s 參數：分不出來，也就不能另外放，照舊不寫入。
+        expect_same( [ 'BYPASS', 'BYPASS', null ], [ $header( $fetch( '/search/soap/' ), 'x-ys-cache' ), $header( $fetch( '/search/soap/' ), 'x-ys-cache' ), $stored( '/search/soap/' ) ], 'A search at /search/words/ is not stored' );
+        $cacheSearches( false );
+        expect_same( 'query', $header( $fetch( $soapSearch ), 'x-ys-cache-early' ), 'Searches go to WordPress again' );
+
         // Linguise 替每個語言抓原文頁：各存一份，原文頁的訪客仍拿到原文頁自己的副本。
         expect_same( true, json_decode( $fetch( '/__setup/?linguise=1' )['body'], true )['synced'] ?? null, 'Sync the reader on a Linguise site' );
         foreach ( [ 'fr' => [ 'Linguise-Original-Language: fr' ], 'zh-tw' => [] ] as $language => $extra ) {
@@ -2509,6 +2544,21 @@ namespace {
             expect_same( [ 'mode' => 'prefetch', 'eagerness' => 'moderate' ], json_decode( $fetch( '/__speculation-config/', [ $flag ] )['body'], true )['guest'] ?? null,
                 'Prefetch on hover with ' . $flag );
         }
+
+        // 搜尋結果裡的商品改變：只刪列出它的那幾份，其他搜尋照常命中；也不清那個路徑（多半是首頁）。
+        $cacheSearches( true );
+        expect_same( 'ok', $fetch( '/__purge-page/?path=/tagged/' )['body'], 'Only the searches of the page are cached' );
+        $nextSecond();
+        foreach ( [ '/tagged/?s=soap', '/tagged/?s=more', '/tagged-other/?s=oil' ] as $search ) {
+            expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( $search ), 'x-ys-cache' ), $header( $fetch( $search ), 'x-ys-cache' ) ], 'Store a search: ' . $search );
+        }
+        expect_same( 'ok', $fetch( '/__tags-changed/?tags=' . rawurlencode( $soap ) )['body'], 'Note a change of the product' );
+        file_put_contents( $tagFile(), implode( '', array_map( static fn ( array $line ): string => implode( "\t", [ sprintf( '%.3F', $line[0] - 100 ), ...array_slice( $line, 1 ) ] ) . "\n", $tagLines() ) ) );
+        file_put_contents( $tagEvents(), sprintf( "%.3F\t%s\n", microtime( true ) - 60, $soap ) );
+        $runTags( [ 'tagged ', 'schedule ys_cache_tagged_pages 60' ], 'Remove the searches that show the product' );
+        expect_same( [ null, null, true ], [ $stored( '/tagged/', 'd', 's=soap' ), $stored( '/tagged/', 'd', 's=more' ), is_array( $stored( '/tagged-other/', 'd', 's=oil' ) ) ], 'Only the searches that show it are gone' );
+        expect_same( [ 'MISS', 'HIT' ], [ $header( $fetch( '/tagged/?s=soap' ), 'x-ys-cache' ), $header( $fetch( '/tagged-other/?s=oil' ), 'x-ys-cache' ) ], 'The next visitor who searches gets fresh results at once' );
+        $cacheSearches( false );
 
         // 設定：新欄位、停用的舊欄位，以及儲存後同步讀取器設定。
         expect_same( [ 'saved' => true, 'early' => true, 'serve_cart_visitors' => false, 'preload' => false, 'ignore_params' => "campaign_ref\npartner",
