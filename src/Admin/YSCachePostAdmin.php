@@ -77,7 +77,7 @@ final class YSCachePostAdmin {
     /**
      * 儲存編輯頁「不要快取這個頁面」設定。
      * 只在表單送出有效 nonce（避免快速編輯或批次編輯誤刪既有設定）、非自動儲存／修訂版且具備權限時處理；
-     * 數值真的改變才寫入或刪除 meta，寫入時由 marked() 立刻清除這一頁的快取。
+     * 數值真的改變才寫入或刪除 meta，寫入時由 marked() 清除這一頁的快取。
      */
     public static function saveMetaBox( int $postId, $post = null ): void {
         if ( $postId <= 0 || ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) ||
@@ -110,7 +110,7 @@ final class YSCachePostAdmin {
     }
 
     /**
-     * 「不要快取這個頁面」剛被勾選（added_post_meta、updated_post_meta）：立刻清除這一頁，自動清除關著也一樣。不論從哪裡勾選
+     * 「不要快取這個頁面」剛被勾選（added_post_meta、updated_post_meta）：清除這一頁與它各語言的網址，自動清除關著也一樣。不論從哪裡勾選
      * （編輯頁、YS MCP、命令列、其他外掛），所以由 YSCache 在每個請求登記，不只後台。取消勾選不必清除：這一頁沒有副本。
      */
     public static function marked( $metaId, $postId, $key, $value = null ): void {
@@ -125,7 +125,13 @@ final class YSCachePostAdmin {
         if ( ! is_string( $url ) || $url === '' || wp_parse_url( $url, PHP_URL_QUERY ) !== null ) {
             return;
         }
-        // TranslatePress 各語言的網址是同一篇：一起清除。自動清除關著時，翻譯網址的副本才不會一直送到過期。
+        // 與內容變更走同一條路（YSCacheInvalidation）：請求結束時一次清除，一次勾很多頁不會逐頁連外；CDN 與主機層清不掉時會重試，
+        // 只能整站清除的也清得到。
+        if ( ! empty( YSCache::settings()['auto_purge'] ) ) {
+            do_action( 'ys_cache_purge_urls', $url );
+            return;
+        }
+        // 自動清除關著時那條路不動作：這裡直接清除一次，不重試。
         $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
         foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
             YSCache::purgePage( $address );

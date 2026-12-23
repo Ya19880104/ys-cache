@@ -6,7 +6,7 @@
 //   設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
 // - 電腦與手機共用一份（share_devices）：預設關閉；改變時清除頁面與 CDN。
 // - 搜尋結果也快取（cache_search）：預設關閉；只在提前快取，改變時不清 CDN。
-// - 「不要快取這個頁面」：不論從哪裡勾選，都立刻清掉那一頁（判斷本身見 tests/post-admin.php）。
+// - 「不要快取這個頁面」：不論從哪裡勾選，每個請求都會清掉那些頁面，CDN 只排一筆工作；自動清除關著也一樣（判斷本身見 tests/post-admin.php）。
 
 namespace YangSheep\Cache {
     function opcache_reset(): bool {
@@ -32,6 +32,7 @@ namespace {
     use YangSheep\Cache\YSCacheCli;
     use YangSheep\Cache\YSCacheEarly;
     use YangSheep\Cache\YSCacheEarlyStore;
+    use YangSheep\Cache\YSCacheInvalidation;
     use YangSheep\Cache\YSCachePreload;
     use YangSheep\Cache\YSCacheSiteHealth;
     use YangSheep\Cache\YSCacheStorage;
@@ -75,8 +76,8 @@ namespace {
     } );
 
     final class WP_Post {
-        public int $ID = 42;
         public string $post_type = 'page';
+        public function __construct( public int $ID = 42 ) {}
     }
 
     final class JsonResponse extends RuntimeException {
@@ -102,6 +103,7 @@ namespace {
     function wp_check_invalid_utf8( $value ) { return (string) $value; }
     function sanitize_text_field( $value ) { return trim( strip_tags( (string) $value ) ); }
     function sanitize_key( $value ) { return strtolower( (string) $value ); }
+    function sanitize_email( $value ) { return (string) $value; }
     function wp_json_encode( $value ) { return json_encode( $value ); }
     function wp_generate_uuid4() { return bin2hex( random_bytes( 16 ) ); }
     function wp_salt( $scope = 'auth' ) { return 'upkeep-salt'; }
@@ -114,7 +116,19 @@ namespace {
     function add_action( $hook, $callback, $priority = 10, $args = 1 ) { $GLOBALS['actions'][ $hook ][ $priority ][] = $callback; }
     function add_filter( $hook, $callback, $priority = 10, $args = 1 ) {}
     function apply_filters( $hook, $value, ...$args ) { return $value; }
-    function do_action( $hook, ...$args ) {}
+    function do_action( $hook, ...$args ) {
+        foreach ( $hook === 'ys_cache_purge_urls' ? $GLOBALS['actions'][ $hook ][10] ?? [] : [] as $callback ) {
+            $callback( ...$args );
+        }
+    }
+    function wp_safe_remote_request( $url, $args ) {
+        $GLOBALS['http'][] = json_decode( $args['body'], true );
+        return [ 'code' => 200, 'body' => '{"success":true}' ];
+    }
+    function wp_remote_retrieve_response_code( $response ) { return $response['code']; }
+    function wp_remote_retrieve_body( $response ) { return $response['body']; }
+    function wp_remote_retrieve_header( $response, $name ) { return 'application/json'; }
+    function is_wp_error( $value ) { return false; }
     function wp_send_json_success( $data ) { throw new JsonResponse( true, (array) $data ); }
     function wp_send_json_error( $data, $status = 400 ) { throw new JsonResponse( false, (array) $data ); }
     function get_option( $name, $default = false ) {
@@ -136,9 +150,9 @@ namespace {
     function wp_installing() { return false; }
     function _get_cron_array() { return []; }
     function plugin_basename( $file ) { return 'ys-cache/ys-cache.php'; }
-    function get_post( $id ) { return $id === 42 ? new WP_Post() : null; }
+    function get_post( $id ) { return in_array( $id, [ 42, 43 ], true ) ? new WP_Post( $id ) : null; }
     function is_post_publicly_viewable( $post ) { return true; }
-    function get_permalink( $post ) { return home_url( '/members/' ); }
+    function get_permalink( $post ) { return home_url( $post->ID === 42 ? '/members/' : '/staff/' ); }
     function wp_get_upload_dir() { return [ 'baseurl' => home_url( '/wp-content/uploads' ) ]; }
     function is_customize_preview() { return false; }
     function doing_action( $hook ) { return false; }
@@ -307,15 +321,41 @@ namespace {
     expect_same( [ true, true ], [ YSCache::settings( true )['cache_search'], YSCacheEarly::config( YSCache::settings(), true )['cache_search'] ], 'the option reaches the early cache' );
     expect_same( [ true, true, false ], $change( [ 'cache_search' => false ] ), 'and again when it is turned off' );
 
-    // 「不要快取這個頁面」：YS MCP、命令列與其他外掛直接改文章欄位，每個請求都要聽得到；只清這一頁。
-    $generation = static fn ( string $path ): ?array => YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $path );
-    foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $hook ) {
+    // 「不要快取這個頁面」：YS MCP、命令列與其他外掛直接改文章欄位，每個請求都要聽得到；只清勾選的頁面。
+    $layer = array_replace( $layer, [ 'provider' => 'cloudflare', 'zone_id' => str_repeat( 'a', 32 ), 'scope' => 'all', 'hostname' => '' ] );
+    expect_same( true, YSCache::save( [ 'auto_purge' => false, 'providers' => [ 'cdn' => [ $layer ] ] ] ), 'a CDN that keeps the pages, automatic purges off' );
+    $mark = static function ( int $post, string $hook ): void {
         $listeners = array_filter( $GLOBALS['actions'][ $hook ][10] ?? [], static fn ( $callback ): bool => $callback === [ YSCachePostAdmin::class, 'marked' ] );
         expect_same( 1, count( $listeners ), 'every request listens to ' . $hook );
-        $before = [ $generation( '/members/' ), $generation( '/shop/' ) ];
-        array_values( $listeners )[0]( 1, 42, YSCache::NEVER_CACHE_META, '1' );
-        expect_same( [ true, true ], [ $generation( '/members/' ) !== $before[0], $generation( '/shop/' ) === $before[1] ], 'the marked page is cleared at once, the others stay' );
+        array_values( $listeners )[0]( 1, $post, YSCache::NEVER_CACHE_META, '1' );
+    };
+    $pages = [ '/members/', '/staff/', '/shop/' ];
+    $seen = null;
+    $changed = static function () use ( $pages, &$seen ): array {
+        $now = array_map( static fn ( string $path ): ?array => YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $path ), $pages );
+        $result = array_map( static fn ( ?array $old, ?array $new ): bool => $old !== $new, $seen ?? $now, $now );
+        $seen = $now;
+        return $result;
+    };
+    $changed();
+    $GLOBALS['http'] = [];
+    $mark( 42, 'added_post_meta' );
+    expect_same( [ [ true, false, false ], [ [ 'files' => [ home_url( '/members/' ) ] ] ] ], [ $changed(), $GLOBALS['http'] ], 'automatic purges off: the marked page is cleared at once, on the CDN too' );
+    // 自動清除開著：同一個請求勾的頁面在請求結束時一次清除，CDN 只排一筆工作，勾選當下不連外。
+    expect_same( true, YSCache::save( [ 'auto_purge' => true, 'providers' => [ 'cdn' => [ $layer ] ] ] ), 'automatic purges on' );
+    $changed();
+    $GLOBALS['http'] = [];
+    unset( $wpdb->rows['stock_purge_pending'] );
+    $mark( 42, 'added_post_meta' );
+    $mark( 43, 'updated_post_meta' );
+    foreach ( $GLOBALS['actions']['shutdown'][ PHP_INT_MAX ] as $callback ) {
+        if ( is_array( $callback ) && $callback[0] instanceof YSCacheInvalidation ) {
+            $callback();
+        }
     }
+    $queued = array_keys( json_decode( $wpdb->rows['stock_purge_pending'] ?? '[]', true )['urls'] ?? [] );
+    expect_same( [ [ true, true, false ], [ home_url( '/members/' ), home_url( '/staff/' ) ], [] ], [ $changed(), $queued, $GLOBALS['http'] ],
+        'automatic purges on: both marked pages are cleared, and the CDN gets one job for them that is retried' );
 
     // 設定頁的說明。
     $GLOBALS['options'][ YSCacheUpkeep::OPTION ] = [

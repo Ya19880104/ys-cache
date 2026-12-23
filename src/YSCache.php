@@ -119,7 +119,7 @@ final class YSCache {
         add_action( 'litespeed_control_finalize', [ $this, 'limitLiteSpeedTtl' ], PHP_INT_MAX, 0 );
 
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ], [ self::class, 'ownAddress' ] ) )->register();
-        // 「不要快取這個頁面」可能在後台以外勾選（YS MCP、命令列、其他外掛）：每個請求都要立刻清掉那一頁。
+        // 「不要快取這個頁面」可能在後台以外勾選（YS MCP、命令列、其他外掛）：每個請求都要清掉那一頁。
         foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $hook ) {
             add_action( $hook, [ YSCachePostAdmin::class, 'marked' ], 10, 4 );
         }

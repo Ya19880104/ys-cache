@@ -5,10 +5,16 @@ namespace YangSheep\Cache {
     final class YSCache {
         public const NEVER_CACHE_META = '_ys_cache_never_cache';
         public static array $purgedUrls = [];
+        /** 設定「內容變更時自動清除」。 */
+        public static bool $autoPurge = false;
         public static array $purgeResults = [
             [ 'layer' => 'YS CACHE', 'status' => 'ok', 'message' => 'This page’s HTML cache was cleared.', 'http' => 0 ],
             [ 'layer' => 'Cloudflare', 'status' => 'ok', 'message' => 'Purged 1 URL.', 'http' => 200 ],
         ];
+
+        public static function settings(): array {
+            return [ 'auto_purge' => self::$autoPurge ];
+        }
 
         public static function purgePage( string $url ): array {
             self::$purgedUrls[] = $url;
@@ -84,6 +90,7 @@ namespace {
     }
     function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['actions'][ $hook ][] = $cb; }
     function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['filters'][ $hook ][] = $cb; }
+    function do_action( $hook, ...$args ) { $GLOBALS['fired'][] = [ $hook, ...$args ]; }
     function add_meta_box( $id, $title, $cb, $screen, $context, $priority ) {
         $GLOBALS['metaboxes'][] = compact( 'id', 'title', 'screen', 'context', 'priority' );
     }
@@ -270,7 +277,7 @@ namespace {
     expect_same( false, isset( $GLOBALS['meta'][10]['_ys_cache_never_cache'] ), 'Unchecking deletes _ys_cache_never_cache meta' );
     expect_same( [], YSCache::$purgedUrls, 'Unchecking does not purge' );
 
-    // 勾選 → 存成 '1' 並立即呼叫 YSCache::purgePage()。
+    // 勾選 → 存成 '1' 並清除那一頁。自動清除關著（這裡與以下各項）：直接呼叫 YSCache::purgePage()。
     $_POST = [ 'ys_cache_post_options_nonce' => 'nonce:ys_cache_post_options_10', 'ys_cache_never_cache' => '1' ];
     YSCachePostAdmin::saveMetaBox( 10, $GLOBALS['posts'][10] );
     expect_same( '1', $GLOBALS['meta'][10]['_ys_cache_never_cache'] ?? '', 'Checking saves _ys_cache_never_cache = 1' );
@@ -315,7 +322,21 @@ namespace {
         unset( $GLOBALS['meta'][ $id ] );
         update_post_meta( $id, '_ys_cache_never_cache', '1' );
     }
-    expect_same( [], YSCache::$purgedUrls, 'Other values, other fields, drafts, non-public types, plain addresses and missing posts purge nothing' );
+    expect_same( [ [], [] ], [ YSCache::$purgedUrls, $GLOBALS['fired'] ?? [] ], 'Other values, other fields, drafts, non-public types, plain addresses and missing posts purge nothing' );
+
+    // 自動清除開著（預設）：與內容變更走同一條路（YSCacheInvalidation）。請求結束時一次清除，一次勾很多頁不會逐頁連外；外層快取清不掉時會重試，
+    // 只能整站清除的也清得到。各語言的網址由那條路加上。
+    YSCache::$autoPurge = true;
+    $GLOBALS['translations'] = [ 'https://store.example.test/hello-world/' => [ 'https://store.example.test/en/hello-world/' ] ];
+    foreach ( [ 10, 11, 12, 13, 15, 999 ] as $id ) {
+        unset( $GLOBALS['meta'][ $id ] );
+        update_post_meta( $id, '_ys_cache_never_cache', '1' );
+    }
+    update_post_meta( 11, '_ys_cache_never_cache', '0' );
+    expect_same( [ [ [ 'ys_cache_purge_urls', 'https://store.example.test/hello-world/' ], [ 'ys_cache_purge_urls', 'https://store.example.test/landing/' ] ], [] ],
+        [ $GLOBALS['fired'] ?? [], YSCache::$purgedUrls ], 'With automatic purges on, the marked pages are handed to the purge of this request' );
+    YSCache::$autoPurge = false;
+    unset( $GLOBALS['translations'] );
     $GLOBALS['can_manage'] = $GLOBALS['can_edit'] = true;
     YSCache::$purgedUrls = [ 'https://store.example.test/hello-world/' ];
 
