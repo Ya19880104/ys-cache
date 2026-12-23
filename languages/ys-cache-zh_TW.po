@@ -2215,3 +2215,9 @@ msgstr "OPcache 已經滿了。請主機商調高 %1$s（目前 %2$s）。"
 #: src/Admin/YSCacheAdmin.php:476
 msgid "Automatic resets take place only under PHP-FPM, at a moment when no other request is running. This server runs PHP in another way."
 msgstr "只有在 PHP-FPM 上、沒有其他請求的時候才會自動重設。這台伺服器用其他方式執行 PHP，所以不會自動重設。"
+
+msgid "Preload opened the public pages, but none of them could be stored, so every visitor waits for WordPress. The YS CACHE settings page shows what happened to each page."
+msgstr "預載已打開公開頁面，但沒有一頁能存進快取，所以每位訪客都要等 WordPress 產生頁面。YS CACHE 設定頁列出了每一頁的情況。"
+
+msgid "None of the public pages could be stored, so every visitor waits for WordPress. The list below shows what happened to each page."
+msgstr "沒有任何一個公開頁面能存進快取，所以每位訪客都要等 WordPress 產生頁面。下面的清單列出了每一頁的情況。"

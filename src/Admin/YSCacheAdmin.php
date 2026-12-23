@@ -631,6 +631,11 @@ final class YSCacheAdmin {
                         ) );
                     ?></p>
                 <?php endif; ?>
+                <?php if ( self::preloadSupports( 'nothingStored' ) && YSCachePreload::nothingStored( $preloadStatus ) ) : ?>
+                    <div class="notice notice-warning inline" data-preload-nothing-stored><p><?php
+                        esc_html_e( 'None of the public pages could be stored, so every visitor waits for WordPress. The list below shows what happened to each page.', 'ys-cache' );
+                    ?></p></div>
+                <?php endif; ?>
                 <?php
                 $preloadQuery = is_array( $preloadStatus['query'] ?? null ) ? $preloadStatus['query'] : null;
                 $preloadQueryCount = $preloadQuery !== null ? max( 0, (int) $preloadQuery['count'] ) : 0;

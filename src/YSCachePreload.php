@@ -810,6 +810,18 @@ final class YSCachePreload {
     }
 
     /**
+     * 最近一次整批預載打開過每個公開頁面，卻一頁也沒存進快取（例如別的外掛在每一頁印出只屬於單一訪客的內容）：整個網站等於沒有
+     * 快取，設定頁與網站健康都要提醒。PixelYourSite 讓預載暫停時，覆蓋率是暫停前的舊結果，不算。
+     *
+     * @param array $status status() 的結果
+     */
+    public static function nothingStored( array $status ): bool {
+        $coverage = $status['coverage'] ?? null;
+        return is_array( $coverage ) && $coverage['paths'] > 0 && $coverage['desktop'] === 0 && $coverage['phone'] === 0
+            && ( $status['last_failure'] ?? null ) !== self::PAUSED_PIXELYOURSITE;
+    }
+
+    /**
      * 這個項目（YSCacheEarlyStore::read()）還夠新，這一輪不必重新產生。門檻（timing()）依副本實際的壽命計算：ttl_paths 可以替路徑設
      * 較短的壽命，頁面裡的 nonce 也可能讓這一頁存得更短（YSCacheEarly::ttl()），用網站的壽命算的話這些頁面每一輪都會重做。
      * 安全政策（$policy）改變後讀取器拒送舊副本，所以也不算新鮮。

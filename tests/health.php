@@ -4,6 +4,7 @@
 // - 頁面快取：關閉、本機快取沒開提前快取、WP_CACHE 沒開、drop-in 不是我們的、提前快取沒在運作，都標「建議改善」並說明原因；正常標 good。
 //   YS CLOUD、Nginx、LiteSpeed 快取 HTML 時說明由誰快取（本機快取的開關關著也一樣）。別的頁面快取外掛在運作時說明它讓 YS CACHE 讓開。
 //   CDN 快取 HTML、TranslatePress 自動偵測語言或多站台時提前快取本來就不用：不要求 WP_CACHE 或換掉 drop-in。
+//   提前快取在運作、整批預載卻沒有一頁存得進去時（YSCachePreload::nothingStored()）標「建議改善」。
 // - 兩項檢查都不在 WP-Cron 裡跑（skip_cron）。
 // - 背景工作：逾時超過門檻標「建議改善」並列出每項工作；說明 DISABLE_WP_CRON、主機排程與最近一次補作業。
 // - 輸出的說明已經跳脫。
@@ -56,6 +57,17 @@ namespace YangSheep\Cache {
 
         public static function active( array $settings ): bool {
             return $GLOBALS['active'];
+        }
+    }
+
+    final class YSCachePreload {
+        public static function status(): array {
+            $GLOBALS['computed']++;
+            return [ 'coverage' => $GLOBALS['coverage'] ];
+        }
+
+        public static function nothingStored( array $status ): bool {
+            return $status['coverage'] === 'nothing stored';
         }
     }
 
@@ -178,6 +190,16 @@ namespace {
     expect_contains( 'not running', $result['description'], 'Not running reason' );
     $result = $check( [ 'enabled' => true, 'early' => true ] );
     expect_same( [ 'good', 'blue', '<p>The page cache is running.</p>' ], [ $result['status'], $result['badge']['color'], $result['description'] ], 'Everything is fine' );
+    // 提前快取在運作，但預載打開的公開頁面一頁也存不進去：整個網站等於沒有快取，不能說一切正常。
+    $GLOBALS['coverage'] = 'nothing stored';
+    $result = $check( [ 'enabled' => true, 'early' => true, 'preload' => true ] );
+    expect_same( [ 'recommended', 'orange' ], [ $result['status'], $result['badge']['color'] ], 'A site where no page can be stored is worth a look' );
+    expect_contains( 'none of them could be stored', $result['description'], 'The reason is explained' );
+    // 關掉預載時沒有新的結果可看；別的原因讓提前快取沒有運作時只說那一個。
+    expect_same( 'good', $check( [ 'enabled' => true, 'early' => true, 'preload' => false ] )['status'], 'Preload is off, so its old result says nothing' );
+    expect_same( false, str_contains( $check( [ 'enabled' => true, 'early' => true, 'preload' => true ], true, false )['description'], 'none of them' ), 'Only the first reason is shown' );
+    $GLOBALS['coverage'] = null;
+    expect_same( 'good', $check( [ 'enabled' => true, 'early' => true, 'preload' => true ] )['status'], 'Pages are stored' );
     foreach ( [ 'label', 'status', 'badge', 'description', 'actions', 'test' ] as $field ) {
         expect_same( true, array_key_exists( $field, $result ), 'The result has the field ' . $field );
     }

@@ -212,6 +212,17 @@ expect_same( false, YSCacheAdmin::preloadStatusActive( array_replace( $baseStatu
 expect_same( true, str_contains( YSCacheAdmin::preloadStatusHtml( $baseSettings, array_replace( $baseStatus, [ 'pending' => 3 ] ), null, null, false ), 'data-preload-active="0"' ),
     'The status box marks polling off while the early cache is not running' );
 
+// 整批預載打開了每個公開頁面，卻一頁也沒存進去（例如每一頁都印著只屬於單一訪客的內容）：整個網站等於沒有快取，另外顯示提醒。
+$coverage = static fn ( int $paths, int $desktop, int $phone ): array => array_replace( $baseStatus, [ 'coverage' => [ 'at' => 1_800_000_000, 'paths' => $paths, 'desktop' => $desktop, 'phone' => $phone, 'skipped' => $paths - $desktop ] ] );
+foreach ( [ 'nothing' => [ 12, 0, 0, true ], 'desktop only' => [ 12, 1, 0, false ], 'phone only' => [ 12, 0, 1, false ], 'all' => [ 12, 12, 12, false ], 'no address' => [ 0, 0, 0, false ] ] as $case => [ $paths, $desktop, $phone, $expected ] ) {
+    $status = $coverage( $paths, $desktop, $phone );
+    expect_same( [ $expected, $expected ], [ YSCachePreload::nothingStored( $status ),
+        str_contains( YSCacheAdmin::preloadStatusHtml( $baseSettings, $status, $earlyStats, null, true ), 'data-preload-nothing-stored' ) ], 'Warn when no page could be stored: ' . $case );
+}
+expect_same( [ false, false ], [ YSCachePreload::nothingStored( $baseStatus ), YSCachePreload::nothingStored( [] ) ], 'No full preload has finished yet' );
+expect_same( false, str_contains( YSCacheAdmin::preloadStatusHtml( $baseSettings, array_replace( $coverage( 12, 0, 0 ), [ 'last_failure' => [ 'reason' => 'pixelyoursite' ] ] ), $earlyStats, null, true ), 'data-preload-nothing-stored' ),
+    'A paused preload keeps an old result: only the pause is explained' );
+
 // 三、wp_ajax_ys_cache_preload_status：權限、nonce、且回傳與 preloadStatusHtml() 完全相同的 HTML。
 $callAjaxStatus = static function (): PreloadAdminJson {
     try {

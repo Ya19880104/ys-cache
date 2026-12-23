@@ -40,7 +40,7 @@ final class YSCacheSiteHealth {
      * YS CACHE 讓開（與設定頁頂端的提醒相同：YSCache::serveOrCapture() 這時不論誰快取 HTML 都不寫入、也不送出讓 CDN 或伺服器
      * 快取的標頭）；提前快取該運作時，WP_CACHE、drop-in 是不是我們的、提前快取是否運作。CDN 快取 HTML、TranslatePress 自動偵測
      * 語言或多站台時，提前快取的開關不論開關都不會運作（YSCacheEarly::wanted()），本機快取照常運作，不要求打開它、開 WP_CACHE
-     * 或換掉 drop-in。
+     * 或換掉 drop-in。提前快取在運作，但預載打開的公開頁面一頁也存不進去時（YSCachePreload::nothingStored()），也不能說一切正常。
      */
     public static function pageCache(): array {
         $settings = YSCache::settings();
@@ -73,6 +73,8 @@ final class YSCacheSiteHealth {
                 $problems[] = __( 'wp-content/advanced-cache.php is not the YS CACHE file. Another caching plugin may have replaced it.', 'ys-cache' );
             } elseif ( ! YSCacheEarly::active( $settings ) ) {
                 $problems[] = __( 'The early cache is not running: the site address may not use HTTPS, or the cache storage folder cannot be used.', 'ys-cache' );
+            } elseif ( ! empty( $settings['preload'] ) && YSCachePreload::nothingStored( YSCachePreload::status() ) ) {
+                $problems[] = __( 'Preload opened the public pages, but none of them could be stored, so every visitor waits for WordPress. The YS CACHE settings page shows what happened to each page.', 'ys-cache' );
             }
         }
         $result = self::result( 'ys_cache_page_cache', __( 'YS CACHE page cache', 'ys-cache' ), $problems === [] );
