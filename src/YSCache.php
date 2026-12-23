@@ -69,6 +69,8 @@ final class YSCache {
     private bool $htmlCapture = false;
     /** wp 階段已檢查過別名與 YS CART 參數形狀（reviewSharedRender()）。 */
     private bool $sharedRenderReviewed = false;
+    /** 共用渲染期間從 $_COOKIE 拿掉的「最近看過的商品」（hideViewed()），值與訪客送來時相同。 */
+    private static array $viewed = [];
 
     public static function instance(): self {
         return self::$instance ??= new self();
@@ -868,7 +870,7 @@ final class YSCache {
             // 這時 WordPress 已替 $_SERVER、$_GET 與 $_COOKIE 加上魔術引號：去掉後才是瀏覽器送來的值，參數值含 \ ' " 時鍵才正確。
             // 外掛在 init 才寫進 $_COOKIE 的 cookie（例如 Simple Membership 替新訪客產生的 swpm_session）不是訪客帶來的，不算（sentCookies()）。
             $cookies = YSCacheEarlyRequest::sentCookies( wp_unslash( $_COOKIE ), (string) wp_unslash( $_SERVER['HTTP_COOKIE'] ?? '' ), YSCacheEarly::config( $settings ) );
-            $request = YSCacheEarlyRequest::writerPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), $cookies, YSCacheEarly::config( $settings ) );
+            $request = YSCacheEarlyRequest::writerPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), $cookies, YSCacheEarly::config( $settings ), self::viewedCookies() );
             // PHP 實際交給應用程式的參數必須與快取鍵相同（max_input_vars 等上限會讓 PHP 漏掉參數，頁面就不是這個鍵的內容）。
             if ( $request !== null && ! YSCacheEarlyRequest::queryMatches( (string) ( $request['query'] ?? '' ), (array) wp_unslash( $_GET ) ) ) {
                 $request = null;
@@ -898,7 +900,7 @@ final class YSCache {
             // 空購物車的迷你購物車片段（WooCommerce 在 template_redirect 處理 wc-ajax）：回應給所有空購物車的訪客共用，
             // 同樣不讓 PixelYourSite 開 session（它在 wp 開）。購物車是否真的是空的，等 WooCommerce 載入購物車後再確認。
             $fragments = $request === null && ! $forged && ! is_user_logged_in()
-                ? YSCacheEarlyRequest::fragmentsWriterPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), $cookies, YSCacheEarly::config( $settings ) )
+                ? YSCacheEarlyRequest::fragmentsWriterPath( YSCacheEarlyRequest::visitorServer( wp_unslash( $_SERVER ) ), $cookies, YSCacheEarly::config( $settings ), self::viewedCookies() )
                 : null;
             // 與頁面相同的請求層排除（earlyEligible()）：首頁列在排除路徑、依訪客所在地計價或換幣別的商店、站方以
             // ys_cache_allow_request 否決的請求、WooCommerce「即將推出」模式、外掛讓未登入訪客各有自己的 nonce、另一個快取外掛仍在作用。
@@ -916,7 +918,7 @@ final class YSCache {
                 // 與頁面寫入端相同（captureEarly()）：共用的回應不帶觸發者的 Referer。wp_get_referer() 先讀 _wp_http_referer，
                 // 外掛可能把它印成片段裡的「繼續購物」連結。WooCommerce 在 template_redirect 才處理 wc-ajax，這裡拿掉來得及。
                 unset( $_SERVER['HTTP_REFERER'], $_REQUEST['_wp_http_referer'], $_POST['_wp_http_referer'], $_GET['_wp_http_referer'] );
-                self::startSharedRender( $settings );
+                self::startSharedRender( $settings, false );
                 add_action( 'wc_ajax_get_refreshed_fragments', [ $this, 'captureFragments' ], 0, 0 );
             }
         }
@@ -1057,19 +1059,46 @@ final class YSCache {
 
     /**
      * 這次渲染會給所有訪客共用：不讓 PixelYourSite 開 session；電腦與手機共用一份（share_devices）時一律當成電腦，存下的內容才不會隨
-     * 第一個訪客的裝置而變。
+     * 第一個訪客的裝置而變；訪客最近看過的商品不讓外掛看到，頁面才不會印出來。WooCommerce 與外掛在 template_redirect 把目前的商品加進
+     * 訪客的清單再送回去，所以頁面（$page）的那一段放回原本的清單，不然他的清單會只剩這一件；迷你購物車片段就在那時產生，不放回去。
      */
-    private static function startSharedRender( array $settings ): void {
+    private static function startSharedRender( array $settings, bool $page = true ): void {
         add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
         if ( ! empty( $settings['share_devices'] ) ) {
             add_filter( 'wp_is_mobile', [ YSCacheEarlyRequest::class, 'sharedDevice' ], PHP_INT_MAX );
         }
+        self::hideViewed();
+        if ( $page ) {
+            add_action( 'template_redirect', [ self::class, 'showViewed' ], PHP_INT_MIN, 0 );
+            add_action( 'template_redirect', [ self::class, 'hideViewed' ], PHP_INT_MAX, 0 );
+        }
     }
 
-    /** 確定不會寫入的請求：恢復原狀，頁面照常依訪客的裝置與 session 產生。 */
+    /** 確定不會寫入的請求：恢復原狀，頁面照常依訪客的裝置、session 與看過的商品產生。 */
     public static function endSharedRender(): void {
         remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
         remove_filter( 'wp_is_mobile', [ YSCacheEarlyRequest::class, 'sharedDevice' ], PHP_INT_MAX );
+        remove_action( 'template_redirect', [ self::class, 'showViewed' ], PHP_INT_MIN );
+        remove_action( 'template_redirect', [ self::class, 'hideViewed' ], PHP_INT_MAX );
+        self::showViewed();
+        self::$viewed = [];
+    }
+
+    /** 共用渲染期間拿掉的 cookie 名稱。更新外掛後的兩秒內，OPcache 可能還留著舊版的 YSCacheEarlyRequest，它沒有這份清單，也不接受這些訪客。 */
+    private static function viewedCookies(): array {
+        return defined( YSCacheEarlyRequest::class . '::VIEWED_COOKIES' ) ? YSCacheEarlyRequest::VIEWED_COOKIES : [];
+    }
+
+    /** 從 $_COOKIE 拿掉訪客最近看過的商品。記下訪客送來的值：showViewed() 放回去，寫入前也確認頁面沒有從別的地方印出它（外掛更早就讀走）。 */
+    public static function hideViewed(): void {
+        $names = array_flip( self::viewedCookies() );
+        self::$viewed += array_intersect_key( $_COOKIE, $names );
+        $_COOKIE = array_diff_key( $_COOKIE, $names );
+    }
+
+    /** 放回 hideViewed() 拿掉的 cookie。 */
+    public static function showViewed(): void {
+        $_COOKIE = self::$viewed + $_COOKIE;
     }
 
     /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */
@@ -1103,6 +1132,7 @@ final class YSCache {
     public function captureFragments(): void {
         $cart = $this->fragmentsRequest !== null && function_exists( 'WC' ) ? ( WC()->cart ?? null ) : null;
         if ( ! is_object( $cart ) || ! is_callable( [ $cart, 'is_empty' ] ) || ! $cart->is_empty() ) {
+            self::endSharedRender();
             return;
         }
         $settings = self::settings();
@@ -1129,7 +1159,7 @@ final class YSCache {
         if ( $html === null || $ttl <= 0 || headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() ||
             YSCacheIntegrations::nonceVariant() === null ||
             ! self::fragmentsVaryAllowed( headers_list() ) || self::fragmentsStateCookie( $settings, $content ) ||
-            YSCacheIntegrations::printsRequestIdentity( $content, $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
+            YSCacheIntegrations::printsRequestIdentity( $content, self::$viewed + $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
             ! YSCacheIntegrations::shareableHtml( $html ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
             return;
         }
@@ -2190,7 +2220,7 @@ final class YSCache {
      */
     private function earlyHtmlAllowed( string $html ): bool {
         return self::isCompleteHtml( $html ) && YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::shareableHtml( $html ) && ! self::readVisitorSession() &&
-            ! YSCacheIntegrations::printsRequestIdentity( $html, $_COOKIE, YSCachePreload::isPreloadRequest() ? self::pageServer() : $_SERVER,
+            ! YSCacheIntegrations::printsRequestIdentity( $html, self::$viewed + $_COOKIE, YSCachePreload::isPreloadRequest() ? self::pageServer() : $_SERVER,
                 isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) &&
             // 另外快取的參數值不合格就不必再比對追蹤參數（較便宜的檢查先跑）。
             YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ), $html ) &&

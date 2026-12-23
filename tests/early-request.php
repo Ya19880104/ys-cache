@@ -177,6 +177,10 @@ expect_same( true, Request::strippable( $tracked, [], $stripConfig, '/sale/' ), 
 expect_same( true, Request::strippable( $tracked, [ '_ga' => 'GA1.1.1.1', '_fbp' => 'fb.1', Request::EMPTY_CART_COOKIE => str_repeat( 'a', 32 ) ], $stripConfig, '/sale/' ), 'Strip with analytics cookies only' );
 // PHP session cookie 的訪客也可能寫入（寫入端在輸出時確認渲染沒有開啟這個 session）。
 expect_same( true, Request::strippable( $tracked, [ (string) ini_get( 'session.name' ) => 'abc', '_ga' => 'GA1.1.1.1' ], $stripConfig, '/sale/' ), 'Strip for a PHP session visitor' );
+$sessionName = (string) ini_set( 'session.name', 'MYSESSID' );
+expect_same( [ true, false ], [ Request::strippable( $tracked, [ 'MYSESSID' => 'abc' ], $stripConfig, '/sale/' ), Request::strippable( $tracked, [ $sessionName => 'abc' ], $stripConfig, '/sale/' ) ],
+    'The session cookie has the name that PHP uses on this server' );
+ini_set( 'session.name', $sessionName );
 expect_same( true, Request::strippable( $tracked, [ 'woocommerce_geo_hash' => '84de8e2b14bb' ], $stripConfig, '/sale/' ), 'Strip for a visitor with the WooCommerce geolocation cookie' );
 // 來源歸因與廣告標籤自己設的 cookie：YS CART 的 ys_ec_src_attr 與瀏覽器自己記的 ys_ec_src_attr_js（從外站或帶活動參數進站的每位訪客都有，
 // 只在結帳時讀取）、TikTok 像素、LINE Tag。
@@ -628,6 +632,34 @@ foreach ( [ 'pll_language', 'linguise_lang', 'WG_CHOOSE_ORIGINAL', 'gt_auto_swit
     expect_same( [ true, 'd', $fragmentsKey ], [ Request::strippable( $tracked, [ $name => 'zh' ], $stripConfig, '/sale/' ), Request::writerPath( $request, [ $name => 'zh' ], $config )['variant'] ?? null,
         Request::fragmentsWriterPath( $fragmentsServer, [ $name => 'zh' ], $fragmentsConfig ) ], 'Write for a returning visitor with the language cookie ' . $name );
 }
+// 第三方腳本在瀏覽器裡設的識別碼（BROWSER_COOKIES）：WiserReview 評論工具、Brevo 的追蹤腳本、WPForms、Advanced WC Analytics。
+// 回訪的訪客都帶著它們；頁面與一般訪客相同，照常補上快取。
+// 最近看過的商品（VIEWED_COOKIES）：看過一件商品之後就有。PHP 會讀，寫入端說它會先拿掉（YSCache::startSharedRender()）時才照樣補上快取。
+$viewed = [ 'woocommerce_recently_viewed', 'se-recently-viewed-products' ];
+$browser = [ 'WR_UNQ_VID', 'WR_ACT_ARR', 'sib_cuid', '_wpfuuid', 'awca_ga4_session_id', ...$viewed ];
+$stores = static fn ( array $cookies, array $hidden = [ 'woocommerce_recently_viewed', 'se-recently-viewed-products' ] ): array => [ Request::strippable( $tracked, $cookies, $stripConfig, '/sale/' ),
+    Request::writerPath( $request, $cookies, $config, $hidden )['variant'] ?? null, Request::fragmentsWriterPath( $fragmentsServer, $cookies, $fragmentsConfig, $hidden ) ];
+expect_same( $viewed, Request::VIEWED_COOKIES, 'The names a shared render hides' );
+foreach ( $browser as $name ) {
+    // 更新外掛後的兩秒內，OPcache 可能還留著舊版的 YSCache：它不會先拿掉清單，也沒有說它會。
+    expect_same( in_array( $name, $viewed, true ) ? [ true, null, null ] : [ true, 'd', $fragmentsKey ], $stores( [ $name => 'x' ], [] ), 'Without hiding anything: ' . $name );
+}
+expect_same( [ true, 'd', $fragmentsKey ], $stores( array_fill_keys( $browser, 'x' ) + [ 'sbjs_session' => 'x', '_ga' => '1' ] ), 'Write for a returning visitor with all of them' );
+foreach ( $browser as $name ) {
+    expect_same( [ true, 'd', $fragmentsKey ], $stores( [ $name => 'x' ] ), 'Write for a returning visitor with ' . $name );
+    // 名稱要完全相同：前後多字、大小寫不同，都是別的 cookie。
+    foreach ( [ $name . '2', $name . '_email', 'x' . $name, strtr( $name, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' ), substr( $name, 0, -1 ) ] as $other ) {
+        expect_same( [ false, null, null ], $stores( [ $other => 'x' ] ), 'Only the exact name counts: ' . $other );
+    }
+    // 站方在「Cookie 排除」列出它時，以站方的設定為準。
+    $denied = [ 'deny_cookies' => [ ...Request::DENY_COOKIES, $name ] ];
+    expect_same( [ 'cookie', null ], [ $hit( $request, [ $name => 'x' ], $denied + $config ), Request::writerPath( $request, [ $name => 'x' ], $denied + $config, $viewed ) ], 'The exclusions of the site come first: ' . $name );
+}
+// 同時帶著別的 cookie 時照舊不寫入：Brevo 外掛的 PHP 會讀 email_id、session_id 與 tracking_email；不認得的名稱、登入、購物車、YS CART 工作階段。
+foreach ( [ 'email_id', 'session_id', 'tracking_email', 'some_unknown_cookie', 'wordpress_logged_in_abc', 'wp-postpass_abc', 'woocommerce_items_in_cart', 'woocommerce_cart_hash',
+    'wp_woocommerce_session_abc', 'ys_ec_session' ] as $name ) {
+    expect_same( [ [ false, null, null ], [ false, null, null ] ], [ $stores( [ $name => 'x' ] ), $stores( array_fill_keys( $browser, 'x' ) + [ $name => 'x' ] ) ], 'Never write with ' . $name );
+}
 // PHP session cookie 是寫入候選（與 WP Rocket 相同）；渲染時有程式開啟這個 session 時，寫入端在輸出時放棄。
 expect_same( 'd', Request::writerPath( $request, [ 'PHPSESSID' => 'abc', '_ga' => '1' ], $config )['variant'] ?? null, 'A PHP session cookie is a writer candidate' );
 // WooCommerce「地理位置（支援頁面快取）」：所在地雜湊 cookie 只給 geolocation.js 讀，帶著它的訪客照常寫入 ?v= 的副本。
@@ -636,7 +668,6 @@ expect_same( [ 'path' => '/shop/', 'variant' => 'd', 'query' => 'v=84de8e2b14bb'
     'Write the location copy for a visitor with the WooCommerce geolocation cookie' );
 expect_same( null, Request::writerPath( $geoRequest, [ 'woocommerce_geo_hash' => '84de8e2b14bb' ], $config ), 'Never write v where it is not cached' );
 expect_same( null, Request::writerPath( $request, [ 'PHPSESSID' => 'abc' ], $config + [ 'session_name' => 'MYSESSID' ] ), 'Only the PHP session cookie name counts' );
-expect_same( null, Request::writerPath( $request, [ 'woocommerce_recently_viewed' => '12' ], $config ), 'Never write with visitor history' );
 expect_same( null, Request::writerPath( $request, [ 'woocommerce_items_in_cart' => '1' ], $cartAllowed ), 'Never write with a cart even when serving cart visitors' );
 expect_same( null, Request::writerPath( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/?utm_source=fb' ] ), [], $config ), 'Never write while tracking parameters are still in the request (the reader strips them first)' );
 expect_same( null, Request::writerPath( array_replace( $request, [ 'QUERY_STRING' => 'x=1' ] ), [], $config ), 'Never write when the server reports a query' );
