@@ -256,6 +256,10 @@ namespace {
         return $GLOBALS['alloptions'] ?? [];
     }
 
+    function wp_using_ext_object_cache(): bool {
+        return $GLOBALS['external_cache'] ?? false;
+    }
+
     /** 與 WordPress 相同：只還原序列化過的字串，其他值（例如頁面 ID '7'）原樣回傳。 */
     function maybe_unserialize( $value ) {
         if ( ! is_string( $value ) || $value === '' ) {
@@ -703,6 +707,39 @@ namespace {
         update_option( Early::REATTACH_OPTION, time() - 301, true );
         Early::maybeUpgrade( $settings );
         expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Retry once the wait is over' );
+        // 卸下 drop-in 的命令列用不到網頁的物件快取（Redis）：接回紀錄只寫進了資料庫，網頁讀的整批選項裡沒有。drop-in 該在卻不在時向資料庫確認，
+        // 才不會一直停在沒有提前快取的狀態。沒有物件快取時整批選項就是從資料庫讀的，不必多查。
+        $GLOBALS['wpdb'] = new class {
+            public string $options = 'wp_options';
+            public int $asked = 0;
+            public function prepare( string $query, string $name ): array { return [ $query, $name ]; }
+            public function get_var( array $query ): ?string {
+                $this->asked++;
+                $value = $query === [ 'SELECT option_value FROM wp_options WHERE option_name = %s', Early::REATTACH_OPTION ] ? $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null : null;
+                return $value === null ? null : (string) $value;
+            }
+        };
+        $missed = static function ( int $time ) use ( $settings ): array {
+            Early::remove();
+            $GLOBALS['options'][ Early::REATTACH_OPTION ] = $time;
+            unset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] );
+            $GLOBALS['wpdb']->asked = 0;
+            Early::maybeUpgrade( $settings );
+            return [ Early::owned(), $GLOBALS['wpdb']->asked ];
+        };
+        expect_same( [ false, 0 ], $missed( time() - 301 ), 'Without an object cache nothing more is asked' );
+        $GLOBALS['external_cache'] = true;
+        expect_same( [ false, 1 ], $missed( time() - 200 ), 'A record that only the database has: the wait is the same' );
+        expect_same( [ true, 1, false ], [ ...$missed( time() - 301 ), isset( $GLOBALS['options'][ Early::REATTACH_OPTION ] ) ], 'and after it the reader is attached again' );
+        Early::maybeUpgrade( $settings );
+        expect_same( 1, $GLOBALS['wpdb']->asked, 'With the reader attached nobody asks the database' );
+        expect_same( true, Early::remove(), 'Detach without a record' );
+        Early::maybeUpgrade( array_replace( $settings, [ 'early' => false ] ) );
+        expect_same( 1, $GLOBALS['wpdb']->asked, 'nor when the early cache is not wanted' );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ false, 2 ], [ Early::owned(), $GLOBALS['wpdb']->asked ], 'Without a record anywhere a missing drop-in is left alone' );
+        unset( $GLOBALS['external_cache'], $GLOBALS['wpdb'] );
+        expect_same( true, Early::sync( $settings ), 'Attach for the following checks' );
         expect_same( true, Early::remove(), 'Detach again' );
         update_option( Early::REATTACH_OPTION, 0, true );
         Early::maybeUpgrade( array_replace( $settings, [ 'early' => false ] ) );

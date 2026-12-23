@@ -1032,18 +1032,19 @@ final class YSCacheEarly {
      * 5 分鐘內不嘗試，命令列工作一再清除時等它停下來才接回。這個網頁請求本來就接不上時不嘗試，也不佔用這次機會：用不了儲存區、
      * 這個請求的 WP_CACHE 仍是 false（wp-config.php 剛開啟 WP_CACHE 之前就開始的請求、OPcache 還在用舊的編譯結果），
      * 或沒有 HTTPS（網站位址是 http、由代理提供 https 時的 http 請求）。另一個頁面快取仍在運作時也不嘗試（不改寫紀錄，阻擋期間
-     * 不會每 5 分鐘寫一次資料庫）。只看自動載入的選項清單，平常的請求不會多一次查詢。
+     * 不會每 5 分鐘寫一次資料庫）。先看自動載入的選項清單，平常的請求不會多一次查詢（例外見 storedNote()）。
      */
     private static function maybeReattach( array $settings ): void {
-        $options = self::commandLine() || ! function_exists( 'wp_load_alloptions' ) ? [] : wp_load_alloptions();
-        if ( ! is_array( $options ) || ! array_key_exists( self::REATTACH_OPTION, $options ) ) {
+        $options = self::commandLine() || ! function_exists( 'wp_load_alloptions' ) ? null : wp_load_alloptions();
+        $noted = is_array( $options ) ? $options[ self::REATTACH_OPTION ] ?? self::storedNote( $settings ) : null;
+        if ( $noted === null ) {
             return;
         }
         if ( ! self::wanted( $settings ) ) {
             delete_option( self::REATTACH_OPTION );
             return;
         }
-        if ( (int) $options[ self::REATTACH_OPTION ] > time() - self::REATTACH_RETRY || self::directory() === ''
+        if ( (int) $noted > time() - self::REATTACH_RETRY || self::directory() === ''
             || ! ( defined( 'WP_CACHE' ) && WP_CACHE ) || self::host() === '' || YSCache::blockingCache( $settings ) !== '' ) {
             return;
         }
@@ -1051,6 +1052,16 @@ final class YSCacheEarly {
         if ( self::sync( $settings ) && self::owned() ) {
             \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
         }
+    }
+
+    /**
+     * 資料庫裡的接回紀錄。卸下 drop-in 的命令列用不到網頁的物件快取（Redis）時，紀錄只寫進了資料庫，網頁讀到的自動載入選項裡沒有。只在網站有
+     * 物件快取、drop-in 該在卻不在時才查；沒有物件快取時，那份清單就是這個請求剛從資料庫讀的。
+     */
+    private static function storedNote( array $settings ): ?string {
+        global $wpdb;
+        return wp_using_ext_object_cache() && self::wanted( $settings )
+            ? $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::REATTACH_OPTION ) ) : null;
     }
 
     /**
