@@ -569,7 +569,10 @@ final class YSCacheEarlyStore {
         } ) === true;
     }
 
-    /** 刪除過期或世代失效的項目，以及殘留的暫存檔；在時間預算內盡量完成。看不完時，每次從隨機的桶開始，後面的桶才輪得到。 */
+    /**
+     * 刪除過期或世代失效的項目，以及殘留的暫存檔；在時間預算內盡量完成。看不完時，每次從隨機的桶開始，後面的桶才輪得到。
+     * 失效不到 OLD_COPY_SECONDS 秒的留到下一次：有人重做時還要給其他訪客看（whileRebuilding()）。
+     */
     public static function prune( string $directory, float $budgetSeconds = 5.0 ): int {
         $directory = self::directory( $directory );
         if ( $directory === null ) {
@@ -599,7 +602,7 @@ final class YSCacheEarlyStore {
                     ! is_string( $data['path'] ?? null ) || ! self::validRequestPath( $data['path'] ) ||
                     ! is_string( $data['query'] ?? '' ) || ! self::validCacheQuery( $data['query'] ?? '' ) ||
                     $data['generation'] !== self::generations( $directory, $data['path'], $data['query'] ?? '' );
-                if ( $stale && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
+                if ( $stale && ( self::stat( $file ) ?: [ 'mtime' => 0 ] )['mtime'] < time() - self::OLD_COPY_SECONDS && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
                     $removed++;
                 }
             }

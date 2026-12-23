@@ -310,6 +310,7 @@ try {
     $expiredData = json_decode( $expiredMeta, true, 8 );
     $expiredData['expires'] = time() - 5;
     file_put_contents( $expiredFile, json_encode( $expiredData, JSON_UNESCAPED_SLASHES ) . "\n" . $expiredBody );
+    touch( $expiredFile, time() - 60 );
     $removed = YSCacheEarlyStore::prune( $directory, 10.0 );
     expect_same( true, $removed >= 1, 'Prune removes expired and stale entries' );
     expect_same( false, is_file( $expiredFile ), 'The expired entry file is gone' );
@@ -437,6 +438,7 @@ try {
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $shop, 'd', 'product=abc-soap' ), 'A query entry without its query is not served' );
     $queryData['query'] = 'Product=x';
     file_put_contents( $queryFile, json_encode( $queryData, JSON_UNESCAPED_SLASHES ) . "\n" . $queryBody );
+    touch( $queryFile, time() - 60 );
     YSCacheEarlyStore::prune( $directory, 10.0 );
     expect_same( false, is_file( $queryFile ), 'Prune removes entries with a malformed query' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $shop, YSCacheEarlyStore::snapshot( $directory, $shop ), $headers, $productHtml, 600, 'd', '', null, 'product=abc-soap' ), 'Rewrite the product variant' );

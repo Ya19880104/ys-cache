@@ -175,12 +175,16 @@ try {
         expect_same( [ true, [] ], [ $store( '/', 'New results', 600, $query ), $markers() ], 'Storing it ends the rebuild of ' . $query );
     }
 
-    // 定期清理：死在半路留下的記號一小時後刪掉，正在進行的重做留著；資料夾裡沒有殘留。
+    // 定期清理：還能給人看的舊副本留著（同一輪排程可能先清除頁面，接著就清理），之後才刪；正在進行的重做也留著。
     $store( '/page/', 'Sixth' );
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
     $turn( '/page/', $old( '/page/' ) );
-    YSCacheEarlyStore::prune( $directory, 10.0 );
-    expect_same( [ null, 1 ], [ $old( '/page/' ), count( $markers() ) ], 'Pruning deletes the old copy and leaves a rebuild that is going on' );
+    foreach ( [ 13 => true, 17 => false ] as $seconds => $left ) {
+        touch( $file( '/page/' ), time() - $seconds );
+        YSCacheEarlyStore::prune( $directory, 10.0 );
+        expect_same( [ $left, 1 ], [ is_file( $file( '/page/' ) ), count( $markers() ) ], 'Pruning a page that was last valid ' . $seconds . ' seconds ago, during a rebuild' );
+    }
+    // 死在半路留下的記號一小時後刪掉；資料夾裡沒有殘留。
     $end( 500 );
     fclose( $other( '/page/' ) );
     foreach ( [ 3500 => 1, 3700 => 0 ] as $seconds => $left ) {
