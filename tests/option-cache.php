@@ -232,6 +232,21 @@ namespace {
         } );
         expect_same( [ true, false ], [ $cli( [ YSCacheStorage::class, 'directory' ] ) !== '', $noted() ], 'A command line of the same user uses the store of the web server' );
 
+        // 兩個網頁後端輪流處理請求、使用者或儲存根目錄不同：紀錄每次都換，整批選項的副本要留著，別的外掛才不必每一頁都重讀全部的選項。
+        $otherWeb = static fn () => $web( static function (): array {
+            $GLOBALS['memory']['alloptions'] = $GLOBALS['redis']['alloptions'];
+            update_option( YSCacheStorage::WEB_OPTION, [ 'user' => 0, 'root' => 'other:back-end' ], true );
+            return $GLOBALS['dropped'];
+        } );
+        foreach ( [ 1, 2 ] as $round ) {
+            $otherWeb();
+            $dropped = $web( static function (): array {
+                YSCacheStorage::directory();
+                return $GLOBALS['dropped'];
+            } );
+            expect_same( [ $right, [] ], [ $record(), $dropped ], 'Two back ends in turn replace the record without dropping the options of the whole site, round ' . $round );
+        }
+
         // 整批選項的副本是舊的（另一個請求同時把它手上的那一份寫回去），資料庫是對的：命令列先向資料庫確認，網頁請求也修得好。
         // 兩者都不能刪掉「沒有這個選項」的清單，否則其他外掛刪掉的選項會跟著復活。
         $leave();

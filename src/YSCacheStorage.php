@@ -426,8 +426,8 @@ final class YSCacheStorage {
         }
         self::$webChecked = true;
         $record = [ 'user' => function_exists( 'posix_geteuid' ) ? posix_geteuid() : null, 'root' => self::rootIdentity() ];
-        if ( self::webRecord() !== $record ) {
-            // 讀到的可能是物件快取裡的舊副本，資料庫其實沒有這一列：update_option() 會以為還在而只做 UPDATE，什麼都沒存。
+        if ( self::webRecord() !== $record && ! update_option( self::WEB_OPTION, $record, true ) ) {
+            // 沒有存成：讀到的可能是物件快取裡的舊副本，資料庫其實沒有這一列，update_option() 以為還在而只做 UPDATE。丟掉副本再寫一次。
             self::forgetCachedRecord();
             update_option( self::WEB_OPTION, $record, true );
         }
