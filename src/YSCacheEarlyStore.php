@@ -337,11 +337,11 @@ final class YSCacheEarlyStore {
         $path = self::canonicalPath( $path );
         $key = self::entryKey( $host, $path, $variant, $query );
         $file = self::bucket( $directory, $key, $query ) . '/' . $key . '.' . $old['id'] . '.rebuild';
-        $marked = self::stat( $file );
-        if ( $marked === false ? ! $able : ( $marked['mode'] & 0170000 ) !== 0100000 ) {
+        if ( self::stat( $file ) !== false && ! self::safeEntry( $file, 0100000 ) ) {
             return null;
         }
         $mask = umask( 0077 );
+        // 只有能存這一頁的請求建立記號（c+）；其他請求在沒有記號時打不開，就是沒有人在重做。
         // e：渲染期間啟動的外部程式（例如圖片壓縮）不會連同檔案代碼把鎖帶走，在請求結束之後還握著。
         $handle = @fopen( $file, $able ? 'c+be' : 'r+be' );
         umask( $mask );

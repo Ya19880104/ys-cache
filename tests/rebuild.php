@@ -109,6 +109,8 @@ try {
     // 每一份舊副本各算各的時間：之後又被清除時重新開始。
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
     expect_same( [ null, true ], [ $turn( '/page/', $old( '/page/' ) ), $time( $markers()[0] ) >= time() - 2 && $markers()[0] !== $marker ], 'The next old copy has its own time' );
+    // 這段時間同一個請求寫了別的項目：這一頁的重做還沒有結束。
+    expect_same( [ true, true ], [ $store( '/another/', 'Another' ), is_file( $markers()[0] ) ], 'Storing another page does not end the rebuild' );
     // 重做期間又被清除一次：這次的結果不寫入。舊副本還是同一份，時間不重新計算；下一個請求接手。
     $marker = $markers()[0];
     touch( $marker, $began );
@@ -195,6 +197,18 @@ try {
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
     mkdir( dirname( $file( '/page/' ) ) . '/' . basename( $file( '/page/' ), '.page' ) . '.' . $old( '/page/' )['id'] . '.rebuild' );
     expect_same( [ null, null ], [ $turn( '/page/', $old( '/page/' ) ), $turn( '/page/', $old( '/page/' ), false ) ], 'No protection without a usable mark' );
+    rmdir( $markers()[0] );
+    if ( DIRECTORY_SEPARATOR === '/' ) {
+        // 記號只有網站自己能讀寫；是連結時不使用，也不會在它指向的地方建立檔案。
+        $turn( '/page/', $old( '/page/' ) );
+        $marker = $markers()[0];
+        expect_same( 0600, fileperms( $marker ) & 0777, 'The mark is private' );
+        $end( 500 );
+        unlink( $marker );
+        symlink( $root . '/elsewhere', $marker );
+        expect_same( [ null, false ], [ $turn( '/page/', $old( '/page/' ) ), file_exists( $root . '/elsewhere' ) ], 'A link is not used as a mark' );
+        unlink( $marker );
+    }
 
     if ( ! function_exists( 'curl_init' ) || ! function_exists( 'proc_open' ) ) {
         echo "Rebuild store checks passed; the reader checks are skipped (curl or proc_open unavailable).\n";
@@ -273,9 +287,6 @@ try {
     };
     touch( $directory . '/.epoch', time() - 5 );
     YSCacheEarlyStore::prune( $directory, 10.0 );
-    foreach ( $markers() as $marker ) {
-        @rmdir( $marker );
-    }
     expect_same( [], $markers(), 'Start without marks' );
 
     // 首頁剛被清掉，一個請求還在重做：同時來的人都馬上拿到舊頁，沒有人再進 WordPress。
