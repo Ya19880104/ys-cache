@@ -13,10 +13,10 @@ final class YSCache {
     /** 預載設定的鍵：不影響任何頁面的內容或快取規則。 */
     public const PRELOAD_KEYS = [ 'preload', 'preload_pages', 'preload_delay', 'preload_skip', 'preload_exclude' ];
     /**
-     * 不改變任何頁面內容或快取規則的設定：預載設定，與「永遠清除這些頁面」（只決定之後清除時多清哪些網址）。只改這些時不清除
-     * HTML 快取（onlyPreloadChanged()），本機快取的鍵也不含它們。
+     * 不改變任何頁面內容或快取規則的設定：預載設定、「永遠清除這些頁面」（只決定之後清除時多清哪些網址），以及 OPcache 與物件快取的
+     * 整理。只改這些時不清除 HTML 快取（onlyPreloadChanged()），本機快取的鍵也不含它們。
      */
-    public const KEEP_CACHE_KEYS = [ ...self::PRELOAD_KEYS, 'always_purge' ];
+    public const KEEP_CACHE_KEYS = [ ...self::PRELOAD_KEYS, 'always_purge', ...YSCacheUpkeep::KEYS ];
     /** 「永遠清除」網址清單的上限行數。 */
     public const MAX_ALWAYS_PURGE = 50;
     /** 單篇文章不快取的 post meta 鍵（值為 '1' 時停用所有快取層寫入）。 */
@@ -117,9 +117,10 @@ final class YSCache {
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ], [ self::class, 'ownAddress' ] ) )->register();
         YSCacheEnhancePurge::register();
         YSCacheTagIndex::register();
-        // 排程的清理、遲到時由後台補跑的作業，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。
+        // 排程的清理、遲到時由後台補跑的作業、OPcache 與物件快取的整理，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。
         YSCachePrune::register();
         YSCacheCatchUp::register();
+        YSCacheUpkeep::register();
         YSCacheSiteHealth::register();
     }
 
@@ -133,13 +134,8 @@ final class YSCache {
 
     public static function settings( bool $fresh = false ): array {
         $settings = YSCacheSettingsRepo::get( $fresh );
-        if ( ! empty( $settings['auto_detect'] ) ) {
-            if ( ! isset( $settings['providers']['opcache'] ) ) {
-                $settings['providers']['opcache'] = [ 'enabled' => YSCacheProviders::opcacheAvailable() ];
-            }
-            if ( ! isset( $settings['providers']['enhance'] ) && YSCacheProviders::enhanceConnection( [] ) !== null ) {
-                $settings['providers']['enhance'] = [ 'enabled' => true ];
-            }
+        if ( ! empty( $settings['auto_detect'] ) && ! isset( $settings['providers']['enhance'] ) && YSCacheProviders::enhanceConnection( [] ) !== null ) {
+            $settings['providers']['enhance'] = [ 'enabled' => true ];
         }
         return $settings;
     }
@@ -253,11 +249,11 @@ final class YSCache {
             if ( ! YSCacheSettingsRepo::save( $settings ) ) {
                 return false;
             }
-            // 只改「永遠清除這些頁面」時不必重新預載；其他時候（包括沒改任何設定就儲存）照常排入整批預載。
+            // 只改「永遠清除這些頁面」或 OPcache、物件快取的整理時不必重新預載；其他時候（包括沒改任何設定就儲存）照常排入整批預載。
             $after = self::sanitize( [], $settings );
             $previous = self::sanitize( [], $before );
-            $purgeList = [ 'always_purge' => true ];
-            if ( $after === $previous || array_diff_key( $after, $purgeList ) !== array_diff_key( $previous, $purgeList ) ) {
+            $unrelated = array_flip( array_diff( self::KEEP_CACHE_KEYS, self::PRELOAD_KEYS ) );
+            if ( $after === $previous || array_diff_key( $after, $unrelated ) !== array_diff_key( $previous, $unrelated ) ) {
                 YSCachePreload::enqueueAll();
             }
             return true;
@@ -265,7 +261,7 @@ final class YSCache {
         return self::persist( $settings, $before );
     }
 
-    /** 新舊設定只差在不影響頁面的設定（KEEP_CACHE_KEYS：預載設定與「永遠清除這些頁面」）。 */
+    /** 新舊設定只差在不影響頁面的設定（KEEP_CACHE_KEYS）。 */
     public static function onlyPreloadChanged( array $settings, array $before ): bool {
         $kept = array_flip( self::KEEP_CACHE_KEYS );
         return array_diff_key( self::sanitize( [], $settings ), $kept ) === array_diff_key( self::sanitize( [], $before ), $kept );
@@ -326,6 +322,7 @@ final class YSCache {
             'preload_skip'    => self::preloadSkip( $input, $settings ),
             'preload_exclude' => implode( "\n", self::preloadRuleList( $settings['preload_exclude'] ?? '' )['rules'] ),
             'prefetch'        => ! empty( $settings['prefetch'] ),
+        ] + YSCacheUpkeep::sanitize( $settings ) + [
             'ignore_params'   => self::lines( $settings['ignore_params'] ?? '' ),
             'cache_query_params' => self::queryNames( $settings['cache_query_params'] ?? '' ),
             // 0.1 版的路徑清單、pixel shell 與 guest template 已停用，只保留欄位供遷移判斷。
@@ -1182,17 +1179,8 @@ final class YSCache {
     public static function purge( string $scope ): array {
         $settings = self::settings();
         $providers = $settings['providers'];
-        if ( $scope === 'opcache' ) {
-            return YSCacheProviders::purge( $providers, 'opcache' );
-        }
         $results = [];
-        if ( $scope === 'all' && ! empty( $providers['opcache']['enabled'] ) ) {
-            $results = YSCacheProviders::opcacheAvailable() ? YSCacheProviders::purge( $providers, 'opcache' ) :
-                [ self::pagePurgeResult( 'OPcache', 'skipped', __( 'OPcache reset is unavailable in this PHP runtime.', 'ys-cache' ) ) ];
-            if ( ( $results[0]['status'] ?? '' ) === 'error' ) {
-                return $results;
-            }
-        }
+        // OPcache（opcache）與物件快取（object）和頁面快取各自獨立：各有自己的按鈕與定期整理（YSCacheUpkeep），不清頁面；清除整站也不動它們。
         if ( in_array( $scope, [ 'local', 'all', 'enhance', 'litespeed', 'nginx', 'cdn' ], true ) ) {
             $nativeOwner = self::usesLiteSpeed( $settings );
             $delegated = $nativeOwner || self::delegatesHtml( $settings );
@@ -1209,7 +1197,6 @@ final class YSCache {
             }
         }
         if ( $scope !== 'local' ) {
-            $providers['opcache']['enabled'] = false;
             $providerScope = $scope === 'cdn' && ( ! empty( $providers['enhance']['enabled'] ) || self::usesLiteSpeed( $settings ) || self::usesNginx( $settings ) ) ? 'all' : $scope;
             $results = array_merge( $results, YSCacheProviders::purge( $providers, $providerScope ) );
         }

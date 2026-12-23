@@ -3,7 +3,6 @@
 defined( 'ABSPATH' ) || exit;
 
 $enhance = $providers['enhance'] ?? [];
-$opcache = $providers['opcache'] ?? [];
 $opcacheReady = \YangSheep\Cache\YSCacheProviders::opcacheAvailable();
 $opcacheUnavailable = __( 'This PHP runtime must have OPcache enabled and allow WordPress to reset it.', 'ys-cache' );
 $nginxSettings = $providers['nginx'] ?? [];
@@ -24,8 +23,14 @@ $cdnRows = $providers['cdn'] ?? [];
 $cdnPurgeReady = (bool) array_filter( $cdnRows, [ \YangSheep\Cache\YSCacheProviders::class, 'cdnPurgeReady' ] );
 $cdnPurgeUnavailable = __( 'Save a CDN layer with API purging enabled, a resource ID, and a valid credential configuration.', 'ys-cache' );
 $localPurgeReady = \YangSheep\Cache\YSCache::usesLocalHtml( $settings );
-$fullPurgeReady = $localPurgeReady || $nginxPurgeReady || $liteSpeedPurgeReady || $cloudPurgeReady || $cdnPurgeReady
-    || ( $opcacheReady && ! empty( $opcache['enabled'] ) );
+$fullPurgeReady = $localPurgeReady || $nginxPurgeReady || $liteSpeedPurgeReady || $cloudPurgeReady || $cdnPurgeReady;
+$upkeep = \YangSheep\Cache\YSCacheUpkeep::sanitize( $settings );
+$upkeepModes = [
+    'full' => __( 'When it is full (recommended)', 'ys-cache' ),
+    'daily' => __( 'Every day', 'ys-cache' ),
+    'weekly' => __( 'Every week', 'ys-cache' ),
+    'off' => __( 'Never', 'ys-cache' ),
+];
 $assetSettings = $settings['assets'] ?? [];
 $credentialMissing = __( 'Not configured', 'ys-cache' );
 $credentialSaved = __( 'Saved. Leave blank to keep it.', 'ys-cache' );
@@ -64,7 +69,7 @@ $sections = [
     'settings' => [ __( 'Cache settings', 'ys-cache' ), 'admin-settings', [
         'html' => __( 'HTML cache', 'ys-cache' ),
         'exclusions' => __( 'Exclusions', 'ys-cache' ),
-        'opcache' => 'OPcache',
+        'opcache' => __( 'OPcache and Redis', 'ys-cache' ),
     ] ],
     'optimization' => [ __( 'Asset optimization', 'ys-cache' ), 'performance', [
         'css' => 'CSS',
@@ -181,8 +186,6 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
     data-nginx-supports-all="<?php echo $nginxSupportsAll ? '1' : '0'; ?>"
     data-litespeed-enabled="<?php echo ! empty( $liteSpeedSettings['enabled'] ) ? '1' : '0'; ?>"
     data-litespeed-available="<?php echo $liteSpeedReady ? '1' : '0'; ?>"
-    data-opcache-available="<?php echo $opcacheReady ? '1' : '0'; ?>"
-    data-opcache-enabled="<?php echo ! empty( $opcache['enabled'] ) ? '1' : '0'; ?>"
     data-local-enabled="<?php echo $localPurgeReady ? '1' : '0'; ?>"
     data-cdn-purge-ready="<?php echo $cdnPurgeReady ? '1' : '0'; ?>"
     data-max-layers="<?php echo (int) \YangSheep\Cache\YSCacheProviders::MAX_CDN_LAYERS; ?>">
@@ -200,7 +203,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 'nginx' => [ __( 'Purge Nginx cache', 'ys-cache' ), $nginxPurgeReady, $nginxPurgeReason ],
                 'cdn' => [ __( 'Purge CDN', 'ys-cache' ), $cdnPurgeReady, $cdnPurgeUnavailable ],
                 'opcache' => [ __( 'Reset OPcache', 'ys-cache' ), $opcacheReady, $opcacheUnavailable ],
-            ] as $scope => [ $label, $available, $reason ] ) : ?>
+            ] + ( wp_using_ext_object_cache() ? [ 'object' => [ __( 'Clear object cache', 'ys-cache' ), true, '' ] ] : [] ) as $scope => [ $label, $available, $reason ] ) : ?>
                 <div class="ys-cache-purge-item">
                     <button type="button" class="button<?php echo $scope === 'all' ? ' ys-cache-purge-main' : ''; ?>" data-purge="<?php echo esc_attr( $scope ); ?>" <?php disabled( ! $available ); ?>
                         aria-describedby="ys-cache-purge-reason-<?php echo esc_attr( $scope ); ?>"><?php echo esc_html( $label ); ?></button>
@@ -558,14 +561,47 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             <p class="description"><?php esc_html_e( 'For a supported simple form, WPForms Lite, Fluent Forms, and JetFormBuilder render fresh fields for every visitor. Contact Form 7 can reuse eligible public markup. Keep private, prefilled, payment, and CAPTCHA forms excluded.', 'ys-cache' ); ?></p>
         </section>
         <section class="ys-cache-card" role="tabpanel" data-tab-panel="opcache" id="ys-cache-panel-opcache" aria-labelledby="ys-cache-tab-opcache" hidden>
-            <h2>OPcache</h2>
-            <p class="description"><?php esc_html_e( 'OPcache stores compiled PHP on the origin server. Enable this option to reset it before a full-site purge.', 'ys-cache' ); ?></p>
-            <label class="ys-cache-switch">
-                <input type="checkbox" name="opcache_enabled" role="switch" aria-describedby="ys-cache-opcache-unavailable" <?php checked( ! empty( $opcache['enabled'] ) ); ?> <?php disabled( ! $opcacheReady && empty( $opcache['enabled'] ) ); ?>>
-                <span class="ys-cache-switch-track" aria-hidden="true"></span>
-                <?php esc_html_e( 'Reset OPcache when purging all layers', 'ys-cache' ); ?>
-            </label>
-            <p id="ys-cache-opcache-unavailable" class="description" <?php echo $opcacheReady ? 'hidden' : ''; ?>><?php echo esc_html( $opcacheUnavailable ); ?></p>
+            <h2><?php esc_html_e( 'OPcache and Redis', 'ys-cache' ); ?></h2>
+            <p class="description"><?php esc_html_e( 'These caches are separate from the page cache: purging pages does not clear them, and the cache lifetime does not apply to them. YS CACHE checks about once an hour whether they are full, so that they do not use up the memory of the server.', 'ys-cache' ); ?></p>
+            <div class="ys-cache-grid">
+                <label><?php esc_html_e( 'Quiet hours start at', 'ys-cache' ); ?>
+                    <select name="upkeep_hour" aria-describedby="ys-cache-upkeep-hour-help">
+                        <?php for ( $hour = 0; $hour < 24; $hour++ ) : ?>
+                            <option value="<?php echo (int) $hour; ?>" <?php selected( $hour, $upkeep['upkeep_hour'] ); ?>><?php echo esc_html( sprintf( '%02d:00', $hour ) ); ?></option>
+                        <?php endfor; ?>
+                    </select>
+                    <span class="description" id="ys-cache-upkeep-hour-help"><?php esc_html_e( 'Automatic cleaning takes place within three hours from this time (site time zone), at most once a day.', 'ys-cache' ); ?></span>
+                </label>
+            </div>
+            <h3>OPcache</h3>
+            <p class="description"><?php esc_html_e( 'OPcache keeps compiled PHP files in memory. The first requests after a reset are slower, because PHP compiles the files again.', 'ys-cache' ); ?></p>
+            <?php echo \YangSheep\Cache\Admin\YSCacheAdmin::upkeepStatusHtml( 'opcache' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+            <div class="ys-cache-grid">
+                <label><?php esc_html_e( 'Reset OPcache automatically', 'ys-cache' ); ?>
+                    <select name="opcache_upkeep">
+                        <?php foreach ( $upkeepModes as $mode => $label ) : ?>
+                            <option value="<?php echo esc_attr( $mode ); ?>" <?php selected( $mode, $upkeep['opcache_upkeep'] ); ?>><?php echo esc_html( $label ); ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </label>
+            </div>
+            <h3><?php esc_html_e( 'Object cache (Redis)', 'ys-cache' ); ?></h3>
+            <p class="description"><?php esc_html_e( 'An object cache keeps database results in memory. Cleaning it also removes temporary data that plugins store there, and the next requests are slower until it fills again.', 'ys-cache' ); ?></p>
+            <?php echo \YangSheep\Cache\Admin\YSCacheAdmin::upkeepStatusHtml( 'object' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped ?>
+            <div class="ys-cache-grid">
+                <label><?php esc_html_e( 'Clean the object cache automatically', 'ys-cache' ); ?>
+                    <select name="object_upkeep">
+                        <?php foreach ( $upkeepModes as $mode => $label ) : ?>
+                            <option value="<?php echo esc_attr( $mode ); ?>" <?php selected( $mode, $upkeep['object_upkeep'] ); ?>><?php echo esc_html( $label ); ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                </label>
+                <label><?php esc_html_e( 'Size that counts as full (MB)', 'ys-cache' ); ?>
+                    <input name="object_limit_mb" type="number" min="<?php echo (int) \YangSheep\Cache\YSCacheUpkeep::MIN_LIMIT_MB; ?>" max="<?php echo (int) \YangSheep\Cache\YSCacheUpkeep::MAX_LIMIT_MB; ?>" step="1"
+                        value="<?php echo (int) $upkeep['object_limit_mb']; ?>" aria-describedby="ys-cache-object-limit-help">
+                    <span class="description" id="ys-cache-object-limit-help"><?php esc_html_e( 'Only for a Redis server without a memory limit. With a limit, 90% of it counts as full. Redis that is about to run out of memory (97% of its limit, or four times this size) is cleaned at once, without waiting for the quiet hours.', 'ys-cache' ); ?></span>
+                </label>
+            </div>
         </section>
         <section class="ys-cache-card" role="tabpanel" data-tab-panel="css" id="ys-cache-panel-css" aria-labelledby="ys-cache-tab-css" hidden>
             <h2><?php esc_html_e( 'CSS optimization', 'ys-cache' ); ?></h2>
@@ -618,7 +654,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Detect compatible server integrations', 'ys-cache' ); ?>
             </label>
-            <p class="description"><?php esc_html_e( 'Detect OPcache and server cache integrations already available for this site. Application exclusions remain active.', 'ys-cache' ); ?></p>
+            <p class="description"><?php esc_html_e( 'Detect server cache integrations already available for this site. Application exclusions remain active.', 'ys-cache' ); ?></p>
             <dl class="ys-cache-detection-types">
                 <div><dt><?php esc_html_e( 'Local HTML and OPcache', 'ys-cache' ); ?></dt><dd><?php esc_html_e( 'These layers can be purged without API credentials.', 'ys-cache' ); ?></dd></div>
                 <div><dt><?php esc_html_e( 'Server and CDN integrations', 'ys-cache' ); ?></dt><dd><?php esc_html_e( 'A supported server integration or connected provider is needed to purge those caches.', 'ys-cache' ); ?></dd></div>

@@ -54,6 +54,7 @@ register_deactivation_hook( __FILE__, static function (): void {
     \YangSheep\Cache\YSCacheTagIndex::cancel();
     \YangSheep\Cache\YSCachePrune::cancel();
     \YangSheep\Cache\YSCacheCatchUp::deactivate();
+    \YangSheep\Cache\YSCacheUpkeep::deactivate();
     // 只移除 YS CACHE 自己加入 wp-config.php 的那一行；別的外掛的 advanced-cache.php 還在時保留（它可能正依賴 WP_CACHE）。
     \YangSheep\Cache\YSCacheWpConfig::restore();
 } );

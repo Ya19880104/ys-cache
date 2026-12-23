@@ -195,7 +195,6 @@ final class YSCacheProviders
         $litespeed = (array) ($input['litespeed'] ?? $previous['litespeed'] ?? []);
         $nginx = (array) ($input['nginx'] ?? $previous['nginx'] ?? []);
         return [
-            'opcache' => ['enabled' => !empty($input['opcache']['enabled'])],
             'enhance' => $enhance,
             'litespeed' => ['enabled' => !empty($litespeed['enabled']), 'rules_verified' => !empty($litespeed['rules_verified'])],
             'nginx' => ['enabled' => !empty($nginx['enabled']), 'rules_verified' => !empty($nginx['rules_verified'])],
@@ -216,21 +215,25 @@ final class YSCacheProviders
 
     public static function purge(array $settings, string $scope = 'all', array $urls = []): array
     {
-        if (!in_array($scope, ['all', 'urls', 'opcache', 'enhance', 'litespeed', 'nginx', 'cdn'], true) || ($scope === 'urls' && $urls === [])) {
+        if (!in_array($scope, ['all', 'urls', 'opcache', 'object', 'enhance', 'litespeed', 'nginx', 'cdn'], true) || ($scope === 'urls' && $urls === [])) {
             return [];
+        }
+        // 與頁面快取各自獨立，只有點名時才清。
+        if ($scope === 'opcache') {
+            $reset = function_exists('opcache_reset') && @opcache_reset();
+            return [self::result('OPcache', $reset ? 'ok' : 'error', $reset
+                ? __('This PHP runtime accepted the OPcache reset.', 'ys-cache')
+                : __('OPcache reset is unavailable in this PHP runtime.', 'ys-cache'))];
+        }
+        if ($scope === 'object') {
+            $used = wp_using_ext_object_cache();
+            $cleared = $used && wp_cache_flush();
+            return [self::result(__('Object cache', 'ys-cache'), $cleared ? 'ok' : ($used ? 'error' : 'skipped'), $cleared
+                ? __('The object cache was cleared.', 'ys-cache')
+                : ($used ? __('The object cache could not be cleared. Check its connection.', 'ys-cache') : __('This site does not use an object cache such as Redis.', 'ys-cache')))];
         }
 
         $results = [];
-        if ($scope === 'opcache' || ($scope === 'all' && !empty($settings['opcache']['enabled']))) {
-            $reset = function_exists('opcache_reset') && @opcache_reset();
-            $results[] = self::result('OPcache', $reset ? 'ok' : 'error', $reset
-                ? __('This PHP runtime accepted the OPcache reset.', 'ys-cache')
-                : __('OPcache reset is unavailable in this PHP runtime.', 'ys-cache'));
-            if (!$reset) {
-                return $results;
-            }
-        }
-
         if (in_array($scope, ['all', 'litespeed', 'urls'], true) && !empty($settings['litespeed']['enabled'])) {
             $result = YSCacheLiteSpeed::purge($scope === 'urls' ? $urls : []);
             $results[] = $result;

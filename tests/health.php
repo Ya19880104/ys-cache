@@ -1,5 +1,5 @@
 <?php
-// 網站健康檢查（YSCacheSiteHealth）的兩項直接檢查。設定、提前快取與逾時資料都是替身。這裡確認：
+// 網站健康檢查（YSCacheSiteHealth）的三項直接檢查（OPcache 與物件快取那一項的內容見 tests/upkeep-settings.php）。設定、提前快取與逾時資料都是替身。這裡確認：
 // - 篩選器只登記回呼，不計算任何東西；原有的測試不被動到。
 // - 頁面快取：關閉、本機快取沒開提前快取、WP_CACHE 沒開、drop-in 不是我們的、提前快取沒在運作，都標「建議改善」並說明原因；正常標 good。
 //   YS CLOUD、Nginx、LiteSpeed 快取 HTML 時說明由誰快取（本機快取的開關關著也一樣）。別的頁面快取外掛在運作時說明它讓 YS CACHE 讓開。
@@ -115,14 +115,15 @@ namespace {
     Health::register();
     expect_same( [ [ Health::class, 'addTests' ] ], $GLOBALS['filters']['site_status_tests'], 'The tests are added through site_status_tests' );
     $tests = Health::addTests( [ 'direct' => [ 'php_version' => [ 'label' => 'PHP', 'test' => 'php_version' ] ], 'async' => [ 'x' => 1 ] ] );
-    expect_same( [ 'php_version', 'ys_cache_page_cache', 'ys_cache_background_jobs' ], array_keys( $tests['direct'] ), 'Two direct tests are added next to the existing ones' );
+    expect_same( [ 'php_version', 'ys_cache_page_cache', 'ys_cache_background_jobs', 'ys_cache_upkeep' ], array_keys( $tests['direct'] ), 'Three direct tests are added next to the existing ones' );
     expect_same( [ 'x' => 1 ], $tests['async'], 'Async tests are untouched' );
     expect_same( 0, $GLOBALS['computed'], 'Nothing is computed when the tests are only registered' );
-    expect_same( [ 'YS CACHE page cache', 'YS CACHE background jobs' ], [ $tests['direct']['ys_cache_page_cache']['label'], $tests['direct']['ys_cache_background_jobs']['label'] ], 'The labels' );
-    expect_same( [ true, true ], [ $tests['direct']['ys_cache_page_cache']['skip_cron'] ?? null, $tests['direct']['ys_cache_background_jobs']['skip_cron'] ?? null ],
-        'Neither test runs in the weekly WP-Cron check, where the command line or http:// cannot see the early cache' );
+    $ours = array_diff_key( $tests['direct'], [ 'php_version' => 1 ] );
+    expect_same( [ 'YS CACHE page cache', 'YS CACHE background jobs', 'OPcache and object cache' ], array_column( $ours, 'label' ), 'The labels' );
+    expect_same( [ true, true, true ], array_column( $ours, 'skip_cron' ),
+        'No test runs in the weekly WP-Cron check, where the command line or http:// cannot see the early cache or the OPcache of the website' );
     expect_same( [], array_filter( $tests['direct'], static fn ( $test ): bool => ! is_callable( $test['test'] ) && $test['test'] !== 'php_version' ), 'Our tests are callable' );
-    expect_same( [ 'direct' => [ 'ys_cache_page_cache' => $tests['direct']['ys_cache_page_cache'], 'ys_cache_background_jobs' => $tests['direct']['ys_cache_background_jobs'] ] ], array_diff_key( Health::addTests( 'broken' ), [ 'x' => 1 ] ), 'A broken filter value does not break the screen' );
+    expect_same( [ 'direct' => $ours ], Health::addTests( 'broken' ), 'A broken filter value does not break the screen' );
 
     // 頁面快取。
     $check = static function ( array $settings, bool $owned = true, bool $active = true ): array {

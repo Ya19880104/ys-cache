@@ -93,6 +93,7 @@ $mainFiles = @(
     'src/YSCacheStorage.php',
     'src/YSCacheTagIndex.php',
     'src/YSCacheTags.php',
+    'src/YSCacheUpkeep.php',
     'src/YSCacheWpConfig.php',
     'templates/admin/settings.php',
     'templates/cached-page.php',

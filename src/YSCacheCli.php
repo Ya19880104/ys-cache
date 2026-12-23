@@ -44,8 +44,11 @@ final class YSCacheCli {
     public function status( $args = [], $assoc_args = [] ): void {
         $report = self::report();
         if ( ( $assoc_args['format'] ?? 'table' ) === 'json' ) {
-            // 以名稱為鍵的清單（逾時的工作、預載的備註）空的時候也輸出成物件 {}：jq '.jobs.overdue_seconds.ys_cache_preload' 才不會因為 [] 失敗。
+            // 以名稱為鍵的清單（逾時的工作、預載的備註、沒有 OPcache 或物件快取的網站）空的時候也輸出成物件 {}：
+            // jq '.jobs.overdue_seconds.ys_cache_preload' 才不會因為 [] 失敗。
             $report['jobs']['overdue_seconds'] = (object) $report['jobs']['overdue_seconds'];
+            $report['upkeep']['opcache'] = (object) $report['upkeep']['opcache'];
+            $report['upkeep']['object'] = (object) $report['upkeep']['object'];
             if ( isset( $report['preload']['notes'] ) && is_array( $report['preload']['notes'] ) ) {
                 $report['preload']['notes'] = (object) $report['preload']['notes'];
             }
@@ -200,6 +203,7 @@ final class YSCacheCli {
             'cron_disabled'   => $late['cron_disabled'],
             'last_catch_up'   => $late['last'],
         ];
+        $report['upkeep'] = YSCacheUpkeep::status();
         return $report;
     }
 

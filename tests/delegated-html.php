@@ -161,7 +161,6 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
                 'enhance' => [ 'enabled' => ! $local && ! $native && ! $nginx, 'delegate_html' => ! $local && ! $native && ! $nginx, 'rules_verified' => ! str_starts_with( $this->path, '/unverified' ) ],
                 'litespeed' => [ 'enabled' => $native, 'rules_verified' => ! str_starts_with( $this->path, '/native-unverified' ) ],
                 'nginx' => [ 'enabled' => $nginx, 'rules_verified' => ! str_starts_with( $this->path, '/nginx-unverified' ) ],
-                'opcache' => [ 'enabled' => false ],
                 'alias_hosts' => [ 'store-alias.example.test' ],
                 'cdn' => $edge ? [[ 'provider' => 'cloudflare', 'enabled' => true, 'scope' => $this->path === '/edge-static/' ? 'static' : 'html',
                     'html_cache_verified' => $this->path !== '/edge-unverified/' ]] : [],
@@ -188,7 +187,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         public function update( ...$args ): int { return 1; }
     };
 
-    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAliases', 'YSCacheAssetOptimization', 'YSCacheCatchUp', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCachePrune', 'YSCacheProviders', 'YSCacheSiteHealth', 'YSCacheSitemaps', 'YSCacheStorage', 'YSCacheTagIndex', 'YSCacheTags' ] as $class ) {
+    foreach ( [ 'Admin/YSCacheAdminBar', 'Database/YSCacheSettingsRepo', 'YSCache', 'YSCacheAliases', 'YSCacheAssetOptimization', 'YSCacheCatchUp', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheEnhancePurge', 'YSCacheIntegrations', 'YSCacheInvalidation', 'YSCacheLiteSpeed', 'YSCachePreloadRules', 'YSCachePrune', 'YSCacheProviders', 'YSCacheSiteHealth', 'YSCacheSitemaps', 'YSCacheStorage', 'YSCacheTagIndex', 'YSCacheTags', 'YSCacheUpkeep' ] as $class ) {
         require ABSPATH . 'src/' . $class . '.php';
     }
     $cache = YangSheep\Cache\YSCache::instance();

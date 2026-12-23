@@ -61,7 +61,7 @@ $wpdb = new class {
 foreach ( [
     'Database/YSCacheSettingsRepo', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore',
     'YSCacheEnhancePurge', 'YSCachePreload', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps',
-    'YSCacheWpConfig', 'YSCache', 'Admin/YSCacheAdmin',
+    'YSCacheWpConfig', 'YSCacheUpkeep', 'YSCache', 'Admin/YSCacheAdmin',
 ] as $file ) {
     require dirname( __DIR__ ) . '/src/' . $file . '.php';
 }

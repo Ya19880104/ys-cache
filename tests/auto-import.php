@@ -469,9 +469,9 @@ namespace {
     do_action(RECOVERY_EVENT);
     verify(!is_plugin_active(SOURCE_PLUGIN_FILE) && is_plugin_active(CORE_FILE) && !YSCacheImport::pending(), 'recovery recognizes a committed migration');
 
-    $existing = ['providers' => ['opcache' => ['enabled' => true]], 'exclude_paths' => '/existing/'];
+    $existing = ['providers' => ['enhance' => ['enabled' => true]], 'exclude_paths' => '/existing/'];
     $result = YSCacheImportSettings::convert(['cache_reject_uri' => ['/new/(.*)']], $existing);
-    verify($result['settings']['exclude_paths'] === "/existing/\n/new/*" && $result['settings']['providers']['opcache']['enabled'], 'existing exclusions and providers survive');
+    verify($result['settings']['exclude_paths'] === "/existing/\n/new/*" && $result['settings']['providers']['enhance']['enabled'], 'existing exclusions and providers survive');
 
     $result = YSCacheImportSettings::convert(['purge_cron_interval' => '0.25', 'purge_cron_unit' => 'MINUTE_IN_SECONDS'], []);
     verify($result['settings']['ttl_seconds'] === 15, 'fractional minutes are preserved to the second');

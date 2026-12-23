@@ -58,6 +58,12 @@ final class YSCacheSettingsRepo {
             // 不預載的路徑（每行一條，* 為萬用字元，與 exclude_paths 的寫法相同）：照常快取，只是預載不主動產生。
             'preload_exclude' => '',
             'prefetch'        => true,
+            // OPcache 與物件快取（Redis）的定期整理，和頁面快取各自獨立（YSCacheUpkeep）：滿了才清、每天、每週或不清；
+            // 沒有上限的 Redis 用超過幾 MB 就清；離峰時段從幾點開始（網站時區）。
+            'opcache_upkeep'  => 'full',
+            'object_upkeep'   => 'full',
+            'object_limit_mb' => 256,
+            'upkeep_hour'     => 5,
             'ignore_params'   => '',
             // 另外快取的查詢參數（每行一個）：依參數值各存一份；YS CART 啟用時，它的商品、分類與分頁參數固定列入。
             'cache_query_params' => '',

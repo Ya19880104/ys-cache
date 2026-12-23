@@ -5,7 +5,7 @@ namespace YangSheep\Cache;
 defined( 'ABSPATH' ) || exit;
 
 /**
- * 「工具 → 網站健康」的兩項直接檢查（WP Rocket 的 WPCache::add_wp_cache_status_test）：頁面快取，與背景工作。
+ * 「工具 → 網站健康」的三項直接檢查（WP Rocket 的 WPCache::add_wp_cache_status_test）：頁面快取、背景工作，與 OPcache 和物件快取。
  * 篩選器只登記回呼；檢查本身只在 WordPress 跑網站健康的直接測試時才計算，一般的前台與後台請求都不會執行。
  */
 final class YSCacheSiteHealth {
@@ -25,6 +25,11 @@ final class YSCacheSiteHealth {
         $tests['direct']['ys_cache_background_jobs'] = [
             'label'     => __( 'YS CACHE background jobs', 'ys-cache' ),
             'test'      => [ self::class, 'backgroundJobs' ],
+            'skip_cron' => true,
+        ];
+        $tests['direct']['ys_cache_upkeep'] = [
+            'label'     => __( 'OPcache and object cache', 'ys-cache' ),
+            'test'      => [ self::class, 'upkeep' ],
             'skip_cron' => true,
         ];
         return $tests;
@@ -110,6 +115,14 @@ final class YSCacheSiteHealth {
                 : __( 'When jobs fall behind, YS CACHE runs them itself: jobs left by a change whenever a request reaches WordPress, and every job while someone is logged in to the admin area. It has not been needed yet.', 'ys-cache' );
         }
         $result['description'] = '<p>' . implode( '</p><p>', array_map( 'esc_html', $lines ) ) . '</p>';
+        return $result;
+    }
+
+    /** OPcache 與物件快取：有要請主機處理的事（YSCacheUpkeep::advice()）時標「建議改善」。 */
+    public static function upkeep(): array {
+        $advice = YSCacheUpkeep::advice();
+        $result = self::result( 'ys_cache_upkeep', __( 'OPcache and object cache', 'ys-cache' ), $advice === [] );
+        $result['description'] = '<p>' . implode( '</p><p>', array_map( 'esc_html', $advice ?: [ __( 'Neither cache needs attention.', 'ys-cache' ) ] ) ) . '</p>';
         return $result;
     }
 

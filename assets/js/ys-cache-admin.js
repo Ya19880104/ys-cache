@@ -51,7 +51,6 @@
         const liteSpeedPurgeReady = admin.dataset.litespeedAvailable === '1' && admin.dataset.litespeedEnabled === '1';
         const localPurgeReady = admin.dataset.localEnabled === '1';
         const cdnPurgeReady = admin.dataset.cdnPurgeReady === '1';
-        const opcacheReady = admin.dataset.opcacheAvailable === '1';
         const enhanceToggle = form.elements.enhance_enabled;
         const cloudDelegate = form.elements.enhance_delegate_html;
         const enhanceDraftToken = form.elements.enhance_token.value.trim();
@@ -70,10 +69,7 @@
         setPurgeAvailable('litespeed', liteSpeedPurgeReady);
         setPurgeAvailable('local', localPurgeReady);
         setPurgeAvailable('cdn', cdnPurgeReady);
-        setPurgeAvailable('all', localPurgeReady || cloudPurgeReady || nginxPurgeReady || liteSpeedPurgeReady
-            || cdnPurgeReady || (opcacheReady && admin.dataset.opcacheEnabled === '1'));
-        const opcacheToggle = form.elements.opcache_enabled;
-        opcacheToggle.disabled = !opcacheToggle.checked && !opcacheReady;
+        setPurgeAvailable('all', localPurgeReady || cloudPurgeReady || nginxPurgeReady || liteSpeedPurgeReady || cdnPurgeReady);
         for (const [scope, availability] of [['nginx', 'nginxSupportsAll'], ['litespeed', 'litespeedAvailable']]) {
             const available = admin.dataset[availability] === '1';
             const enabled = form.elements[`${scope}_enabled`];
@@ -306,6 +302,10 @@
                 preload_types: Object.fromEntries(Array.from(form.querySelectorAll('[data-preload-type]'), (input) => [input.dataset.preloadType, input.checked])),
                 preload_exclude: field('preload_exclude'),
                 prefetch: field('prefetch'),
+                opcache_upkeep: field('opcache_upkeep'),
+                object_upkeep: field('object_upkeep'),
+                object_limit_mb: field('object_limit_mb'),
+                upkeep_hour: field('upkeep_hour'),
                 ignore_params: field('ignore_params'),
                 cache_query_params: field('cache_query_params'),
                 exclude_cookies: field('exclude_cookies'),
@@ -323,7 +323,6 @@
                 },
                 providers: {
                     enhance: enhanceConnection(),
-                    opcache: { enabled: field('opcache_enabled') },
                     litespeed: {
                         enabled: field('litespeed_enabled'),
                         rules_verified: field('litespeed_rules_verified'),
@@ -346,7 +345,6 @@
             admin.dataset.nginxEnabled = data.nginx_enabled ? '1' : '0';
             admin.dataset.litespeedEnabled = data.litespeed_enabled ? '1' : '0';
             admin.dataset.localEnabled = data.local_enabled ? '1' : '0';
-            admin.dataset.opcacheEnabled = (data.opcache_enabled ?? settings.providers.opcache.enabled) ? '1' : '0';
             if (data.results?.length) showResults(data.results);
             const savedCdn = data.cdn || [];
             admin.dataset.cdnPurgeReady = savedCdn.some((row) => row.purge_ready) ? '1' : '0';
@@ -407,7 +405,7 @@
             enhanceStatus.textContent = '';
             enhancePaths.replaceChildren();
         }
-        if (/^(enhance_|nginx_|litespeed_|opcache_)/.test(input.name)) refreshServerActions();
+        if (/^(enhance_|nginx_|litespeed_)/.test(input.name)) refreshServerActions();
     });
 
     // 一次驗證會對每個無效欄位各觸發一次 invalid（依頁面順序）。只切到第一個欄位的分頁：瀏覽器聚焦並提示的是第一個欄位，

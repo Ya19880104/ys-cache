@@ -475,7 +475,6 @@ function runScenario({ initialActive, responses, visibilityPlan }) {
         enhance_enabled: makeCheckbox(), enhance_delegate_html: makeCheckbox(), enhance_rules_verified: makeCheckbox(),
         enhance_url: makeEl('input'), enhance_domain_id: makeEl('input'), enhance_org_id: makeEl('input'),
         enhance_token: makeEl('input'), enhance_clear_token: makeCheckbox(),
-        opcache_enabled: makeCheckbox(),
         nginx_enabled: makeCheckbox(), nginx_rules_verified: makeCheckbox(),
         litespeed_enabled: makeCheckbox(), litespeed_rules_verified: makeCheckbox(),
         namedItem(name) { return this[name] || makeEl('input'); },
@@ -487,7 +486,7 @@ function runScenario({ initialActive, responses, visibilityPlan }) {
     const admin = makeEl('div', {
         nonce: 'test-nonce-123', error: 'err', hasEnhance: '0', enhanceEnabled: '0',
         nginxSupportsAll: '0', nginxEnabled: '0', litespeedAvailable: '0', litespeedEnabled: '0',
-        localEnabled: '1', cdnPurgeReady: '0', opcacheAvailable: '0', opcacheEnabled: '0', maxLayers: '5',
+        localEnabled: '1', cdnPurgeReady: '0', maxLayers: '5',
     });
     admin.querySelector = () => makeEl('div');
     const list = makeEl('div');

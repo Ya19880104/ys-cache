@@ -15,6 +15,7 @@ use YangSheep\Cache\YSCacheNginx;
 use YangSheep\Cache\YSCachePreload;
 use YangSheep\Cache\YSCacheProviders;
 use YangSheep\Cache\YSCacheStorage;
+use YangSheep\Cache\YSCacheUpkeep;
 use YangSheep\Cache\YSCacheWpConfig;
 
 defined( 'ABSPATH' ) || exit;
@@ -329,7 +330,6 @@ final class YSCacheAdmin {
             'nginx_enabled' => $usesNginx,
             'litespeed_enabled' => $usesLiteSpeed,
             'local_enabled' => YSCache::usesLocalHtml( $saved ),
-            'opcache_enabled' => ! empty( $candidate['opcache']['enabled'] ),
             'enhance_enabled' => ! empty( $candidate['enhance']['enabled'] ),
             'has_enhance_connection' => YSCacheProviders::enhanceConnection( $candidate['enhance'] ) !== null,
             'results' => $results,
@@ -427,7 +427,7 @@ final class YSCacheAdmin {
     public static function purge(): void {
         self::authorize();
         $scope = isset( $_POST['scope'] ) && is_string( $_POST['scope'] ) ? sanitize_key( $_POST['scope'] ) : '';
-        if ( ! in_array( $scope, [ 'local', 'all', 'opcache', 'enhance', 'litespeed', 'nginx', 'cdn' ], true ) ) {
+        if ( ! in_array( $scope, [ 'local', 'all', 'opcache', 'object', 'enhance', 'litespeed', 'nginx', 'cdn' ], true ) ) {
             wp_send_json_error( [ 'message' => __( 'Invalid purge scope.', 'ys-cache' ) ], 400 );
         }
         wp_send_json_success( [ 'results' => YSCache::purge( $scope ) ] );
@@ -450,6 +450,55 @@ final class YSCacheAdmin {
         }
         wp_safe_redirect( add_query_arg( self::PRELOAD_RESULT, $result, self::url() ) );
         exit;
+    }
+
+    /** 設定頁「OPcache 與 Redis」的用量、上一次整理與要請主機處理的事；$cache 是 opcache 或 object。 */
+    public static function upkeepStatusHtml( string $cache ): string {
+        $status = YSCacheUpkeep::status();
+        $usage = $status[ $cache ];
+        $lines = [];
+        if ( $cache === 'opcache' ) {
+            if ( $usage === [] ) {
+                $lines[] = __( 'This PHP runtime must have OPcache enabled and allow WordPress to reset it.', 'ys-cache' );
+            } else {
+                $lines[] = sprintf(
+                    /* translators: 1: memory in use, 2: total memory, 3: number of PHP files, 4: percentage of requests for a file that found it in OPcache. */
+                    __( 'Now: %1$s of %2$s in use, %3$s PHP files, hit rate %4$s%%.', 'ys-cache' ),
+                    size_format( $usage['used'] ),
+                    size_format( $usage['total'] ),
+                    number_format_i18n( $usage['files'] ),
+                    number_format_i18n( $usage['rate'], 1 )
+                );
+                if ( $usage['full'] ) {
+                    $lines[] = __( 'It is full: PHP compiles the files that do not fit again on every request.', 'ys-cache' );
+                }
+            }
+        } elseif ( $usage === [] ) {
+            $lines[] = __( 'This site does not use an object cache such as Redis.', 'ys-cache' );
+        } elseif ( $usage['used'] === null ) {
+            $lines[] = sprintf(
+                /* translators: %s: name of the object cache, such as Redis Object Cache Drop-In. */
+                __( 'Object cache: %s. YS CACHE cannot read how much memory it uses, so it only cleans it on a daily or weekly schedule.', 'ys-cache' ),
+                get_file_data( WP_CONTENT_DIR . '/object-cache.php', [ 'name' => 'Plugin Name' ] )['name'] ?: 'object-cache.php'
+            );
+        } else {
+            $lines[] = $usage['limit'] > 0
+                /* translators: 1: memory in use, 2: memory limit, 3: name of the Redis memory policy, such as allkeys-lru. */
+                ? sprintf( __( 'Now: Redis uses %1$s, its limit is %2$s (policy: %3$s).', 'ys-cache' ), size_format( $usage['used'] ), size_format( $usage['limit'] ), $usage['policy'] )
+                /* translators: %s: memory in use. */
+                : sprintf( __( 'Now: Redis uses %s and has no limit.', 'ys-cache' ), size_format( $usage['used'] ) );
+            if ( $usage['evicts'] ) {
+                $lines[] = __( 'It removes old data by itself, so it does not need cleaning when it is full.', 'ys-cache' );
+            }
+        }
+        if ( $usage !== [] && $usage['last'] > 0 ) {
+            /* translators: %s: date and time. */
+            $lines[] = sprintf( __( 'Last automatic cleaning: %s.', 'ys-cache' ), wp_date( 'Y-m-d H:i', $usage['last'] ) );
+        }
+        $html = '<p class="description" data-upkeep="' . $cache . '">' . esc_html( self::sentences( $lines ) ) . '</p>';
+        $advice = YSCacheUpkeep::advice( array_replace( [ 'opcache' => [], 'object' => [] ], [ $cache => $usage ] ) );
+        return $advice === [] ? $html
+            : $html . '<div class="notice notice-warning inline"><p>' . esc_html( self::sentences( $advice ) ) . '</p></div>';
     }
 
     /** 設定頁預載狀態自動更新端點（只給登入的管理員，驗證 nonce，回傳與初次載入完全相同的 HTML）。 */

@@ -1,0 +1,285 @@
+<?php
+// OPcache 與物件快取的整理設定接到真正的設定、清除與後台端點（整理本身見 tests/upkeep.php）。這裡確認：
+// - 清除整站不重設 OPcache、不清物件快取，舊版存下的「清除整站時重設 OPcache」也不算；兩個按鈕各清各的，不動頁面快取。
+// - 只改整理的設定時，快取的頁面照常留著、也不重新預載；看不懂的值存成預設。
+// - 設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
+
+namespace YangSheep\Cache {
+    function opcache_reset(): bool {
+        $GLOBALS['cleared'][] = 'opcache';
+        return $GLOBALS['opcache_allowed'];
+    }
+    function opcache_get_status( bool $scripts = true ) {
+        return $GLOBALS['opcache_status'];
+    }
+    function function_exists( string $name ): bool {
+        return str_starts_with( $name, 'opcache_' ) || \function_exists( $name );
+    }
+}
+
+namespace {
+    use YangSheep\Cache\Admin\YSCacheAdmin;
+    use YangSheep\Cache\Database\YSCacheSettingsRepo;
+    use YangSheep\Cache\YSCache;
+    use YangSheep\Cache\YSCacheCli;
+    use YangSheep\Cache\YSCacheEarly;
+    use YangSheep\Cache\YSCachePreload;
+    use YangSheep\Cache\YSCacheSiteHealth;
+    use YangSheep\Cache\YSCacheStorage;
+    use YangSheep\Cache\YSCacheUpkeep;
+
+    if ( PHP_SAPI !== 'cli' ) {
+        exit;
+    }
+    const MB = 1048576;
+
+    $root = sys_get_temp_dir() . '/ys-upkeep-' . bin2hex( random_bytes( 6 ) );
+    mkdir( $root . '/public/wp-content', 0700, true );
+    mkdir( $root . '/storage', 0700, true );
+    register_shutdown_function( static function () use ( $root ): void {
+        $delete = static function ( string $path ) use ( &$delete ): void {
+            foreach ( is_dir( $path ) ? array_diff( scandir( $path ), [ '.', '..' ] ) : [] as $name ) {
+                $delete( $path . '/' . $name );
+            }
+            is_dir( $path ) ? rmdir( $path ) : unlink( $path );
+        };
+        $delete( $root );
+    } );
+
+    define( 'ABSPATH', $root . '/public/' );
+    define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
+    define( 'YS_CACHE_DIR', dirname( __DIR__ ) . '/' );
+    define( 'YS_CACHE_FILE', YS_CACHE_DIR . 'ys-cache.php' );
+    define( 'YS_CACHE_VERSION', 'test' );
+    define( 'YS_CACHE_STORAGE_ROOT', $root . '/storage' );
+    define( 'WP_CACHE', true );
+    $_SERVER['DOCUMENT_ROOT'] = ABSPATH;
+    $_SERVER['HTTPS'] = 'on';
+    $_SERVER['HTTP_HOST'] = 'store.example.test';
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+
+    set_error_handler( static function ( int $severity, string $message, string $file, int $line ): bool {
+        if ( ! ( error_reporting() & $severity ) ) {
+            return false;
+        }
+        throw new ErrorException( $message, 0, $severity, $file, $line );
+    } );
+
+    final class JsonResponse extends RuntimeException {
+        public function __construct( public bool $ok, public array $data ) {
+            parent::__construct( 'response' );
+        }
+    }
+
+    function __( $text, $domain = '' ) { return $text; }
+    function _x( $text, $context, $domain = '' ) { return $text; }
+    function _n( $one, $many, $count, $domain = '' ) { return (int) $count === 1 ? $one : $many; }
+    function esc_html( $text ) { return htmlspecialchars( (string) $text, ENT_QUOTES ); }
+    function number_format_i18n( $number, $decimals = 0 ) { return number_format( (float) $number, (int) $decimals ); }
+    function size_format( $bytes, $decimals = 0 ) { return round( $bytes / MB ) . ' MB'; }
+    function human_time_diff( $from, $to = 0 ) { return round( ( $to - $from ) / 60 ) . ' mins'; }
+    function wp_date( $format, $time = null ) { return gmdate( $format, (int) $time ); }
+    function home_url( $path = '/' ) { return 'https://store.example.test' . $path; }
+    function site_url( $path = '' ) { return home_url( '/' . ltrim( $path, '/' ) ); }
+    function wp_parse_url( $url, $component = -1 ) { return parse_url( $url, $component ); }
+    function wp_normalize_path( $path ) { return str_replace( '\\', '/', $path ); }
+    function wp_unslash( $value ) { return is_string( $value ) ? stripslashes( $value ) : $value; }
+    function wp_strip_all_tags( $value ) { return strip_tags( (string) $value ); }
+    function wp_check_invalid_utf8( $value ) { return (string) $value; }
+    function sanitize_text_field( $value ) { return trim( strip_tags( (string) $value ) ); }
+    function sanitize_key( $value ) { return strtolower( (string) $value ); }
+    function wp_json_encode( $value ) { return json_encode( $value ); }
+    function wp_generate_uuid4() { return bin2hex( random_bytes( 16 ) ); }
+    function wp_salt( $scope = 'auth' ) { return 'upkeep-salt'; }
+    function is_multisite() { return false; }
+    function is_ssl() { return true; }
+    function is_admin() { return true; }
+    function get_current_blog_id() { return 1; }
+    function current_user_can( $capability ) { return true; }
+    function check_ajax_referer( $action, $field, $stop = true ) { return true; }
+    function add_action( $hook, $callback, $priority = 10, $args = 1 ) { $GLOBALS['actions'][ $hook ][ $priority ][] = $callback; }
+    function add_filter( $hook, $callback, $priority = 10, $args = 1 ) {}
+    function apply_filters( $hook, $value, ...$args ) { return $value; }
+    function do_action( $hook, ...$args ) {}
+    function wp_send_json_success( $data ) { throw new JsonResponse( true, (array) $data ); }
+    function wp_send_json_error( $data, $status = 400 ) { throw new JsonResponse( false, (array) $data ); }
+    function get_option( $name, $default = false ) {
+        return [ 'home' => 'https://store.example.test', 'active_plugins' => [] ][ $name ] ?? $GLOBALS['options'][ $name ] ?? $default;
+    }
+    function get_site_option( $name, $default = false ) { return $default; }
+    function update_option( $name, $value, $autoload = null ) { $GLOBALS['options'][ $name ] = $value; return true; }
+    function delete_option( $name ) { unset( $GLOBALS['options'][ $name ] ); return true; }
+    function wp_load_alloptions() { return $GLOBALS['options']; }
+    function maybe_unserialize( $value ) { return $value; }
+    function wp_next_scheduled( $hook ) { return false; }
+    function wp_schedule_single_event( ...$args ) { return true; }
+    function wp_clear_scheduled_hook( $hook ) { return 0; }
+    function wp_cache_delete( ...$args ) { return true; }
+    function _get_cron_array() { return []; }
+    function plugin_basename( $file ) { return 'ys-cache/ys-cache.php'; }
+    function is_customize_preview() { return false; }
+    function doing_action( $hook ) { return false; }
+    function did_action( $hook ) { return 0; }
+    function is_user_logged_in() { return true; }
+    function get_file_data( $file, $headers ) { return array_map( static fn (): string => 'Example Object Cache Drop-In', $headers ); }
+    function wp_using_ext_object_cache() { return $GLOBALS['external_cache']; }
+    function wp_cache_flush() {
+        $GLOBALS['cleared'][] = 'object cache';
+        return $GLOBALS['flush_works'];
+    }
+
+    $wpdb = new class {
+        public string $prefix = 'wp_';
+        public string $options = 'wp_options';
+        public array $rows = [];
+
+        public function get_var( $query ) {
+            return preg_match( "/setting_name = '(\w+)'/", (string) $query, $match ) === 1 ? ( $this->rows[ $match[1] ] ?? null ) : null;
+        }
+        public function replace( $table, $row ) {
+            $this->rows[ $row['setting_name'] ] = $row['setting_value'];
+            return 1;
+        }
+        public function prepare( $query, ...$args ) { return $query; }
+        public function query( $query ) { return 0; }
+        public function get_results( $query ) { return []; }
+        public function get_col( $query ) { return []; }
+        public function esc_like( $text ) { return $text; }
+    };
+
+    spl_autoload_register( static function ( string $class ): void {
+        $prefix = 'YangSheep\\Cache\\';
+        $file = YS_CACHE_DIR . 'src/' . str_replace( '\\', '/', substr( $class, strlen( $prefix ) ) ) . '.php';
+        if ( str_starts_with( $class, $prefix ) && is_file( $file ) ) {
+            require_once $file;
+        }
+    } );
+
+    function expect_same( $expected, $actual, string $message ): void {
+        if ( $expected !== $actual ) {
+            throw new RuntimeException( $message . ': ' . var_export( $actual, true ) . ' (expected ' . var_export( $expected, true ) . ')' );
+        }
+    }
+
+    function endpoint( callable $action, array $post ): JsonResponse {
+        $_POST = $post;
+        try {
+            $action();
+        } catch ( JsonResponse $response ) {
+            return $response;
+        }
+        throw new RuntimeException( 'The endpoint did not answer' );
+    }
+
+    /** 提前快取的世代：全站清除時改變。 */
+    function epoch(): string {
+        return (string) file_get_contents( YSCacheEarly::directory() . '/.epoch' );
+    }
+
+    // 設定頁與網站健康狀態是網頁請求。
+    ( new ReflectionProperty( YSCacheStorage::class, 'sapi' ) )->setValue( null, 'fpm-fcgi' );
+    $GLOBALS['options'] = [];
+    $GLOBALS['cleared'] = [];
+    $GLOBALS['opcache_allowed'] = true;
+    $GLOBALS['flush_works'] = true;
+    $GLOBALS['external_cache'] = true;
+    $GLOBALS['opcache_status'] = [
+        'opcache_enabled' => true, 'cache_full' => true,
+        'memory_usage' => [ 'used_memory' => 126 * MB, 'free_memory' => 0, 'wasted_memory' => 2 * MB ],
+        'opcache_statistics' => [ 'num_cached_scripts' => 2700, 'num_cached_keys' => 4100, 'max_cached_keys' => 16229, 'opcache_hit_rate' => 55.31 ],
+    ];
+
+    YSCache::instance();
+    expect_same( true, in_array( [ YSCacheUpkeep::class, 'maybeRun' ], $GLOBALS['actions']['shutdown'][90] ?? [], true ), 'the plugin checks both caches at the end of web requests' );
+    expect_same( true, YSCache::save( [ 'enabled' => true ] ), 'the page cache is on' );
+    expect_same( true, YSCacheEarly::owned(), 'with the early cache attached' );
+
+    // 新安裝與舊版升級都用預設，不必先存檔。
+    expect_same( [ 'opcache_upkeep' => 'full', 'object_upkeep' => 'full', 'object_limit_mb' => 256, 'upkeep_hour' => 5 ],
+        array_intersect_key( YSCacheSettingsRepo::defaults(), array_flip( YSCacheUpkeep::KEYS ) ), 'the defaults of the settings table' );
+
+    // 清除整站：只清頁面（與伺服器、CDN），不重設 OPcache、不清物件快取。0.2.0-beta.14 以前偵測到 OPcache 就會存下 enabled。
+    $stored = json_decode( $wpdb->rows['settings'], true );
+    $stored['providers']['opcache'] = [ 'enabled' => true ];
+    $wpdb->rows['settings'] = json_encode( $stored );
+    YSCacheSettingsRepo::get( true );
+    $before = epoch();
+    $layers = array_column( YSCache::purge( 'all' ), 'layer' );
+    expect_same( [ 'YS CACHE' ], $layers, 'clearing the entire site clears the pages' );
+    expect_same( [], $GLOBALS['cleared'], 'and neither OPcache nor the object cache' );
+    expect_same( true, epoch() !== $before, 'the pages are gone' );
+
+    // 兩個按鈕各清各的，頁面照常留著。
+    $before = epoch();
+    $response = endpoint( [ YSCacheAdmin::class, 'purge' ], [ 'scope' => 'opcache' ] );
+    expect_same( [ true, [ 'opcache' ], 'OPcache', 'ok' ], [ $response->ok, $GLOBALS['cleared'], $response->data['results'][0]['layer'], $response->data['results'][0]['status'] ], 'the OPcache button' );
+    $GLOBALS['cleared'] = [];
+    $response = endpoint( [ YSCacheAdmin::class, 'purge' ], [ 'scope' => 'object' ] );
+    expect_same( [ true, [ 'object cache' ], 'ok' ], [ $response->ok, $GLOBALS['cleared'], $response->data['results'][0]['status'] ], 'the object cache button' );
+    expect_same( 1, count( $response->data['results'] ), 'and nothing else is reported' );
+    expect_same( $before, epoch(), 'neither button clears a page' );
+    $GLOBALS['flush_works'] = false;
+    expect_same( 'error', YSCache::purge( 'object' )[0]['status'], 'a failed cleaning is reported' );
+    $GLOBALS['external_cache'] = false;
+    $GLOBALS['cleared'] = [];
+    expect_same( [ 'skipped', [] ], [ YSCache::purge( 'object' )[0]['status'], $GLOBALS['cleared'] ], 'without an object cache there is nothing to clean' );
+    $GLOBALS['external_cache'] = true;
+    $GLOBALS['flush_works'] = true;
+    $GLOBALS['opcache_allowed'] = false;
+    expect_same( 'error', YSCache::purge( 'opcache' )[0]['status'], 'a host that refuses the reset is reported' );
+    $GLOBALS['opcache_allowed'] = true;
+
+    // 只改整理的設定：頁面留著，也不重新預載。
+    YSCachePreload::persist();
+    $queue = YSCachePreload::readState( YSCacheEarly::directory() );
+    $queue['full'] = false;
+    file_put_contents( YSCacheEarly::directory() . '/preload.json', json_encode( $queue ) );
+    $submitted = array_replace( YSCache::settings(), [ 'opcache_upkeep' => 'daily', 'object_upkeep' => 'weekly', 'object_limit_mb' => '512', 'upkeep_hour' => '3' ] );
+    $response = endpoint( [ YSCacheAdmin::class, 'save' ], [ 'settings' => addslashes( json_encode( $submitted ) ) ] );
+    expect_same( [ true, 'Settings saved. Cached pages were kept.' ], [ $response->ok, $response->data['message'] ], 'the pages stay' );
+    expect_same( $before, epoch(), 'really' );
+    YSCachePreload::persist();
+    expect_same( false, YSCachePreload::readState( YSCacheEarly::directory() )['full'], 'no full preload is queued' );
+    expect_same( [ 'opcache_upkeep' => 'daily', 'object_upkeep' => 'weekly', 'object_limit_mb' => 512, 'upkeep_hour' => 3 ],
+        array_intersect_key( YSCache::settings( true ), array_flip( YSCacheUpkeep::KEYS ) ), 'the settings are stored' );
+    expect_same( true, YSCache::save( [ 'opcache_upkeep' => 'sometimes', 'upkeep_hour' => 99 ] ), 'unknown values' );
+    expect_same( [ 'full', 'weekly', 5 ], [ YSCache::settings( true )['opcache_upkeep'], YSCache::settings()['object_upkeep'], YSCache::settings()['upkeep_hour'] ],
+        'become the defaults, the others stay' );
+    expect_same( $before, epoch(), 'still without clearing a page' );
+    expect_same( false, isset( YSCache::settings()['providers']['opcache'] ), 'the old switch is no longer stored' );
+
+    // 設定頁的說明。
+    $GLOBALS['options'][ YSCacheUpkeep::OPTION ] = [
+        'checked' => 1_800_000_000, 'next' => 1_800_003_600,
+        'opcache' => [ 'last' => 1_799_990_000, 'refilled' => 7000, 'held' => 1_799_997_000, 'limits' => '128|10000', 'seen' => [] ],
+        'object' => [],
+    ];
+    $html = YSCacheAdmin::upkeepStatusHtml( 'opcache' );
+    foreach ( [ '128 MB', '2,700', '55.3%', 'opcache.memory_consumption', '117 mins' ] as $part ) {
+        expect_same( true, str_contains( $html, $part ), 'the OPcache part of the settings page shows ' . $part . ': ' . $html );
+    }
+    $html = YSCacheAdmin::upkeepStatusHtml( 'object' );
+    expect_same( true, str_contains( $html, 'Example Object Cache Drop-In' ), 'an object cache whose usage is unknown is shown by name: ' . $html );
+    $GLOBALS['external_cache'] = false;
+    expect_same( true, str_contains( YSCacheAdmin::upkeepStatusHtml( 'object' ), 'does not use an object cache' ), 'no object cache' );
+    $GLOBALS['opcache_status'] = false;
+    expect_same( true, str_contains( YSCacheAdmin::upkeepStatusHtml( 'opcache' ), 'must have OPcache enabled' ), 'no OPcache' );
+
+    // 網站健康狀態：有事要請主機處理時才是「建議改善」。
+    expect_same( true, isset( YSCacheSiteHealth::addTests( [] )['direct']['ys_cache_upkeep'] ), 'Site Health has a check for both caches' );
+    $result = YSCacheSiteHealth::upkeep();
+    expect_same( [ 'good', 'ys_cache_upkeep' ], [ $result['status'], $result['test'] ], 'nothing to do' );
+    $GLOBALS['opcache_status'] = [ 'opcache_enabled' => true, 'cache_full' => true, 'memory_usage' => [ 'used_memory' => 128 * MB ] ];
+    $result = YSCacheSiteHealth::upkeep();
+    expect_same( [ 'recommended', true ], [ $result['status'], str_contains( $result['description'], 'opcache.memory_consumption' ) ], 'OPcache is too small' );
+
+    // 命令列的 status：命令列有自己的 OPcache，顯示的是網頁上一次檢查記下的用量。
+    ( new ReflectionProperty( YSCacheStorage::class, 'sapi' ) )->setValue( null, null );
+    $GLOBALS['options'][ YSCacheUpkeep::OPTION ]['opcache']['seen'] = [ 'full' => true, 'names_full' => false, 'used' => 120 * MB, 'total' => 128 * MB, 'files' => 2700, 'rate' => 55.3, 'restarting' => false, 'limits' => '128|10000' ];
+    $GLOBALS['opcache_status'] = false;
+    $shown = YSCacheCli::report()['upkeep'];
+    expect_same( [ 1_800_000_000, 128 * MB, true, 7000, [] ], [ $shown['checked'], $shown['opcache']['total'], $shown['opcache']['full'], $shown['opcache']['refilled'], $shown['object'] ],
+        'wp ys-cache status shows what the website saw' );
+
+    echo "Upkeep settings tests passed.\n";
+}

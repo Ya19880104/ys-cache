@@ -145,7 +145,6 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
             'litespeed' => [ 'enabled' => $mode === 'litespeed', 'rules_verified' => true ],
             'enhance' => [ 'enabled' => $mode === 'enhance', 'delegate_html' => $mode === 'enhance', 'rules_verified' => true ],
             'cdn' => $mode === 'edge' ? [ [ 'provider' => 'cloudflare', 'enabled' => true, 'scope' => 'html', 'html_cache_verified' => true, 'hostname' => '' ] ] : [],
-            'opcache' => [ 'enabled' => false ],
         ],
     ];
 
