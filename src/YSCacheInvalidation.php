@@ -9,7 +9,7 @@ defined( 'ABSPATH' ) || exit;
  *
  * - 文章、商品、圖片、變體、價格與縮圖 meta、留言、分類關係：只清受影響的網址（本身與變更前網址、首頁、
  *   彙整與商店頁、所屬公開分類與上層、文章的作者與日期彙整）。圖片另清把它當成精選圖片、商品相簿或分類縮圖的頁面；
- *   Customizer 預覽裡 WooCommerce 產生只給預覽用的圖片尺寸時什麼都不清（postMetaChanged()）。
+ *   訪客打開頁面時才補產生缺少的圖片尺寸，什麼都不清（postMetaChanged()）。
  *   Polylang 之下，首頁與彙整另清內容所屬語言的那一份，以及同一篇文章的其他語言版本。
  * - 選單、小工具、佈景、範本、外觀選項、分類 term 本身、折扣規則、WooCommerce 設定與商品排序等版面共用內容：清除全站。
  * - 被選單、商店頁、首頁、文章頁或子頁面引用的文章，標題、網址（含固定網址裡的日期或作者）或公開狀態改變時也清除全站；只改內容，
@@ -17,8 +17,8 @@ defined( 'ABSPATH' ) || exit;
  * - 文章或商品（ys_cache_purge_adjacent 可以增減類型）發佈、下架、刪除，日期、排序、文章類型、分類、語言改變，標題、網址、上層、
  *   密碼改變，換了精選圖片，或精選圖片本身改變（換檔案、編輯、刪除，或改替代文字、標題、說明）時，另清變更前後的上一篇／下一篇
  *   （adjacentUrls()）：本身的網址送出之後另送一批，以核心 get_adjacent_post() 依訪客視角計算，最多查 60 次、補 30 個網址，
- *   不會因此改為清除全站。只是補產生缺少的圖片尺寸（前台依需求產生，或 WooCommerce 在背景重新產生，generatingSizes()）時
- *   不清前後篇。
+ *   不會因此改為清除全站。WooCommerce 在背景重新產生缺少的圖片尺寸（generatingSizes()）時不清前後篇；訪客打開頁面時補產生
+ *   （resizingOnDemand()）則什麼都不清。
  * - 其他顯示這些內容的頁面（短碼或頁面產生器列出商品的活動頁、相關商品、側欄的近期文章）推算不出來：把變更換成快取標籤（changedTags()），
  *   交給 YSCacheTagIndex 在排程裡查找、分批清除。
  * - 沒有自己頁面的內容（常見問題、合作夥伴、彈出訊息）由後台人員改變時：清首頁，其他頁面同樣以快取標籤查找（embeddedTypeChanged()）。
@@ -1732,7 +1732,7 @@ final class YSCacheInvalidation {
 
     /**
      * 正在替圖片補產生缺少的尺寸：不換檔案，舊尺寸的檔案也留著，前後文章快取裡的縮圖照常顯示。
-     * - 前台依需求補產生（resizingOnDemand()）：任何訪客請求都可能遇到。
+     * - 前台依需求補產生（resizingOnDemand()）：只有同時換了檔案時才會問到這裡（見 postMetaChanged()）。
      * - WooCommerce 的背景重新產生：改商品圖片尺寸、換佈景或在工具頁重新產生縮圖之後，媒體庫的每張圖片各一個 admin-ajax 請求
      *   （wp_ajax_ 與 wp_ajax_nopriv_wp_<網站 ID>_wc_regenerate_images）或 WP-Cron 請求（wp_<網站 ID>_wc_regenerate_images_cron），
      *   只產生缺少的尺寸（class-wc-regenerate-images-request.php:31-34、92-194，wp-async-request.php:57-60，wp-background-process.php:58-61）。
@@ -1833,10 +1833,10 @@ final class YSCacheInvalidation {
             $this->deferredPriceWrites[ $postId ] = true;
             return;
         }
-        // Customizer 預覽裡 WooCommerce 補產生圖片尺寸（wp_get_attachment_image_src 篩選器）：改產生只在預覽使用的 <尺寸>_preview
-        // （class-wc-regenerate-images.php:406-457），正式頁面用不到，圖片的上層文章與用到它的頁面都不清。真正改尺寸要等發佈，
-        // customize_save_after 清除全站。換檔案（_wp_attached_file）照常清除。
-        if ( $key === '_wp_attachment_metadata' && $post->post_type === 'attachment' && doing_filter( 'wp_get_attachment_image_src' ) && is_customize_preview() ) {
+        // 訪客打開頁面時補產生缺少的圖片尺寸：不清除任何頁面。正在產生的這一頁用的就是新的尺寸，其他頁面引用的檔案都還在。商品圖都缺一種
+        // 尺寸的商店，每個商品第一次被打開，否則就清一次首頁、商店頁與它的分類。Customizer 預覽產生的尺寸只在預覽使用，也一樣。
+        // 換檔案（_wp_attached_file）照常清除；改尺寸設定時由設定本身清除全站。
+        if ( $key === '_wp_attachment_metadata' && $post->post_type === 'attachment' && self::resizingOnDemand() ) {
             return;
         }
         if ( $key !== '' && $key[0] !== '_' && ! str_starts_with( $key, 'rank_math_' ) ) {
