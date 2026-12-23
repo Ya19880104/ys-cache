@@ -831,19 +831,22 @@ namespace {
         Early::maybeUpgrade( array_replace( $settings, [ 'exclude_cookies' => "another_session_*\n" ] ) );
         expect_same( true, str_contains( (string) file_get_contents( $dropin ), "'another_session_'" ), 'A settings change reaches the drop-in without a manual save' );
         Early::maybeUpgrade( $settings );
-        // 更新外掛：drop-in 只差版本號，舊版存的頁面在這一版也仍然正確（KEEPS_PAGES_FROM）時，只改寫 drop-in，不清全站。其他情況照樣清除。
-        expect_same( true, str_contains( $code, 'early cache v4 ' . YS_CACHE_VERSION . "\n" ) && version_compare( Early::KEEPS_PAGES_FROM, YS_CACHE_VERSION, '<' ), 'The drop-in names the current version' );
-        $written = static function ( string $version, string $more = '' ) use ( $code ): string {
-            $other = str_replace( 'early cache v4 ' . YS_CACHE_VERSION . "\n", 'early cache v4 ' . $version . "\n" . $more, $code );
+        // 更新外掛：drop-in 只差外掛版本號，已存頁面的版本（PAGES_VERSION）相同時，只改寫 drop-in，不清全站。其他情況照樣清除。
+        $line = static fn ( int $pages, string $version ): string => "// YS CACHE early cache v$pages $version\n";
+        expect_same( 1, substr_count( $code, "\n" . $line( Early::PAGES_VERSION, YS_CACHE_VERSION ) ), 'The drop-in names the version of the stored pages and of the plugin' );
+        $written = static function ( string $version, string $more = '', int $pages = Early::PAGES_VERSION ) use ( $code, $line ): string {
+            $other = str_replace( $line( Early::PAGES_VERSION, YS_CACHE_VERSION ), $line( $pages, $version ) . $more, $code );
             return str_replace( Early::dropinId( $code ), Early::dropinId( $other ), $other );
         };
         foreach ( [
-            'from the oldest version whose pages are still right' => [ $written( Early::KEEPS_PAGES_FROM ), 0 ],
-            'from a version before that'                          => [ $written( '0.2.0-beta.1' ), 1 ],
-            'back from a newer version'                           => [ $written( '99.0.0' ), 1 ],
-            'from an unknown version'                             => [ $written( '' ), 1 ],
-            'with another difference besides the version'         => [ $written( Early::KEEPS_PAGES_FROM, "// Another line\n" ), 1 ],
-            'with a difference after the reader call'             => [ $written( Early::KEEPS_PAGES_FROM ) . "// Another line\n", 1 ],
+            'that stores the same pages'                     => [ $written( '0.2.0-beta.15' ), 0 ],
+            'that stores other pages than before'            => [ $written( '0.2.0-beta.15', '', Early::PAGES_VERSION - 1 ), 1 ],
+            'from before the pages had a version of their own' => [ $written( '0.2.0-beta.14' ), 1 ],
+            'back from a newer version'                      => [ $written( '99.0.0' ), 1 ],
+            'back from a newer version with other pages'     => [ $written( '99.0.0', '', Early::PAGES_VERSION + 1 ), 1 ],
+            'from an unknown version'                        => [ $written( '' ), 1 ],
+            'with another difference besides the version'    => [ $written( '0.2.0-beta.15', "// Another line\n" ), 1 ],
+            'with a difference after the reader call'        => [ $written( '0.2.0-beta.15' ) . "// Another line\n", 1 ],
         ] as $label => [ $older, $cleared ] ) {
             file_put_contents( $dropin, $older );
             $before = Store::snapshot( $directory, $path );

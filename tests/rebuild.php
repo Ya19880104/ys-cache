@@ -42,9 +42,10 @@ $rewrite = static function ( string $file, array $change ): void {
     file_put_contents( $file, json_encode( array_replace( json_decode( $line, true ), $change ), JSON_UNESCAPED_SLASHES ) . "\n" . $body );
 };
 /** 另一個請求正在重做：從別的檔案代碼握住同一把鎖。 */
-$other = static function () use ( $markers ) {
-    expect_same( 1, count( $markers() ), 'One rebuild is marked' );
-    $handle = fopen( $markers()[0], 'r+b' );
+$other = static function ( string $path ) use ( $file ) {
+    $mask = umask( 0077 );
+    $handle = fopen( preg_replace( '~\.page\z~', '.rebuild', $file( $path ) ), 'c+b' );
+    umask( $mask );
     expect_same( true, flock( $handle, LOCK_EX | LOCK_NB ), 'The other request can hold the lock' );
     return $handle;
 };
@@ -60,73 +61,63 @@ $servers = [];
 try {
     expect_same( true, YSCacheEarlyStore::initialize( $directory ), 'Initialize the store' );
 
-    // 讀取：有效的副本照舊；失效的副本只有指名要時才回傳，並標明是舊的。
+    // 讀取：有效的副本照舊；剛失效的副本只有替訪客讀取時（$visitor）才回傳，並標明是舊的。
     expect_same( true, $store( '/page/', 'First' ), 'Store the page' );
     expect_same( [ $page( 'First' ), false ], [ $html( $old( '/page/' ) ), $old( '/page/' )['old'] ?? null ], 'A valid copy is not old' );
     expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/page/' ), 'Clear the page' );
-    expect_same( null, YSCacheEarlyStore::read( $directory, $host, '/page/', 'd' ), 'A cleared page is missing unless the old copy is asked for' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, '/page/', 'd' ), 'A cleared page is missing unless it is read for a visitor' );
     expect_same( [ $page( 'First' ), true ], [ $html( $old( '/page/' ) ), $old( '/page/' )['old'] ?? null ], 'The old copy is still there and says that it is old' );
     expect_same( false, YSCacheEarlyStore::cached( $directory, $host, '/page/', 'd' ), 'It does not count as cached' );
     expect_same( [ null, null ], [ $old( '/other/' ), YSCacheEarlyStore::read( $directory, $host, '/page/', 'm', '', true ) ], 'No old copy of another page or device' );
 
+    // 沒有人會看到失效超過 15 秒的頁面：檔案的修改時間是最後一次確定有效的時間，之後再被清除幾次、讀取幾次都不會往後延。
+    $now = time();
+    foreach ( [ 13 => true, 17 => false ] as $seconds => $shown ) {
+        touch( $file( '/page/' ), $now - $seconds );
+        YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
+        YSCacheEarlyStore::invalidateAll( $directory );
+        expect_same( [ $shown, $now - $seconds ], [ $old( '/page/' ) !== null, $time( $file( '/page/' ) ) ], 'A copy that was last valid ' . $seconds . ' seconds ago' );
+    }
+    // 訪客命中時更新這個時間，最多每 5 秒一次；不是替訪客讀取時（預載檢查副本夠不夠新）不更新。
+    expect_same( true, $store( '/page/', 'Second' ), 'Store the page again' );
+    foreach ( [ 'a visitor soon after the last one' => [ 3, true, false ], 'a visitor later' => [ 7, true, true ], 'preload' => [ 7, false, false ], 'a time that makes no sense' => [ $now - 1, true, true ] ] as $label => [ $seconds, $visitor, $renewed ] ) {
+        $before = time() - $seconds;
+        touch( $file( '/page/' ), $before );
+        expect_same( false, YSCacheEarlyStore::read( $directory, $host, '/page/', 'd', '', $visitor )['old'] ?? null, 'The copy is valid: ' . $label );
+        expect_same( $renewed, $time( $file( '/page/' ) ) !== $before, 'The time of the copy after ' . $label );
+        expect_same( true, ! $renewed || $time( $file( '/page/' ) ) >= time() - 2, 'It is the current time' );
+    }
+
     // 不會存下結果的請求：沒有人在重做時照一般的未命中，也不留記號。
+    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
     expect_same( [ null, [] ], [ $turn( '/page/', $old( '/page/' ), false ), $markers() ], 'A request whose result is not stored does not take the turn' );
-    // 第一個可以存的請求拿到：自己交給 WordPress。
+    // 第一個可以存的請求拿到資格：自己交給 WordPress。寫好之後記號刪掉，大家都拿新的。
     expect_same( [ null, 1 ], [ $turn( '/page/', $old( '/page/' ) ), count( $markers() ) ], 'The first request rebuilds the page' );
-    // 寫好之後放開，記號也刪掉；之後的人拿到新的。
-    expect_same( [ true, [] ], [ $store( '/page/', 'Second' ), $markers() ], 'Storing the new copy ends the rebuild' );
-    expect_same( [ $page( 'Second' ), false ], [ $html( $old( '/page/' ) ), $old( '/page/' )['old'] ], 'The next visitor gets the new copy' );
+    expect_same( [ true, [] ], [ $store( '/page/', 'Third' ), $markers() ], 'Storing the page ends the rebuild' );
+    expect_same( [ $page( 'Third' ), false ], [ $html( $old( '/page/' ) ), $old( '/page/' )['old'] ?? null ], 'Then the new page is served' );
 
-    // 重做失敗（伺服器錯誤）：資格放開，記號留著，舊頁還能給別人看。
-    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
-    expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'A request takes the turn' );
-    $end( 500 );
     // 別人正在重做：不論自己能不能存，都先看舊頁。
-    $busy = $other();
-    $marker = $markers()[0];
-    foreach ( [ 'could store the page' => true, 'could not store the page' => false ] as $label => $able ) {
-        expect_same( [ $page( 'Second' ), true ], [ $html( $turn( '/page/', $old( '/page/' ), $able ) ), $turn( '/page/', $old( '/page/' ), $able )['old'] ?? null ],
-            'While another request rebuilds the page, the old copy is for a visitor who ' . $label );
-    }
-    // 舊頁最多再給 15 秒，從第一個請求開始重做算起。
-    foreach ( [ 13 => true, 16 => false ] as $seconds => $shown ) {
-        touch( $marker, time() - $seconds );
-        foreach ( [ true, false ] as $able ) {
-            expect_same( $shown, $turn( '/page/', $old( '/page/' ), $able ) !== null, 'The old copy ' . $seconds . ' seconds after the rebuild began' );
-        }
-    }
-    // 重做的那一個沒有做完：下一個請求接手。時間不重新計算，所以不會一直有人看到舊頁；15 秒過後仍然只有一個請求拿得到資格，寫好就恢復正常。
-    $began = time() - 10;
-    touch( $marker, $began );
-    fclose( $busy );
-    expect_same( null, $turn( '/page/', $old( '/page/' ), false ), 'Nobody is rebuilding: a request that cannot store the page goes to WordPress' );
-    expect_same( [ null, $began ], [ $turn( '/page/', $old( '/page/' ) ), $time( $marker ) ], 'The next request takes over, and the time keeps running' );
-    $end( 503 );
-    touch( $marker, time() - 100 );
-    expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'After the 15 seconds a request can still take the turn' );
-    expect_same( [ true, [] ], [ $store( '/page/', 'Third' ), $markers() ], 'It stores the page' );
-
-    // 每一份舊副本各算各的時間：之後又被清除時重新開始。
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
-    expect_same( [ null, true ], [ $turn( '/page/', $old( '/page/' ) ), $time( $markers()[0] ) >= time() - 2 && $markers()[0] !== $marker ], 'The next old copy has its own time' );
+    $busy = $other( '/page/' );
+    foreach ( [ true, false ] as $able ) {
+        expect_same( [ $page( 'Third' ), true ], [ $html( $entry = $turn( '/page/', $old( '/page/' ), $able ) ), $entry['old'] ?? null ], 'The others get the old copy' );
+    }
+    fclose( $busy );
+    // 重做的那一個死在半路（鎖由系統放開，記號還在）：下一個請求接手；不能存的請求照一般的未命中。
+    expect_same( [ null, null ], [ $turn( '/page/', $old( '/page/' ), false ), $turn( '/page/', $old( '/page/' ) ) ], 'The next request takes over' );
     // 這段時間同一個請求寫了別的項目：這一頁的重做還沒有結束。
-    expect_same( [ true, true ], [ $store( '/another/', 'Another' ), is_file( $markers()[0] ) ], 'Storing another page does not end the rebuild' );
-    // 重做期間又被清除一次：這次的結果不寫入。舊副本還是同一份，時間不重新計算；下一個請求接手。
-    $marker = $markers()[0];
-    touch( $marker, $began );
+    expect_same( [ true, 1 ], [ $store( '/another/', 'Another' ), count( $markers() ) ], 'Storing another page does not end the rebuild' );
+    // 重做期間又被清除一次：這次的結果不寫入，由下一個請求接手，其他人還能看舊頁。
     $late = (array) YSCacheEarlyStore::snapshot( $directory, '/page/' );
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/page/', $late, $headers, $page( 'Too late' ), 600, 'd' ), 'A page that was cleared while it was rendered is not stored' );
     $end( 200 );
-    expect_same( [ [ $marker ], $began ], [ $markers(), $time( $marker ) ], 'The mark of the same old copy stays as it was' );
-    $busy = $other();
-    expect_same( $page( 'Third' ), $html( $turn( '/page/', $old( '/page/' ) ) ), 'The others still see the old copy' );
-    fclose( $busy );
+    expect_same( [ [], true ], [ $markers(), $old( '/page/' ) !== null ], 'The old copy can still be shown' );
     // 沒有呼叫 write() 就知道又被清除了（YSCache::storeEarly() 先比對資料庫的世代）：相同。
     expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'Another request takes over' );
     YSCacheEarlyStore::invalidateAll( $directory );
     $end( 200 );
-    expect_same( $began, $time( $marker ), 'Also when the whole site was cleared meanwhile' );
+    expect_same( true, $old( '/page/' ) !== null, 'Also when the whole site was cleared meanwhile' );
     // 頁面可以存，只是剛好寫不進去（儲存區的鎖被占住）：相同。
     expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'Another request takes over again' );
     $locked = fopen( $directory . '/.lock', 'r+b' );
@@ -134,36 +125,38 @@ try {
     expect_same( false, $store( '/page/', 'Locked out' ), 'The store is locked by another request' );
     fclose( $locked );
     $end( 200 );
-    expect_same( $began, $time( $marker ), 'A page that could not be written this time' );
-
-    // 重做的結果不能存（文章下架變成 404、改成轉址、只給這位訪客的頁面）：舊頁不對了，不再給任何人看。
-    foreach ( [ 404, 301, 200 ] as $status ) {
+    expect_same( true, $old( '/page/' ) !== null, 'A page that could not be written this time' );
+    // 伺服器錯誤，或不是頁面本身的答案（安全外掛擋下這位訪客、只有他被轉到別的語言）：相同。
+    foreach ( [ 500, 503, 302, 307, 401, 403, 429 ] as $status ) {
         expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'A request takes the turn: ' . $status );
-        touch( $marker, time() );
         $end( $status );
-        $busy = $other();
-        expect_same( [ null, null ], [ $turn( '/page/', $old( '/page/' ) ), $turn( '/page/', $old( '/page/' ), false ) ], 'Nobody sees the old copy after the page answered ' . $status . ' and was not stored' );
-        fclose( $busy );
+        expect_same( [ [], true ], [ $markers(), $old( '/page/' ) !== null ], 'An answer that says nothing about the page: ' . $status );
+    }
+
+    // 頁面回答了，但這個答案不能存（文章下架變成 404、永久轉址、只給這位訪客的頁面）：舊頁不對了，不再給任何人看。
+    foreach ( [ 404, 410, 301, 308, 200 ] as $status ) {
+        touch( $file( '/page/' ) );
+        expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'A request takes the turn: ' . $status );
+        $end( $status );
+        expect_same( [ [], null ], [ $markers(), $old( '/page/' ) ], 'Nobody sees the old copy after the page answered ' . $status . ' and was not stored' );
     }
     // 結束時沒有在重做任何頁面：什麼都不做。
-    $end( 200 );
     expect_same( true, $store( '/page/', 'Fourth' ), 'Another request may store the page without the turn' );
-    YSCacheEarlyStore::prune( $directory, 10.0 );
-    expect_same( [ [], $page( 'Fourth' ) ], [ $markers(), $html( $old( '/page/' ) ) ], 'Pruning deletes the mark of a copy that is gone' );
+    $end( 404 );
+    expect_same( $page( 'Fourth' ), $html( $old( '/page/' ) ), 'A request without the turn leaves the copy alone' );
 
     // 拿到資格之前剛好有人寫好（先讀到舊副本，再鎖）：直接送新的，不必再做一次。
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
     $before = $old( '/page/' );
     expect_same( true, $store( '/page/', 'Fifth' ), 'Another request stores the page meanwhile' );
     expect_same( [ [ $page( 'Fifth' ), false ], [] ], [ [ $html( $entry = $turn( '/page/', $before ) ), $entry['old'] ?? null ], $markers() ], 'The new copy is served at once, without a mark' );
+    // 讀不到世代時不知道副本什麼時候失效：不給。
+    rename( $directory . '/.epoch', $directory . '/.epoch-away' );
+    expect_same( null, $old( '/page/' ), 'Without the generation of the site there is no copy' );
+    rename( $directory . '/.epoch-away', $directory . '/.epoch' );
     // 過期的頁面與被清除的頁面相同。
-    $rewrite( $file( '/page/' ), [ 'created' => time() - 700, 'expires' => time() - 100 ] );
+    $rewrite( $file( '/page/' ), [ 'created' => time() - 700, 'expires' => time() - 2 ] );
     expect_same( [ null, true ], [ YSCacheEarlyStore::read( $directory, $host, '/page/', 'd' ), $old( '/page/' )['old'] ?? null ], 'An expired page is an old copy too' );
-    // 比頁面能存的最長時間更舊的副本不再給人看：表單的 nonce 可能已經失效。剛滿的那一分鐘除外。
-    $rewrite( $file( '/page/' ), [ 'created' => time() - YSCacheEarlyStore::MAX_TTL - 30, 'expires' => time() - 30 ] );
-    expect_same( true, $old( '/page/' )['old'] ?? null, 'A copy that has just reached the longest lifetime' );
-    $rewrite( $file( '/page/' ), [ 'created' => time() - YSCacheEarlyStore::MAX_TTL - 90, 'expires' => time() - 90 ] );
-    expect_same( null, $old( '/page/' ), 'A copy that is older than that' );
     // 舊副本與有效的副本通過相同的檢查。
     $store( '/broken/', 'Broken' );
     YSCacheEarlyStore::invalidatePath( $directory, '/broken/' );
@@ -182,29 +175,32 @@ try {
         expect_same( [ true, [] ], [ $store( '/', 'New results', 600, $query ), $markers() ], 'Storing it ends the rebuild of ' . $query );
     }
 
-    // 定期清理：舊副本刪掉之後才刪記號，正在進行的重做留著；資料夾裡沒有殘留。
+    // 定期清理：死在半路留下的記號一小時後刪掉，正在進行的重做留著；資料夾裡沒有殘留。
     $store( '/page/', 'Sixth' );
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
     $turn( '/page/', $old( '/page/' ) );
     YSCacheEarlyStore::prune( $directory, 10.0 );
     expect_same( [ null, 1 ], [ $old( '/page/' ), count( $markers() ) ], 'Pruning deletes the old copy and leaves a rebuild that is going on' );
-    $end( 404 );
-    YSCacheEarlyStore::prune( $directory, 10.0 );
-    expect_same( [], $markers(), 'The next pruning deletes the mark' );
+    $end( 500 );
+    fclose( $other( '/page/' ) );
+    foreach ( [ 3500 => 1, 3700 => 0 ] as $seconds => $left ) {
+        touch( $markers()[0], time() - $seconds );
+        YSCacheEarlyStore::prune( $directory, 10.0 );
+        expect_same( $left, count( $markers() ), 'A mark that was left ' . $seconds . ' seconds ago' );
+    }
 
     // 記號的位置有別的東西（不是檔案）時不保護，與以前相同。
     $store( '/page/', 'Seventh' );
     YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
-    mkdir( dirname( $file( '/page/' ) ) . '/' . basename( $file( '/page/' ), '.page' ) . '.' . $old( '/page/' )['id'] . '.rebuild' );
+    $marker = preg_replace( '~\.page\z~', '.rebuild', $file( '/page/' ) );
+    mkdir( $marker );
     expect_same( [ null, null ], [ $turn( '/page/', $old( '/page/' ) ), $turn( '/page/', $old( '/page/' ), false ) ], 'No protection without a usable mark' );
-    rmdir( $markers()[0] );
+    rmdir( $marker );
     if ( DIRECTORY_SEPARATOR === '/' ) {
         // 記號只有網站自己能讀寫；是連結時不使用，也不會在它指向的地方建立檔案。
         $turn( '/page/', $old( '/page/' ) );
-        $marker = $markers()[0];
         expect_same( 0600, fileperms( $marker ) & 0777, 'The mark is private' );
         $end( 500 );
-        unlink( $marker );
         symlink( $root . '/elsewhere', $marker );
         expect_same( [ null, false ], [ $turn( '/page/', $old( '/page/' ) ), file_exists( $root . '/elsewhere' ) ], 'A link is not used as a mark' );
         unlink( $marker );

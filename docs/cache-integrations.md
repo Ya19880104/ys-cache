@@ -271,9 +271,9 @@ Activating, deactivating or updating a plugin clears the site. Apart from the pl
 
 ### While a page is rebuilt
 
-When several visitors open a page that has just been cleared or has expired, WordPress renders it once. The first visitor waits for the new page. The others get the previous copy at once, with `X-YS-Cache: STALE`, until the new page is stored, and for at most 15 seconds after the first attempt began. If the attempt fails, the next visitor takes over. If the page now gives an answer that is not stored, such as a 404 or a redirect, nobody gets the previous copy any more.
+When several visitors open a page that has just been cleared or has expired, WordPress renders it once. The first visitor waits for the new page. The others get the previous copy at once, with `X-YS-Cache: STALE`, until the new page is stored. YS CACHE sends the previous copy only if it was still current within the last 15 seconds, so nobody sees a page that has been out of date for longer. If the attempt fails, or a security plugin blocks that visitor, the next visitor takes over. If the page now gives an answer that is not stored, such as a 404 or a permanent redirect, nobody gets the previous copy any more.
 
-Visitors who never get cached pages, such as logged-in users, do not get the previous copy either. A copy made more than 12 hours ago is not used, and shared caches do not store it. A page that was never stored, or whose previous copy the hourly cleanup has deleted, has no copy to send: then WordPress renders the page for every visitor until the first rendering is stored.
+Visitors who never get cached pages, such as logged-in users, do not get the previous copy either, and shared caches do not store it. If nobody visited the page in the 15 seconds before it was cleared, there is no copy that is recent enough. WordPress then renders the page for every visitor until the first rendering is stored.
 
 ### Other pages that show the content
 
@@ -734,9 +734,9 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 #### 重做頁面期間
 
-剛清除或過期的頁面同時有好幾位訪客時，WordPress 只重做一次。第一位訪客等新頁面；其他人馬上拿到舊頁（`X-YS-Cache: STALE`），直到新頁面存好為止，從第一次開始重做算起最多 15 秒。重做失敗時，由下一位訪客接手。頁面現在的結果不能存時（例如 404 或轉址），就不再有人看到舊頁。
+剛清除或過期的頁面同時有好幾位訪客時，WordPress 只重做一次。第一位訪客等新頁面；其他人馬上拿到舊頁（`X-YS-Cache: STALE`），直到新頁面存好為止。舊頁在 15 秒內還有效才會送出，所以沒有人會看到過時超過 15 秒的頁面。重做失敗，或那位訪客被安全外掛擋下時，由下一位訪客接手。頁面現在的結果不能存時（例如 404 或永久轉址），就不再有人看到舊頁。
 
-本來就不使用快取頁面的訪客（例如已登入的使用者）也不會拿到舊頁。超過 12 小時前產生的舊頁不使用，共用快取也不會儲存它。從來沒存過的頁面，或舊頁已被每小時的清理刪除時，沒有舊頁可以送出：第一次的結果存好之前，每位訪客都由 WordPress 產生頁面。
+本來就不使用快取頁面的訪客（例如已登入的使用者）也不會拿到舊頁，共用快取也不會儲存它。頁面在清除前的 15 秒內沒有人看過時，沒有夠新的舊頁可以送出：第一次的結果存好之前，每位訪客都由 WordPress 產生頁面。
 
 #### 顯示這些內容的其他頁面
 

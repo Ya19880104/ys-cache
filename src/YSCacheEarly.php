@@ -13,11 +13,12 @@ defined( 'ABSPATH' ) || exit;
 final class YSCacheEarly {
     private const MARK = "<?php\n// YS CACHE guest reader v1";
     /**
-     * 從這一版起存下的頁面，在目前這一版仍然正確：只有版本號不同的更新不清全站（maybeUpgrade()）。
-     * 新版改變了存下的 HTML、或「可不可以存」的規則變嚴時，改成新版的版本號，更新時就會清除。
+     * 已存頁面的版本，寫在 drop-in 的第三行。快取檔的格式、鍵、存下的 HTML（後處理）或「可不可以存」的規則改變時一定要加 1：更新外掛後就會
+     * 清除全站。沒有加時，只差外掛版本號的更新保留已存的頁面（maybeUpgrade()）。
      */
-    public const KEEPS_PAGES_FROM = '0.2.0-beta.15';
-
+    public const PAGES_VERSION = 4;
+    /** 上面的數字從這一版起才照規則維護：從更舊的版本更新一律清除全站。 */
+    private const PAGES_VERSION_SINCE = '0.2.0-beta.15';
     /** drop-in 的 catch 這一行：開頭到這一行（含）的 md5 是這份 drop-in 的編號（dropinId()）。 */
     private const CATCH_LINE = "} catch ( \\Throwable \$ysError ) {\n";
     private const NONCE_MARGIN = 300;
@@ -886,7 +887,7 @@ final class YSCacheEarly {
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $restoreEmpty = is_file( $file ) && ( filesize( $file ) === 0 || str_contains( (string) file_get_contents( $file ), "// Restore empty drop-in\n" ) );
         $version = defined( 'YS_CACHE_VERSION' ) ? (string) YS_CACHE_VERSION : '';
-        $head = self::MARK . "\n// YS CACHE early cache v4 " . preg_replace( '~[^A-Za-z0-9._-]~', '', $version ) . "\n"
+        $head = self::MARK . "\n// YS CACHE early cache v" . self::PAGES_VERSION . ' ' . preg_replace( '~[^A-Za-z0-9._-]~', '', $version ) . "\n"
             . ( $restoreEmpty ? "// Restore empty drop-in\n" : '' )
             . "if ( ! defined( 'ABSPATH' ) || defined( 'MULTISITE' ) && MULTISITE ) return;\n"
             . "// opcache 不重新檢查檔案（validate_timestamps=0）時，清空或刪除這個檔案之後仍會執行已編譯的版本：檔案是空的或不在就不送出。\n"
@@ -1033,17 +1034,17 @@ final class YSCacheEarly {
         }
     }
 
-    /** 兩份 drop-in 只差版本號（與由它算出的編號，見 dropinId()），而且是從 KEEPS_PAGES_FROM 以後的版本往新版更新。 */
+    /** 往新版更新，已存頁面的版本相同，兩份 drop-in 除了外掛版本號與由它算出的編號（dropinId()）之外也完全相同。 */
     private static function keepsPages( string $old, string $new ): bool {
         $versions = $plain = [];
         foreach ( [ $old, $new ] as $code ) {
-            if ( preg_match( '~^// YS CACHE early cache v4 (.+)$~m', $code, $line ) !== 1 ) {
+            if ( preg_match( '~^// YS CACHE early cache v' . self::PAGES_VERSION . ' (.+)$~m', $code, $line ) !== 1 ) {
                 return false;
             }
             $versions[] = $line[1];
             $plain[] = str_replace( [ $line[0], self::dropinId( $code ) ], '', $code );
         }
-        return $plain[0] === $plain[1] && version_compare( $versions[0], self::KEEPS_PAGES_FROM, '>=' ) && version_compare( $versions[0], $versions[1], '<' );
+        return $plain[0] === $plain[1] && version_compare( $versions[0], self::PAGES_VERSION_SINCE, '>=' ) && version_compare( $versions[0], $versions[1], '<' );
     }
 
     /**
