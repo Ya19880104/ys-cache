@@ -26,8 +26,12 @@ final class YSCacheEarlyStore {
     public const MAX_HTML = 2097152;
     private const MAX_STORED = 1048576;
     private const MAX_METADATA = 16384;
-    private const MAX_PAGES_PER_BUCKET = 32;
-    private const MAX_MARKERS_PER_BUCKET = 64;
+    /**
+     * 每個桶（最多 256 個）放幾份副本、合計多少位元組、幾個清除的標記。預設的儲存區在系統暫存目錄，主機上多半是記憶體：合計約 8,000 份、
+     * 1 GB。網站指定了自己的儲存根目錄（YS_CACHE_STORAGE_ROOT，磁碟上的資料夾）時約 65,000 份、8 GB，頁面上萬的商店才放得下。
+     */
+    private const TEMPORARY_LIMITS = [ 'pages' => 32, 'bytes' => 4194304, 'markers' => 64 ];
+    private const OWN_ROOT_LIMITS = [ 'pages' => 256, 'bytes' => 33554432, 'markers' => 256 ];
     private const FIRST_PAGE_GENERATION = '00000000000000000000000000000000';
 
     private const PUBLIC_HEADERS = [
@@ -166,15 +170,42 @@ final class YSCacheEarlyStore {
                 return false;
             }
             $target = $bucket . '/' . $key . '.page';
-            $files = glob( $bucket . '/*.page' ) ?: [];
-            if ( ! in_array( $target, $files, true ) && count( $files ) >= self::MAX_PAGES_PER_BUCKET ) {
-                usort( $files, static fn ( string $left, string $right ): int => (int) @filemtime( $left ) <=> (int) @filemtime( $right ) );
-                if ( ! self::safeEntry( $files[0], 0100000 ) || ! @unlink( $files[0] ) ) {
+            $record = $metadata . "\n" . $body;
+            return self::makeRoom( $bucket, $target, strlen( $record ) ) && self::replace( $target, $record );
+        } ) === true;
+    }
+
+    /** 桶裡的份數或合計大小放不下 $target 時，從最舊的副本開始刪到放得下為止；它自己的舊版本會被換掉，不算。刪不掉時不寫入。 */
+    private static function makeRoom( string $bucket, string $target, int $size ): bool {
+        $limits = self::limits();
+        $files = [];
+        foreach ( glob( $bucket . '/*.page' ) ?: [] as $file ) {
+            $info = $file === $target ? false : self::stat( $file );
+            if ( $info !== false ) {
+                $files[ $file ] = [ $info['mtime'], $info['size'] ];
+                $size += $info['size'];
+            }
+        }
+        if ( count( $files ) >= $limits['pages'] || $size > $limits['bytes'] ) {
+            uasort( $files, static fn ( array $left, array $right ): int => $left[0] <=> $right[0] );
+            $count = count( $files );
+            foreach ( $files as $file => [ , $bytes ] ) {
+                if ( $count < $limits['pages'] && $size <= $limits['bytes'] ) {
+                    break;
+                }
+                if ( ! self::safeEntry( $file, 0100000 ) || ! @unlink( $file ) ) {
                     return false;
                 }
+                --$count;
+                $size -= $bytes;
             }
-            return self::replace( $target, $metadata . "\n" . $body );
-        } ) === true;
+        }
+        return true;
+    }
+
+    /** @return array{pages:int,bytes:int,markers:int} */
+    private static function limits(): array {
+        return defined( 'YS_CACHE_STORAGE_ROOT' ) ? self::OWN_ROOT_LIMITS : self::TEMPORARY_LIMITS;
     }
 
     /**
@@ -371,7 +402,7 @@ final class YSCacheEarlyStore {
                 return self::rotateEpoch( $directory );
             }
             $marker = $bucket . '/' . $key . '.generation';
-            if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::MAX_MARKERS_PER_BUCKET ) {
+            if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::limits()['markers'] ) {
                 // 桶裡的標記滿了：先回收超過最長效期（再加一小時）沒有更新的標記。在它之前寫入的項目都已過期，刪掉它不會讓舊副本
                 // 復活；之後寫入的項目世代對不上，最多多一次 MISS。寫入中的回應會在 write() 比對世代時被擋下。
                 $cutoff = time() - self::MAX_TTL - 3600;
@@ -382,7 +413,7 @@ final class YSCacheEarlyStore {
                     }
                 }
             }
-            if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::MAX_MARKERS_PER_BUCKET ) {
+            if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::limits()['markers'] ) {
                 // 仍然是滿的：其餘標記可能還有對應的項目，不能直接遺忘，改為全站換代後再清空。
                 if ( ! self::rotateEpoch( $directory ) ) {
                     return false;
@@ -398,7 +429,7 @@ final class YSCacheEarlyStore {
         } ) === true;
     }
 
-    /** 刪除過期或世代失效的項目，以及殘留的暫存檔；在時間預算內盡量完成。 */
+    /** 刪除過期或世代失效的項目，以及殘留的暫存檔；在時間預算內盡量完成。看不完時，每次從隨機的桶開始，後面的桶才輪得到。 */
     public static function prune( string $directory, float $budgetSeconds = 5.0 ): int {
         $directory = self::directory( $directory );
         if ( $directory === null ) {
@@ -406,7 +437,9 @@ final class YSCacheEarlyStore {
         }
         $deadline = microtime( true ) + max( 0.1, $budgetSeconds );
         $removed = 0;
-        foreach ( glob( $directory . '/[0-9a-f][0-9a-f]', GLOB_ONLYDIR ) ?: [] as $bucket ) {
+        $buckets = glob( $directory . '/[0-9a-f][0-9a-f]', GLOB_ONLYDIR ) ?: [];
+        $start = random_int( 0, max( 0, count( $buckets ) - 1 ) );
+        foreach ( [ ...array_slice( $buckets, $start ), ...array_slice( $buckets, 0, $start ) ] as $bucket ) {
             if ( ! self::safeEntry( $bucket, 0040000 ) ) {
                 continue;
             }

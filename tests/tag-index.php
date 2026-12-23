@@ -459,6 +459,38 @@ namespace {
     expect_same( [], $GLOBALS['invalidated'], 'and nothing is cleared meanwhile' );
     expect_same( [ '/list/' ], run_job(), 'the next job clears it' );
 
+    // 大量匯入：每存一筆就掃一次很大的索引會拖慢網站。一分鐘內當場掃描的總量有上限，超過時只記下變更，由排程一次掃完；過了一分鐘又能當場清。
+    // 索引小的網站連續存很多筆，照樣每一筆都當場清。
+    $import = static function ( int $size, int $changes ) use ( $folder ): int {
+        reset_site();
+        $GLOBALS['editor'] = true;
+        file_put_contents( $folder . '/tags.tsv', str_repeat( "1.000\t1\td\t/old/\t" . str_repeat( '9', 9982 ) . "\n", intdiv( $size, 10000 ) ) );
+        for ( $i = 1; $i <= $changes; $i++ ) {
+            store_page( '/item-' . $i . '/', (string) $i );
+        }
+        for ( $i = 1; $i <= $changes; $i++ ) {
+            $GLOBALS['now'] += 0.1;
+            Index::changed( [ (string) $i ] );
+        }
+        return count( $GLOBALS['invalidated'] );
+    };
+    expect_same( 60, $import( 100000, 60 ), 'a small index is searched at every change' );
+    expect_same( 8, $import( 4000000, 12 ), 'a large index is searched only a few times a minute' );
+    expect_same( [ '/item-9/', '/item-10/', '/item-11/', '/item-12/' ], run_job(), 'the job finds the pages of all the other changes in one go' );
+    $GLOBALS['now'] += 60;
+    store_page( '/later/', '12' );
+    $GLOBALS['invalidated'] = [];
+    Index::changed( [ '12' ] );
+    expect_same( [ '/later/' ], $GLOBALS['invalidated'], 'a minute later a change clears at once again' );
+    // 排程停了很久的網站：累積很多舊的變更時，照樣當場清除，不把舊的算進這一分鐘。
+    reset_site();
+    $GLOBALS['editor'] = true;
+    store_page( '/list/', '12' );
+    file_put_contents( $folder . '/tags.tsv', str_repeat( "1.000\t1\td\t/old/\t" . str_repeat( '9', 9982 ) . "\n", 400 ), FILE_APPEND );
+    file_put_contents( $folder . '/tags.events', str_repeat( sprintf( "%.3F\t99\n", NOW - 61 ), 20000 ) );
+    Index::changed( [ '12' ] );
+    expect_same( [ '/list/' ], $GLOBALS['invalidated'], 'old changes that no job has processed do not count' );
+
     // 沒有自己頁面的內容（第二個參數是它們的標籤）印在大多數頁面上：一次 20 頁要很多輪，期間有的頁面是新的、有的是舊的。這時回傳 true，
     // 由呼叫端清全站。超過一輪，而且超過 100 個頁面或記下的頁面一半以上才算；裝置、參數與分頁算同一個頁面，其中一份顯示了它就算。
     foreach ( [

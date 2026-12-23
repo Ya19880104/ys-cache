@@ -52,6 +52,9 @@ final class YSCacheTagIndex {
     private const MAX_INDEX = 33554432;
     /** 變更檔的大小上限（只有排程沒有在跑時才會碰到）。 */
     private const MAX_EVENTS = 1048576;
+    /** 一分鐘內當場掃描的索引總量上限（大約半秒的 CPU），以及算這一分鐘有幾次變更時看變更檔的最後多少位元組。見 affordable()。 */
+    private const SCAN_BYTES = 33554432;
+    private const EVENTS_TAIL = 8192;
     /** 頁面與內容變更的請求最多等鎖幾秒（平常只持有不到一毫秒，壓縮時較久）；排程自己等久一點。 */
     private const WAIT_SECONDS = 0.1;
     private const JOB_WAIT_SECONDS = 2.0;
@@ -111,7 +114,7 @@ final class YSCacheTagIndex {
         $time = microtime( true );
         self::append( $directory, self::EVENTS, self::event( $time, implode( ' ', $tags ) ), self::MAX_EVENTS );
         self::schedule( self::SETTLE + 1 );
-        if ( ! self::now() ) {
+        if ( ! self::now() || ! self::affordable( $directory ) ) {
             return false;
         }
         $latest = self::latest( $directory, array_fill_keys( $tags, $time ) );
@@ -136,6 +139,19 @@ final class YSCacheTagIndex {
         $now = ( defined( 'WP_CLI' ) && WP_CLI ) || ( function_exists( 'wp_doing_cron' ) && wp_doing_cron() )
             || ( function_exists( 'current_user_can' ) && current_user_can( 'edit_posts' ) );
         return (bool) apply_filters( 'ys_cache_tagged_pages_now', $now );
+    }
+
+    /**
+     * 大量匯入每存一筆就掃一次很大的索引，會拖慢整個網站：最近一分鐘的變更次數乘上索引大小超過 SCAN_BYTES 時不當場清，變更已經記下，由排程
+     * 一次掃完。只看變更檔的最後一段：排程停了很久的網站，變更檔可能很大，裡面舊的變更也不算。
+     */
+    private static function affordable( string $directory ): bool {
+        [ $index, $events ] = [ $directory . self::INDEX, $directory . self::EVENTS ];
+        clearstatcache();
+        $tail = is_file( $events ) ? (string) @file_get_contents( $events, false, null, max( 0, (int) filesize( $events ) - self::EVENTS_TAIL ) ) : '';
+        $since = microtime( true ) - self::INTERVAL;
+        $changes = count( array_filter( explode( "\n", $tail ), static fn ( string $line ): bool => (float) $line > $since ) );
+        return $changes * ( is_file( $index ) ? (int) filesize( $index ) : 0 ) <= self::SCAN_BYTES;
     }
 
     /**
