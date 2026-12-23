@@ -157,7 +157,11 @@ namespace {
         function is_user_logged_in() { return $GLOBALS['path'] === '/logged-in/'; }
         function wp_is_mobile() { return false; }
         function is_404() { return $GLOBALS['path'] === '/missing/'; }
-        function is_search() { return isset( $_GET['s'] ) || str_starts_with( $GLOBALS['path'], '/search/' ); }
+        function is_search() { return ( isset( $_GET['s'] ) && ! isset( $_SERVER['HTTP_X_FIXTURE_NO_SEARCH'] ) ) || str_starts_with( $GLOBALS['path'], '/search/' ); }
+        // 網址不是 WordPress 找到的內容自己的網址（YSCacheAliases::isAlias()；各種情形見 tests/aliases.php）。
+        if ( isset( $_SERVER['HTTP_X_FIXTURE_ALIAS'] ) ) {
+            $GLOBALS['wp'] = (object) [ 'query_vars' => [ 'p' => '0' ] ];
+        }
         function is_feed() { return false; }
         function is_preview() { return false; }
         function is_trackback() { return false; }
@@ -233,7 +237,19 @@ namespace {
                 file_put_contents( $this->file(), json_encode( $rows ), LOCK_EX );
                 return 1;
             }
-            public function query( string $query ): int { return 0; }
+            /** 找過期頁面世代的次數（YSCacheSettingsRepo::invalidatePage()）；其他寫入當成沒有改到資料。 */
+            public int $searches = 0;
+            public function query( string $query ): int {
+                if ( ! preg_match( "/\ADELETE FROM wp_ys_cache_settings WHERE setting_name LIKE 'page:%' AND setting_value < '(\d{10}:)' LIMIT (\d+)\z/", trim( $query ), $match ) ) {
+                    return 0;
+                }
+                ++$this->searches;
+                $rows = $this->rows();
+                $old = array_filter( $rows, static fn ( $value, $name ): bool => str_starts_with( $name, 'page:' ) && strcmp( (string) $value, $match[1] ) < 0, ARRAY_FILTER_USE_BOTH );
+                $old = array_slice( $old, 0, (int) $match[2], true );
+                file_put_contents( $this->file(), json_encode( array_diff_key( $rows, $old ) ), LOCK_EX );
+                return count( $old );
+            }
             /** YS CART 分類：soap 可直達，gone 已刪除（is_active = 0）；比照 MySQL 預設定序不分大小寫。 */
             public function get_col( string $query ): array {
                 if ( ! str_contains( $query, 'ys_ec_categories' ) ) {
@@ -322,6 +338,21 @@ namespace {
         }
         if ( $path === '/__purge-page/' ) {
             echo YangSheep\Cache\Database\YSCacheSettingsRepo::invalidatePage( (string) $_GET['path'] ) ? 'ok' : 'failed';
+            return;
+        }
+        // 一次請求清除三頁：資料庫裡另有兩筆過期的頁面世代，一筆還沒過期。
+        if ( $path === '/__purge-pages/' ) {
+            $records = [ 'page:' . md5( 'old-1' ) => 9 * 86400, 'page:' . md5( 'old-2' ) => 9 * 86400, 'page:' . md5( 'fresh' ) => 7 * 86400 ];
+            foreach ( $records as $name => $age ) {
+                $wpdb->replace( '', [ 'setting_name' => $name, 'setting_value' => sprintf( '%010d:%s', time() - $age, 'fixture' ) ] );
+            }
+            foreach ( [ '/several-1/', '/several-2/', '/several-3/' ] as $one ) {
+                YangSheep\Cache\Database\YSCacheSettingsRepo::invalidatePage( $one, false );
+            }
+            $left = (array) json_decode( (string) file_get_contents( getenv( 'YS_EARLY_WRITER_ROOT' ) . '/db.json' ), true );
+            echo json_encode( [ 'searches' => $wpdb->searches, 'left' => array_values( array_map( static fn ( string $name ): bool => isset( $left[ $name ] ), array_keys( $records ) ) ),
+                'cleared' => count( array_filter( [ '/several-1/', '/several-2/', '/several-3/' ],
+                    static fn ( string $one ): bool => YangSheep\Cache\Database\YSCacheSettingsRepo::pageGenerations( $one )[1] !== '0' ) ) ] );
             return;
         }
         if ( $path === '/__stock/' ) {
@@ -2390,10 +2421,20 @@ namespace {
         expect_same( [ 'MISS', 'ok', null, 'HIT' ], [ $header( $fetch( '/' ), 'x-ys-cache' ), $fetch( '/__purge-page/?path=/' )['body'], $stored( '/' ), $header( $fetch( $soapSearch ), 'x-ys-cache' ) ],
             'Clearing the home page keeps the searches' );
         expect_same( [ 'MISS', true ], [ $header( $fetch( '/purged-during-render/?s=soap' ), 'x-ys-cache' ), is_array( $stored( '/purged-during-render/', 'd', 's=soap' ) ) ], 'A page that is cleared while a search renders does not stop the search from being stored' );
+        // WooCommerce 的商品搜尋（?s=…&post_type=product）：WordPress 找到的是商店頁，網址卻是首頁。搜尋結果不靠路徑清除，網址是不是內容自己的不重要。
+        $productSearch = static fn ( string $uri ): string => (string) $header( $fetch( $uri, [ 'X-Fixture-Alias: 1' ] ), 'x-ys-cache' );
+        expect_same( [ 'BYPASS', 'BYPASS' ], [ $productSearch( '/other-address/' ), $productSearch( '/other-address/' ) ], 'Another address of a page is not stored' );
+        expect_same( [ 'MISS', 'HIT' ], [ $productSearch( '/?s=soap&post_type=product' ), $productSearch( '/?s=soap&post_type=product' ) ], 'A search is stored whatever address it has' );
+        // 關掉搜尋功能的網站（外掛把 is_search 改成 false）顯示的是別的頁面：不能當成搜尋結果存，清除那一頁時清不到。
+        expect_same( [ 'BYPASS', null ], [ $header( $fetch( '/?s=disabled', [ 'X-Fixture-No-Search: 1' ] ), 'x-ys-cache' ), $stored( '/', 'd', 's=disabled' ) ], 'What a site without searches shows is not stored as a search' );
         // 固定網址的搜尋沒有 s 參數：分不出來，也就不能另外放，照舊不寫入。
         expect_same( [ 'BYPASS', 'BYPASS', null ], [ $header( $fetch( '/search/soap/' ), 'x-ys-cache' ), $header( $fetch( '/search/soap/' ), 'x-ys-cache' ), $stored( '/search/soap/' ) ], 'A search at /search/words/ is not stored' );
         $cacheSearches( false );
         expect_same( 'query', $header( $fetch( $soapSearch ), 'x-ys-cache-early' ), 'Searches go to WordPress again' );
+
+        // 清過的頁面很多時，找過期的世代比清除本身慢得多：一次請求清除很多頁，只找一次。
+        expect_same( [ 'searches' => 1, 'left' => [ false, false, true ], 'cleared' => 3 ], json_decode( $fetch( '/__purge-pages/' )['body'], true ),
+            'Clearing many pages in one request removes the expired page records once' );
 
         // Linguise 替每個語言抓原文頁：各存一份，原文頁的訪客仍拿到原文頁自己的副本。
         expect_same( true, json_decode( $fetch( '/__setup/?linguise=1' )['body'], true )['synced'] ?? null, 'Sync the reader on a Linguise site' );

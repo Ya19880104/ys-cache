@@ -11,6 +11,8 @@ final class YSCacheSettingsRepo {
     private const PAGE_PREFIX = 'page:';
     private const MAX_HTML_AGE = 604800 + 86400;
     private static array $settings = [];
+    /** 這次請求已經刪過過期頁面世代的資料表。 */
+    private static array $expiredDeleted = [];
 
     private static function table(): string {
         global $wpdb;
@@ -182,12 +184,16 @@ final class YSCacheSettingsRepo {
                 return false;
             }
         }
-        // A generation is safe to forget after every file it superseded has expired.
-        $wpdb->query( $wpdb->prepare(
-            "DELETE FROM {$table} WHERE setting_name LIKE %s AND setting_value < %s LIMIT 100",
-            self::PAGE_PREFIX . '%',
-            sprintf( '%010d:', time() - self::MAX_HTML_AGE )
-        ) );
+        // 被它取代的檔案都過期後，世代就不必再記。這句查詢要看過每一筆世代，清過的頁面有兩萬個時要 18 毫秒，是清除本身的十幾倍：
+        // 批次匯入與排程一次清幾百頁，一次請求只刪一次。
+        if ( ! isset( self::$expiredDeleted[ $table ] ) ) {
+            self::$expiredDeleted[ $table ] = true;
+            $wpdb->query( $wpdb->prepare(
+                "DELETE FROM {$table} WHERE setting_name LIKE %s AND setting_value < %s LIMIT 1000",
+                self::PAGE_PREFIX . '%',
+                sprintf( '%010d:', time() - self::MAX_HTML_AGE )
+            ) );
+        }
         if ( $preload && function_exists( 'do_action' ) ) {
             /** 單一路徑群組的快取已清除（預載會重新產生這個路徑）。 */
             do_action( 'ys_cache_purged_page', $path );

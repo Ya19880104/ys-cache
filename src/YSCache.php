@@ -1208,9 +1208,13 @@ final class YSCache {
         return YSCacheIntegrations::shareableResponseHeaders( headers_list(), $json, $state ) === null;
     }
 
-    /** 只有 WordPress 才知道的兩項請求檢查（不看頁面內容）：網址不是別名寫法，YS CART 參數是它會連結的形狀。 */
+    /**
+     * 只有 WordPress 才知道的兩項請求檢查（不看頁面內容）：網址不是別名寫法，YS CART 參數是它會連結的形狀。
+     * 搜尋結果不靠路徑清除，不檢查別名：WooCommerce 的商品搜尋（?s=字詞&post_type=product）查到的是商店頁，網址卻是首頁。
+     */
     private function sharedRenderAllowed(): bool {
-        return $this->earlyRequest !== null && ! YSCacheAliases::isAlias( (string) $this->earlyRequest['path'] )
+        return $this->earlyRequest !== null &&
+            ( $this->cachedSearch( self::settings() ) || ! YSCacheAliases::isAlias( (string) $this->earlyRequest['path'] ) )
             && YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ) );
     }
 
@@ -2012,7 +2016,7 @@ final class YSCache {
      */
     private function earlyRequestEligible( array $settings ): bool {
         if ( $this->earlyRequest === null || ( $_SERVER['REQUEST_METHOD'] ?? '' ) !== 'GET' || is_user_logged_in() || is_404() ||
-            ( is_search() && ! $this->cachedSearch( $settings ) ) || ( is_singular() && post_password_required() ) || self::doNotCache() ) {
+            is_search() !== $this->cachedSearch( $settings ) || ( is_singular() && post_password_required() ) || self::doNotCache() ) {
             return false;
         }
         $path = $this->earlyRequest['path'];
@@ -2036,7 +2040,11 @@ final class YSCache {
             YSCacheIntegrations::languagePreference() !== null && self::blockingCache( $settings ) === '';
     }
 
-    /** 可以寫入的搜尋：開啟了「搜尋結果也快取」，而且網址有搜尋字詞，每個字詞各存一份。固定網址的搜尋（/search/字詞/）不算。 */
+    /**
+     * 可以寫入的搜尋：開啟了「搜尋結果也快取」，而且網址有搜尋字詞，每個字詞各存一份。固定網址的搜尋（/search/字詞/）不算。
+     * 只看網址：WordPress 顯示的不是搜尋結果時（文章網址後面加 ?s=字詞、外掛關掉搜尋功能）由 earlyRequestEligible() 擋下，
+     * 清除那一頁時清不到搜尋結果的副本。
+     */
     private function cachedSearch( array $settings ): bool {
         return ! empty( $settings['cache_search'] ) && YSCacheEarlyStore::searches( (string) ( $this->earlyRequest['query'] ?? '' ) );
     }
