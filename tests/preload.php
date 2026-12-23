@@ -1538,6 +1538,24 @@ namespace {
             @unlink( $directory . '/preload.json' );
             expect_same( true, Preload::writeQueue( $directory, $paths, false ), 'Reset the queue' );
         };
+        // 桌機與手機共用一份時，每一頁只產生一次；覆蓋率的手機欄位算的也是這一份。
+        $separate = $variant;
+        $variant = static fn ( string $device ): string => Request::variant( Preload::server( $device, 'zh_TW' ), [ 'share_devices' => true ] );
+        $sharedFresh = static fn ( string $path, string $device ): bool => ( Store::read( $directory, $host, $path, $variant( $device ) )['expires'] ?? 0 ) - time() >= 1800;
+        $rendered = [];
+        $sharedFetch = static function ( string $path, string $device ) use ( &$rendered, $directory, $host, $variant ): array {
+            $rendered[] = $path . ' ' . $device;
+            Store::write( $directory, $host, $path, Store::snapshot( $directory, $path ), [ 'Content-Type: text/html; charset=UTF-8' ],
+                '<!doctype html><html><body>' . $path . '</body></html>', 3600, $variant( $device ) );
+            return [ 'status' => 200, 'error' => '', 'seconds' => 0.1 ];
+        };
+        $reset( [ '/shared-1/', '/shared-2/' ] );
+        Preload::process( $directory, $sharedFetch, $sharedFresh, 40.0 );
+        expect_same( [ [ '/shared-1/ d', '/shared-2/ d' ], [] ], [ $rendered, Preload::readState( $directory )['pending'] ], 'A shared copy is rendered once' );
+        $shared = Preload::coverage( [ '/shared-1/', '/shared-2/', '/shared-3/' ], $sharedFresh, [], $now );
+        expect_same( [ 3, 2, 2 ], [ $shared['paths'], $shared['desktop'], $shared['phone'] ], 'Phones are covered by the shared copy' );
+        $variant = $separate;
+
         $store( '/fresh/', 'd' );
         $store( '/fresh/', 'm' );
         $store( '/stale/', 'd', 600 );

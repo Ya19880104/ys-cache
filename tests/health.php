@@ -1,5 +1,5 @@
 <?php
-// 網站健康檢查（YSCacheSiteHealth）的三項直接檢查（OPcache 與物件快取那一項的內容見 tests/upkeep-settings.php）。設定、提前快取與逾時資料都是替身。這裡確認：
+// 網站健康檢查（YSCacheSiteHealth）的三項直接檢查（OPcache 與物件快取那一項的內容見 tests/settings-save.php）。設定、提前快取與逾時資料都是替身。這裡確認：
 // - 篩選器只登記回呼，不計算任何東西；原有的測試不被動到。
 // - 頁面快取：關閉、本機快取沒開提前快取、WP_CACHE 沒開、drop-in 不是我們的、提前快取沒在運作，都標「建議改善」並說明原因；正常標 good。
 //   YS CLOUD、Nginx、LiteSpeed 快取 HTML 時說明由誰快取（本機快取的開關關著也一樣）。別的頁面快取外掛在運作時說明它讓 YS CACHE 讓開。

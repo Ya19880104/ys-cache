@@ -316,6 +316,7 @@ final class YSCache {
             'auto_detect'     => ! empty( $settings['auto_detect'] ),
             'early'           => ! empty( $settings['early'] ),
             'serve_cart_visitors' => ! empty( $settings['serve_cart_visitors'] ),
+            'share_devices'   => ! empty( $settings['share_devices'] ),
             'preload'         => ! empty( $settings['preload'] ),
             'preload_pages'   => YSCachePreload::speed( $settings )[0],
             'preload_delay'   => YSCachePreload::speed( $settings )[1],
@@ -867,7 +868,7 @@ final class YSCache {
                 $this->earlyPolicy = YSCacheEarly::policyDigest();
                 // 這次渲染會給所有訪客共用：不讓 PixelYourSite 建立 PHP session（命中時本來就不會執行 PHP，行為一致）。
                 // 用自己的回呼：wp 階段撤掉時不會連帶移除預載或其他外掛加上的 __return_true。
-                add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+                self::startSharedRender( $settings );
             }
             // 空購物車的迷你購物車片段（WooCommerce 在 template_redirect 處理 wc-ajax）：回應給所有空購物車的訪客共用，
             // 同樣不讓 PixelYourSite 開 session（它在 wp 開）。購物車是否真的是空的，等 WooCommerce 載入購物車後再確認。
@@ -890,7 +891,7 @@ final class YSCache {
                 // 與頁面寫入端相同（captureEarly()）：共用的回應不帶觸發者的 Referer。wp_get_referer() 先讀 _wp_http_referer，
                 // 外掛可能把它印成片段裡的「繼續購物」連結。WooCommerce 在 template_redirect 才處理 wc-ajax，這裡拿掉來得及。
                 unset( $_SERVER['HTTP_REFERER'], $_REQUEST['_wp_http_referer'], $_POST['_wp_http_referer'], $_GET['_wp_http_referer'] );
-                add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+                self::startSharedRender( $settings );
                 add_action( 'wc_ajax_get_refreshed_fragments', [ $this, 'captureFragments' ], 0, 0 );
             }
         }
@@ -912,7 +913,7 @@ final class YSCache {
 
     /**
      * 查詢物件已知、PixelYourSite 還沒開 session（它在 wp 優先序 10 開）時，先排除一定不會寫入的請求。這次渲染不再當成共用
-     * 渲染：撤掉 parse_request 時加上的 pys_skip_session，也不拿掉舊版 PixelYourSite 開 session 的動作，它才記得到訪客的
+     * 渲染：撤掉 parse_request 時加上的篩選器（startSharedRender()），也不拿掉舊版 PixelYourSite 開 session 的動作，它才記得到訪客的
      * 著陸頁與來源。
      * - WordPress 正規化後才找到內容的別名寫法（YSCacheAliases），以及不是 YS CART 會連結的參數形狀：不再是提前快取的候選，
      *   之後也不移除 Referer。
@@ -926,7 +927,7 @@ final class YSCache {
         if ( $this->earlyRequest !== null && ! $this->sharedRenderAllowed() ) {
             $this->earlyRequest = null;
             $this->earlySnapshot = null;
-            remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+            self::endSharedRender();
         } elseif ( $this->earlyRequest === null && YSCacheTags::recording() && YSCacheAliases::isAlias( YSCacheEarlyStore::canonicalPath( self::requestPath() ) ) ) {
             // 提前快取以外的快取照樣存別名寫法的網址，只是不記它的標籤：訪客可以任意製造，會佔掉排程每次清除的名額。
             $this->tagsRemembered = true;
@@ -934,7 +935,7 @@ final class YSCache {
         $settings = self::settings();
         $early = $this->earlyRequest !== null && $this->earlyRequestEligible( $settings );
         if ( $this->earlyRequest !== null && ! $early ) {
-            remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+            self::endSharedRender();
         }
         if ( $early ) {
             YSCacheIntegrations::sharePolylangHome();
@@ -944,7 +945,7 @@ final class YSCache {
         // protectPrivateResponse() 就把每一頁當成私人回應（BYPASS），快取永遠是空的。與提前快取相同，請它不要開 session。
         $shared = $early || $this->fragmentsRequest !== null;
         if ( ! $shared && $this->inlineWriterCandidate( $settings ) ) {
-            add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+            self::startSharedRender( $settings );
             $shared = true;
         }
         if ( $shared ) {
@@ -997,6 +998,28 @@ final class YSCache {
             return false;
         }
         return YSCacheIntegrations::languageVariant() !== null && YSCacheIntegrations::nonceVariant() !== null;
+    }
+
+    /**
+     * 這次渲染會給所有訪客共用：不讓 PixelYourSite 開 session；電腦與手機共用一份（share_devices）時一律當成電腦，存下的內容才不會隨
+     * 第一個訪客的裝置而變。
+     */
+    private static function startSharedRender( array $settings ): void {
+        add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+        if ( ! empty( $settings['share_devices'] ) ) {
+            add_filter( 'wp_is_mobile', [ self::class, 'sharedDevice' ], PHP_INT_MAX );
+        }
+    }
+
+    /** 後來確定不會寫入的請求：恢復原狀，頁面照常依訪客的裝置與 session 產生。 */
+    private static function endSharedRender(): void {
+        remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
+        remove_filter( 'wp_is_mobile', [ self::class, 'sharedDevice' ], PHP_INT_MAX );
+    }
+
+    /** wp_is_mobile 篩選器：電腦與手機共用的那一份是電腦版。 */
+    public static function sharedDevice(): bool {
+        return false;
     }
 
     /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */

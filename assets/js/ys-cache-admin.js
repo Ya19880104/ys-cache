@@ -295,6 +295,7 @@
                 exclude_paths: field('exclude_paths'),
                 early: field('early'),
                 serve_cart_visitors: field('serve_cart_visitors'),
+                share_devices: field('share_devices'),
                 preload: field('preload'),
                 // 空白時送出空字串，伺服器改用預設值（YSCachePreload::speed()）。
                 preload_pages: field('preload_pages'),

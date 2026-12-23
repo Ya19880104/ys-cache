@@ -1,7 +1,7 @@
 <?php
 /**
  * F6 寫入端四條快取路徑（提前快取、內嵌本機快取、Nginx FastCGI／LiteSpeed、邊緣 HTML 快取）驗證 _ys_cache_never_cache，
- * F8 內嵌本機快取電腦與手機分鍵驗證，以及 F9 留言者 cookie 縮短為 3 分鐘驗證。
+ * F8 內嵌本機快取電腦與手機分鍵與共用一份（share_devices）的驗證，以及 F9 留言者 cookie 縮短為 3 分鐘驗證。
  */
 
 if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
@@ -45,7 +45,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     function is_embed() { return false; }
     function is_customize_preview() { return false; }
     function post_password_required() { return false; }
-    function wp_is_mobile() { return isset( $_SERVER['HTTP_X_FIXTURE_PHONE'] ); }
+    // 與 WordPress 相同：結果可以由 wp_is_mobile 篩選器改變。
+    function wp_is_mobile() { return (bool) apply_filters( 'wp_is_mobile', isset( $_SERVER['HTTP_X_FIXTURE_PHONE'] ) ); }
     function is_singular() { return ( $_SERVER['HTTP_X_FIXTURE_SINGULAR'] ?? '1' ) === '1'; }
     // 「文章頁面」（查詢對象是那個頁面）與 WooCommerce 商店頁（商品彙整，商店頁是 42）。
     function is_home() { return ( $_SERVER['HTTP_X_FIXTURE_POSTS_PAGE'] ?? '0' ) === '1'; }
@@ -62,7 +63,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     }
     function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_actions'][ $hook ][ $prio ][] = $cb; }
     function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_filters'][ $hook ][ $prio ][] = $cb; }
-    function remove_filter( ...$args ) { return true; }
+    function remove_filter( $hook, $cb, $prio = 10 ) {
+        $GLOBALS['fixture_filters'][ $hook ][ $prio ] = array_values( array_filter( $GLOBALS['fixture_filters'][ $hook ][ $prio ] ?? [], static fn ( $added ): bool => $added !== $cb ) );
+        return true;
+    }
     function remove_action( ...$args ) { return true; }
     function has_filter( ...$args ) { return false; }
     function has_action( $hook, $cb = false ) { return $hook === 'litespeed_control_set_nocache'; }
@@ -70,6 +74,14 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     function apply_filters( $hook, $value, ...$args ) {
         if ( $hook === 'nonce_life' ) {
             return YangSheep\Cache\YSCacheIntegrations::sawNonce( DAY_IN_SECONDS, $args[0] ?? -1 );
+        }
+        if ( $hook === 'wp_is_mobile' ) {
+            foreach ( $GLOBALS['fixture_filters'][ $hook ] ?? [] as $callbacks ) {
+                foreach ( $callbacks as $callback ) {
+                    $value = $callback( $value );
+                }
+            }
+            return $value;
         }
         if ( $hook === 'ys_cache_comment_cookie_lifetime' && isset( $_SERVER['HTTP_X_FIXTURE_COMMENT_TTL'] ) ) {
             return (int) $_SERVER['HTTP_X_FIXTURE_COMMENT_TTL'];
@@ -140,6 +152,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         'ttl_seconds' => 3600,
         'auto_purge' => true,
         'early' => $mode === 'early',
+        'share_devices' => isset( $_SERVER['HTTP_X_FIXTURE_SHARE'] ),
         'providers' => [
             'nginx' => [ 'enabled' => $mode === 'nginx', 'rules_verified' => true ],
             'litespeed' => [ 'enabled' => $mode === 'litespeed', 'rules_verified' => true ],
@@ -251,9 +264,10 @@ $address = stream_socket_get_name( $socket, false );
 fclose( $socket );
 
 $env = array_merge( $_ENV, getenv(), [ 'YS_CACHE_F689_ROOT' => $root ] );
+// 伺服器的紀錄寫到檔案：寫到沒有人讀的管線，請求多了會塞滿，伺服器就停在寫紀錄。
 $process = proc_open(
     [ PHP_BINARY, '-S', $address, __FILE__ ],
-    [ 0 => [ 'pipe', 'r' ], 1 => [ 'pipe', 'w' ], 2 => [ 'pipe', 'w' ] ],
+    [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $root . '/server.log', 'a' ], 2 => [ 'file', $root . '/server.log', 'a' ] ],
     $pipes,
     dirname( __DIR__ ),
     $env
@@ -395,6 +409,40 @@ expect_same( [ 'HIT', true ], [ $hm2['x-ys-cache'] ?? '', str_contains( $m2, 'PH
 [ $d3, $hd3 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
 expect_same( [ 'HIT', true ], [ $hd3['x-ys-cache'] ?? '', str_contains( $d3, 'DESKTOP-VIEW:/local-device/' ) ], 'Desktop cache remains separate from phone cache' );
 
+// ===== 電腦與手機共用一份（share_devices）=====
+// 共用的那一份是電腦版：手機訪客先來時，佈景與外掛問 wp_is_mobile() 也得到「不是手機」，存下的內容才不會隨第一個訪客而變。
+$phoneAgent = 'User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1';
+$desktopAgent = 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36';
+$phone = [ $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ];
+$desktop = [ $desktopAgent, 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ];
+$see = static function ( string $path, array $headers ) use ( $address ): array {
+    [ $body, $h ] = http_get( $address, $path, $headers );
+    return [ $h['x-ys-cache'] ?? '', preg_match( '~(PHONE|DESKTOP)-VIEW~', $body, $match ) === 1 ? $match[1] : '' ];
+};
+$local = [ 'X-Fixture-Mode: local', 'X-Fixture-Share: 1' ];
+expect_same( [ 'MISS', 'DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$phone ] ), 'A phone that comes first renders the version for computers' );
+expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$desktop ] ), 'Computers get the same copy' );
+expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-local/', [ ...$local, ...$phone ] ), 'Phones too' );
+expect_same( [ 'BYPASS', 'PHONE' ], $see( '/shared-local-never/', [ ...$local, $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ),
+    'A page that is not cached still knows that the visitor uses a phone' );
+
+$early = [ 'X-Fixture-Mode: early', 'X-Fixture-Share: 1' ];
+[ $syncBody ] = http_get( $address, '/__sync-early/', $early );
+expect_same( true, json_decode( $syncBody, true )['synced'] ?? null, 'The early reader learns the option' );
+@touch( $earlyDir . '/.epoch', time() - 2 );
+expect_same( [ 'MISS', 'DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$phone ] ), 'Early cache: a phone that comes first renders the version for computers' );
+$copies = count_files( $earlyDir, '.page' );
+expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$desktop ] ), 'Early cache: computers get the same copy' );
+expect_same( [ 'HIT', 'DESKTOP' ], $see( '/shared-early/', [ ...$early, ...$phone ] ), 'Early cache: phones too' );
+expect_same( $copies, count_files( $earlyDir, '.page' ), 'Early cache: one copy' );
+expect_same( [ 'BYPASS', 'PHONE' ], $see( '/shared-early-never/', [ ...$early, $phoneAgent, 'X-Fixture-Phone: 1', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ),
+    'Early cache: a page that is not cached still knows that the visitor uses a phone' );
+// 關掉之後恢復各存一份。
+http_get( $address, '/__sync-early/', [ 'X-Fixture-Mode: early' ] );
+@touch( $earlyDir . '/.epoch', time() - 2 );
+expect_same( [ [ 'MISS', 'PHONE' ], [ 'MISS', 'DESKTOP' ], [ 'HIT', 'PHONE' ] ], [ $see( '/split-early/', [ 'X-Fixture-Mode: early', ...$phone ] ),
+    $see( '/split-early/', [ 'X-Fixture-Mode: early', ...$desktop ] ), $see( '/split-early/', [ 'X-Fixture-Mode: early', ...$phone ] ) ], 'Early cache: separate copies when the option is off' );
+
 // ===== F9：留言者 cookie 縮短為 3 分鐘 =====
 $cookie = static function ( array $headers ) use ( $address ): int {
     [ $body ] = http_get( $address, '/__comment-cookie/', $headers );
@@ -415,4 +463,4 @@ foreach ( [ 'local' => true, 'early' => true, 'nginx' => true, 'enhance' => true
     expect_same( [ $cached, true ], json_decode( $body, true )['cached'] ?? null, 'Tell Blocksy about page caching: ' . $mode );
 }
 
-echo "Never-cache, inline device variant, and comment cookie checks passed.\n";
+echo "Never-cache, device copies, and comment cookie checks passed.\n";

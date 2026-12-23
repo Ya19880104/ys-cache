@@ -801,14 +801,17 @@ final class YSCacheEarlyRequest {
         return $value === $host || ( ! str_contains( $host, ':' ) && $value === $host . ':443' );
     }
 
-    /** 變體只分裝置（與 wp_is_mobile() 一致），加上可選的語言建議，以及翻譯服務抓原文頁時的語言（TRANSLATION_HEADERS）。 */
+    /**
+     * 變體只分裝置（與 wp_is_mobile() 一致；share_devices 時電腦與手機共用一份），加上可選的語言建議，以及翻譯服務抓原文頁時的
+     * 語言（TRANSLATION_HEADERS）。
+     */
     public static function variant( array $server, array $config ): ?string {
         $agent = (string) ( $server['HTTP_USER_AGENT'] ?? '' );
         $hint = (string) ( $server['HTTP_SEC_CH_UA_MOBILE'] ?? '' );
         if ( strlen( $agent ) > 2048 || strlen( $hint ) > 8 ) {
             return null;
         }
-        $variant = self::isMobile( $server ) ? 'm' : 'd';
+        $variant = empty( $config['share_devices'] ) && self::isMobile( $server ) ? 'm' : 'd';
         $languages = $config['languages'] ?? null;
         if ( is_array( $languages ) && $languages ) {
             $suggested = self::suggestedLanguage( (string) ( $server['HTTP_ACCEPT_LANGUAGE'] ?? '' ), $languages );
@@ -840,10 +843,10 @@ final class YSCacheEarlyRequest {
      * @return string[]
      */
     public static function variants( array $config ): array {
-        $variants = [ 'd', 'm' ];
+        $variants = $devices = empty( $config['share_devices'] ) ? [ 'd', 'm' ] : [ 'd' ];
         foreach ( (array) ( $config['languages'] ?? [] ) as $code ) {
-            if ( is_string( $code ) && $code !== '' ) {
-                array_push( $variants, 'd-' . strtolower( $code ), 'm-' . strtolower( $code ) );
+            foreach ( is_string( $code ) && $code !== '' ? $devices : [] as $device ) {
+                $variants[] = $device . '-' . strtolower( $code );
             }
         }
         foreach ( self::TRANSLATION_HEADERS as $header ) {

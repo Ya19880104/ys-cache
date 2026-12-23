@@ -1,8 +1,10 @@
 <?php
-// OPcache 與物件快取的整理設定接到真正的設定、清除與後台端點（整理本身見 tests/upkeep.php）。這裡確認：
-// - 清除整站不重設 OPcache、不清物件快取，舊版存下的「清除整站時重設 OPcache」也不算；兩個按鈕各清各的，不動頁面快取。
-// - 只改整理的設定時，快取的頁面照常留著、也不重新預載；看不懂的值存成預設。
-// - 設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
+// 設定存檔後留什麼、清什麼，用真正的設定、清除與後台端點。這裡確認：
+// - 每一項設定都有預設值、存得進去，設定頁的腳本也有送出。
+// - OPcache 與物件快取（整理本身見 tests/upkeep.php）：清除整站不重設 OPcache、不清物件快取，舊版存下的「清除整站時重設 OPcache」
+//   也不算；兩個按鈕各清各的，不動頁面快取。只改整理的設定時，頁面照常留著、也不重新預載、不清 CDN；看不懂的值存成預設。
+//   設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
+// - 電腦與手機共用一份（share_devices）：預設關閉；改變時清除頁面與 CDN。
 
 namespace YangSheep\Cache {
     function opcache_reset(): bool {
@@ -115,6 +117,11 @@ namespace {
     function wp_schedule_single_event( ...$args ) { return true; }
     function wp_clear_scheduled_hook( $hook ) { return 0; }
     function wp_cache_delete( ...$args ) { return true; }
+    function wp_cache_get( ...$args ) { return false; }
+    function wp_cache_add( ...$args ) { return true; }
+    function wp_schedule_event( ...$args ) { return true; }
+    function wp_get_schedule( $hook ) { return false; }
+    function wp_installing() { return false; }
     function _get_cron_array() { return []; }
     function plugin_basename( $file ) { return 'ys-cache/ys-cache.php'; }
     function is_customize_preview() { return false; }
@@ -140,8 +147,15 @@ namespace {
             $this->rows[ $row['setting_name'] ] = $row['setting_value'];
             return 1;
         }
-        public function prepare( $query, ...$args ) { return $query; }
-        public function query( $query ) { return 0; }
+        public function prepare( $query, ...$args ) { return vsprintf( str_replace( '%s', "'%s'", $query ), $args ); }
+        // 只用來排入清除 CDN 的工作（YSCacheSettingsRepo::changePurgeRecord()）；其他寫入當成沒有改到資料。
+        public function query( $query ) {
+            if ( preg_match( "/\AINSERT IGNORE INTO wp_ys_cache_settings .*? VALUES \('(\w+)', '(.*)'\)\z/s", $query, $match ) !== 1 || isset( $this->rows[ $match[1] ] ) ) {
+                return 0;
+            }
+            $this->rows[ $match[1] ] = $match[2];
+            return 1;
+        }
         public function get_results( $query ) { return []; }
         public function get_col( $query ) { return []; }
         public function esc_like( $text ) { return $text; }
@@ -193,6 +207,15 @@ namespace {
     expect_same( true, in_array( [ YSCacheUpkeep::class, 'maybeRun' ], $GLOBALS['actions']['shutdown'][90] ?? [], true ), 'the plugin checks both caches at the end of web requests' );
     expect_same( true, YSCache::save( [ 'enabled' => true ] ), 'the page cache is on' );
     expect_same( true, YSCacheEarly::owned(), 'with the early cache attached' );
+
+    // 每一項設定：存檔會保留（YSCache::sanitize()），設定頁的腳本也會送出。漏了其中一邊，那一項就永遠存不進去或被改回預設。
+    $keys = array_keys( YSCacheSettingsRepo::defaults() );
+    $stored = array_keys( json_decode( $wpdb->rows['settings'], true ) );
+    expect_same( [ [], [] ], [ array_values( array_diff( $keys, $stored ) ), array_values( array_diff( $stored, $keys, [ 'ttl_unit' ] ) ) ], 'every setting has a default and is stored' );
+    preg_match( '~const settings = \{\n(.*?)\n            \};~s', (string) file_get_contents( YS_CACHE_DIR . 'assets/js/ys-cache-admin.js' ), $payload );
+    preg_match_all( '~^ {16}(\w+):~m', $payload[1] ?? '', $sent );
+    // preload_types 由伺服器換成 preload_skip；後面三項已停用，只保留欄位供遷移判斷。
+    expect_same( [], array_values( array_diff( $keys, $sent[1], [ 'preload_skip', 'early_paths', 'early_pixel_shell', 'guest_template' ] ) ), 'the settings page sends every setting' );
 
     // 新安裝與舊版升級都用預設，不必先存檔。
     expect_same( [ 'opcache_upkeep' => 'full', 'object_upkeep' => 'full', 'object_limit_mb' => 256, 'upkeep_hour' => 5 ],
@@ -248,6 +271,21 @@ namespace {
     expect_same( $before, epoch(), 'still without clearing a page' );
     expect_same( false, isset( YSCache::settings()['providers']['opcache'] ), 'the old switch is no longer stored' );
 
+    // 電腦與手機共用一份：頁面的內容與份數都變了，本機頁面與 CDN 一起清。只改整理的設定時不清 CDN。
+    expect_same( false, YSCacheSettingsRepo::defaults()['share_devices'], 'computers and phones have their own copies by default' );
+    $layer = [ 'provider' => 'bunny', 'enabled' => true, 'auto_purge' => 'inherit', 'zone_id' => '7', 'token' => 'fixture', 'scope' => 'static', 'hostname' => 'cdn.example.test' ];
+    expect_same( true, YSCache::save( [ 'auto_purge' => true, 'providers' => [ 'cdn' => [ $layer ] ] ] ), 'a CDN layer' );
+    $change = static function ( array $changes ) use ( $wpdb ): array {
+        unset( $wpdb->rows['enhance_purge_pending'] );
+        $before = epoch();
+        $response = endpoint( [ YSCacheAdmin::class, 'save' ], [ 'settings' => addslashes( json_encode( array_replace( YSCache::settings( true ), $changes ) ) ) ] );
+        return [ $response->ok, epoch() !== $before, isset( $wpdb->rows['enhance_purge_pending'] ) ];
+    };
+    expect_same( [ true, false, false ], $change( [ 'upkeep_hour' => 2 ] ), 'the quiet hours: no page and no CDN is cleared' );
+    expect_same( [ true, true, true ], $change( [ 'share_devices' => true ] ), 'one copy for computers and phones: the pages and the CDN are cleared' );
+    expect_same( true, YSCache::settings( true )['share_devices'], 'the option is stored' );
+    expect_same( [ true, true, true ], $change( [ 'share_devices' => false ] ), 'and again when it is turned off' );
+
     // 設定頁的說明。
     $GLOBALS['options'][ YSCacheUpkeep::OPTION ] = [
         'checked' => 1_800_000_000, 'next' => 1_800_003_600,
@@ -281,5 +319,5 @@ namespace {
     expect_same( [ 1_800_000_000, 128 * MB, true, 7000, [] ], [ $shown['checked'], $shown['opcache']['total'], $shown['opcache']['full'], $shown['opcache']['refilled'], $shown['object'] ],
         'wp ys-cache status shows what the website saw' );
 
-    echo "Upkeep settings tests passed.\n";
+    echo "Settings tests passed.\n";
 }

@@ -503,6 +503,14 @@ foreach ( [ $desktop, $iphone ] as $agent ) {
     }
 }
 expect_same( $listed, array_values( array_unique( $listed ) ), 'List each variant once' );
+// 桌機與手機共用一份（設定「電腦與手機共用同一份頁面」）：不分裝置，其他條件照舊。
+$sharing = [ 'share_devices' => true ];
+expect_same( [ 'd', 'd', 'd' ], [ Request::variant( [ 'HTTP_USER_AGENT' => $desktop ], $sharing ), Request::variant( [ 'HTTP_USER_AGENT' => $iphone ], $sharing ),
+    Request::variant( [ 'HTTP_USER_AGENT' => $desktop, 'HTTP_SEC_CH_UA_MOBILE' => '?1' ], $sharing ) ], 'One copy for computers and phones' );
+expect_same( 'd-zh_tw--fr', Request::variant( [ 'HTTP_USER_AGENT' => $iphone, 'HTTP_ACCEPT_LANGUAGE' => 'zh-TW', 'HTTP_LINGUISE_ORIGINAL_LANGUAGE' => 'fr' ], $languages + $proxyConfig + $sharing ),
+    'Languages still have their own copies' );
+expect_same( [ 'd', 'd-en_us', 'd-zh_tw' ], Request::variants( $languages + $sharing ), 'No phone copies to look for' );
+expect_same( 'm', Request::variant( [ 'HTTP_USER_AGENT' => $iphone ], [ 'share_devices' => false ] ), 'Separate copies when the option is off' );
 expect_same( [ 'd--zh-cn', 'header' ], [ Request::fragmentsRequest( $fragmentsServer + [ 'HTTP_X_GT_LANG' => 'zh-CN' ], [], $fragmentsConfig + $proxyConfig )['variant'] ?? null,
     Request::fragmentsRequest( $fragmentsServer + [ 'HTTP_X_GT_LANG' => 'fr' ], [], $fragmentsConfig + $proxyConfig ) ], 'The mini-cart fragments follow the same rule' );
 
