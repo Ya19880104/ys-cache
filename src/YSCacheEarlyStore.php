@@ -453,14 +453,15 @@ final class YSCacheEarlyStore {
             return null;
         }
         $old = $data['expires'] <= $now || $data['generation'] !== $generation;
-        if ( $old && $valid < $now - self::OLD_COPY_SECONDS ) {
+        // 時間在未來（系統時鐘往回調過）時，說不出它多久以前還有效：差太多就當作沒有舊頁；還有效的副本一樣更新成現在的時間。
+        if ( $old && abs( $now - $valid ) > self::OLD_COPY_SECONDS ) {
             return null;
         }
         $body = substr( $record, $newline + 1 );
         if ( $body === '' || ! hash_equals( $data['body_hash'], hash( 'sha256', $body ) ) ) {
             return null;
         }
-        if ( $visitor && ! $old && $valid < $now - self::VALID_AGAIN_SECONDS ) {
+        if ( $visitor && ! $old && abs( $now - $valid ) > self::VALID_AGAIN_SECONDS ) {
             @touch( $file, $now );
         }
         return [

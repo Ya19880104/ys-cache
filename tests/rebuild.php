@@ -71,8 +71,9 @@ try {
     expect_same( [ null, null ], [ $old( '/other/' ), YSCacheEarlyStore::read( $directory, $host, '/page/', 'm', '', true ) ], 'No old copy of another page or device' );
 
     // 沒有人會看到失效超過 15 秒的頁面：檔案的修改時間是最後一次確定有效的時間，之後再被清除幾次、讀取幾次都不會往後延。
+    // 負數是未來的時間（系統時鐘往回調過）：說不出多久以前還有效，差太多就當作沒有舊頁。
     $now = time();
-    foreach ( [ 13 => true, 17 => false ] as $seconds => $shown ) {
+    foreach ( [ 13 => true, 17 => false, -13 => true, -17 => false, -3600 => false ] as $seconds => $shown ) {
         touch( $file( '/page/' ), $now - $seconds );
         YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
         YSCacheEarlyStore::invalidateAll( $directory );
@@ -80,12 +81,13 @@ try {
     }
     // 訪客命中時更新這個時間，最多每 5 秒一次；不是替訪客讀取時（預載檢查副本夠不夠新）不更新。
     expect_same( true, $store( '/page/', 'Second' ), 'Store the page again' );
-    foreach ( [ 'a visitor soon after the last one' => [ 3, true, false ], 'a visitor later' => [ 7, true, true ], 'preload' => [ 7, false, false ], 'a time that makes no sense' => [ $now - 1, true, true ] ] as $label => [ $seconds, $visitor, $renewed ] ) {
+    foreach ( [ 'a visitor soon after the last one' => [ 3, true, false ], 'a visitor later' => [ 7, true, true ], 'preload' => [ 7, false, false ], 'a time that makes no sense' => [ $now - 1, true, true ],
+        'the clock was set back' => [ -3600, true, true ], 'clocks that differ a little' => [ -3, true, false ] ] as $label => [ $seconds, $visitor, $renewed ] ) {
         $before = time() - $seconds;
         touch( $file( '/page/' ), $before );
         expect_same( false, YSCacheEarlyStore::read( $directory, $host, '/page/', 'd', '', $visitor )['old'] ?? null, 'The copy is valid: ' . $label );
         expect_same( $renewed, $time( $file( '/page/' ) ) !== $before, 'The time of the copy after ' . $label );
-        expect_same( true, ! $renewed || $time( $file( '/page/' ) ) >= time() - 2, 'It is the current time' );
+        expect_same( true, ! $renewed || abs( $time( $file( '/page/' ) ) - time() ) <= 2, 'It is the current time' );
     }
 
     // 不會存下結果的請求：沒有人在重做時照一般的未命中，也不留記號。
