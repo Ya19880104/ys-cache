@@ -67,6 +67,23 @@ if ( isset( $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] ) ) {
     ] );
     exit;
 }
+// WordPress 渲染一頁：花 X-Test-Render 毫秒，以 X-Test-Status 的狀態碼回應，200 才存下來（tests/rebuild.php）。
+if ( isset( $_SERVER['HTTP_X_TEST_RENDER'] ) ) {
+    $path = explode( '?', (string) $_SERVER['REQUEST_URI'] )[0];
+    $store = 'YangSheep\Cache\YSCacheEarlyStore';
+    $snapshot = (array) $store::snapshot( (string) getenv( 'YS_TEST_DIRECTORY' ), $path );
+    touch( dirname( (string) getenv( 'YS_TEST_DIRECTORY' ) ) . '/rendering' );
+    usleep( 1000 * (int) $_SERVER['HTTP_X_TEST_RENDER'] );
+    http_response_code( (int) ( $_SERVER['HTTP_X_TEST_STATUS'] ?? 200 ) );
+    header( 'Content-Type: text/html; charset=UTF-8' );
+    $page = '<!doctype html><html><body><h1>Rendered</h1></body></html>';
+    if ( http_response_code() === 200 ) {
+        $store::write( (string) getenv( 'YS_TEST_DIRECTORY' ), (string) getenv( 'YS_TEST_HOST' ), $path, $snapshot, [ 'Content-Type: text/html; charset=UTF-8' ], $page, 600, 'd',
+            hash_file( 'sha256', (string) getenv( 'YS_TEST_POLICY' ) ), (float) $_SERVER['REQUEST_TIME_FLOAT'] );
+    }
+    echo $page;
+    exit;
+}
 // 外掛不用 wp_redirect()，直接送出 Location 就結束（Weglot 與 GTranslate 依瀏覽器語言轉址）。
 $moved = [
     '/moved/'        => [ 'https://' . getenv( 'YS_TEST_HOST' ) . '/fr/', 302 ],

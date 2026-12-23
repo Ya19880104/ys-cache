@@ -1,0 +1,347 @@
+<?php
+// 剛失效的頁面只讓一個請求重做，其他人先看舊頁（YSCacheEarlyStore::whileRebuilding()）。
+// 前半直接測儲存區；後半以兩個 PHP 內建伺服器執行讀取器（tests/fixtures/early-router.php），一個還在重做時，另一個接其他訪客。
+
+use YangSheep\Cache\YSCacheEarlyStore;
+
+if ( PHP_SAPI !== 'cli' ) {
+    exit;
+}
+
+function expect_same( $expected, $actual, string $message ): void {
+    if ( $expected !== $actual ) {
+        throw new RuntimeException( $message . ': ' . var_export( $actual, true ) );
+    }
+}
+
+$root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ys-cache-rebuild-' . bin2hex( random_bytes( 6 ) );
+define( 'ABSPATH', $root . '/public/' );
+define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
+$_SERVER['DOCUMENT_ROOT'] = ABSPATH;
+mkdir( WP_CONTENT_DIR, 0700, true );
+require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
+
+$directory = $root . '/storage';
+$host = 'store.example.test';
+$headers = [ 'Content-Type: text/html; charset=UTF-8' ];
+$page = static fn ( string $text ): string => '<!doctype html><html><body><h1>' . $text . '</h1></body></html>';
+$html = static fn ( ?array $entry ): ?string => $entry === null ? null : gzdecode( $entry['body'] );
+$store = static fn ( string $path, string $text, int $ttl = 600, string $query = '' ): bool =>
+    YSCacheEarlyStore::write( $directory, $host, $path, (array) YSCacheEarlyStore::snapshot( $directory, $path, $query ), $headers, $page( $text ), $ttl, 'd', '', null, $query );
+$old = static fn ( string $path, string $query = '' ): ?array => YSCacheEarlyStore::read( $directory, $host, $path, 'd', $query, true );
+$turn = static fn ( string $path, array $entry, bool $able = true, string $query = '' ): ?array =>
+    YSCacheEarlyStore::whileRebuilding( $directory, $host, $path, 'd', $query, $entry, $able );
+$markers = static fn (): array => array_map( 'strval', glob( $directory . '/*/*.rebuild' ) ?: [] );
+$file = static function ( string $path, string $query = '' ) use ( $directory, $host ): string {
+    $key = hash( 'sha256', $host . "\n" . $path . "\nd" . ( $query === '' ? '' : "\n?" . $query ) );
+    return $directory . '/' . ( str_starts_with( $query, 's=' ) ? 's' . $key[0] : substr( $key, 0, 2 ) ) . '/' . $key . '.page';
+};
+/** 改寫一份副本的中繼資料（第一行）。 */
+$rewrite = static function ( string $file, array $change ): void {
+    [ $line, $body ] = explode( "\n", (string) file_get_contents( $file ), 2 );
+    file_put_contents( $file, json_encode( array_replace( json_decode( $line, true ), $change ), JSON_UNESCAPED_SLASHES ) . "\n" . $body );
+};
+/** 另一個請求正在重做：從別的檔案代碼握住同一把鎖。 */
+$other = static function () use ( $markers ) {
+    expect_same( 1, count( $markers() ), 'One rebuild is marked' );
+    $handle = fopen( $markers()[0], 'r+b' );
+    expect_same( true, flock( $handle, LOCK_EX | LOCK_NB ), 'The other request can hold the lock' );
+    return $handle;
+};
+
+/** 請求結束，回應的狀態碼是 $status。 */
+$end = static function ( int $status ): void {
+    http_response_code( $status );
+    YSCacheEarlyStore::endRebuild();
+};
+$time = static fn ( string $file ): int => ( clearstatcache() ?? true ) ? (int) filemtime( $file ) : 0;
+
+$servers = [];
+try {
+    expect_same( true, YSCacheEarlyStore::initialize( $directory ), 'Initialize the store' );
+
+    // 讀取：有效的副本照舊；失效的副本只有指名要時才回傳，並標明是舊的。
+    expect_same( true, $store( '/page/', 'First' ), 'Store the page' );
+    expect_same( [ $page( 'First' ), false ], [ $html( $old( '/page/' ) ), $old( '/page/' )['old'] ?? null ], 'A valid copy is not old' );
+    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/page/' ), 'Clear the page' );
+    expect_same( null, YSCacheEarlyStore::read( $directory, $host, '/page/', 'd' ), 'A cleared page is missing unless the old copy is asked for' );
+    expect_same( [ $page( 'First' ), true ], [ $html( $old( '/page/' ) ), $old( '/page/' )['old'] ?? null ], 'The old copy is still there and says that it is old' );
+    expect_same( false, YSCacheEarlyStore::cached( $directory, $host, '/page/', 'd' ), 'It does not count as cached' );
+    expect_same( [ null, null ], [ $old( '/other/' ), YSCacheEarlyStore::read( $directory, $host, '/page/', 'm', '', true ) ], 'No old copy of another page or device' );
+
+    // 不會存下結果的請求：沒有人在重做時照一般的未命中，也不留記號。
+    expect_same( [ null, [] ], [ $turn( '/page/', $old( '/page/' ), false ), $markers() ], 'A request whose result is not stored does not take the turn' );
+    // 第一個可以存的請求拿到：自己交給 WordPress。
+    expect_same( [ null, 1 ], [ $turn( '/page/', $old( '/page/' ) ), count( $markers() ) ], 'The first request rebuilds the page' );
+    // 寫好之後放開，記號也刪掉；之後的人拿到新的。
+    expect_same( [ true, [] ], [ $store( '/page/', 'Second' ), $markers() ], 'Storing the new copy ends the rebuild' );
+    expect_same( [ $page( 'Second' ), false ], [ $html( $old( '/page/' ) ), $old( '/page/' )['old'] ], 'The next visitor gets the new copy' );
+
+    // 重做失敗（伺服器錯誤）：資格放開，記號留著，舊頁還能給別人看。
+    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
+    expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'A request takes the turn' );
+    $end( 500 );
+    // 別人正在重做：不論自己能不能存，都先看舊頁。
+    $busy = $other();
+    $marker = $markers()[0];
+    foreach ( [ 'could store the page' => true, 'could not store the page' => false ] as $label => $able ) {
+        expect_same( [ $page( 'Second' ), true ], [ $html( $turn( '/page/', $old( '/page/' ), $able ) ), $turn( '/page/', $old( '/page/' ), $able )['old'] ?? null ],
+            'While another request rebuilds the page, the old copy is for a visitor who ' . $label );
+    }
+    // 舊頁最多再給 15 秒，從第一個請求開始重做算起。
+    foreach ( [ 13 => true, 16 => false ] as $seconds => $shown ) {
+        touch( $marker, time() - $seconds );
+        foreach ( [ true, false ] as $able ) {
+            expect_same( $shown, $turn( '/page/', $old( '/page/' ), $able ) !== null, 'The old copy ' . $seconds . ' seconds after the rebuild began' );
+        }
+    }
+    // 重做的那一個沒有做完：下一個請求接手。時間不重新計算，所以不會一直有人看到舊頁；15 秒過後仍然只有一個請求拿得到資格，寫好就恢復正常。
+    $began = time() - 10;
+    touch( $marker, $began );
+    fclose( $busy );
+    expect_same( null, $turn( '/page/', $old( '/page/' ), false ), 'Nobody is rebuilding: a request that cannot store the page goes to WordPress' );
+    expect_same( [ null, $began ], [ $turn( '/page/', $old( '/page/' ) ), $time( $marker ) ], 'The next request takes over, and the time keeps running' );
+    $end( 503 );
+    touch( $marker, time() - 100 );
+    expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'After the 15 seconds a request can still take the turn' );
+    expect_same( [ true, [] ], [ $store( '/page/', 'Third' ), $markers() ], 'It stores the page' );
+
+    // 每一份舊副本各算各的時間：之後又被清除時重新開始。
+    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
+    expect_same( [ null, true ], [ $turn( '/page/', $old( '/page/' ) ), $time( $markers()[0] ) >= time() - 2 && $markers()[0] !== $marker ], 'The next old copy has its own time' );
+    // 重做期間又被清除一次：這次的結果不寫入。舊副本還是同一份，時間不重新計算；下一個請求接手。
+    $marker = $markers()[0];
+    touch( $marker, $began );
+    $late = (array) YSCacheEarlyStore::snapshot( $directory, '/page/' );
+    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
+    expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/page/', $late, $headers, $page( 'Too late' ), 600, 'd' ), 'A page that was cleared while it was rendered is not stored' );
+    $end( 200 );
+    expect_same( [ [ $marker ], $began ], [ $markers(), $time( $marker ) ], 'The mark of the same old copy stays as it was' );
+    $busy = $other();
+    expect_same( $page( 'Third' ), $html( $turn( '/page/', $old( '/page/' ) ) ), 'The others still see the old copy' );
+    fclose( $busy );
+    // 沒有呼叫 write() 就知道又被清除了（YSCache::storeEarly() 先比對資料庫的世代）：相同。
+    expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'Another request takes over' );
+    YSCacheEarlyStore::invalidateAll( $directory );
+    $end( 200 );
+    expect_same( $began, $time( $marker ), 'Also when the whole site was cleared meanwhile' );
+    // 頁面可以存，只是剛好寫不進去（儲存區的鎖被占住）：相同。
+    expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'Another request takes over again' );
+    $locked = fopen( $directory . '/.lock', 'r+b' );
+    flock( $locked, LOCK_EX );
+    expect_same( false, $store( '/page/', 'Locked out' ), 'The store is locked by another request' );
+    fclose( $locked );
+    $end( 200 );
+    expect_same( $began, $time( $marker ), 'A page that could not be written this time' );
+
+    // 重做的結果不能存（文章下架變成 404、改成轉址、只給這位訪客的頁面）：舊頁不對了，不再給任何人看。
+    foreach ( [ 404, 301, 200 ] as $status ) {
+        expect_same( null, $turn( '/page/', $old( '/page/' ) ), 'A request takes the turn: ' . $status );
+        touch( $marker, time() );
+        $end( $status );
+        $busy = $other();
+        expect_same( [ null, null ], [ $turn( '/page/', $old( '/page/' ) ), $turn( '/page/', $old( '/page/' ), false ) ], 'Nobody sees the old copy after the page answered ' . $status . ' and was not stored' );
+        fclose( $busy );
+    }
+    // 結束時沒有在重做任何頁面：什麼都不做。
+    $end( 200 );
+    expect_same( true, $store( '/page/', 'Fourth' ), 'Another request may store the page without the turn' );
+    YSCacheEarlyStore::prune( $directory, 10.0 );
+    expect_same( [ [], $page( 'Fourth' ) ], [ $markers(), $html( $old( '/page/' ) ) ], 'Pruning deletes the mark of a copy that is gone' );
+
+    // 拿到資格之前剛好有人寫好（先讀到舊副本，再鎖）：直接送新的，不必再做一次。
+    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
+    $before = $old( '/page/' );
+    expect_same( true, $store( '/page/', 'Fifth' ), 'Another request stores the page meanwhile' );
+    expect_same( [ [ $page( 'Fifth' ), false ], [] ], [ [ $html( $entry = $turn( '/page/', $before ) ), $entry['old'] ?? null ], $markers() ], 'The new copy is served at once, without a mark' );
+    // 過期的頁面與被清除的頁面相同。
+    $rewrite( $file( '/page/' ), [ 'created' => time() - 700, 'expires' => time() - 100 ] );
+    expect_same( [ null, true ], [ YSCacheEarlyStore::read( $directory, $host, '/page/', 'd' ), $old( '/page/' )['old'] ?? null ], 'An expired page is an old copy too' );
+    // 比頁面能存的最長時間更舊的副本不再給人看：表單的 nonce 可能已經失效。剛滿的那一分鐘除外。
+    $rewrite( $file( '/page/' ), [ 'created' => time() - YSCacheEarlyStore::MAX_TTL - 30, 'expires' => time() - 30 ] );
+    expect_same( true, $old( '/page/' )['old'] ?? null, 'A copy that has just reached the longest lifetime' );
+    $rewrite( $file( '/page/' ), [ 'created' => time() - YSCacheEarlyStore::MAX_TTL - 90, 'expires' => time() - 90 ] );
+    expect_same( null, $old( '/page/' ), 'A copy that is older than that' );
+    // 舊副本與有效的副本通過相同的檢查。
+    $store( '/broken/', 'Broken' );
+    YSCacheEarlyStore::invalidatePath( $directory, '/broken/' );
+    file_put_contents( $file( '/broken/' ), 'x', FILE_APPEND );
+    expect_same( null, $old( '/broken/' ), 'A damaged old copy is not served' );
+    $store( '/moved/', 'Moved' );
+    YSCacheEarlyStore::invalidatePath( $directory, '/moved/' );
+    $rewrite( $file( '/moved/' ), [ 'path' => '/elsewhere/' ] );
+    expect_same( null, $old( '/moved/' ), 'An old copy of another path is not served' );
+
+    // 另外快取的參數與搜尋結果各有各的副本與記號。
+    foreach ( [ 'product=soap', 's=soap' ] as $query ) {
+        $store( '/', 'Results', 600, $query );
+        YSCacheEarlyStore::invalidateAll( $directory );
+        expect_same( [ null, 1 ], [ $turn( '/', $old( '/', $query ), true, $query ), count( $markers() ) ], 'The turn for ' . $query );
+        expect_same( [ true, [] ], [ $store( '/', 'New results', 600, $query ), $markers() ], 'Storing it ends the rebuild of ' . $query );
+    }
+
+    // 定期清理：舊副本刪掉之後才刪記號，正在進行的重做留著；資料夾裡沒有殘留。
+    $store( '/page/', 'Sixth' );
+    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
+    $turn( '/page/', $old( '/page/' ) );
+    YSCacheEarlyStore::prune( $directory, 10.0 );
+    expect_same( [ null, 1 ], [ $old( '/page/' ), count( $markers() ) ], 'Pruning deletes the old copy and leaves a rebuild that is going on' );
+    $end( 404 );
+    YSCacheEarlyStore::prune( $directory, 10.0 );
+    expect_same( [], $markers(), 'The next pruning deletes the mark' );
+
+    // 記號的位置有別的東西（不是檔案）時不保護，與以前相同。
+    $store( '/page/', 'Seventh' );
+    YSCacheEarlyStore::invalidatePath( $directory, '/page/' );
+    mkdir( dirname( $file( '/page/' ) ) . '/' . basename( $file( '/page/' ), '.page' ) . '.' . $old( '/page/' )['id'] . '.rebuild' );
+    expect_same( [ null, null ], [ $turn( '/page/', $old( '/page/' ) ), $turn( '/page/', $old( '/page/' ), false ) ], 'No protection without a usable mark' );
+
+    if ( ! function_exists( 'curl_init' ) || ! function_exists( 'proc_open' ) ) {
+        echo "Rebuild store checks passed; the reader checks are skipped (curl or proc_open unavailable).\n";
+        exit( 0 );
+    }
+    // 讀取器。兩個內建伺服器共用一個儲存區：一個還在重做（X-Test-Render 毫秒）時，另一個接其他訪客。
+    $policy = $root . '/policy.php';
+    file_put_contents( $policy, "<?php // security policy fixture\n" );
+    $digest = (string) hash_file( 'sha256', $policy );
+    $free = static function (): string {
+        $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+        $address = (string) stream_socket_get_name( $probe, false );
+        fclose( $probe );
+        return $address;
+    };
+    [ $slow, $quick ] = [ $free(), $free() ];
+    foreach ( [ $slow, $quick ] as $address ) {
+        $servers[] = proc_open( [ PHP_BINARY, '-S', $address, __DIR__ . '/fixtures/early-router.php' ],
+            [ 0 => [ 'pipe', 'r' ], 1 => [ 'file', $root . '/server.log', 'a' ], 2 => [ 'file', $root . '/server.log', 'a' ] ], $pipes, __DIR__,
+            array_merge( getenv(), [ 'YS_TEST_ABSPATH' => ABSPATH, 'YS_TEST_DIRECTORY' => $directory, 'YS_TEST_HOST' => $host, 'YS_TEST_POLICY' => $policy,
+                'YS_TEST_CACHE_QUERY' => 'product', 'YS_TEST_NEVER_STORE' => '/members/*' ] ) );
+        for ( $i = 0, $ready = false; $i < 50 && ! $ready; $i++ ) {
+            usleep( 100000 );
+            $socket = @stream_socket_client( 'tcp://' . $address, $errno, $error, 0.2 );
+            $ready = $socket !== false && fclose( $socket );
+        }
+        expect_same( true, $ready, 'Start the PHP built-in server' );
+    }
+    $request = static function ( string $address, string $uri, array $extra = [], bool $head = false ) use ( $host ) {
+        $curl = curl_init( 'http://' . $address . $uri );
+        curl_setopt_array( $curl, [ CURLOPT_RETURNTRANSFER => true, CURLOPT_HEADER => true, CURLOPT_NOBODY => $head, CURLOPT_TIMEOUT => 20, CURLOPT_HTTPHEADER => array_merge(
+            [ 'Host: ' . $host, 'User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/148.0', 'Accept: text/html' ], $extra ) ] );
+        return $curl;
+    };
+    /** @return array{0:int,1:?string,2:?string,3:string} 狀態碼、X-YS-Cache、X-YS-Cache-Early、內容。 */
+    $answer = static function ( $curl, string $response ): array {
+        [ $head, $body ] = array_pad( explode( "\r\n\r\n", $response, 2 ), 2, '' );
+        $header = static fn ( string $name ): ?string => preg_match( '~^' . $name . ': *(.*)$~mi', str_replace( "\r", '', $head ), $found ) ? $found[1] : null;
+        return [ (int) curl_getinfo( $curl, CURLINFO_RESPONSE_CODE ), $header( 'X-YS-Cache' ), $header( 'X-YS-Cache-Early' ), $body ];
+    };
+    $fetch = static function ( string $uri, array $extra = [], bool $head = false ) use ( $request, $answer, $quick ): array {
+        $curl = $request( $quick, $uri, $extra, $head );
+        return $answer( $curl, (string) curl_exec( $curl ) );
+    };
+    /** 開始一個很慢的渲染，$meanwhile 執行時它還沒結束；回傳它自己的回應。 */
+    $during = static function ( string $uri, int $status, callable $meanwhile ) use ( $request, $answer, $slow, $root ): array {
+        $curl = $request( $slow, $uri, [ 'X-Test-Render: 1500', 'X-Test-Status: ' . $status ] );
+        $multi = curl_multi_init();
+        curl_multi_add_handle( $multi, $curl );
+        $running = 1;
+        for ( $i = 0; $i < 400 && ! file_exists( $root . '/rendering' ); $i++ ) {
+            curl_multi_exec( $multi, $running );
+            usleep( 5000 );
+            clearstatcache();
+        }
+        expect_same( true, unlink( $root . '/rendering' ), 'WordPress renders ' . $uri );
+        $meanwhile();
+        curl_multi_exec( $multi, $running );
+        expect_same( 1, $running, 'The slow rendering was still going on' );
+        while ( $running ) {
+            curl_multi_exec( $multi, $running );
+            usleep( 5000 );
+        }
+        $result = $answer( $curl, (string) curl_multi_getcontent( $curl ) );
+        curl_multi_remove_handle( $multi, $curl );
+        return $result;
+    };
+    $rendered = '<!doctype html><html><body><h1>Rendered</h1></body></html>';
+    $seed = static function ( string $path, string $text, array $more = [], string $query = '' ) use ( $directory, $host, $headers, $page, $digest ): void {
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, (array) YSCacheEarlyStore::snapshot( $directory, $path, $query ), [ ...$headers, ...$more ], $page( $text ), 600, 'd', $digest, null, $query ), 'Seed ' . $path );
+        YSCacheEarlyStore::invalidatePath( $directory, $path );
+        // 幾秒前清除的：與清除同一秒開始的渲染一律不存（changedSince()），那一次由下一個請求接手。
+        foreach ( glob( $directory . '/*/*.generation' ) ?: [] as $file ) {
+            touch( $file, time() - 5 );
+        }
+    };
+    touch( $directory . '/.epoch', time() - 5 );
+    YSCacheEarlyStore::prune( $directory, 10.0 );
+    foreach ( $markers() as $marker ) {
+        @rmdir( $marker );
+    }
+    expect_same( [], $markers(), 'Start without marks' );
+
+    // 首頁剛被清掉，一個請求還在重做：同時來的人都馬上拿到舊頁，沒有人再進 WordPress。
+    $seed( '/hot/', 'Old' );
+    $etag = '"' . substr( hash( 'sha256', $page( 'Old' ) ), 0, 32 ) . '"';
+    $first = $during( '/hot/', 200, static function () use ( $fetch, $page, $etag ): void {
+        for ( $i = 0; $i < 10; $i++ ) {
+            $start = microtime( true );
+            expect_same( [ 200, 'STALE', null, $page( 'Old' ) ], $fetch( '/hot/' . ( $i % 2 ? '?utm_source=fb' : '' ) ), 'Visitor ' . $i . ' gets the old page' );
+            expect_same( true, microtime( true ) - $start < 1.0, 'Visitor ' . $i . ' does not wait' );
+        }
+        // 渲染不會存下來的訪客（同意聲明的 cookie）也不必各自渲染一次；HEAD 與重新驗證照常。
+        expect_same( [ 200, 'STALE', null, $page( 'Old' ) ], $fetch( '/hot/', [ 'Cookie: cookieyes-consent=consent:yes' ] ), 'A visitor whose rendering would not be stored' );
+        expect_same( [ 200, 'STALE', null, '' ], $fetch( '/hot/', [], true ), 'A HEAD request' );
+        expect_same( [ 304, 'STALE', null, '' ], $fetch( '/hot/', [ 'If-None-Match: ' . $etag ] ), 'A visitor who already has the old page' );
+        // 登入的人與購物車有商品的人不看舊頁；手機沒有自己的舊副本，照一般的未命中。
+        expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $fetch( '/hot/', [ 'Cookie: wordpress_logged_in_abc=1' ] ), 'A logged-in user' );
+        expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $fetch( '/hot/', [ 'Cookie: woocommerce_items_in_cart=1; woocommerce_cart_hash=abc' ] ), 'A visitor with products in the cart' );
+        expect_same( [ 200, null, 'miss', 'WORDPRESS' ], $fetch( '/hot/', [ 'User-Agent: Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) Mobile/15E148' ] ), 'A phone has no old copy of its own' );
+    } );
+    expect_same( [ 200, null, 'miss', $rendered ], $first, 'The first visitor gets the page that WordPress rendered' );
+    expect_same( [ [ 200, 'HIT', null, $rendered ], [] ], [ $fetch( '/hot/' ), $markers() ], 'Then everybody gets the new page' );
+
+    // 沒有人在重做：第一個可以存的請求進 WordPress；渲染不會存下來的請求不佔用資格。
+    $seed( '/calm/', 'Old' );
+    foreach ( [ 'a consent cookie' => [ '/calm/', [ 'Cookie: cookieyes-consent=consent:yes' ], false ], 'HEAD' => [ '/calm/', [], true ], 'a JSON request' => [ '/calm/', [ 'Accept: text/html, application/json' ], false ],
+        'an encoded alias' => [ '/shop/?%70roduct=soap', [], false ] ] as $label => $visit ) {
+        if ( $label === 'an encoded alias' ) {
+            $seed( '/shop/', 'Old product', [], 'product=soap' );
+        }
+        expect_same( [ 'miss', [] ], [ $fetch( ...$visit )[2], $markers() ], 'Not stored, so it does not take the turn: ' . $label );
+    }
+    expect_same( [ 200, null, 'miss', 'WORDPRESS' ], $fetch( '/calm/' ), 'The first visitor goes to WordPress' );
+
+    // 重做失敗：同時來的人看舊頁，下一個人接手。
+    $seed( '/failing/', 'Old' );
+    $failed = $during( '/failing/', 500, static fn () => expect_same( [ 200, 'STALE', null, $page( 'Old' ) ], $fetch( '/failing/' ), 'The others see the old page while the rendering fails' ) );
+    expect_same( [ 500, null, 'miss', 'WORDPRESS' ], [ $failed[0], $failed[1], $failed[2], $fetch( '/failing/' )[3] ], 'After a failure the next visitor takes over' );
+    // 文章已經下架（404）：第一個人看到 404 之後，再也沒有人看到舊頁。
+    $seed( '/gone/', 'Old' );
+    $during( '/gone/', 404, static fn () => expect_same( 'STALE', $fetch( '/gone/' )[1], 'Before the answer is known, the others see the old page' ) );
+    $during( '/gone/', 404, static fn () => expect_same( [ 200, null, 'miss', 'WORDPRESS' ], $fetch( '/gone/' ), 'Afterwards nobody sees the page that is gone' ) );
+    // 依請求的類型協商的頁面：JSON 請求照樣交給外掛。
+    $seed( '/actor/', 'Old', [ 'Vary: Accept' ] );
+    $during( '/actor/', 200, static function () use ( $fetch ): void {
+        expect_same( [ 200, null, 'header', 'WORDPRESS' ], $fetch( '/actor/', [ 'Accept: application/activity+json, text/html;q=0.1' ] ), 'A JSON request for a page that negotiates goes to WordPress' );
+        expect_same( 'STALE', $fetch( '/actor/' )[1], 'Browsers get the old page' );
+    } );
+    // 安全政策改變後，舊頁帶著舊的標頭：不送。
+    $seed( '/secure/', 'Old' );
+    file_put_contents( $policy, "<?php // changed security policy\n" );
+    $during( '/secure/', 200, static fn () => expect_same( [ 200, null, 'policy', 'WORDPRESS' ], $fetch( '/secure/' ), 'An old page from before a policy change is not served' ) );
+
+    echo "Rebuild checks passed.\n";
+} finally {
+    foreach ( array_filter( $servers, 'is_resource' ) as $server ) {
+        $status = proc_get_status( $server );
+        if ( ! empty( $status['pid'] ) ) {
+            DIRECTORY_SEPARATOR === '\\' ? exec( 'taskkill /F /T /PID ' . (int) $status['pid'] . ' 2>NUL' ) : posix_kill( (int) $status['pid'], 15 );
+        }
+        proc_terminate( $server );
+        proc_close( $server );
+    }
+    $files = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::CHILD_FIRST );
+    foreach ( $files as $entry ) {
+        $entry->isDir() && ! $entry->isLink() ? @rmdir( $entry->getPathname() ) : @unlink( $entry->getPathname() );
+    }
+    @rmdir( $root );
+}
