@@ -320,8 +320,8 @@ try {
     expect_same( [ 200, null, 'miss', $rendered ], $first, 'The first visitor gets the page that WordPress rendered' );
     expect_same( [ [ 200, 'HIT', null, $rendered ], [] ], [ $fetch( '/hot/' ), $markers() ], 'Then everybody gets the new page' );
 
-    // 回訪的訪客帶著第三方腳本設的識別碼（評論工具、Brevo），也能當重做的那一個：其他人看舊頁，做好的頁面存給大家。
-    $returning = [ 'Cookie: sbjs_session=x; WR_UNQ_VID=0a1b2c3d-1111-4222-8333-444455556666; WR_ACT_ARR=%5B%22hover_carousel%22%5D; sib_cuid=1b2c3d4e-1111-4222-8333-444455556666' ];
+    // 回訪的訪客帶著第三方腳本設的識別碼（評論工具、Brevo）與看過的商品，也能當重做的那一個：其他人看舊頁，做好的頁面存給大家。
+    $returning = [ 'Cookie: sbjs_session=x; WR_UNQ_VID=0a1b2c3d-1111-4222-8333-444455556666; WR_ACT_ARR=%5B%22hover_carousel%22%5D; sib_cuid=1b2c3d4e-1111-4222-8333-444455556666; woocommerce_recently_viewed=12%7C13; se-recently-viewed-products=13%2C12' ];
     $seed( '/returning/', 'Old' );
     $first = $during( '/returning/', 200, static function () use ( $fetch, $page, $markers, $returning ): void {
         expect_same( 1, count( $markers() ), 'A returning visitor takes the turn' );

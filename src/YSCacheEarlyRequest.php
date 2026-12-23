@@ -94,6 +94,14 @@ final class YSCacheEarlyRequest {
     public const BROWSER_COOKIES = [ 'WR_UNQ_VID', 'WR_ACT_ARR', 'sib_cuid', '_wpfuuid', 'awca_ga4_session_id' ];
 
     /**
+     * 最近看過的商品，名稱要完全相同：woocommerce_recently_viewed 是 WooCommerce（與 JetWooBuilder 等外掛）的，se-recently-viewed-products 是
+     * Smart Search for WooCommerce（Searchanise）的。訪客開過一件由 WordPress 產生的商品頁之後就有，後者保留 180 天。
+     * 和 BROWSER_COOKIES 不同，PHP 會讀，也會印在頁面上（後者印在每一頁），所以呼叫端在渲染期間從 $_COOKIE 拿掉它們（YSCache::hideViewed()）
+     * 並這樣告訴 writerPath() 時，才不妨礙寫入：存下的頁面和新訪客做的相同，與命中快取的頁面一樣沒有誰的清單。
+     */
+    public const VIEWED_COOKIES = [ 'woocommerce_recently_viewed', 'se-recently-viewed-products' ];
+
+    /**
      * YS CACHE 的空購物車標記。YS CART 只有工作階段 cookie、沒有「購物車有商品」的 cookie，
      * 所以由 YSCacheEmptyCart 在經過 PHP 的回應裡確認購物車是空的，才發出綁定這個工作階段的標記。
      */
@@ -236,20 +244,13 @@ final class YSCacheEarlyRequest {
         return $variant === null ? 'header' : [ 'path' => YSCacheEarlyStore::canonicalPath( $path ), 'variant' => $variant, 'query' => YSCacheEarlyStore::FRAGMENTS_QUERY ];
     }
 
-    /** 迷你購物車片段的回應能否寫入共用快取：讀取器可以送出，cookie 只有寫入端接受的那些（與 writerPath() 相同），代理轉送的主機一致。 */
-    public static function fragmentsWriterPath( array $server, array $cookies, array $config ): ?array {
+    /** 迷你購物車片段的回應能否寫入共用快取：讀取器可以送出，cookie 只有寫入端接受的那些（$hidden 也與 writerPath() 相同），代理轉送的主機一致。 */
+    public static function fragmentsWriterPath( array $server, array $cookies, array $config, array $hidden = [] ): ?array {
         $request = self::fragmentsRequest( $server, $cookies, $config );
         if ( ! is_array( $request ) || ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return null;
         }
-        $allowed = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
-        $session = (string) ( $config['session_name'] ?? 'PHPSESSID' );
-        foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name !== $session && ! in_array( (string) $name, self::BROWSER_COOKIES, true ) && ! self::matches( (string) $name, $allowed ) ) {
-                return null;
-            }
-        }
-        return $request;
+        return self::writable( $cookies, $config, $hidden ) ? $request : null;
     }
 
     /** 網站首頁與 TranslatePress 各語言首頁的標準路徑（迷你購物車片段的請求只送到這些路徑，見 YSCacheEarly::fragmentsHomes()）。 */
@@ -263,9 +264,10 @@ final class YSCacheEarlyRequest {
      * （追蹤參數應已由讀取器拿掉；還留著就不寫入，頁面可能印出了這位訪客的追蹤值），
      * 代理轉送的主機、協定與連接埠也必須與這次請求一致。
      *
+     * @param string[] $hidden 呼叫端會先從 $_COOKIE 拿掉、頁面看不到的 cookie（VIEWED_COOKIES）。
      * @return array{path:string,variant:string,query?:string}|null
      */
-    public static function writerPath( array $server, array $cookies, array $config ): ?array {
+    public static function writerPath( array $server, array $cookies, array $config, array $hidden = [] ): ?array {
         $uri = (string) ( $server['REQUEST_URI'] ?? '' );
         $mark = strpos( $uri, '?' );
         $query = $mark === false ? '' : substr( $uri, $mark + 1 );
@@ -283,14 +285,7 @@ final class YSCacheEarlyRequest {
         // 工作階段已過期、只剩空購物車標記的訪客和一般訪客相同；帶著工作階段本身仍不寫入。
         // PHP session cookie（例如 PixelYourSite 在購物車片段請求開的 PHPSESSID）照常是寫入候選，與 WP Rocket 相同：共用渲染請
         // PixelYourSite 不開 session，渲染時仍有程式開啟這位訪客的 session 時，寫入端在輸出時放棄（YSCache::readVisitorSession()）。
-        $allowed = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
-        $session = (string) ( $config['session_name'] ?? 'PHPSESSID' );
-        foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name !== $session && ! in_array( (string) $name, self::BROWSER_COOKIES, true ) && ! self::matches( (string) $name, $allowed ) ) {
-                return null;
-            }
-        }
-        return $request;
+        return self::writable( $cookies, $config, $hidden ) ? $request : null;
     }
 
     /**
@@ -543,14 +538,20 @@ final class YSCacheEarlyRequest {
             ! self::forwardedMatches( $server, (string) ( $config['host'] ?? '' ) ) ) {
             return false;
         }
-        $session = (string) ini_get( 'session.name' );
-        $allowed = [ ...self::ANALYTICS_COOKIES, self::EMPTY_CART_COOKIE ];
+        return self::writable( $cookies, [ 'session_name' => (string) ini_get( 'session.name' ) ], self::VIEWED_COOKIES ) &&
+            ! ( ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' );
+    }
+
+    /** 訪客帶來的 cookie 都不妨礙寫入：PHP session、BROWSER_COOKIES 與 $hidden（名稱完全相同），流量分析與空購物車標記（前綴）。 */
+    private static function writable( array $cookies, array $config, array $hidden ): bool {
+        $names = [ (string) ( $config['session_name'] ?? 'PHPSESSID' ), ...self::BROWSER_COOKIES, ...$hidden ];
+        $prefixes = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name !== $session && ! in_array( (string) $name, self::BROWSER_COOKIES, true ) && ! self::matches( (string) $name, $allowed ) ) {
+            if ( ! in_array( (string) $name, $names, true ) && ! self::matches( (string) $name, $prefixes ) ) {
                 return false;
             }
         }
-        return ! ( ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' );
+        return true;
     }
 
     /**
