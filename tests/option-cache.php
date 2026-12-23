@@ -1,0 +1,290 @@
+<?php
+// 有物件快取（Redis）的網站：WordPress 的選項除了資料庫，還存在 Redis 與這個請求的記憶體裡，而且會留下舊的副本。
+// - 兩個請求重疊時，get_option() 會替自動載入的選項另外存一份單獨的鍵；之後 delete_option() 只改整批的 alloptions，那一份還留著，
+//   靠 notoptions（「沒有這個選項」的清單）擋住。Redis 滿了丟掉 notoptions，或有人刪掉它，舊值就又被讀到。
+// - 讀到舊值時，update_option() 以為那一列還在，只做 UPDATE，影響 0 列，什麼都沒存。
+// 這裡確認：
+// - 網頁請求記下的儲存環境（ys_cache_web_store）存得進資料庫；命令列看到舊的紀錄時先向資料庫確認，不把網頁的儲存區當成別人的。
+// - 寫接回紀錄時不刪 notoptions：那會讓其他外掛刪掉的選項又出現。
+// 選項函式的替身與 WordPress 7.1 的 option.php 相同（讀取順序、寫入哪一份、刪除哪一份）。
+
+namespace {
+    use YangSheep\Cache\YSCacheEarly;
+    use YangSheep\Cache\YSCacheStorage;
+
+    if ( PHP_SAPI !== 'cli' ) {
+        exit;
+    }
+
+    function expect_same( $expected, $actual, string $message ): void {
+        if ( $expected !== $actual ) {
+            throw new RuntimeException( $message . ': ' . var_export( $actual, true ) . ' (expected ' . var_export( $expected, true ) . ')' );
+        }
+    }
+
+    if ( ! function_exists( 'posix_geteuid' ) ) {
+        // Windows 的 fileowner() 一律是 0。
+        function posix_geteuid(): int { return 0; }
+    }
+    function wp_normalize_path( string $path ): string { return str_replace( '\\', '/', $path ); }
+    function get_current_blog_id(): int { return 1; }
+    function wp_salt( string $scope ): string { return 'option-cache-fixture-' . $scope; }
+    function maybe_serialize( $value ) { return is_array( $value ) ? serialize( $value ) : (string) $value; }
+    function maybe_unserialize( $value ) { return is_string( $value ) && str_starts_with( $value, 'a:' ) ? unserialize( $value ) : $value; }
+
+    // 資料庫：選項名稱 => [ 值, 是否自動載入 ]。Redis：整站共用。memory：這個請求的記憶體。
+    $GLOBALS['db'] = [ 'siteurl' => [ 'https://store.example.test', true ] ];
+    $GLOBALS['redis'] = [];
+    $GLOBALS['memory'] = [];
+    $GLOBALS['dropped'] = [];
+    $GLOBALS['written'] = [];
+
+    function wp_cache_get( $key, $group = '', $force = false ) {
+        if ( ! $force && array_key_exists( $key, $GLOBALS['memory'] ) ) {
+            return $GLOBALS['memory'][ $key ];
+        }
+        return array_key_exists( $key, $GLOBALS['redis'] ) ? $GLOBALS['memory'][ $key ] = $GLOBALS['redis'][ $key ] : false;
+    }
+    function wp_cache_set( $key, $value, $group = '' ): bool {
+        $GLOBALS['memory'][ $key ] = $GLOBALS['redis'][ $key ] = $value;
+        return true;
+    }
+    function wp_cache_add( $key, $value, $group = '' ): bool {
+        return ! array_key_exists( $key, $GLOBALS['redis'] ) && wp_cache_set( $key, $value, $group );
+    }
+    function wp_cache_delete( $key, $group = '' ): bool {
+        $GLOBALS['dropped'][] = $key;
+        unset( $GLOBALS['memory'][ $key ], $GLOBALS['redis'][ $key ] );
+        return true;
+    }
+
+    function wp_load_alloptions( $force = false ): array {
+        $all = wp_cache_get( 'alloptions', 'options', $force );
+        if ( ! $all ) {
+            $all = array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['db'], static fn ( array $row ): bool => $row[1] ) );
+            wp_cache_add( 'alloptions', $all, 'options' );
+        }
+        return $all;
+    }
+    function get_option( $name, $default = false ) {
+        $all = wp_load_alloptions();
+        if ( isset( $all[ $name ] ) ) {
+            return maybe_unserialize( $all[ $name ] );
+        }
+        $missing = wp_cache_get( 'notoptions', 'options' );
+        if ( ! is_array( $missing ) ) {
+            $missing = [];
+            wp_cache_set( 'notoptions', $missing, 'options' );
+        }
+        if ( isset( $missing[ $name ] ) ) {
+            return $default;
+        }
+        $value = wp_cache_get( $name, 'options' );
+        if ( $value === false ) {
+            if ( ! isset( $GLOBALS['db'][ $name ] ) ) {
+                $missing[ $name ] = true;
+                wp_cache_set( 'notoptions', $missing, 'options' );
+                return $default;
+            }
+            $value = $GLOBALS['db'][ $name ][0];
+            wp_cache_add( $name, $value, 'options' );
+        }
+        return maybe_unserialize( $value );
+    }
+    /** 寫好資料庫之後更新快取：自動載入的寫進整批，其他的寫進單獨的鍵；再從「沒有這個選項」的清單移除。 */
+    function option_stored( string $name, string $value, bool $autoload ): bool {
+        $GLOBALS['written'][] = $name;
+        if ( $autoload ) {
+            $all = wp_load_alloptions( true );
+            $all[ $name ] = $value;
+            wp_cache_set( 'alloptions', $all, 'options' );
+        } else {
+            wp_cache_set( $name, $value, 'options' );
+        }
+        $missing = wp_cache_get( 'notoptions', 'options' );
+        if ( is_array( $missing ) && isset( $missing[ $name ] ) ) {
+            unset( $missing[ $name ] );
+            wp_cache_set( 'notoptions', $missing, 'options' );
+        }
+        return true;
+    }
+    function add_option( $name, $value = '', $deprecated = '', $autoload = null ): bool {
+        $missing = wp_cache_get( 'notoptions', 'options' );
+        if ( ( ! is_array( $missing ) || ! isset( $missing[ $name ] ) ) && get_option( $name ) !== false ) {
+            return false;
+        }
+        // INSERT … ON DUPLICATE KEY UPDATE：那一列已經在時改成新的值。
+        $GLOBALS['db'][ $name ] = [ maybe_serialize( $value ), $autoload !== false ];
+        return option_stored( $name, $GLOBALS['db'][ $name ][0], $autoload !== false );
+    }
+    function update_option( $name, $value, $autoload = null ): bool {
+        $old = get_option( $name );
+        if ( maybe_serialize( $value ) === maybe_serialize( $old ) ) {
+            return false;
+        }
+        if ( $old === false ) {
+            return add_option( $name, $value, '', $autoload );
+        }
+        // UPDATE：資料庫沒有這一列時影響 0 列，快取也不動。
+        if ( ! isset( $GLOBALS['db'][ $name ] ) ) {
+            return false;
+        }
+        $GLOBALS['db'][ $name ] = [ maybe_serialize( $value ), $autoload !== false ];
+        unset( $GLOBALS['memory'][ $name ], $GLOBALS['redis'][ $name ] );
+        return option_stored( $name, $GLOBALS['db'][ $name ][0], $autoload !== false );
+    }
+    function delete_option( $name ): bool {
+        if ( ! isset( $GLOBALS['db'][ $name ] ) ) {
+            return false;
+        }
+        $autoload = $GLOBALS['db'][ $name ][1];
+        unset( $GLOBALS['db'][ $name ] );
+        if ( $autoload ) {
+            $all = wp_load_alloptions( true );
+            unset( $all[ $name ] );
+            wp_cache_set( 'alloptions', $all, 'options' );
+        } else {
+            unset( $GLOBALS['memory'][ $name ], $GLOBALS['redis'][ $name ] );
+        }
+        $missing = wp_cache_get( 'notoptions', 'options' );
+        $missing = is_array( $missing ) ? $missing : [];
+        $missing[ $name ] = true;
+        wp_cache_set( 'notoptions', $missing, 'options' );
+        return true;
+    }
+
+    $root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ys-cache-option-cache-test-' . bin2hex( random_bytes( 8 ) );
+    define( 'ABSPATH', $root . '/public/' );
+    define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
+    define( 'YS_CACHE_STORAGE_ROOT', $root . '/storage' );
+    $_SERVER['DOCUMENT_ROOT'] = '';
+    if ( ! mkdir( WP_CONTENT_DIR, 0700, true ) || ! mkdir( YS_CACHE_STORAGE_ROOT, 0700 ) ) {
+        throw new RuntimeException( 'Could not set up isolated fixture directories.' );
+    }
+    require dirname( __DIR__ ) . '/src/YSCacheStorage.php';
+    require dirname( __DIR__ ) . '/src/YSCacheEarly.php';
+
+    /** 一個新的請求或命令列程序：記憶體是空的，外掛的每個程序檢查一次的記號也都還沒設。 */
+    $process = static function ( string $sapi, callable $work ) {
+        $memory = $GLOBALS['memory'];
+        $class = new ReflectionClass( YSCacheStorage::class );
+        $before = [];
+        foreach ( $class->getProperties( ReflectionProperty::IS_STATIC ) as $property ) {
+            if ( PHP_VERSION_ID < 80100 ) {
+                $property->setAccessible( true );
+            }
+            $before[ $property->getName() ] = $property->getValue();
+            $property->setValue( null, $property->getDefaultValue() );
+        }
+        $class->getProperty( 'sapi' )->setValue( null, $sapi );
+        $GLOBALS['memory'] = [];
+        $GLOBALS['dropped'] = [];
+        $GLOBALS['written'] = [];
+        try {
+            return $work();
+        } finally {
+            foreach ( $before as $name => $value ) {
+                $class->getProperty( $name )->setValue( null, $value );
+            }
+            $GLOBALS['memory'] = $memory;
+        }
+    };
+    $web = static fn ( callable $work ) => $process( 'fpm-fcgi', $work );
+    $cli = static fn ( callable $work ) => $process( 'cli', $work );
+    $record = static fn (): ?array => isset( $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ] ) ? unserialize( $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ][0] ) : null;
+    $noted = static fn (): bool => isset( $GLOBALS['db'][ YSCacheStorage::COMMAND_LINE_MISMATCH_OPTION . '_root' ] );
+    $old = serialize( [ 'user' => 0, 'root' => 'old:root' ] );
+    /** 另一個外掛的選項：兩個請求重疊時多存了一份，之後它刪掉了自己的選項。 */
+    $leave = static function () use ( $web ): void {
+        $GLOBALS['db']['other_plugin'] = [ 'deleted value', true ];
+        unset( $GLOBALS['redis']['alloptions'], $GLOBALS['redis']['notoptions'] );
+        $web( static function (): void {
+            $GLOBALS['memory']['alloptions'] = [ 'siteurl' => 'https://store.example.test' ];
+            get_option( 'other_plugin' );
+        } );
+        $web( static fn () => delete_option( 'other_plugin' ) );
+        expect_same( 'deleted value', $GLOBALS['redis']['other_plugin'] ?? null, 'Fixture: the option another plugin deleted leaves a copy behind' );
+    };
+    $gone = static fn (): bool => $web( static fn () => get_option( 'other_plugin', 'gone' ) ) === 'gone';
+
+    try {
+        // 先證明替身會留下舊副本：請求一載入整批選項之後，請求二寫下紀錄；請求一再讀，就另外存了一份單獨的鍵。
+        $web( static function () use ( $web ): void {
+            wp_load_alloptions();
+            $web( [ YSCacheStorage::class, 'directory' ] );
+            YSCacheStorage::directory();
+        } );
+        $right = $record();
+        expect_same( [ true, true ], [ is_array( $right ), isset( $GLOBALS['redis'][ YSCacheStorage::WEB_OPTION ] ) ], 'Fixture: two overlapping requests leave a copy of its own' );
+        $web( static fn () => delete_option( YSCacheStorage::WEB_OPTION ) );
+        expect_same( [ null, true, 'gone' ], [ $record(), isset( $GLOBALS['redis'][ YSCacheStorage::WEB_OPTION ] ), $web( static fn () => get_option( YSCacheStorage::WEB_OPTION, 'gone' ) ) ],
+            'Fixture: deleting the option leaves that copy behind, hidden by the list of missing options' );
+
+        // 那一份是舊的儲存根目錄（資料夾重新建立過），Redis 又丟掉了「沒有這個選項」的清單。網頁請求仍要存得進資料庫，之後不必再寫。
+        $GLOBALS['redis'][ YSCacheStorage::WEB_OPTION ] = $old;
+        unset( $GLOBALS['redis']['notoptions'] );
+        expect_same( 'old:root', $web( static fn () => get_option( YSCacheStorage::WEB_OPTION )['root'] ), 'Fixture: the old copy is read again' );
+        $web( [ YSCacheStorage::class, 'directory' ] );
+        expect_same( $right, $record(), 'A web request stores its record although an old copy is still in the object cache' );
+        $web( static function (): void {
+            YSCacheStorage::directory();
+            expect_same( [ [], [] ], [ $GLOBALS['written'], $GLOBALS['dropped'] ], 'The next request finds it: it writes nothing and drops nothing from the object cache' );
+        } );
+        expect_same( [ true, false ], [ $cli( [ YSCacheStorage::class, 'directory' ] ) !== '', $noted() ], 'A command line of the same user uses the store of the web server' );
+
+        // 整批選項的副本是舊的（另一個請求同時把它手上的那一份寫回去），資料庫是對的：命令列先向資料庫確認，網頁請求也修得好。
+        // 兩者都不能刪掉「沒有這個選項」的清單，否則其他外掛刪掉的選項會跟著復活。
+        $leave();
+        $GLOBALS['redis']['alloptions'][ YSCacheStorage::WEB_OPTION ] = $old;
+        expect_same( [ true, false, $right, true ], [ $cli( [ YSCacheStorage::class, 'directory' ] ) !== '', $noted(), $record(), $gone() ],
+            'A command line does not take the store for a foreign one because of an old copy' );
+        expect_same( $right, $web( static fn () => get_option( YSCacheStorage::WEB_OPTION ) ), 'and everybody reads the right record again' );
+        $GLOBALS['redis']['alloptions'][ YSCacheStorage::WEB_OPTION ] = $old;
+        $cli( static fn () => expect_same( false, YSCacheStorage::leftToWeb(), 'Nor does it leave the start to a web request' ) );
+        $GLOBALS['redis']['alloptions'][ YSCacheStorage::WEB_OPTION ] = $old;
+        $web( [ YSCacheStorage::class, 'directory' ] );
+        expect_same( [ $right, true ], [ $web( static fn () => get_option( YSCacheStorage::WEB_OPTION ) ), $gone() ], 'A web request repairs that copy as well' );
+        // 「沒有這個選項」的清單是舊的，整批的副本裡也沒有：命令列不能當成還沒有紀錄。
+        unset( $GLOBALS['redis']['alloptions'][ YSCacheStorage::WEB_OPTION ] );
+        $GLOBALS['redis']['notoptions'] = [ YSCacheStorage::WEB_OPTION => true ];
+        $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ][0] = serialize( [ 'user' => 0, 'root' => 'another:root' ] );
+        expect_same( [ '', true ], [ $cli( [ YSCacheStorage::class, 'directory' ] ), $noted() ], 'A record missing from the object cache still tells a foreign command line' );
+
+        // 真的是另一個儲存根目錄：照舊不用，每個程序只向資料庫確認一次。
+        $cli( static function (): void {
+            foreach ( [ 1, 2, 3 ] as $call ) {
+                expect_same( [ '', false ], [ YSCacheStorage::directory(), YSCacheStorage::missing() ], 'Another storage root is still another one, call ' . $call );
+            }
+            expect_same( 1, count( array_keys( $GLOBALS['dropped'], 'alloptions', true ) ), 'The database is asked once per process' );
+        } );
+
+        // 寫接回紀錄時也一樣。
+        $GLOBALS['redis'] = [];
+        $leave();
+        $web( [ YSCacheEarly::class, 'attachSoon' ] );
+        expect_same( [ '0', true ], [ $GLOBALS['db'][ YSCacheEarly::REATTACH_OPTION ][0] ?? null, $gone() ],
+            'Noting that the early cache should start does not bring back what another plugin deleted' );
+
+        // 沒有刪掉那份清單，紀錄仍然寫得進去：這個程序的選項是舊的（以為紀錄還在），或 Redis 以為資料庫沒有這一列。
+        $web( static function () use ( $web ): void {
+            wp_load_alloptions();
+            $web( static fn () => delete_option( YSCacheEarly::REATTACH_OPTION ) );
+            YSCacheEarly::attachSoon();
+        } );
+        expect_same( '0', $GLOBALS['db'][ YSCacheEarly::REATTACH_OPTION ][0] ?? null, 'The note is written again after another request removed it' );
+        $GLOBALS['db'][ YSCacheEarly::REATTACH_OPTION ] = [ '123', true ];
+        unset( $GLOBALS['redis']['alloptions'][ YSCacheEarly::REATTACH_OPTION ] );
+        $GLOBALS['redis']['notoptions'][ YSCacheEarly::REATTACH_OPTION ] = true;
+        $web( [ YSCacheEarly::class, 'attachSoon' ] );
+        expect_same( [ '0', 0 ], [ $GLOBALS['db'][ YSCacheEarly::REATTACH_OPTION ][0], $web( static fn () => (int) ( wp_load_alloptions()[ YSCacheEarly::REATTACH_OPTION ] ?? 99 ) ) ],
+            'and replaces a note that the object cache does not know about' );
+
+        echo "Option cache checks passed.\n";
+    } finally {
+        $files = new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root, FilesystemIterator::SKIP_DOTS ), RecursiveIteratorIterator::CHILD_FIRST );
+        foreach ( $files as $entry ) {
+            $entry->isDir() && ! $entry->isLink() ? rmdir( $entry->getPathname() ) : unlink( $entry->getPathname() );
+        }
+        rmdir( $root );
+    }
+}

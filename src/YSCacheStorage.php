@@ -26,6 +26,7 @@ final class YSCacheStorage {
     /** 測試用：取代 PHP_SAPI。 */
     private static ?string $sapi = null;
     private static bool $webChecked = false;
+    private static bool $recordChecked = false;
     private static bool $mismatchChecked = false;
 
     public static function directory(): string {
@@ -344,10 +345,41 @@ final class YSCacheStorage {
         return is_array( $stat ) ? $stat['dev'] . ':' . $stat['ino'] : '';
     }
 
-    /** 網頁請求記下的儲存環境（WEB_OPTION）。 */
+    /**
+     * 網頁請求記下的儲存環境（WEB_OPTION）。命令列看不到紀錄裡的儲存根目錄時，先向資料庫確認一次（每個程序一次）：物件快取
+     * （Redis）裡的可能是舊的，照著它判斷，命令列就用不了網頁的儲存區，下一次清除時還會把 drop-in 卸下。
+     */
     private static function webRecord(): array {
+        $record = self::cachedRecord();
+        if ( ! self::$recordChecked && self::commandLine() && ! self::seesRoot( $record ) ) {
+            self::$recordChecked = true;
+            self::forgetCachedRecord();
+            $record = self::cachedRecord();
+        }
+        return $record;
+    }
+
+    private static function cachedRecord(): array {
         $record = function_exists( 'get_option' ) ? get_option( self::WEB_OPTION, [] ) : [];
         return is_array( $record ) ? $record : [];
+    }
+
+    /**
+     * 丟掉物件快取裡這筆紀錄的副本：整批自動載入的選項（alloptions），以及兩個請求重疊時 get_option() 另外存下的那一份。
+     * 「沒有這個選項」的清單（notoptions）不能刪：其他外掛刪掉的選項也可能留著一份舊值，沒有清單擋著就又被讀到。自動載入的選項
+     * 先看整批的，清單是舊的也不影響。
+     */
+    private static function forgetCachedRecord(): void {
+        if ( function_exists( 'wp_cache_delete' ) ) {
+            wp_cache_delete( 'alloptions', 'options' );
+            wp_cache_delete( self::WEB_OPTION, 'options' );
+        }
+    }
+
+    /** 這個程序看得到紀錄裡的儲存根目錄。不用 rootIdentity()：設定成相對路徑時，storageBase() 就是照紀錄挑其中一個候選。 */
+    private static function seesRoot( array $record ): bool {
+        $root = (string) ( $record['root'] ?? '' );
+        return $root !== '' && in_array( $root, array_map( [ self::class, 'identity' ], self::candidates() ), true );
     }
 
     /** 這個程序看到的儲存根目錄就是網頁請求記下的那一個；沒有紀錄時無從判斷。 */
@@ -395,6 +427,8 @@ final class YSCacheStorage {
         self::$webChecked = true;
         $record = [ 'user' => function_exists( 'posix_geteuid' ) ? posix_geteuid() : null, 'root' => self::rootIdentity() ];
         if ( self::webRecord() !== $record ) {
+            // 讀到的可能是物件快取裡的舊副本，資料庫其實沒有這一列：update_option() 會以為還在而只做 UPDATE，什麼都沒存。
+            self::forgetCachedRecord();
             update_option( self::WEB_OPTION, $record, true );
         }
     }

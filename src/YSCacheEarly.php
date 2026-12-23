@@ -1177,10 +1177,6 @@ final class YSCacheEarly {
         return true;
     }
 
-    /**
-     * 寫入接回紀錄。同一個程序先前寫過紀錄、之後網頁請求接回並刪掉了這一列時，這個程序的選項快取已經過期，
-     * update_option() 會以為選項還在而只做 UPDATE（影響 0 列）：先清掉選項快取，讓它從資料庫重新讀取再寫入。
-     */
     private static function recordDetached(): void {
         self::recordReattach( time() );
     }
@@ -1216,13 +1212,17 @@ final class YSCacheEarly {
         return true;
     }
 
+    /**
+     * 寫入接回紀錄。同一個程序先前寫過紀錄、之後網頁請求接回並刪掉了這一列時，這個程序的選項快取已經過期，
+     * update_option() 會以為選項還在而只做 UPDATE（影響 0 列）：先丟掉選項的副本，讓它從資料庫重新讀取再寫入。
+     * 不刪 notoptions（見 YSCacheStorage::forgetCachedRecord()）：WordPress 新增選項時本來就會覆寫已經在的那一列。
+     */
     private static function recordReattach( int $time ): void {
         if ( ! function_exists( 'update_option' ) ) {
             return;
         }
         if ( function_exists( 'wp_cache_delete' ) ) {
             wp_cache_delete( 'alloptions', 'options' );
-            wp_cache_delete( 'notoptions', 'options' );
             wp_cache_delete( self::REATTACH_OPTION, 'options' );
         }
         update_option( self::REATTACH_OPTION, $time, true );

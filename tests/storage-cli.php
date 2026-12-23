@@ -319,9 +319,10 @@ namespace {
             . ' function wp_salt( $scope ) { return "probe"; } function get_current_blog_id() { return 1; }'
             . ' function wp_normalize_path( $path ) { return str_replace( "\\\\", "/", $path ); }'
             . ' if ( $document !== "-" ) { $_SERVER["DOCUMENT_ROOT"] = $document; } require $source; chdir( $cwd );'
+            . ' if ( isset( $argv[6] ) ) { function get_option( $name, $default = false ) { return [ "user" => null, "root" => $GLOBALS["argv"][6] ]; } }'
             . ' echo realpath( ( new ReflectionMethod( YangSheep\Cache\YSCacheStorage::class, "storageBase" ) )->invoke( null ) );' );
-        $resolve = static fn ( string $abspath, string $constant, string $document, string $cwd ): string => (string) shell_exec( implode( ' ', array_map( 'escapeshellarg',
-            [ PHP_BINARY, $probe, $abspath, $constant, $document, $cwd, dirname( __DIR__ ) . '/src/YSCacheStorage.php' ] ) ) );
+        $resolve = static fn ( string $abspath, string $constant, string $document, string $cwd, string ...$record ): string => (string) shell_exec( implode( ' ', array_map( 'escapeshellarg',
+            [ PHP_BINARY, $probe, $abspath, $constant, $document, $cwd, dirname( __DIR__ ) . '/src/YSCacheStorage.php', ...$record ] ) ) );
         expect_same( realpath( YS_CACHE_STORAGE_ROOT ), $resolve( $root . '/public/', '../storage', '-', $root . '/public/wp-content' ),
             'Resolve a relative storage root from the WordPress directory, not the working directory' );
         // WordPress 放在子目錄、index.php 在上一層（文件根目錄 site/，WordPress 在 site/wp/），常數以文件根目錄為基準寫成 ../store：
@@ -332,6 +333,14 @@ namespace {
         expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', $root . '/site', $root . '/site' ), 'A subdirectory install resolves from the document root on the front end' );
         expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', $root . '/site', $root . '/site/wp/wp-admin' ), 'wp-admin resolves to the same folder' );
         expect_same( $subdirectory, $resolve( $root . '/site/wp/', '../store', '-', $root ), 'The command line finds the same folder without a document root' );
+        // 前一個候選（site/store）也能用時，命令列選網頁記下的那一個，兩邊才會用同一份儲存區；紀錄對不上任何候選時選第一個能用的。
+        mkdir( $root . '/site/store', 0700 );
+        $web = stat( $subdirectory );
+        expect_same( [ $subdirectory, realpath( $root . '/site/store' ) ], [
+            $resolve( $root . '/site/wp/', '../store', '-', $root, $web['dev'] . ':' . $web['ino'] ),
+            $resolve( $root . '/site/wp/', '../store', '-', $root, 'another:root' ),
+        ], 'The command line prefers the folder that the web server recorded' );
+        rmdir( $root . '/site/store' );
 
         // 資料夾還不存在時，命令列的 location 提示記下第一個候選（WordPress 目錄底下的 ../store）；補上之後同一個命令列解析到
         // 上一層的資料夾，仍是同一個命令列（使用者、主機名稱、常數寫法都相同），要刪掉自己留下的提示。另一台主機的提示保留。
