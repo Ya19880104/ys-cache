@@ -1226,7 +1226,7 @@ namespace {
 
         // 佇列檔：位於早期儲存區（網站目錄外），0600，去除重複並依序排列。
         expect_same( [ 'pending' => 0, 'last_run' => null, 'last_rendered' => 0, 'last_error' => '', 'last_failure' => null, 'full' => false, 'last_full' => null, 'total' => 0,
-            'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null, 'sitemap' => null, 'pace' => null, 'seen' => 0 ], Preload::status(), 'Start with an empty queue' );
+            'skipped' => 0, 'notes' => [], 'coverage' => null, 'query' => null, 'sitemap' => null, 'pace' => null, 'seen' => 0, 'unstored' => 0 ], Preload::status(), 'Start with an empty queue' );
         expect_same( true, Preload::writeQueue( $directory, [ '/a/', '/b/', '/a/', '/wp-admin/', 'https://store.example.test/c/' ], false ), 'Write the queue' );
         $state = Preload::readState( $directory );
         expect_same( [ '/a/' => 1, '/b/' => 1 ], $state['pending'], 'Store valid unique paths in order' );
@@ -1582,6 +1582,7 @@ namespace {
         $state = Preload::readState( $directory );
         expect_same( [ [], [], true ], [ $state['pending'], $state['attempts'], isset( $state['cooldown']['/uncacheable/'] ) ], 'Give up after two attempts per device' );
         expect_same( [ 200, '' ], [ $state['notes']['/uncacheable/']['status'] ?? null, $state['notes']['/uncacheable/']['location'] ?? null ], 'Remember why a page could not be cached' );
+        expect_same( [ 2, 1 ], [ Preload::status()['skipped'], Preload::status()['unstored'] ], 'Count the pages that opened but could not be stored, not the redirects' );
         expect_same( false, isset( Preload::withQueued( $state, [ '/redirect/' ], false )['notes']['/redirect/'] ), 'A purge clears the skip reason' );
         expect_same( [ '/fresh/' => $state['seq'] + 1 ], Preload::withFull( $state, [ '/fresh/', '/redirect/', '/uncacheable/' ], time(), '' )['pending'], 'Skip cooled-down paths in a full refresh' );
         expect_same( true, isset( Preload::withQueued( $state, [ '/redirect/' ], false )['pending']['/redirect/'] ) && ! isset( Preload::withQueued( $state, [ '/redirect/' ], false )['cooldown']['/redirect/'] ), 'A purge clears the cooldown' );

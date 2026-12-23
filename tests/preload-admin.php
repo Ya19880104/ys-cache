@@ -160,7 +160,7 @@ expect_same( true, in_array( YSCacheAdmin::PRELOAD_RESULT, $removable, true ), '
 $baseStatus = [
     'pending' => 0, 'last_run' => 1766200000, 'last_rendered' => 4, 'last_error' => '', 'last_failure' => null,
     'full' => false, 'last_full' => null, 'total' => 10, 'skipped' => 0, 'notes' => [], 'coverage' => null,
-    'query' => null, 'sitemap' => null, 'pace' => null, 'seen' => 0,
+    'query' => null, 'sitemap' => null, 'pace' => null, 'seen' => 0, 'unstored' => 0,
 ];
 $baseSettings = [ 'preload' => true ];
 $earlyStats = [ 'entries' => 12, 'bytes' => 20480 ];
@@ -212,10 +212,14 @@ expect_same( false, YSCacheAdmin::preloadStatusActive( array_replace( $baseStatu
 expect_same( true, str_contains( YSCacheAdmin::preloadStatusHtml( $baseSettings, array_replace( $baseStatus, [ 'pending' => 3 ] ), null, null, false ), 'data-preload-active="0"' ),
     'The status box marks polling off while the early cache is not running' );
 
-// 整批預載打開了每個公開頁面，卻一頁也沒存進去（例如每一頁都印著只屬於單一訪客的內容）：整個網站等於沒有快取，另外顯示提醒。
-$coverage = static fn ( int $paths, int $desktop, int $phone ): array => array_replace( $baseStatus, [ 'coverage' => [ 'at' => 1_800_000_000, 'paths' => $paths, 'desktop' => $desktop, 'phone' => $phone, 'skipped' => $paths - $desktop ] ] );
-foreach ( [ 'nothing' => [ 12, 0, 0, true ], 'desktop only' => [ 12, 1, 0, false ], 'phone only' => [ 12, 0, 1, false ], 'all' => [ 12, 12, 12, false ], 'no address' => [ 0, 0, 0, false ] ] as $case => [ $paths, $desktop, $phone, $expected ] ) {
-    $status = $coverage( $paths, $desktop, $phone );
+// 整批預載打開了公開頁面，卻一頁也沒存進去（例如每一頁都印著只屬於單一訪客的內容）：整個網站等於沒有快取，另外顯示提醒。
+// 要有頁面打開了（HTTP 200）卻存不進去才算（unstored）：每個網址都轉址（WooCommerce 依訪客所在地加上 ?v=）、伺服器打不開自己的網頁
+// （401、403、連不上）時，訪客的頁面照樣存得進去。
+$coverage = static fn ( int $paths, int $desktop, int $phone, int $unstored = 12 ): array => array_replace( $baseStatus, [ 'unstored' => $unstored,
+    'coverage' => [ 'at' => 1_800_000_000, 'paths' => $paths, 'desktop' => $desktop, 'phone' => $phone, 'skipped' => $paths - $desktop ] ] );
+foreach ( [ 'nothing' => [ 12, 0, 0, 12, true ], 'one page opened, the others redirect' => [ 12, 0, 0, 1, true ], 'no page opened' => [ 12, 0, 0, 0, false ],
+    'desktop only' => [ 12, 1, 0, 11, false ], 'phone only' => [ 12, 0, 1, 12, false ], 'all' => [ 12, 12, 12, 0, false ], 'no address' => [ 0, 0, 0, 3, false ] ] as $case => [ $paths, $desktop, $phone, $unstored, $expected ] ) {
+    $status = $coverage( $paths, $desktop, $phone, $unstored );
     expect_same( [ $expected, $expected ], [ YSCachePreload::nothingStored( $status ),
         str_contains( YSCacheAdmin::preloadStatusHtml( $baseSettings, $status, $earlyStats, null, true ), 'data-preload-nothing-stored' ) ], 'Warn when no page could be stored: ' . $case );
 }

@@ -266,9 +266,10 @@ final class YSCachePreload {
      * query 是整批預載時因為帶查詢字串而略過的本站網址數量與例子；sitemap 是清單滿 2,000 個、sitemap 裡的其他頁面沒有全部排入時，
      * 實際排入（included）與可排入（available）的頁數（sitemapShare()）。last_error 是上次預載錯誤的英文說明，
      * last_failure 是同一個錯誤的欄位（failure()），設定頁以它組出翻譯後的說明（YSCacheAdmin::preloadError()）。
-     * pace 是預載請求的平均回應時間（秒，pace()；還沒量過或已重新量時是 null）；seen 是學到的網址數（seen()）。
+     * pace 是預載請求的平均回應時間（秒，pace()；還沒量過或已重新量時是 null）；seen 是學到的網址數（seen()）；
+     * unstored 是冷卻中的路徑裡打開了（HTTP 200）卻存不進快取的頁數，只算留著原因的（trimmedNotes()）。
      *
-     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,last_failure:?array,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array,sitemap:?array,pace:?float,seen:int}
+     * @return array{pending:int,last_run:?int,last_rendered:int,last_error:string,last_failure:?array,full:bool,last_full:?int,total:int,skipped:int,notes:array,coverage:?array,query:?array,sitemap:?array,pace:?float,seen:int,unstored:int}
      */
     public static function status(): array {
         $state = self::readState( YSCacheEarly::directory() );
@@ -299,6 +300,7 @@ final class YSCachePreload {
             // 超過 5 分鐘沒有更新的平均，下一輪不會再用（process()），設定頁也不顯示「正在放慢」。
             'pace'          => $state['last_run'] > 0 && time() - $state['last_run'] <= self::PACE_SECONDS ? $state['pace'] : null,
             'seen'          => count( $state['seen'] ),
+            'unstored'      => count( array_filter( $notes, static fn ( array $note ): bool => $note['status'] === 200 ) ),
         ];
     }
 
@@ -810,14 +812,15 @@ final class YSCachePreload {
     }
 
     /**
-     * 最近一次整批預載打開過每個公開頁面，卻一頁也沒存進快取（例如別的外掛在每一頁印出只屬於單一訪客的內容）：整個網站等於沒有
-     * 快取，設定頁與網站健康都要提醒。PixelYourSite 讓預載暫停時，覆蓋率是暫停前的舊結果，不算。
+     * 最近一次整批預載打開了公開頁面，卻一頁也沒存進快取（例如別的外掛在每一頁印出只屬於單一訪客的內容）：整個網站等於沒有
+     * 快取，設定頁與網站健康都要提醒。沒有任何頁面打得開時（每個網址都轉址，例如 WooCommerce 依訪客所在地加上 ?v=；或伺服器
+     * 打不開自己的網頁：401、403、連不上）不算，訪客的頁面照樣存得進去。PixelYourSite 讓預載暫停時，覆蓋率是暫停前的舊結果，也不算。
      *
      * @param array $status status() 的結果
      */
     public static function nothingStored( array $status ): bool {
         $coverage = $status['coverage'] ?? null;
-        return is_array( $coverage ) && $coverage['paths'] > 0 && $coverage['desktop'] === 0 && $coverage['phone'] === 0
+        return is_array( $coverage ) && $coverage['paths'] > 0 && $coverage['desktop'] === 0 && $coverage['phone'] === 0 && ( $status['unstored'] ?? 0 ) > 0
             && ( $status['last_failure'] ?? null ) !== self::PAUSED_PIXELYOURSITE;
     }
 

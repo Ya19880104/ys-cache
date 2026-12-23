@@ -73,7 +73,7 @@ final class YSCacheSiteHealth {
                 $problems[] = __( 'wp-content/advanced-cache.php is not the YS CACHE file. Another caching plugin may have replaced it.', 'ys-cache' );
             } elseif ( ! YSCacheEarly::active( $settings ) ) {
                 $problems[] = __( 'The early cache is not running: the site address may not use HTTPS, or the cache storage folder cannot be used.', 'ys-cache' );
-            } elseif ( ! empty( $settings['preload'] ) && YSCachePreload::nothingStored( YSCachePreload::status() ) ) {
+            } elseif ( ! empty( $settings['preload'] ) && is_callable( [ YSCachePreload::class, 'nothingStored' ] ) && YSCachePreload::nothingStored( YSCachePreload::status() ) ) {
                 $problems[] = __( 'Preload opened the public pages, but none of them could be stored, so every visitor waits for WordPress. The YS CACHE settings page shows what happened to each page.', 'ys-cache' );
             }
         }

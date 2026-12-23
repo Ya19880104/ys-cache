@@ -60,14 +60,23 @@ namespace YangSheep\Cache {
         }
     }
 
-    final class YSCachePreload {
-        public static function status(): array {
-            $GLOBALS['computed']++;
-            return [ 'coverage' => $GLOBALS['coverage'] ];
+    // 外掛剛更新時，OPcache 可能還在用舊版的預載類別（沒有 nothingStored()）：以 older 這個參數另外執行一次。
+    if ( ( $argv[1] ?? '' ) === 'older' ) {
+        final class YSCachePreload {
+            public static function status(): array {
+                return [];
+            }
         }
+    } else {
+        final class YSCachePreload {
+            public static function status(): array {
+                $GLOBALS['computed']++;
+                return [ 'coverage' => $GLOBALS['coverage'] ];
+            }
 
-        public static function nothingStored( array $status ): bool {
-            return $status['coverage'] === 'nothing stored';
+            public static function nothingStored( array $status ): bool {
+                return $status['coverage'] === 'nothing stored';
+            }
         }
     }
 
@@ -190,6 +199,11 @@ namespace {
     expect_contains( 'not running', $result['description'], 'Not running reason' );
     $result = $check( [ 'enabled' => true, 'early' => true ] );
     expect_same( [ 'good', 'blue', '<p>The page cache is running.</p>' ], [ $result['status'], $result['badge']['color'], $result['description'] ], 'Everything is fine' );
+    if ( ( $argv[1] ?? '' ) === 'older' ) {
+        echo $check( [ 'enabled' => true, 'early' => true, 'preload' => true ] )['status'];
+        exit;
+    }
+    expect_same( 'good', shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __FILE__ ) . ' older' ), 'An older preload class right after an update is no fatal error' );
     // 提前快取在運作，但預載打開的公開頁面一頁也存不進去：整個網站等於沒有快取，不能說一切正常。
     $GLOBALS['coverage'] = 'nothing stored';
     $result = $check( [ 'enabled' => true, 'early' => true, 'preload' => true ] );
