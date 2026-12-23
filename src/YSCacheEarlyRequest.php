@@ -83,6 +83,17 @@ final class YSCacheEarlyRequest {
     ];
 
     /**
+     * 寫入端另外接受的 cookie，名稱要完全相同：第三方腳本在瀏覽器裡設的訪客識別碼，網站的 PHP 不讀，或只在送出表單、送出統計資料時讀，
+     * 渲染頁面時用不到。回訪的訪客都帶著它們，不接受的話，他們開的頁面都不會存，也不能當重做頁面的那一個。
+     * 不用前綴比對：名稱相近的 cookie 可能是 PHP 會讀的，例如 Brevo 外掛的 email_id、session_id 與 tracking_email。
+     * - WR_UNQ_VID、WR_ACT_ARR：WiserReview 評論工具的訪客編號，以及訪客看過哪些評論區塊。
+     * - sib_cuid：Brevo（Sendinblue）追蹤腳本的訪客編號。
+     * - _wpfuuid：WPForms 的訪客編號，PHP 只在送出表單時記下。
+     * - awca_ga4_session_id：Advanced WC Analytics 從 gtag 取得的工作階段編號，PHP 只放進送給 GA4 的資料。
+     */
+    public const BROWSER_COOKIES = [ 'WR_UNQ_VID', 'WR_ACT_ARR', 'sib_cuid', '_wpfuuid', 'awca_ga4_session_id' ];
+
+    /**
      * YS CACHE 的空購物車標記。YS CART 只有工作階段 cookie、沒有「購物車有商品」的 cookie，
      * 所以由 YSCacheEmptyCart 在經過 PHP 的回應裡確認購物車是空的，才發出綁定這個工作階段的標記。
      */
@@ -234,7 +245,7 @@ final class YSCacheEarlyRequest {
         $allowed = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
         $session = (string) ( $config['session_name'] ?? 'PHPSESSID' );
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name !== $session && ! self::matches( (string) $name, $allowed ) ) {
+            if ( (string) $name !== $session && ! in_array( (string) $name, self::BROWSER_COOKIES, true ) && ! self::matches( (string) $name, $allowed ) ) {
                 return null;
             }
         }
@@ -275,7 +286,7 @@ final class YSCacheEarlyRequest {
         $allowed = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
         $session = (string) ( $config['session_name'] ?? 'PHPSESSID' );
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name !== $session && ! self::matches( (string) $name, $allowed ) ) {
+            if ( (string) $name !== $session && ! in_array( (string) $name, self::BROWSER_COOKIES, true ) && ! self::matches( (string) $name, $allowed ) ) {
                 return null;
             }
         }
@@ -535,7 +546,7 @@ final class YSCacheEarlyRequest {
         $session = (string) ini_get( 'session.name' );
         $allowed = [ ...self::ANALYTICS_COOKIES, self::EMPTY_CART_COOKIE ];
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( (string) $name !== $session && ! self::matches( (string) $name, $allowed ) ) {
+            if ( (string) $name !== $session && ! in_array( (string) $name, self::BROWSER_COOKIES, true ) && ! self::matches( (string) $name, $allowed ) ) {
                 return false;
             }
         }

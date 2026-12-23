@@ -628,6 +628,27 @@ foreach ( [ 'pll_language', 'linguise_lang', 'WG_CHOOSE_ORIGINAL', 'gt_auto_swit
     expect_same( [ true, 'd', $fragmentsKey ], [ Request::strippable( $tracked, [ $name => 'zh' ], $stripConfig, '/sale/' ), Request::writerPath( $request, [ $name => 'zh' ], $config )['variant'] ?? null,
         Request::fragmentsWriterPath( $fragmentsServer, [ $name => 'zh' ], $fragmentsConfig ) ], 'Write for a returning visitor with the language cookie ' . $name );
 }
+// 第三方腳本在瀏覽器裡設的識別碼（BROWSER_COOKIES）：WiserReview 評論工具、Brevo 的追蹤腳本、WPForms、Advanced WC Analytics。
+// 回訪的訪客都帶著它們；頁面與一般訪客相同，照常補上快取。
+$browser = [ 'WR_UNQ_VID', 'WR_ACT_ARR', 'sib_cuid', '_wpfuuid', 'awca_ga4_session_id' ];
+$stores = static fn ( array $cookies ): array => [ Request::strippable( $tracked, $cookies, $stripConfig, '/sale/' ), Request::writerPath( $request, $cookies, $config )['variant'] ?? null,
+    Request::fragmentsWriterPath( $fragmentsServer, $cookies, $fragmentsConfig ) ];
+expect_same( [ true, 'd', $fragmentsKey ], $stores( array_fill_keys( $browser, 'x' ) + [ 'sbjs_session' => 'x', '_ga' => '1' ] ), 'Write for a returning visitor with all of them' );
+foreach ( $browser as $name ) {
+    expect_same( [ true, 'd', $fragmentsKey ], $stores( [ $name => 'x' ] ), 'Write for a returning visitor with ' . $name );
+    // 名稱要完全相同：前後多字、大小寫不同，都是別的 cookie。
+    foreach ( [ $name . '2', $name . '_email', 'x' . $name, strtr( $name, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ', 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz' ), substr( $name, 0, -1 ) ] as $other ) {
+        expect_same( [ false, null, null ], $stores( [ $other => 'x' ] ), 'Only the exact name counts: ' . $other );
+    }
+    // 站方在「Cookie 排除」列出它時，以站方的設定為準。
+    $denied = [ 'deny_cookies' => [ ...Request::DENY_COOKIES, $name ] ];
+    expect_same( [ 'cookie', null ], [ $hit( $request, [ $name => 'x' ], $denied + $config ), Request::writerPath( $request, [ $name => 'x' ], $denied + $config ) ], 'The exclusions of the site come first: ' . $name );
+}
+// 同時帶著別的 cookie 時照舊不寫入：Brevo 外掛的 PHP 會讀 email_id、session_id 與 tracking_email；不認得的名稱、登入、購物車、YS CART 工作階段。
+foreach ( [ 'email_id', 'session_id', 'tracking_email', 'some_unknown_cookie', 'wordpress_logged_in_abc', 'wp-postpass_abc', 'woocommerce_items_in_cart', 'woocommerce_cart_hash',
+    'wp_woocommerce_session_abc', 'woocommerce_recently_viewed', 'ys_ec_session' ] as $name ) {
+    expect_same( [ [ false, null, null ], [ false, null, null ] ], [ $stores( [ $name => 'x' ] ), $stores( array_fill_keys( $browser, 'x' ) + [ $name => 'x' ] ) ], 'Never write with ' . $name );
+}
 // PHP session cookie 是寫入候選（與 WP Rocket 相同）；渲染時有程式開啟這個 session 時，寫入端在輸出時放棄。
 expect_same( 'd', Request::writerPath( $request, [ 'PHPSESSID' => 'abc', '_ga' => '1' ], $config )['variant'] ?? null, 'A PHP session cookie is a writer candidate' );
 // WooCommerce「地理位置（支援頁面快取）」：所在地雜湊 cookie 只給 geolocation.js 讀，帶著它的訪客照常寫入 ?v= 的副本。

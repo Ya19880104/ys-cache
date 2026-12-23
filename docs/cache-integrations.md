@@ -153,6 +153,7 @@ YS CACHE stores a page only from a clean WordPress render or a preload request. 
 - `ys_ec_src_attr`, where YS CART keeps the source of an order until checkout
 - WooCommerce's `woocommerce_geo_hash`, which only WooCommerce's geolocation script reads
 - The cookies in which translation plugins remember the visitor's language or an earlier redirect: Polylang's `pll_language`, `linguise_lang`, Weglot's `WG_CHOOSE_ORIGINAL`, GTranslate's `gt_auto_switch` and `conveythis-autoredirected`
+- Visitor numbers that third-party scripts set in the browser: WiserReview's `WR_UNQ_VID` and `WR_ACT_ARR`, Brevo's `sib_cuid`, WPForms' `_wpfuuid` and Advanced WC Analytics' `awca_ga4_session_id`. Only these exact names count. Brevo's PHP reads `email_id`, `session_id` and `tracking_email`, so a visitor who has one of those does not fill the cache.
 - Names added with the `ys_cache_writer_cookie_prefixes` filter
 
 A request whose `Accept` or `Content-Type` header names JSON or XML can receive the cached copy, but its render is never stored. Browsers do not open pages that way, WordPress treats it as a request for data, and some plugins then leave the page unfinished: Weglot, for example, may not translate it. A page that sends `Vary: Accept` or `Vary: Content-Type` answers such requests in another format, for example the author and post pages of the ActivityPub plugin, which give Mastodon JSON. For such a page, these requests go to WordPress instead of receiving the cached copy.
@@ -616,6 +617,7 @@ YS CACHE 只用乾淨的 WordPress 渲染結果或預載請求寫入快取。請
 - `ys_ec_src_attr`：YS CART 在結帳前用它記住訂單來源
 - WooCommerce 的 `woocommerce_geo_hash`：只有 WooCommerce 的地理定位腳本讀取
 - 翻譯外掛記住訪客語言或曾經轉址的 Cookie：Polylang 的 `pll_language`、`linguise_lang`、Weglot 的 `WG_CHOOSE_ORIGINAL`、GTranslate 的 `gt_auto_switch` 與 `conveythis-autoredirected`
+- 第三方腳本在瀏覽器裡設的訪客編號：WiserReview 的 `WR_UNQ_VID` 與 `WR_ACT_ARR`、Brevo 的 `sib_cuid`、WPForms 的 `_wpfuuid`、Advanced WC Analytics 的 `awca_ga4_session_id`。名稱要完全相同。Brevo 的 PHP 會讀 `email_id`、`session_id` 與 `tracking_email`，帶著這三個的訪客不補快取。
 - 透過 `ys_cache_writer_cookie_prefixes` 篩選器加入的名稱
 
 `Accept` 或 `Content-Type` 標頭列出 JSON 或 XML 的請求可以收到快取頁面，但渲染結果一律不寫入：瀏覽器開頁面不會這樣送，WordPress 會當成索取資料的請求，有些外掛因此不會完整處理頁面，例如 Weglot 可能不翻譯。送出 `Vary: Accept` 或 `Vary: Content-Type` 的頁面會對這種請求回別的格式，例如 ActivityPub 外掛的作者頁與文章會給 Mastodon JSON：這種頁面的這類請求交給 WordPress，不送快取頁面。
