@@ -1,5 +1,5 @@
 <?php
-/** F6 後台介面：編輯頁「不要快取這個頁面」中繼方塊（meta 存取、權限、nonce、改了才動作）與文章／分類列表「清除快取」列動作。 */
+/** F6 後台介面：編輯頁「不要快取這個頁面」中繼方塊（meta 存取、權限、nonce、改了才動作；從別處勾選也會清掉那一頁）與文章／分類列表「清除快取」列動作。 */
 
 namespace YangSheep\Cache {
     final class YSCache {
@@ -159,7 +159,15 @@ namespace {
         $val = $GLOBALS['meta'][ $id ][ $key ] ?? '';
         return $single ? $val : ( $val === '' ? [] : [ $val ] );
     }
-    function update_post_meta( $id, $key, $value ) { $GLOBALS['meta'][ $id ][ $key ] = (string) $value; return true; }
+    /** 與 WordPress 相同：值沒有變就不寫入，也不觸發掛鉤；掛鉤在寫入之後，收到的是呼叫端給的值。 */
+    function update_post_meta( $id, $key, $value ) {
+        $old = $GLOBALS['meta'][ $id ][ $key ] ?? null;
+        $new = is_array( $value ) ? serialize( $value ) : (string) $value;
+        if ( $old === $new ) { return false; }
+        $GLOBALS['meta'][ $id ][ $key ] = $new;
+        foreach ( $GLOBALS['hooks']['actions'][ $old === null ? 'added_post_meta' : 'updated_post_meta' ] ?? [] as $callback ) { $callback( 1, $id, $key, $value ); }
+        return true;
+    }
     function delete_post_meta( $id, $key ) { unset( $GLOBALS['meta'][ $id ][ $key ] ); return true; }
     function wp_is_post_revision( $id ) { return ! empty( $GLOBALS['is_revision'] ); }
     function wp_is_post_autosave( $id ) { return ! empty( $GLOBALS['is_autosave'] ); }
@@ -179,6 +187,9 @@ namespace {
     }
 
     YSCachePostAdmin::register();
+    // 每個請求都由 YSCache 登記（tests/settings-save.php 確認）。
+    add_action( 'added_post_meta', [ YSCachePostAdmin::class, 'marked' ], 10, 4 );
+    add_action( 'updated_post_meta', [ YSCachePostAdmin::class, 'marked' ], 10, 4 );
     expect_same( true, isset( $GLOBALS['hooks']['actions']['add_meta_boxes'], $GLOBALS['hooks']['actions']['save_post'],
         $GLOBALS['hooks']['actions']['admin_init'], $GLOBALS['hooks']['actions']['admin_post_ys_cache_row_purge'],
         $GLOBALS['hooks']['actions']['admin_notices'], $GLOBALS['hooks']['filters']['post_row_actions'],
@@ -282,6 +293,31 @@ namespace {
     YSCachePostAdmin::saveMetaBox( 12, $GLOBALS['posts'][12] );
     expect_same( '1', $GLOBALS['meta'][12]['_ys_cache_never_cache'] ?? '', 'Draft can store never-cache meta' );
     expect_same( 1, count( YSCache::$purgedUrls ), 'Draft check does not call purgePage' );
+
+    // 不經過編輯畫面（YS MCP、命令列、其他外掛直接改欄位，沒有登入的管理員）：一樣立刻清掉那一頁。別的欄位、別的值與沒有公開網址的不清。
+    $_POST = [];
+    $GLOBALS['can_manage'] = $GLOBALS['can_edit'] = false;
+    foreach ( [ [ 11, '1' ], [ 11, 1 ], [ 10, true ] ] as [ $id, $value ] ) {
+        unset( $GLOBALS['meta'][ $id ] );
+        YSCache::$purgedUrls = [];
+        update_post_meta( $id, '_ys_cache_never_cache', $value );
+        expect_same( 1, count( YSCache::$purgedUrls ), 'Marking the page elsewhere purges it: ' . var_export( $value, true ) );
+    }
+    update_post_meta( 11, '_ys_cache_never_cache', '0' );
+    YSCache::$purgedUrls = [];
+    update_post_meta( 11, '_ys_cache_never_cache', '1' );
+    expect_same( [ 'https://store.example.test/landing/' ], YSCache::$purgedUrls, 'A field that already exists counts too' );
+    YSCache::$purgedUrls = [];
+    update_post_meta( 11, '_ys_cache_never_cache', '0' );
+    update_post_meta( 11, '_ys_cache_never_cache', [ '1' ] );
+    update_post_meta( 11, '_other_field', '1' );
+    foreach ( [ 12, 13, 15, 999 ] as $id ) {
+        unset( $GLOBALS['meta'][ $id ] );
+        update_post_meta( $id, '_ys_cache_never_cache', '1' );
+    }
+    expect_same( [], YSCache::$purgedUrls, 'Other values, other fields, drafts, non-public types, plain addresses and missing posts purge nothing' );
+    $GLOBALS['can_manage'] = $GLOBALS['can_edit'] = true;
+    YSCache::$purgedUrls = [ 'https://store.example.test/hello-world/' ];
 
     // 確認渲染出已勾選的核取方塊。
     ob_start();

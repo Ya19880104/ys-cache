@@ -77,7 +77,7 @@ final class YSCachePostAdmin {
     /**
      * 儲存編輯頁「不要快取這個頁面」設定。
      * 只在表單送出有效 nonce（避免快速編輯或批次編輯誤刪既有設定）、非自動儲存／修訂版且具備權限時處理；
-     * 數值真的改變才寫入或刪除 meta，勾選時立刻清除這一頁的快取。
+     * 數值真的改變才寫入或刪除 meta，寫入時由 marked() 立刻清除這一頁的快取。
      */
     public static function saveMetaBox( int $postId, $post = null ): void {
         if ( $postId <= 0 || ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) ||
@@ -104,18 +104,31 @@ final class YSCachePostAdmin {
         }
         if ( $want ) {
             update_post_meta( $postId, self::META_KEY, '1' );
-            if ( $resolvedPost instanceof \WP_Post && ( ! function_exists( 'is_post_publicly_viewable' ) || is_post_publicly_viewable( $resolvedPost ) ) ) {
-                $url = get_permalink( $resolvedPost );
-                if ( is_string( $url ) && $url !== '' && wp_parse_url( $url, PHP_URL_QUERY ) === null ) {
-                    // TranslatePress 各語言的網址是同一篇：一起清除。自動清除關著時，翻譯網址的副本才不會一直送到過期。
-                    $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
-                    foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
-                        YSCache::purgePage( $address );
-                    }
-                }
-            }
         } else {
             delete_post_meta( $postId, self::META_KEY );
+        }
+    }
+
+    /**
+     * 「不要快取這個頁面」剛被勾選（added_post_meta、updated_post_meta）：立刻清除這一頁，自動清除關著也一樣。不論從哪裡勾選
+     * （編輯頁、YS MCP、命令列、其他外掛），所以由 YSCache 在每個請求登記，不只後台。取消勾選不必清除：這一頁沒有副本。
+     */
+    public static function marked( $metaId, $postId, $key, $value = null ): void {
+        if ( $key !== self::META_KEY || ! is_scalar( $value ) || (string) $value !== '1' ) {
+            return;
+        }
+        $post = get_post( (int) $postId );
+        if ( ! $post instanceof \WP_Post || ! is_post_publicly_viewable( $post ) ) {
+            return;
+        }
+        $url = get_permalink( $post );
+        if ( ! is_string( $url ) || $url === '' || wp_parse_url( $url, PHP_URL_QUERY ) !== null ) {
+            return;
+        }
+        // TranslatePress 各語言的網址是同一篇：一起清除。自動清除關著時，翻譯網址的副本才不會一直送到過期。
+        $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
+        foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
+            YSCache::purgePage( $address );
         }
     }
 

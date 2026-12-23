@@ -4,6 +4,7 @@ namespace YangSheep\Cache;
 
 use YangSheep\Cache\Admin\YSCacheAdmin;
 use YangSheep\Cache\Admin\YSCacheAdminBar;
+use YangSheep\Cache\Admin\YSCachePostAdmin;
 use YangSheep\Cache\Admin\YSCacheReaderNotice;
 use YangSheep\Cache\Database\YSCacheSettingsRepo;
 
@@ -118,6 +119,10 @@ final class YSCache {
         add_action( 'litespeed_control_finalize', [ $this, 'limitLiteSpeedTtl' ], PHP_INT_MAX, 0 );
 
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ], [ self::class, 'ownAddress' ] ) )->register();
+        // 「不要快取這個頁面」可能在後台以外勾選（YS MCP、命令列、其他外掛）：每個請求都要立刻清掉那一頁。
+        foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $hook ) {
+            add_action( $hook, [ YSCachePostAdmin::class, 'marked' ], 10, 4 );
+        }
         YSCacheEnhancePurge::register();
         YSCacheTagIndex::register();
         // 排程的清理、遲到時由後台補跑的作業，與網站健康檢查（都只登記掛鉤，不增加前台命中的成本）。

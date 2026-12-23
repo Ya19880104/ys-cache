@@ -6,6 +6,7 @@
 //   設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
 // - 電腦與手機共用一份（share_devices）：預設關閉；改變時清除頁面與 CDN。
 // - 搜尋結果也快取（cache_search）：預設關閉；只在提前快取，改變時不清 CDN。
+// - 「不要快取這個頁面」：不論從哪裡勾選，都立刻清掉那一頁（判斷本身見 tests/post-admin.php）。
 
 namespace YangSheep\Cache {
     function opcache_reset(): bool {
@@ -25,10 +26,12 @@ namespace YangSheep\Cache {
 
 namespace {
     use YangSheep\Cache\Admin\YSCacheAdmin;
+    use YangSheep\Cache\Admin\YSCachePostAdmin;
     use YangSheep\Cache\Database\YSCacheSettingsRepo;
     use YangSheep\Cache\YSCache;
     use YangSheep\Cache\YSCacheCli;
     use YangSheep\Cache\YSCacheEarly;
+    use YangSheep\Cache\YSCacheEarlyStore;
     use YangSheep\Cache\YSCachePreload;
     use YangSheep\Cache\YSCacheSiteHealth;
     use YangSheep\Cache\YSCacheStorage;
@@ -70,6 +73,11 @@ namespace {
         }
         throw new ErrorException( $message, 0, $severity, $file, $line );
     } );
+
+    final class WP_Post {
+        public int $ID = 42;
+        public string $post_type = 'page';
+    }
 
     final class JsonResponse extends RuntimeException {
         public function __construct( public bool $ok, public array $data ) {
@@ -128,6 +136,10 @@ namespace {
     function wp_installing() { return false; }
     function _get_cron_array() { return []; }
     function plugin_basename( $file ) { return 'ys-cache/ys-cache.php'; }
+    function get_post( $id ) { return $id === 42 ? new WP_Post() : null; }
+    function is_post_publicly_viewable( $post ) { return true; }
+    function get_permalink( $post ) { return home_url( '/members/' ); }
+    function wp_get_upload_dir() { return [ 'baseurl' => home_url( '/wp-content/uploads' ) ]; }
     function is_customize_preview() { return false; }
     function doing_action( $hook ) { return false; }
     function did_action( $hook ) { return 0; }
@@ -294,6 +306,16 @@ namespace {
     expect_same( [ true, true, false ], $change( [ 'cache_search' => true ] ), 'caching searches leaves the CDN alone' );
     expect_same( [ true, true ], [ YSCache::settings( true )['cache_search'], YSCacheEarly::config( YSCache::settings(), true )['cache_search'] ], 'the option reaches the early cache' );
     expect_same( [ true, true, false ], $change( [ 'cache_search' => false ] ), 'and again when it is turned off' );
+
+    // 「不要快取這個頁面」：YS MCP、命令列與其他外掛直接改文章欄位，每個請求都要聽得到；只清這一頁。
+    $generation = static fn ( string $path ): ?array => YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), $path );
+    foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $hook ) {
+        $listeners = array_filter( $GLOBALS['actions'][ $hook ][10] ?? [], static fn ( $callback ): bool => $callback === [ YSCachePostAdmin::class, 'marked' ] );
+        expect_same( 1, count( $listeners ), 'every request listens to ' . $hook );
+        $before = [ $generation( '/members/' ), $generation( '/shop/' ) ];
+        array_values( $listeners )[0]( 1, 42, YSCache::NEVER_CACHE_META, '1' );
+        expect_same( [ true, true ], [ $generation( '/members/' ) !== $before[0], $generation( '/shop/' ) === $before[1] ], 'the marked page is cleared at once, the others stay' );
+    }
 
     // 設定頁的說明。
     $GLOBALS['options'][ YSCacheUpkeep::OPTION ] = [
