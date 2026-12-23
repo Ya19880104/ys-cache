@@ -246,21 +246,29 @@ namespace {
         expect_same( [ '', [], false ], [ $storage::directory(), $stores(), $storage::missing() ],
             'It neither creates a store there nor trusts that the web store is missing' );
 
-        // 停用外掛時忘掉網頁的紀錄：停用期間沒有網頁請求更新它，之後以命令列啟用，才用得了自己看到的儲存根目錄。同一個請求之後不再記下。
-        $record = $GLOBALS['options'][ $storage::WEB_OPTION ];
-        $webChecked = new ReflectionProperty( $storage, 'webChecked' );
-        if ( PHP_VERSION_ID < 80100 ) {
-            $webChecked->setAccessible( true );
-        }
-        $webChecked->setValue( null, false );
-        $sapi->setValue( null, 'fpm-fcgi' );
-        $storage::forgetWeb();
-        $storage::directory();
-        expect_same( false, isset( $GLOBALS['options'][ $storage::WEB_OPTION ] ), 'The web record is forgotten and the same request does not write it again' );
-        $sapi->setValue( null, null );
-        $wipe();
-        expect_same( [ true, 1 ], [ $storage::directory() !== '', count( $stores() ) ], 'A command line can then use the storage root it sees' );
-        $GLOBALS['options'][ $storage::WEB_OPTION ] = $record;
+        // 以命令列啟用外掛時，快取該不該交給下一個網頁請求開始（YSCache::activate()）：命令列用不了儲存區、網頁多半用得了的時候。
+        $left = static function ( array $record, int $user, ?string $as = null ) use ( $storage, $sapi, $wipe ): bool {
+            $before = $GLOBALS['options'][ $storage::WEB_OPTION ];
+            $GLOBALS['options'][ $storage::WEB_OPTION ] = $record;
+            $GLOBALS['test_euid'] = $user;
+            $sapi->setValue( null, $as );
+            $result = $storage::leftToWeb();
+            $sapi->setValue( null, null );
+            $GLOBALS['test_euid'] = 0;
+            $GLOBALS['options'][ $storage::WEB_OPTION ] = $before;
+            $wipe();
+            return $result;
+        };
+        $stat = stat( YS_CACHE_STORAGE_ROOT );
+        $same = $stat['dev'] . ':' . $stat['ino'];
+        expect_same( [ true, false, true, true, false ], [
+            $left( [ 'user' => 0, 'root' => '1:1' ], 0 ),
+            $left( [ 'user' => 0, 'root' => $same ], 0 ),
+            $left( [ 'user' => 0, 'root' => $same ], 4242 ),
+            $left( [], 4242 ),
+            $left( [], 0 ),
+        ], 'Leave the start to a web request: another storage root, the same root, another user, another user before any web request, the first install by the same user' );
+        expect_same( false, $left( [ 'user' => 0, 'root' => '1:1' ], 0, 'fpm-fcgi' ), 'A web request never leaves it to another one' );
 
         // 命令列連儲存根目錄都用不了（例如 YS_CACHE_STORAGE_ROOT 不存在），網頁記下過可用的儲存區：記下原因 location。
         $wipe();
@@ -269,6 +277,10 @@ namespace {
         $checked->setValue( null, false );
         expect_same( [ '', [ 'location' ] ], [ $storage::directory(), $causes() ],
             'Note a storage root that the command line cannot use' );
+        expect_same( true, $storage::leftToWeb(), 'The web used a store before: leave the start to it' );
+        $sapi->setValue( null, 'fpm-fcgi' );
+        expect_same( false, $storage::leftToWeb(), 'A web request that cannot use the store has nobody to leave it to' );
+        $sapi->setValue( null, null );
         // https 由預載另外記下（不受每個程序一次的限制），不會蓋掉其他原因的紀錄。
         $GLOBALS['writes'] = [];
         $storage::noteCommandLine( false, 'https' );

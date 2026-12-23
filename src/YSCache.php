@@ -199,6 +199,7 @@ final class YSCache {
      * 記下的 resume），直接開啟快取：裝上去就快取，不必再到設定頁開啟。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
      * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，記號留到下一次啟用。移轉失敗、還沒還原時也不開啟：
      * 我們的 advanced-cache.php 會擋住還原。
+     * 命令列用不了網頁的儲存區時（別的使用者，或停用期間 /tmp 清空、資料夾換過）只存下「開啟」，由下一個網頁請求開始（enableLater()）。
      * 直接刪除外掛資料夾時 WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更沒有人清除，啟用時清掉舊副本。
      * 最後，需要提前快取時在 wp-config.php 開啟 WP_CACHE。
      */
@@ -206,11 +207,26 @@ final class YSCache {
         YSCacheSettingsRepo::install();
         if ( ( ! YSCacheSettingsRepo::stored() || ! empty( self::settings( true )['resume'] ) ) &&
             ! Migration\YSCacheImport::sourceActive() && ! Migration\YSCacheImport::pending() ) {
-            self::enable();
+            if ( ! self::enable() && YSCacheStorage::leftToWeb() ) {
+                self::enableLater();
+            }
         } elseif ( ! empty( self::settings()['enabled'] ) ) {
             YSCacheSettingsRepo::invalidate();
         }
         YSCacheWpConfig::ensure( self::settings( true ) );
+    }
+
+    /**
+     * 存下「開啟」，讀取器由下一個網頁請求接上：它先換一個世代、清掉停用前的頁面（YSCacheEarly::maybeReattach()）。命令列在這裡接上的話，
+     * 清到的是它自己看到的儲存區，網頁會繼續送出停用前的舊頁面。
+     */
+    private static function enableLater(): void {
+        $before = self::settings();
+        $settings = self::sanitize( $before, $before );
+        $settings['enabled'] = true;
+        if ( self::blockingCache( $settings ) === '' && self::persist( $settings, $before ) ) {
+            YSCacheEarly::attachSoon();
+        }
     }
 
     /** 停用外掛：關閉快取，並記下原本是開著的。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號就不在了。 */
@@ -218,9 +234,7 @@ final class YSCache {
         $settings = self::settings();
         $settings['resume'] = ! empty( $settings['enabled'] ) || ! empty( $settings['resume'] );
         $settings['enabled'] = false;
-        $done = YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
-        YSCacheStorage::forgetWeb();
-        return $done;
+        return YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
     }
 
     public static function save( array $input ): bool {

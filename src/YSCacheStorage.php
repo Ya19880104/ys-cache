@@ -400,14 +400,12 @@ final class YSCacheStorage {
     }
 
     /**
-     * 停用外掛時忘掉網頁的紀錄：停用期間沒有網頁請求更新它。儲存根目錄在這段期間換了（主機重開機清空 /tmp，或資料夾刪掉重建），
-     * 命令列就會把自己看到的當成別的那一個（foreignRoot()），以 WP-CLI 重新啟用時快取開不起來。啟用後的第一個網頁請求會重新記下。
+     * 命令列用不了儲存區（directory() 是空字串），網頁卻多半用得了：網頁請求記下過儲存環境，或這個命令列不是網頁的使用者。
+     * 停用外掛的期間沒有網頁請求更新紀錄，主機重開機清空 /tmp 或資料夾換過之後，命令列看到的儲存根目錄也會和紀錄不同。
+     * 以這種命令列啟用外掛時，快取由下一個網頁請求開始（YSCache::activate()）。
      */
-    public static function forgetWeb(): void {
-        self::$webChecked = true;
-        if ( function_exists( 'delete_option' ) ) {
-            delete_option( self::WEB_OPTION );
-        }
+    public static function leftToWeb(): bool {
+        return self::commandLine() && ( self::webRecord() !== [] || self::foreignCommandLine() ) && self::directory() === '';
     }
 
     private static function bucket( string $directory, string $key, bool $create ): string {

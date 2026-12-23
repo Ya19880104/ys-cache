@@ -23,8 +23,12 @@ namespace YangSheep\Cache {
     /** 測試替身：讀取器（advanced-cache.php）在不在。 */
     final class YSCacheEarly {
         public static function sync( array $settings ): bool {
-            $GLOBALS['reader'] = ! empty( $settings['enabled'] );
-            return true;
+            $GLOBALS['reader'] = ! empty( $settings['enabled'] ) && YSCacheStorage::directory() !== '';
+            return $GLOBALS['reader'] === ! empty( $settings['enabled'] );
+        }
+
+        public static function attachSoon(): void {
+            $GLOBALS['log'][] = 'attach soon';
         }
 
         public static function remove(): bool {
@@ -47,13 +51,13 @@ namespace YangSheep\Cache {
     }
 
     final class YSCacheStorage {
-        /** 命令列看到的儲存根目錄（root）與網頁記下的（web_root）不同時拿到空字串。 */
+        /** ok：能用；web：只有網頁用得了，這個命令列不行；none：誰都不能用。 */
         public static function directory(): string {
-            return in_array( $GLOBALS['web_root'] ?? '', [ '', $GLOBALS['root'] ?? 'a' ], true ) ? __DIR__ : '';
+            return ( $GLOBALS['storage'] ?? 'ok' ) === 'ok' ? __DIR__ : '';
         }
 
-        public static function forgetWeb(): void {
-            unset( $GLOBALS['web_root'] );
+        public static function leftToWeb(): bool {
+            return ( $GLOBALS['storage'] ?? 'ok' ) === 'web';
         }
     }
 
@@ -210,11 +214,30 @@ namespace {
     $GLOBALS['pending'] = false;
     expect_same( [ true, true ], $activate(), 'After that, the next activation brings the cache back' );
 
-    // 停用期間儲存根目錄換了（主機重開機清空 /tmp，或資料夾刪掉重建），沒有網頁請求更新紀錄：以命令列啟用時照樣恢復。
-    $GLOBALS['web_root'] = 'a';
+    // 以用不了網頁儲存區的命令列啟用（別的使用者，或停用期間 /tmp 清空、資料夾換過）：存下「開啟」，讀取器交給下一個網頁請求接上，
+    // 它會先清掉停用前的頁面。在這裡接上的話，網頁會繼續送出停用前的舊頁面。
     YSCache::disable();
-    $GLOBALS['root'] = 'b';
-    expect_same( [ true, true ], $activate(), 'A storage root replaced while the plugin was off does not keep the cache off' );
+    $GLOBALS['storage'] = 'web';
+    expect_same( [ true, false ], $activate(), 'A command line that cannot use the web store leaves the reader to the next web request' );
+    expect_same( [ 'table', 'clear', 'attach soon', 'wp-config on' ], $GLOBALS['log'], 'The next web request is told to attach it' );
+    YSCache::disable();
+    $GLOBALS['others'] = [ 'w3-total-cache/w3-total-cache.php' ];
+    expect_same( [ false, false ], $activate(), 'It does not replace another page cache either' );
+    expect_same( [ 'table', 'wp-config off' ], $GLOBALS['log'], 'Nothing is left to the web request then' );
+    $GLOBALS['others'] = [];
+    $GLOBALS['storage'] = 'none';
+    expect_same( [ false, false ], $activate(), 'A store that nobody can use keeps the cache off' );
+    expect_same( [ 'table', 'wp-config off' ], $GLOBALS['log'], 'No web request could attach it' );
+    $GLOBALS['storage'] = 'ok';
+    expect_same( [ true, true ], $activate(), 'Once it can be used, the next activation brings the cache back' );
+    $rows = $GLOBALS['rows'];
+    $GLOBALS['rows'] = [];
+    YSCache::settings( true );
+    $GLOBALS['storage'] = 'web';
+    expect_same( [ true, false ], $activate(), 'A first install from such a command line starts the same way' );
+    $GLOBALS['storage'] = 'ok';
+    $GLOBALS['rows'] = $rows;
+    YSCache::settings( true );
 
     // 恢復不了、之後在設定頁儲存成關閉：那次的設定算數。
     YSCache::enable();
