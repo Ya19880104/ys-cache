@@ -148,10 +148,6 @@ msgstr "請於 FastCGI 查詢快取前，在伺服器針對 Cookie、Authorizati
 msgid "Defer JavaScript"
 msgstr "延後執行 JavaScript"
 
-#: templates/admin/settings.php:277
-msgid "Detect OPcache and server cache integrations already available for this site. Application exclusions remain active."
-msgstr "偵測本站已有的 OPcache 和伺服器快取整合。應用程式排除規則會持續生效。"
-
 #: templates/admin/settings.php:275
 msgid "Detect compatible server integrations"
 msgstr "自動偵測相容的伺服器整合"
@@ -418,10 +414,6 @@ msgstr "尚未設定"
 msgid "OPcache reset is unavailable in this PHP runtime."
 msgstr "目前的 PHP 執行環境無法重設 OPcache。"
 
-#: templates/admin/settings.php:219
-msgid "OPcache stores compiled PHP on the origin server. Enable this option to reset it before a full-site purge."
-msgstr "OPcache 將編譯後的 PHP 保留在來源伺服器。啟用後，清除全站時會先重設 OPcache。"
-
 #: templates/admin/settings.php:293
 msgid "Order layers from origin to edge. Each enabled CDN layer can follow the site’s automatic purge setting or be set to manual only."
 msgstr "請由來源往外層排序。已啟用的 CDN 層可依全站自動清除設定執行，也可設為僅手動清除。"
@@ -514,10 +506,6 @@ msgstr "要移除這個 CDN 層嗎？儲存設定後才會套用變更。"
 #: templates/admin/settings.php:124
 msgid "Reset OPcache"
 msgstr "重設 OPcache"
-
-#: templates/admin/settings.php:223
-msgid "Reset OPcache when purging all layers"
-msgstr "全層清除時重設 OPcache"
 
 #: templates/admin/settings.php:90
 msgid "Rewrite public asset URLs to this CDN hostname"
@@ -2049,3 +2037,162 @@ msgstr "%s 已在 YS CACHE 的 CDN 設定中，保留原本的設定。"
 #: src/Migration/YSCacheImportSettings.php
 msgid "FlyingPress served only images from this CDN. Once you tick the box, YS CACHE also serves CSS, JavaScript, fonts and media files from it."
 msgstr "FlyingPress 只從這個 CDN 送出圖片。勾選後，YS CACHE 也會從它送出 CSS、JavaScript、字型與媒體檔案。"
+
+#: src/Admin/YSCacheAdmin.php:466
+#, php-format
+msgid "Now: %1$s of %2$s in use, %3$s PHP files, hit rate %4$s%%."
+msgstr "目前：已用 %1$s／%2$s，%3$s 個 PHP 檔案，命中率 %4$s%%。"
+
+#: src/Admin/YSCacheAdmin.php:473
+msgid "It is full: PHP compiles the files that do not fit again on every request."
+msgstr "已經滿了：放不下的檔案，PHP 每次請求都要重新編譯。"
+
+#: src/Admin/YSCacheAdmin.php:477
+msgid "This site does not use an object cache such as Redis."
+msgstr "這個網站沒有使用 Redis 之類的物件快取。"
+
+#: src/Admin/YSCacheAdmin.php:481
+#, php-format
+msgid "Object cache: %s. YS CACHE cannot read how much memory it uses, so it only cleans it on a daily or weekly schedule."
+msgstr "物件快取：%s。YS CACHE 讀不到它用了多少記憶體，所以只能依每天或每週的排程清理。"
+
+#: src/Admin/YSCacheAdmin.php:487
+#, php-format
+msgid "Now: Redis uses %1$s, its limit is %2$s (policy: %3$s)."
+msgstr "目前：Redis 使用 %1$s，上限 %2$s（淘汰政策：%3$s）。"
+
+#: src/Admin/YSCacheAdmin.php:489
+#, php-format
+msgid "Now: Redis uses %s and has no limit."
+msgstr "目前：Redis 使用 %s，沒有設定上限。"
+
+#: src/Admin/YSCacheAdmin.php:491
+msgid "It removes old data by itself, so it does not need cleaning when it is full."
+msgstr "它滿了會自己移除舊資料，不需要另外清理。"
+
+#: src/Admin/YSCacheAdmin.php:496
+#, php-format
+msgid "Last automatic cleaning: %s."
+msgstr "上次自動清理：%s。"
+
+#: src/YSCacheProviders.php:231
+msgid "Object cache"
+msgstr "物件快取"
+
+#: src/YSCacheProviders.php:232
+msgid "The object cache was cleared."
+msgstr "已清除物件快取。"
+
+#: src/YSCacheProviders.php:233
+msgid "The object cache could not be cleared. Check its connection."
+msgstr "無法清除物件快取，請檢查它的連線。"
+
+#: src/YSCacheSiteHealth.php:31
+msgid "OPcache and object cache"
+msgstr "OPcache 與物件快取"
+
+#: src/YSCacheSiteHealth.php:125
+msgid "Neither cache needs attention."
+msgstr "兩個快取都不需要處理。"
+
+#: src/YSCacheUpkeep.php:325
+#, php-format
+msgid "OPcache was full again %1$s after the last automatic reset, so it is too small for this site. Ask your host to raise %2$s (now %3$s)."
+msgstr "OPcache 在上次自動重設後 %1$s 又滿了，對這個網站來說太小。請主機商調高 %2$s（目前 %3$s）。"
+
+#: src/YSCacheUpkeep.php:331
+msgid "Resetting does not help until then, so automatic resets pause for seven days."
+msgstr "在調高之前，重設也沒有幫助，所以自動重設先暫停七天。"
+
+#: src/YSCacheUpkeep.php:339
+msgid "This Redis server has no memory limit, so it can use up the memory of the whole server. Ask your host to set maxmemory, with the policy allkeys-lru."
+msgstr "這個 Redis 沒有設定記憶體上限，可能會用光整台伺服器的記憶體。請主機商設定 maxmemory，淘汰政策用 allkeys-lru。"
+
+#: src/YSCacheUpkeep.php:343
+#, php-format
+msgid "When this Redis server reaches its limit, it refuses new data instead of removing old data (policy: %s). Ask your host to set the policy allkeys-lru."
+msgstr "這個 Redis 到達上限後會拒絕新資料，不會移除舊資料（淘汰政策：%s）。請主機商把淘汰政策改成 allkeys-lru。"
+
+#: src/YSCacheUpkeep.php:348
+msgid "PHP sessions may be stored in the same Redis server, so YS CACHE does not clean it automatically: visitors could be logged out or lose their cart."
+msgstr "PHP 工作階段可能也存在同一個 Redis，所以 YS CACHE 不會自動清理它，以免訪客被登出或購物車不見。"
+
+#: src/YSCacheUpkeep.php:351
+msgid "The last automatic cleaning did not bring the usage down, so other sites probably use the same Redis server. Automatic cleaning pauses for seven days."
+msgstr "上次自動清理後，用量沒有下降，可能有其他網站共用同一個 Redis。自動清理先暫停七天。"
+
+#: templates/admin/settings.php:29
+msgid "When it is full (recommended)"
+msgstr "滿了才清（建議）"
+
+#: templates/admin/settings.php:30
+msgid "Every day"
+msgstr "每天"
+
+#: templates/admin/settings.php:31
+msgid "Every week"
+msgstr "每週"
+
+#: templates/admin/settings.php:32
+msgid "Never"
+msgstr "關閉"
+
+#: templates/admin/settings.php:72
+msgid "OPcache and Redis"
+msgstr "OPcache 與 Redis"
+
+#: templates/admin/settings.php:206
+msgid "Clear object cache"
+msgstr "清除物件快取"
+
+#: templates/admin/settings.php:318
+msgid "Use one copy of each page for computers and phones"
+msgstr "電腦與手機共用同一份頁面"
+
+#: templates/admin/settings.php:320
+msgid "Off by default, because some themes and plugins print a different page for phones. Turn it on when your site is responsive and prints the same page for every device: each page is then rendered and stored once instead of twice, and phones get the version for computers. It helps most on sites with thousands of pages."
+msgstr "預設關閉，因為有些佈景主題與外掛會替手機輸出不同的頁面。網站是響應式設計、每種裝置的頁面內容都相同時可以開啟：每頁只產生一次、只存一份，手機也使用電腦版的那一份。頁面有幾千頁的網站最有幫助。"
+
+#: templates/admin/settings.php:571
+msgid "These caches are separate from the page cache: purging pages does not clear them, and the cache lifetime does not apply to them. YS CACHE checks about once an hour whether they are full, so that they do not use up the memory of the server."
+msgstr "這兩種快取和頁面快取分開：清除頁面時不會動到它們，頁面的快取時間也和它們無關。YS CACHE 大約每小時檢查一次它們是否滿了，避免用光伺服器的記憶體。"
+
+#: templates/admin/settings.php:573
+msgid "Quiet hours start at"
+msgstr "離峰時段開始時間"
+
+#: templates/admin/settings.php:579
+msgid "Automatic cleaning takes place within three hours from this time (site time zone), at most once a day."
+msgstr "自動清理只在這個時間之後的三小時內進行（依網站時區），一天最多一次。"
+
+#: templates/admin/settings.php:583
+msgid "OPcache keeps compiled PHP files in memory. The first requests after a reset are slower, because PHP compiles the files again."
+msgstr "OPcache 把編譯好的 PHP 檔案放在記憶體裡。重設後的頭幾次請求會比較慢，因為 PHP 要重新編譯。"
+
+#: templates/admin/settings.php:586
+msgid "Reset OPcache automatically"
+msgstr "自動重設 OPcache"
+
+#: templates/admin/settings.php:594
+msgid "Object cache (Redis)"
+msgstr "物件快取（Redis）"
+
+#: templates/admin/settings.php:595
+msgid "An object cache keeps database results in memory. Cleaning it also removes temporary data that plugins store there, and the next requests are slower until it fills again."
+msgstr "物件快取把資料庫的查詢結果放在記憶體裡。清理時也會刪掉外掛存在裡面的暫存資料，之後的請求會慢一些，直到重新累積起來。"
+
+#: templates/admin/settings.php:598
+msgid "Clean the object cache automatically"
+msgstr "自動清理物件快取"
+
+#: templates/admin/settings.php:605
+msgid "Size that counts as full (MB)"
+msgstr "多大算滿（MB）"
+
+#: templates/admin/settings.php:608
+msgid "Only for a Redis server without a memory limit. With a limit, 90% of it counts as full. Redis that is about to run out of memory (97% of its limit, or four times this size) is cleaned at once, without waiting for the quiet hours."
+msgstr "只用於沒有設定記憶體上限的 Redis。有上限時，用到 90% 就算滿。快要用完（上限的 97%，或這個大小的四倍）時會立刻清理，不等離峰時段。"
+
+#: templates/admin/settings.php:663
+msgid "Detect server cache integrations already available for this site. Application exclusions remain active."
+msgstr "偵測本站已有的伺服器快取整合。應用程式排除規則會持續生效。"

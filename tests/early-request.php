@@ -154,8 +154,9 @@ expect_same( true, Request::strippable( $tracked, [ '_ga' => 'GA1.1.1.1', '_fbp'
 // PHP session cookie 的訪客也可能寫入（寫入端在輸出時確認渲染沒有開啟這個 session）。
 expect_same( true, Request::strippable( $tracked, [ (string) ini_get( 'session.name' ) => 'abc', '_ga' => 'GA1.1.1.1' ], $stripConfig, '/sale/' ), 'Strip for a PHP session visitor' );
 expect_same( true, Request::strippable( $tracked, [ 'woocommerce_geo_hash' => '84de8e2b14bb' ], $stripConfig, '/sale/' ), 'Strip for a visitor with the WooCommerce geolocation cookie' );
-// 來源歸因與廣告標籤自己設的 cookie：YS CART 的 ys_ec_src_attr（從外站或帶活動參數進站的每位訪客都有，只在結帳時讀取）、TikTok 像素、LINE Tag。
-$attribution = [ 'ys_ec_src_attr', '_ttp', '_tt_enable_cookie', 'ttcsid', 'ttcsid_C4ABCDEFGH', 'ttclid', '__lt__cid', '__lt__sid.0a1b2c' ];
+// 來源歸因與廣告標籤自己設的 cookie：YS CART 的 ys_ec_src_attr 與瀏覽器自己記的 ys_ec_src_attr_js（從外站或帶活動參數進站的每位訪客都有，
+// 只在結帳時讀取）、TikTok 像素、LINE Tag。
+$attribution = [ 'ys_ec_src_attr', 'ys_ec_src_attr_js', '_ttp', '_tt_enable_cookie', 'ttcsid', 'ttcsid_C4ABCDEFGH', 'ttclid', '__lt__cid', '__lt__sid.0a1b2c' ];
 foreach ( $attribution as $name ) {
     expect_same( true, Request::strippable( $tracked, [ $name => 'x' ], $stripConfig, '/sale/' ), 'Strip for a visitor with the attribution cookie ' . $name );
 }
@@ -163,6 +164,9 @@ foreach ( [
     'a consent cookie' => [ [ 'cookielawinfo-checkbox-analytics' => 'yes' ], '/sale/' ],
     'a PHP session cookie with another name' => [ [ 'MYSESSID' => 'abc' ], '/sale/' ],
     'a YS CART session' => [ [ 'ys_ec_session' => 'abc', Request::EMPTY_CART_COOKIE => str_repeat( 'a', 32 ) ], '/sale/' ],
+    // YS CART 給 JavaScript 看的「購物車有商品」標記：帶著它的訪客可能有購物車，渲染的頁面不能給別人。
+    'a YS CART cart mark' => [ [ 'ys_ec_cart_mark' => '1' ], '/sale/' ],
+    'a YS CART cart mark of a subsite' => [ [ 'ys_ec_cart_mark_2' => '1' ], '/sale/' ],
     'an excluded path' => [ [], '/landing/' ],
     'an excluded child path' => [ [], '/landing/spring/' ],
     'a public form path' => [ [], '/contact/' ],
