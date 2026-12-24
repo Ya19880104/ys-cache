@@ -287,8 +287,17 @@ try {
     // 答案屬於問的時候那一份：在它之後換上的副本、已經清除的頁面、別的變體與不存在的頁面都不補記，也不會動到檔案。
     $before = YSCacheEarlyStore::snapshot( $directory, '/slash/soap/' );
     expect_same( [ '/slash/soap/', true, null ], [ $moves( '/slash/soap' ), YSCacheEarlyStore::invalidatePath( $directory, '/slash/soap/' ), $moves( '/slash/soap' ) ], 'A purged page may have moved' );
-    expect_same( [ false, $slashRecord ], [ YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'd', $before ), (string) file_get_contents( $slashFile ) ], 'No answer for a page that was purged meanwhile' );
+    // 修改時間也不能動：它是這份副本最後還有效的時間。
     $after = YSCacheEarlyStore::snapshot( $directory, '/slash/soap/' );
+    $unanswered = str_replace( '"slash":1,', '"slash":0,', $slashRecord );
+    $lastValid = time() - 10;
+    foreach ( [ 'rendered before the purge' => $before, 'rendered after it but never stored' => $after ] as $label => $asked ) {
+        file_put_contents( $slashFile, $unanswered );
+        touch( $slashFile, $lastValid );
+        $noted = YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'd', $asked );
+        clearstatcache();
+        expect_same( [ false, $unanswered, $lastValid ], [ $noted, (string) file_get_contents( $slashFile ), filemtime( $slashFile ) ], 'No answer is noted on a purged copy, for a page ' . $label );
+    }
     expect_same( [ true, false, false, false, false, null ], [ YSCacheEarlyStore::write( $directory, $host, '/slash/soap/', $after, $headers, $html, 600, 'd' ), YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'd', $before ),
         YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'm', $after ), YSCacheEarlyStore::redirectsHere( $directory, 'other.example.test', '/slash/soap/', 'd', $after ),
         YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/nothing/', 'd', YSCacheEarlyStore::snapshot( $directory, '/slash/nothing/' ) ), $moves( '/slash/soap' ) ], 'An answer about an earlier copy does not count for the new one' );
