@@ -203,6 +203,11 @@ final class YSCacheInvalidation {
      * YS Chat Widgets 與 YS CART 的品牌。它們直接寫入，只能從 SQL 知道（tableWriting()）。
      */
     private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_cct_\w+|ys_chat_widgets_settings|ys_ec_brands)\z/';
+    /**
+     * Rank Math 的轉址規則。只有設定頁存檔有掛鉤（rankMathRedirectSaved()）；清單上的啟用與還原、文章編輯頁的轉址與匯入都直接寫入
+     *（tableWriting()），送出清除之前讀出剛生效的規則（rankMathRedirects()）。
+     */
+    private const RANK_MATH_REDIRECTS = 'rank_math_redirections';
     /** TranslatePress 進階設定「Load legacy SEO Pack」改載的舊版把分類法與文章類型的基底 slug 翻譯存在這裡（baseSlugsSaved()）。 */
     private const TRANSLATEPRESS_BASE_SLUGS = [ 'trp_taxonomy_slug_translation', 'trp_post_type_base_slug_translation' ];
     /** Polylang 的設定：網址的寫法、預設語言、偵測瀏覽器語言、翻譯哪些內容。新增、編輯或刪除語言是分類變更（termChanged()）。 */
@@ -312,6 +317,8 @@ final class YSCacheInvalidation {
     private bool $dirty = false;
     /** 清除全站的原因（YSCacheClears）：第一個要求清除全站的改變。 */
     private ?string $reason = null;
+    /** 這次請求寫入過 Rank Math 的轉址規則。 */
+    private bool $rankMathWritten = false;
     private bool $flushed = false;
 
     /**
@@ -436,6 +443,8 @@ final class YSCacheInvalidation {
         add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ], 10, 2 );
         // 轉址規則：Rank Math 與 Redirection。
         add_action( 'rank_math/redirection/saved', [ $this, 'rankMathRedirectSaved' ], 10, 2 );
+        // Rank Math Pro 依排程啟用：WP-Cron 的請求不接下面的 query 篩選器。
+        add_action( 'rank_math/redirections/scheduled_activate', [ $this, 'rankMathScheduled' ], 10, 0 );
         add_action( 'redirection_redirect_updated', [ $this, 'redirectionSaved' ], 10, 2 );
         add_action( 'redirection_redirect_enabled', [ $this, 'redirectionEnabled' ] );
         add_action( 'jet-engine/options-pages/updated', [ $this, 'jetOptionsSaved' ] );
@@ -474,6 +483,9 @@ final class YSCacheInvalidation {
     }
 
     public function flush(): void {
+        if ( $this->rankMathWritten && ! $this->globalPending() ) {
+            $this->rankMathRedirects();
+        }
         if ( $this->flushed || ( ! $this->dirty && ! $this->urls && ! $this->posts && ! $this->terms
             && ! $this->stockProducts && ! $this->deferredPriceWrites ) ) {
             return;
@@ -2366,14 +2378,19 @@ final class YSCacheInvalidation {
             || ( is_string( $route ) && str_starts_with( $route, '/ys-ecommerce-headless/v1/admin/products/' ) ) ) && self::editing();
     }
 
-    /** 寫入沒有掛鉤的外掛的資料表（PLUGIN_TABLES），只算後台人員的變更：JetEngine 的自訂內容類型也收訪客送出的表單。 */
+    /**
+     * 寫入沒有掛鉤的外掛的資料表（PLUGIN_TABLES），只算後台人員的變更：JetEngine 的自訂內容類型也收訪客送出的表單。Rank Math 的轉址規則
+     * 不看是誰：匯入在背景執行，沒有登入的使用者；訪客被轉走時只記次數，不會讓規則生效。
+     */
     public function tableWriting( $query ) {
         global $wpdb;
         if ( ! $this->dirty && is_string( $query )
             && preg_match( '/\A\s*(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?(\w+)/i', $query, $match ) === 1
             && str_starts_with( $match[1], $wpdb->prefix ) ) {
             $table = substr( $match[1], strlen( $wpdb->prefix ) );
-            if ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() ) {
+            if ( $table === self::RANK_MATH_REDIRECTS ) {
+                $this->rankMathWritten = true;
+            } elseif ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() ) {
                 $this->mark( $table );
             }
         }
@@ -2408,6 +2425,24 @@ final class YSCacheInvalidation {
             if ( is_array( $source ) && is_string( $source['pattern'] ?? null ) ) {
                 $this->redirectAdded( $source['pattern'], in_array( $source['comparison'] ?? '', [ '', 'exact' ], true ) );
             }
+        }
+    }
+
+    public function rankMathScheduled(): void {
+        $this->rankMathWritten = true;
+    }
+
+    /** 這次請求讓哪些 Rank Math 的規則生效：啟用中，而且更新時間（網站的時間）在請求開始之後。 */
+    private function rankMathRedirects(): void {
+        global $wpdb;
+        $since = wp_date( 'Y-m-d H:i:s', (int) ( $_SERVER['REQUEST_TIME'] ?? time() ) );
+        $rules = $wpdb->get_col( $wpdb->prepare( 'SELECT sources FROM `' . $wpdb->prefix . self::RANK_MATH_REDIRECTS . "` WHERE status = 'active' AND updated >= %s LIMIT %d", $since, self::MAX_URLS + 1 ) );
+        if ( count( $rules ) > self::MAX_URLS ) {
+            $this->mark( self::RANK_MATH_REDIRECTS );
+            return;
+        }
+        foreach ( $rules as $sources ) {
+            $this->rankMathRedirectSaved( null, [ 'sources' => maybe_unserialize( $sources ) ] );
         }
     }
 

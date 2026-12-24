@@ -49,6 +49,24 @@ namespace {
         }
     }
 
+    /** 資料庫：只有 Rank Math 的規則（$GLOBALS['rank_math_rows']），只認得讀出剛生效的規則的那一句。 */
+    final class Rules_Database {
+        public string $prefix = 'wp7_';
+
+        public function prepare( string $query, ...$values ): string {
+            return vsprintf( str_replace( '%s', "'%s'", $query ), $values );
+        }
+
+        public function get_col( string $query ): array {
+            $GLOBALS['rules_read'] = ( $GLOBALS['rules_read'] ?? 0 ) + 1;
+            if ( preg_match( "/\\ASELECT sources FROM `wp7_rank_math_redirections` WHERE status = 'active' AND updated >= '([^']+)' LIMIT (\\d+)\\z/", $query, $match ) !== 1 ) {
+                throw new RuntimeException( 'Unexpected query: ' . $query );
+            }
+            $found = array_filter( $GLOBALS['rank_math_rows'] ?? [], static fn ( array $rule ): bool => $rule[1] === 'active' && $rule[2] >= $match[1] );
+            return array_slice( array_column( $found, 0 ), 0, (int) $match[2] );
+        }
+    }
+
     function add_filter( string $hook, callable $callback, int $priority = 10, int $accepted = 1 ): void {
         $GLOBALS['hooks'][ $hook ][ $priority ][] = [ $callback, $accepted ];
     }
@@ -145,6 +163,15 @@ namespace {
         return $default;
     }
 
+    function maybe_unserialize( $data ) {
+        return is_string( $data ) && preg_match( '/\\A[asbiO]:/', $data ) === 1 ? unserialize( $data ) : $data;
+    }
+
+    /** 網站的時間是臺北時間。 */
+    function wp_date( string $format, int $time ): string {
+        return gmdate( $format, $time + 28800 );
+    }
+
     function expect_same( $expected, $actual, string $message ): void {
         if ( $expected !== $actual ) {
             throw new RuntimeException( $message . "\nexpected: " . json_encode( $expected, JSON_UNESCAPED_SLASHES ) . "\nactual:   " . json_encode( $actual, JSON_UNESCAPED_SLASHES ) );
@@ -164,7 +191,9 @@ namespace {
         $GLOBALS['hooks'] = $_GET = $_POST = $_REQUEST = [];
         $GLOBALS['wp'] = (object) [ 'query_vars' => [] ];
         $GLOBALS['posts'] = [ 5 => new WP_Post( 5, 'pys_event' ), 6 => new WP_Post( 6, 'pys_event', 'draft' ) ];
-        $GLOBALS['wpdb'] = (object) [ 'prefix' => 'wp7_' ];
+        $GLOBALS['wpdb'] = new Rules_Database();
+        $GLOBALS['rules_read'] = 0;
+        $_SERVER['REQUEST_TIME'] = 1798135200; // 臺北時間 2026-12-25 02:00:00。
         $GLOBALS['initialized'] = false;
         $GLOBALS['slashes'] ??= true;
         $GLOBALS['home'] ??= 'https://site.test';
@@ -372,6 +401,59 @@ namespace {
         expect_same( $nothing, changed( $change ), 'Nothing is cleared: ' . $what );
     }
 
+    // Rank Math 只有設定頁存檔有掛鉤。清單上的啟用與還原、文章編輯頁的轉址、匯入與排程都直接寫入它的資料表：讀出這次請求之後才生效的規則。
+    $rule = static fn ( string $pattern, string $updated = '2026-12-25 02:00:00', string $comparison = 'exact', string $status = 'active' ): array =>
+        [ serialize( [ [ 'ignore' => '', 'pattern' => $pattern, 'comparison' => $comparison ] ] ), $status, $updated ];
+    $rules = static fn ( array $rows, string $query = "UPDATE wp7_rank_math_redirections SET status = 'active', updated = '2026-12-25 02:00:00' WHERE id IN (2)" ): callable =>
+        static function () use ( $rows, $query, $write ): void {
+            $GLOBALS['rank_math_rows'] = $rows;
+            $write( $query )();
+        };
+    $before = $rule( 'long-ago', '2026-12-25 01:59:59' );
+    $old = [ 0, [ 'https://site.test/old-page/' ] ];
+    expect_same( $old, changed( $rules( [ $before, $rule( 'old-page' ) ] ) ), 'A Rank Math redirect is switched on in the list' );
+    expect_same( $old, changed( $rules( [ $before, $rule( 'old-page', '2026-12-25 02:00:07' ) ], "INSERT INTO `wp7_rank_math_redirections` (`sources`) VALUES ('x')" ) ), 'A Rank Math redirect from the page editor' );
+    // 匯入在背景執行，沒有登入的使用者。
+    expect_same( [ 0, [ 'https://site.test/a/', 'https://site.test/%e9%97%9c%e6%96%bc/' ] ], changed( $rules( [ $rule( 'a' ), $before, $rule( '關於' ) ] ), 'visitor' ), 'Rank Math redirects imported in the background' );
+    foreach ( [ 'regex', 'contains', 'start', 'end' ] as $comparison ) {
+        expect_same( $site, changed( $rules( [ $rule( 'old', '2026-12-25 02:00:01', $comparison ) ] ) ), 'A Rank Math redirect by pattern is switched on: ' . $comparison );
+    }
+    // Rank Math Pro 的排程：WP-Cron 的請求不看 SQL，從它的動作知道。
+    expect_same( $old, changed( static function () use ( $before, $rule ): void {
+        $GLOBALS['rank_math_rows'] = [ $before, $rule( 'old-page' ) ];
+        fire( 'rank_math/redirections/scheduled_activate', 2 );
+    }, 'browsing' ), 'A Rank Math redirect starts at its scheduled time' );
+    // 設定頁存檔有掛鉤，也寫入資料表：同一個網址只清一次。
+    expect_same( $old, changed( static function () use ( $rules, $rule, $rankMath ): void {
+        $rules( [ $rule( 'old-page' ) ] )();
+        $rankMath( [ [ 'pattern' => '/old-page/', 'comparison' => 'exact' ] ] )();
+    } ), 'A Rank Math redirect saved on the settings page' );
+    // 一次匯入很多條：清除全站，比逐一清除快。
+    expect_same( 300, count( changed( $rules( array_map( static fn ( int $number ): array => $rule( 'old-' . $number ), range( 1, 300 ) ) ) )[1] ), 'Three hundred Rank Math redirects are cleared one by one' );
+    expect_same( $site, changed( $rules( array_map( static fn ( int $number ): array => $rule( 'old-' . $number ), range( 1, 301 ) ) ) ), 'Many Rank Math redirects at once' );
+    foreach ( [
+        'switched off' => [ $before, $rule( 'old-page', '2026-12-25 02:00:00', 'exact', 'inactive' ) ],
+        'moved to the bin' => [ $before, $rule( 'old-page', '2026-12-25 02:00:00', 'exact', 'trashed' ) ],
+        'deleted' => [ $before ],
+        'whose sources cannot be read' => [ [ 'x', 'active', '2026-12-25 02:00:00' ], [ '', 'active', '2026-12-25 02:00:00' ], [ serialize( 'x' ), 'active', '2026-12-25 02:00:00' ], [ serialize( [ 'x' ] ), 'active', '2026-12-25 02:00:00' ] ],
+    ] as $what => $rows ) {
+        expect_same( $nothing, changed( $rules( $rows ) ), 'A Rank Math redirect ' . $what );
+    }
+    // 訪客每次被轉走，Rank Math 都記次數，但不改規則的更新時間。
+    $visit = $rules( [ $before ], "UPDATE wp7_rank_math_redirections SET hits = 5, last_accessed = '2026-12-25 02:00:00' WHERE id = 1" );
+    expect_same( $nothing, changed( $visit, 'visitor' ), 'Rank Math counts a visit' );
+    // 不讀規則：清除全站已經決定，或這次請求沒有寫入它的資料表。
+    expect_same( $site, changed( static function () use ( $rules, $rule, $write ): void {
+        $rules( [ $rule( 'old-page' ) ] )();
+        $write( 'UPDATE `wp7_hfcm_scripts` SET a = 1' )();
+    } ), 'A Rank Math redirect in a request that clears the site' );
+    expect_same( 0, $GLOBALS['rules_read'], 'The redirects are not read when the site is cleared anyway' );
+    changed( $write( "UPDATE `wp7_posts` SET post_title = 'x'" ) );
+    changed( $write( "SELECT * FROM wp7_rank_math_redirections WHERE status = 'active'" ) );
+    changed( $write( 'UPDATE wp7_rank_math_redirections_cache SET a = 1' ) );
+    expect_same( 0, $GLOBALS['rules_read'], 'The redirects are read only after a change' );
+    $GLOBALS['rank_math_rows'] = [];
+
     // 八、WP-CLI 沒有登入的使用者，也算後台人員；主機排程以 wp cron event run 執行的工作不算，與 WP-Cron 相同。
     define( 'WP_CLI', true );
     $script = "UPDATE `wp7_hfcm_scripts` SET `status` = 'inactive'";
@@ -380,7 +462,10 @@ namespace {
         expect_same( $site, changed( $change, 'cli' ), 'WP-CLI changes ' . $what );
         $commandLine[ $what ] = $change;
     }
+    // Rank Math 的規則從哪裡寫入都算：命令列，以及主機排程以 WP-CLI 執行的排程啟用。
+    expect_same( $old, changed( $rules( [ $rule( 'old-page' ) ] ), 'cli' ), 'WP-CLI switches a Rank Math redirect on' );
     define( 'DOING_CRON', true );
+    expect_same( $old, changed( $rules( [ $rule( 'old-page' ) ] ), 'cli' ), 'A scheduled job that WP-CLI runs switches a Rank Math redirect on' );
     foreach ( $commandLine as $what => $change ) {
         expect_same( $nothing, changed( $change, 'cli' ), 'A scheduled job that WP-CLI runs changes ' . $what );
     }

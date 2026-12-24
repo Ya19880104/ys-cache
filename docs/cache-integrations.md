@@ -264,7 +264,7 @@ These changes clear the whole site:
 - Saving what these plugins print on pages, by a user who can edit posts: the code of WPCode, Code Snippets, FluentSnippets, Header Footer Code Manager and Insert PHP Code Snippet, the settings of GTM4WP, PixelYourSite, Chaty, YS Chat Widgets, CAPTCHA 4WP, Simple Cloudflare Turnstile and Disable Comments, and the tables of WP Table Builder
 - Sorting content with Post Types Order or terms with Taxonomy Terms Order
 - Saving a JetEngine options page or an item of a JetEngine custom content type, by a user who can edit posts
-- Saving a redirect in Rank Math or Redirection that matches a pattern. A redirect from one address clears only the page at that address, so visitors are redirected at once.
+- A redirect in Rank Math or Redirection that matches a pattern, when it is saved or switched on. A redirect from one address clears only the page at that address, so visitors are redirected at once. For Rank Math this includes redirects set in the page editor, switched on in the list, imported, or started by the schedule of Rank Math Pro. After you add a redirect with another plugin, clear the page at its source address yourself.
 - Saving an ACF options page, such as the default **Options** page, by a user who can edit posts. Fields saved with a post, user, term, comment or block clear only what that item clears.
 - Autoptimize deleting its optimized files, because cached pages still link to them
 - A title, address, parent or publish-status change of a post, page or product that appears in a menu, has child pages, or is the front, blog or shop page, and a date or author change of such an item whose permalink contains the date or the author
@@ -372,7 +372,7 @@ Early hits also send `X-Accel-Expires: 0`, so an Nginx FastCGI cache does not st
 
 | `X-YS-Cache-Early` | Reason |
 | --- | --- |
-| `cookie` | A deny-listed cookie, such as a login, cart, wishlist or currency cookie, or a WooCommerce location cookie (`woocommerce_geo_hash`) that differs from the `?v=` in the address |
+| `cookie` | A deny-listed cookie, such as a login, cart, wishlist or currency cookie, or a WooCommerce location cookie (`woocommerce_geo_hash`) that differs from the `?v=` in the address. Also a shopper with a YS CART cart whose page was stored for visitors without one |
 | `query` | A query parameter that is neither ignored nor cached separately, or the same parameter twice |
 | `header` | A header such as `Authorization` or `X-WP-Nonce`, an AJAX request, a request body, an oversized User-Agent, or a translation service's language header for a language that is not enabled |
 | `agent` | A User-Agent rule under **Exclusions** |
@@ -755,7 +755,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 - 能編輯文章的使用者儲存下列外掛印在頁面上的內容：WPCode、Code Snippets、FluentSnippets、Header Footer Code Manager 與 Insert PHP Code Snippet 的程式碼，GTM4WP、PixelYourSite、Chaty、YS Chat Widgets、CAPTCHA 4WP、Simple Cloudflare Turnstile 與 Disable Comments 的設定，以及 WP Table Builder 的表格
 - 以 Post Types Order 排序內容，或以 Taxonomy Terms Order 排序分類項目
 - 能編輯文章的使用者儲存 JetEngine 的選項頁，或 JetEngine 自訂內容類型的項目
-- 在 Rank Math 或 Redirection 儲存以規則比對的轉址。只比對一個網址的轉址只清除那個網址的頁面，訪客馬上就會被轉走。
+- 在 Rank Math 或 Redirection 儲存或啟用以規則比對的轉址。只比對一個網址的轉址只清除那個網址的頁面，訪客馬上就會被轉走。Rank Math 的轉址不論在文章編輯頁設定、在清單上啟用、匯入，或由 Rank Math Pro 的排程啟用，都一樣。用其他外掛新增轉址之後，請自己清除來源網址的頁面。
 - 能編輯文章的使用者儲存 ACF 選項頁，例如預設的「Options」頁。隨文章、使用者、分類、留言或區塊儲存的欄位，只清除該項目本身會清除的頁面。
 - Autoptimize 刪除它最佳化後的檔案時，因為快取頁面仍會連到這些檔案
 - 出現在選單、有子頁面，或身為首頁、文章頁、商店頁的文章、頁面或商品，其標題、網址、上層或發布狀態改變，以及這類內容在固定網址含日期或作者時改了日期或作者
@@ -861,7 +861,7 @@ do_action( 'ys_cache_content_changed' );
 
 | `X-YS-Cache-Early` | 原因 |
 | --- | --- |
-| `cookie` | 帶有排除清單中的 Cookie，例如登入、購物車、願望清單或幣別 Cookie；或 WooCommerce 記下的所在地（`woocommerce_geo_hash`）與網址的 `?v=` 不同 |
+| `cookie` | 帶有排除清單中的 Cookie，例如登入、購物車、願望清單或幣別 Cookie；或 WooCommerce 記下的所在地（`woocommerce_geo_hash`）與網址的 `?v=` 不同。YS CART 購物車有商品的訪客，而這份副本只給購物車沒有商品的訪客時，也是這個原因 |
 | `query` | 帶有未忽略、也沒有另外快取的查詢參數，或同一參數出現兩次 |
 | `header` | 帶有 `Authorization` 或 `X-WP-Nonce` 等標頭、AJAX 請求、請求本文、過長的 User-Agent，或翻譯服務的語言標頭指定了沒有啟用的語言 |
 | `agent` | 符合「排除」中的 User-Agent 規則 |
