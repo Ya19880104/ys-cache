@@ -1,7 +1,7 @@
 <?php
-// 儲存區的時間（YSCacheEarlyStore）：
+// 儲存區的時間（YSCacheEarlyStore，以及 WordPress 內的本機快取 YSCacheStorage）：
 // - 標記與副本的時間一律是網站自己的時鐘。快取資料夾放在檔案伺服器上、兩邊的時鐘不同時，清除之後一樣馬上存得進去，也擋得住清除之前就
-//   開始渲染的請求。
+//   開始渲染的請求；本機快取的頁面一樣用得滿設定的時間。
 // - 系統時鐘走快、之後才調回來：清除過的頁面不會因為標記被回收而復活；時間在未來、已經失效的副本會被清掉。
 // 時鐘以 $GLOBALS['now'] 模擬；檔案系統用的是真的時鐘，兩者的差就是檔案伺服器走快或走慢的秒數。
 
@@ -9,10 +9,15 @@ namespace YangSheep\Cache {
     function time(): int {
         return (int) $GLOBALS['now'];
     }
+    /** $GLOBALS['touchable'] 是 false 時，檔案伺服器不讓網站改檔案的時間。 */
+    function touch( string $file, ?int $time = null ): bool {
+        return ( $GLOBALS['touchable'] ?? true ) && \touch( $file, $time );
+    }
 }
 
 namespace {
     use YangSheep\Cache\YSCacheEarlyStore as Store;
+    use YangSheep\Cache\YSCacheStorage as Storage;
 
     if ( PHP_SAPI !== 'cli' ) {
         exit;
@@ -40,6 +45,7 @@ namespace {
     $_SERVER['DOCUMENT_ROOT'] = ABSPATH;
     mkdir( WP_CONTENT_DIR, 0700, true );
     require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
+    require dirname( __DIR__ ) . '/src/YSCacheStorage.php';
 
     const HOST = 'store.example.test';
     $directory = '';
@@ -100,6 +106,35 @@ namespace {
                 $GLOBALS['now'] += 60;
             }
         }
+
+        // WordPress 內的本機快取：壽命從寫入時網站自己的時間算起。檔案伺服器快一分鐘以上時，以它的時間會被當成寫入後調過時鐘而不用。
+        foreach ( [ 'ahead of' => -75, 'far ahead of' => -7200, 'behind' => 90, 'the same as' => 0 ] as $label => $offset ) {
+            $GLOBALS['now'] = \time() + $offset;
+            $fresh();
+            $folder = str_replace( '/', DIRECTORY_SEPARATOR, $directory );
+            foreach ( [ 0 => 600, 100 => 500 ] as $shorten => $left ) {
+                $key = md5( $label . $shorten );
+                Storage::write( $folder, $key, 'page', $shorten );
+                $GLOBALS['now'] += 10;
+                $remaining = null;
+                expect_same( [ 'page', $left - 10 ], [ Storage::read( $folder, $key, 600, $remaining ), $remaining ], "The page is used for $left seconds with a file server whose clock is $label ours" );
+                $GLOBALS['now'] += $left - 10;
+                expect_same( null, Storage::read( $folder, $key, 600 ), "and no longer ($left, $label)" );
+            }
+        }
+
+        // 檔案的時間改不了：頁面照樣存；只有要提早失效的頁面不存（它會用得太久）。
+        $GLOBALS['now'] = \time();
+        $fresh();
+        $GLOBALS['now'] += 2;
+        $folder = str_replace( '/', DIRECTORY_SEPARATOR, $directory );
+        $GLOBALS['touchable'] = false;
+        foreach ( [ 0 => 'page', 100 => null ] as $shorten => $expected ) {
+            Storage::write( $folder, md5( (string) $shorten ), 'page', $shorten );
+            expect_same( $expected, Storage::read( $folder, md5( (string) $shorten ), 600 ), "A page that expires $shorten seconds early, on a file server that keeps its own times" );
+        }
+        expect_same( [ true, 'page' ], [ $write( '/soap/' ), $read( '/soap/' ) ], 'The early store does not need it either' );
+        unset( $GLOBALS['touchable'] );
 
         // 標記的時間在未來一分鐘以上：系統時鐘調回來過。只有一次不寫入，檔案伺服器的時鐘走快時也一樣。
         foreach ( [ -90, 0 ] as $offset ) {

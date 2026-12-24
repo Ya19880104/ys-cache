@@ -530,7 +530,8 @@ final class YSCacheStorage {
 
     /**
      * 寫入一份頁面。$shorten 是這一頁比設定的壽命少幾秒（頁面裡的 nonce 較早失效）：檔案的修改時間往前調這麼多，read() 就會提早
-     * 視為過期，檔案太多時也先被淘汰。
+     * 視為過期，檔案太多時也先被淘汰。修改時間一律由這裡給：資料夾放在檔案伺服器上時，它的時鐘可能和網站不同，快一分鐘以上時 fresh() 會把
+     * 剛寫入的頁面當成過期。
      */
     public static function write( string $directory, string $key, string $html, int $shorten = 0 ): void {
         if ( strlen( $html ) > self::MAX_BYTES || $html === '' ) {
@@ -562,7 +563,7 @@ final class YSCacheStorage {
                 return;
             }
             if ( dirname( $temp ) !== $bucket || @file_put_contents( $temp, $html ) !== strlen( $html ) ||
-                ( $shorten > 0 && ! @touch( $temp, time() - $shorten ) ) || ! @rename( $temp, $target ) ) {
+                ( ! @touch( $temp, time() - max( 0, $shorten ) ) && $shorten > 0 ) || ! @rename( $temp, $target ) ) {
                 @unlink( $temp );
             }
         } finally {
