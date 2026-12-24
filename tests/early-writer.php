@@ -1094,6 +1094,10 @@ namespace {
             $steps = array_filter( $GLOBALS['fixture_actions']['template_redirect'], static fn ( array $step ): bool => is_array( $step[0] ) && $step[0][0] === 'YangSheep\Cache\YSCache' );
             $steps[] = [ static fn () => $track( 'se-recently-viewed-products', ',', true ), 10 ];
             $steps[] = [ static fn () => $track( 'woocommerce_recently_viewed', '|', false ), 20 ];
+            // 掛在最前面與最後面的外掛看到的清單。
+            foreach ( [ 'First' => -1000, 'Last' => 1000 ] as $when => $priority ) {
+                $steps[] = [ static fn () => header( 'X-Fixture-Viewed-' . $when . ': ' . ( $_COOKIE['se-recently-viewed-products'] ?? '-' ) ), $priority ];
+            }
             usort( $steps, static fn ( array $a, array $b ): int => $a[1] <=> $b[1] );
             foreach ( $steps as [ $callback ] ) {
                 $callback();
@@ -2006,6 +2010,7 @@ namespace {
         $returned = $fetch( '/viewed-product/', $history );
         expect_same( [ 'MISS', '-', '-', $newcomer['body'] ], [ $header( $returned, 'x-ys-cache' ), $header( $returned, 'x-fixture-viewed-in-query' ), $header( $returned, 'x-fixture-viewed-in-template' ), $returned['body'] ],
             'A visitor who viewed products renders the page a new visitor would get' );
+        expect_same( [ '16,15,14,13,12', '99,16,15,14,13,12' ], [ $header( $returned, 'x-fixture-viewed-first' ), $header( $returned, 'x-fixture-viewed-last' ) ], 'Every plugin sees the own list during template_redirect' );
         expect_same( 'se-recently-viewed-products=99%2C16%2C15%2C14%2C13%2C12; path=/, woocommerce_recently_viewed=12%7C13%7C14%7C15%7C16%7C99; path=/', $header( $returned, 'set-cookie' ), 'The visitor keeps the own lists, with this product added' );
         $shared = $fetch( '/viewed-product/' );
         expect_same( [ 'HIT', $newcomer['body'], '' ], [ $header( $shared, 'x-ys-cache' ), $shared['body'], $header( $shared, 'set-cookie' ) ], 'Everybody gets that page, without a list' );
