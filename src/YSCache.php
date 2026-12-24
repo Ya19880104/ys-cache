@@ -125,9 +125,14 @@ final class YSCache {
         add_action( 'litespeed_control_finalize', [ $this, 'limitLiteSpeedTtl' ], PHP_INT_MAX, 0 );
 
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ], [ self::class, 'ownAddress' ] ) )->register();
-        // 「不要快取這個頁面」可能在後台以外勾選（YS MCP、命令列、其他外掛）：每個請求都要清掉那一頁。
+        // 「不要快取這個頁面」可能在後台以外勾選（YS MCP、命令列、其他外掛）：每個請求都要清掉那一頁。別的欄位不載入後台的類別。
         foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $hook ) {
-            add_action( $hook, [ YSCachePostAdmin::class, 'marked' ], 10, 4 );
+            add_action( $hook, static function ( $metaId, $postId, $key, $value = null ): void {
+                // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCachePostAdmin，網站的存檔不能因此中斷。
+                if ( $key === self::NEVER_CACHE_META && is_callable( [ YSCachePostAdmin::class, 'marked' ] ) ) {
+                    YSCachePostAdmin::marked( $metaId, $postId, $key, $value );
+                }
+            }, 10, 4 );
         }
         YSCacheEnhancePurge::register();
         YSCacheTagIndex::register();
@@ -218,7 +223,7 @@ final class YSCache {
         YSCacheSettingsRepo::install();
         if ( ( ! YSCacheSettingsRepo::stored() || ! empty( self::settings( true )['resume'] ) ) &&
             ! Migration\YSCacheImport::sourceActive() && ! Migration\YSCacheImport::pending() ) {
-            if ( ! self::enable() && YSCacheStorage::leftToWeb() ) {
+            if ( ! self::enable() && is_callable( [ YSCacheStorage::class, 'leftToWeb' ] ) && YSCacheStorage::leftToWeb() ) {
                 self::enableLater();
             }
         } elseif ( ! empty( self::settings()['enabled'] ) ) {

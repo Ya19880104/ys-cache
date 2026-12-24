@@ -396,6 +396,21 @@ namespace {
                     static fn ( string $one ): bool => YangSheep\Cache\Database\YSCacheSettingsRepo::pageGenerations( $one )[1] !== '0' ) ) ] );
             return;
         }
+        if ( $path === '/__post-meta/' ) {
+            // 任何外掛寫入文章欄位（?key=）。?older=1：更新外掛後的兩秒內，OPcache 可能還留著舊版的 YSCachePostAdmin，它沒有 marked()。
+            function get_post( $id ) { fixture_log( 'marked ' . $id ); return null; }
+            if ( isset( $_GET['older'] ) ) {
+                class_alias( ( new class { public const META_KEY = '_ys_cache_never_cache'; } )::class, 'YangSheep\Cache\Admin\YSCachePostAdmin' );
+            }
+            YangSheep\Cache\YSCache::instance();
+            foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $hook ) {
+                foreach ( $GLOBALS['fixture_actions'][ $hook ] as [ $callback, , $accepted ] ) {
+                    call_user_func_array( $callback, array_slice( [ 7, 42, (string) $_GET['key'], '1' ], 0, $accepted ) );
+                }
+            }
+            echo 'saved, class ' . ( class_exists( 'YangSheep\Cache\Admin\YSCachePostAdmin', false ) ? 'loaded' : 'not loaded' );
+            return;
+        }
         if ( $path === '/__stock/' ) {
             // 回傳 true：已逐頁清除，YSCacheInvalidation 接著計算上一篇／下一篇。
             echo YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ] ) === true ? 'ok' : 'not scoped';
@@ -1682,6 +1697,15 @@ namespace {
             [ $redirect['status'], $header( $redirect, 'location' ), $header( $redirect, 'x-fixture-redirect-filter' ) ], 'Restore tracking parameters on same-site redirects' );
         expect_same( [ 'https://' . FIXTURE_HOST . '/redirect-target/', '' ], [ $header( $fetch( '/redirect-canonical/' ), 'location' ), $header( $fetch( '/redirect-canonical/' ), 'x-fixture-redirect-filter' ) ],
             'Leave redirects alone when nothing was stripped' );
+
+        // 每一次寫入文章欄位都經過我們的掛鉤：只有「不要快取這個頁面」才載入後台的類別；那個類別還是舊版時，寫入照常完成。
+        file_put_contents( $root . '/events.log', '' );
+        foreach ( [ 'key=_price' => 'saved, class not loaded', 'key=_ys_cache_never_cache' => 'saved, class loaded',
+            'key=_price&older=1' => 'saved, class loaded', 'key=_ys_cache_never_cache&older=1' => 'saved, class loaded' ] as $query => $answer ) {
+            $written = $fetch( '/__post-meta/?' . $query );
+            expect_same( [ 200, $answer ], [ $written['status'], $written['body'] ], 'Writing a post field: ' . $query );
+        }
+        expect_same( "marked 42\nmarked 42\n", (string) file_get_contents( $root . '/events.log' ), 'Only the current class acts on the flag, and only on the flag' );
 
         // 只差結尾斜線的網址（/slash-page 而不是 /slash-page/）：寫入時問 WordPress 會不會從那裡轉到這一頁，會的話讀取器之後直接回 301。
         // 兩種固定網址（有或沒有結尾斜線）都一樣；WordPress 回傳的百分比編碼大小寫不影響。

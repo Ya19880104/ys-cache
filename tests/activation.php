@@ -51,14 +51,23 @@ namespace YangSheep\Cache {
         }
     }
 
-    final class YSCacheStorage {
-        /** ok：能用；web：只有網頁用得了，這個命令列不行；none：誰都不能用。 */
-        public static function directory(): string {
-            return ( $GLOBALS['storage'] ?? 'ok' ) === 'ok' ? __DIR__ : '';
+    // 外掛剛更新時，OPcache 可能還在用舊版的類別（沒有 leftToWeb()）：以 older 這個參數另外執行一次。
+    if ( ( $argv[1] ?? '' ) === 'older' ) {
+        final class YSCacheStorage {
+            public static function directory(): string {
+                return '';
+            }
         }
+    } else {
+        final class YSCacheStorage {
+            /** ok：能用；web：只有網頁用得了，這個命令列不行；none：誰都不能用。 */
+            public static function directory(): string {
+                return ( $GLOBALS['storage'] ?? 'ok' ) === 'ok' ? __DIR__ : '';
+            }
 
-        public static function leftToWeb(): bool {
-            return ( $GLOBALS['storage'] ?? 'ok' ) === 'web';
+            public static function leftToWeb(): bool {
+                return ( $GLOBALS['storage'] ?? 'ok' ) === 'web';
+            }
         }
     }
 
@@ -180,6 +189,12 @@ namespace {
     $GLOBALS['reader'] = false;
     $GLOBALS['log'] = [];
 
+    if ( ( $argv[1] ?? '' ) === 'older' ) {
+        echo json_encode( $activate() );
+        exit;
+    }
+    expect_same( '[false,false]', shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __FILE__ ) . ' older' ),
+        'An older storage class right after an update does not interrupt the activation' );
     expect_same( [ true, true ], $activate(), 'A first install turns the cache on' );
     expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'The table comes first and WP_CACHE follows the new setting' );
     expect_same( 'activated', $GLOBALS['clear_reason'], 'The first install says why the site was cleared' );
