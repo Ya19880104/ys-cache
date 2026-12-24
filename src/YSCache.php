@@ -2471,16 +2471,20 @@ final class YSCache {
 
     /**
      * 頁面存好了：問 WordPress，只差結尾斜線的那個網址會不會轉到這一頁，會的話記在副本上。排到整個請求的最後：其他外掛的回呼做了什麼，
-     * 都碰不到已經送出的頁面，也不會讓別的工作少做（YSCacheIntegrations::redirectsOtherSlash()）。
+     * 都碰不到已經送出的頁面，也不會讓別的工作少做（YSCacheIntegrations::redirectsOtherSlash()）。結束時再登記一次，連 shutdown 動作裡
+     * 才登記的工作（例如 YSCachePreload 的佇列）也排在它前面。
      */
     private function askOtherSlash( string $host, string $path, string $variant ): void {
         [ $query, $snapshot ] = [ $this->earlyQuery, $this->earlySnapshot ];
         // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別。
         if ( $query !== null && $snapshot !== null && is_callable( [ YSCacheIntegrations::class, 'redirectsOtherSlash' ] ) && is_callable( [ YSCacheEarlyStore::class, 'redirectsHere' ] ) ) {
-            register_shutdown_function( static function () use ( $query, $snapshot, $host, $path, $variant ): void {
+            $ask = static function () use ( $query, $snapshot, $host, $path, $variant ): void {
                 if ( YSCacheIntegrations::redirectsOtherSlash( 'https://' . $host . $path, $query ) ) {
                     YSCacheEarlyStore::redirectsHere( YSCacheEarly::directory(), $host, $path, $variant, $snapshot );
                 }
+            };
+            register_shutdown_function( static function () use ( $ask ): void {
+                register_shutdown_function( $ask );
             } );
         }
     }

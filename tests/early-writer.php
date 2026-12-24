@@ -68,6 +68,9 @@ namespace {
         // TLS 由前端代理終止。
         $_SERVER['HTTPS'] = 'on';
         $path = (string) parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
+        if ( isset( $_SERVER['HTTP_X_FIXTURE_COMPRESS'] ) ) {
+            ini_set( 'zlib.output_compression', '4096' ); // 主機讓 PHP 自己壓縮頁面，每 4 KB 送出一段。
+        }
         // 模擬 wp-config.php 在讀取器之前存下原始網址（之後由 /raw-uri/ 印出）。
         $GLOBALS['fixture_raw_uri'] = (string) $_SERVER['REQUEST_URI'];
 
@@ -216,8 +219,12 @@ namespace {
                     header( 'HTTP/1.1 500 Internal Server Error', true, 500 ); // wp_die()
                     die( 'fixture: died' );
                 }
-                if ( in_array( $case, [ 'slash-ends', 'slash-empties' ], true ) ) {
-                    while ( $case === 'slash-empties' && ob_get_level() > 0 ) {
+                if ( $case === 'slash-ends' || str_starts_with( $case, 'slash-empties' ) ) {
+                    for ( $tries = 0; $case !== 'slash-ends' && ob_get_level() > 0; $tries++ ) {
+                        if ( $tries === 1000 ) {
+                            fixture_log( 'never ends' ); // 真的外掛會一直試到執行時間用完。
+                            break;
+                        }
                         ob_end_clean();
                     }
                     header( 'Location: ' . home_url( $GLOBALS['path'] ), true, 301 ); // 外掛自己送出轉址，不經過 wp_redirect()。
@@ -231,6 +238,12 @@ namespace {
             }
             $GLOBALS['wp_query'] = $GLOBALS['wp_the_query'] = (object) [ 'is_404' => false, 'page' => $GLOBALS['path'], 'post' => 'its post' ];
             $GLOBALS['post'] = 'its post';
+            if ( $path === '/slash-fastcgi/' ) {
+                function fastcgi_finish_request(): bool { // 只有 PHP-FPM 有。
+                    fixture_log( 'finished' );
+                    return true;
+                }
+            }
         }
         function wp_is_mobile() { return false; }
         function is_404() { return in_array( $GLOBALS['path'], [ '/missing/', '/viewed-missing/' ], true ); }
@@ -655,17 +668,19 @@ namespace {
                 }
             }
             for ( $levels = ob_get_level(); $levels > 0; $levels-- ) {
-                ob_end_flush();
+                @ob_end_flush(); // PHP 的壓縮層關不掉時只有一行 Notice。
             }
-            // 結尾斜線：shutdown 的工作全部做完才問；問完之後，還沒執行的工作看到的一切和問之前相同。
+            // 結尾斜線：全部的工作做完才問，包括 shutdown 動作裡才登記的（例如預載的佇列）；問完之後，還沒執行的工作看到的一切和問之前相同。
             if ( isset( $GLOBALS['wp_query'] ) ) {
                 $GLOBALS['wp_current_filter'] = [];
-                fixture_log( 'done ' . $GLOBALS['path'] );
                 $state = static fn (): string => json_encode( [ $GLOBALS['wp_current_filter'], $GLOBALS['wp_query']->page, $GLOBALS['wp_the_query']->page, $GLOBALS['post'],
                     count( $GLOBALS['fixture_redirect_filters'][ PHP_INT_MIN ] ?? [] ), $_SERVER['REQUEST_URI'], ob_get_level(), set_error_handler( null ) ] );
                 $before = $state();
                 register_shutdown_function( static function () use ( $state, $before ): void {
-                    file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/slash.log', $GLOBALS['path'] . ' ' . ( $state() === $before ? 'as before' : $before . ' => ' . $state() ) . "\n", FILE_APPEND );
+                    fixture_log( 'done ' . $GLOBALS['path'] );
+                    register_shutdown_function( static function () use ( $state, $before ): void {
+                        file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/slash.log', $GLOBALS['path'] . ' ' . ( $state() === $before ? 'as before' : $before . ' => ' . $state() ) . "\n", FILE_APPEND );
+                    } );
                 } );
             }
             // 清空緩衝之後的 shutdown 工作，例如 WooCommerce 在優先序 20 儲存工作階段。
@@ -1392,7 +1407,8 @@ namespace {
             // 樣板讀取主查詢。/slash-queried/ 改了它又換掉它（query_posts() 而沒有 wp_reset_query()），/slash-flushed/ 先送出標頭。
             header( 'Link: <https://store.example.test/wp-json/>; rel="https://api.w.org/"', false );
             header( 'Link: <https://store.example.test/?p=42>; rel=shortlink', false );
-            echo fixture_page( '<p>原始內容 ' . ( $GLOBALS['wp_query']->is_404 ? 'not found' : 'found' ) . '</p>' );
+            // 壓縮的那一頁要夠長：PHP 的壓縮層送出第一段之後才關不掉。
+            echo fixture_page( '<p>原始內容 ' . ( $GLOBALS['wp_query']->is_404 ? 'not found' : 'found' ) . '</p>' . str_repeat( ' long', isset( $_SERVER['HTTP_X_FIXTURE_COMPRESS'] ) ? 2000 : 0 ) );
             if ( $path === '/slash-queried/' ) {
                 $GLOBALS['wp_query']->page = 'changed';
                 $GLOBALS['wp_query'] = (object) [ 'is_404' => false, 'page' => 'other' ];
@@ -1849,6 +1865,17 @@ namespace {
         }
         expect_same( [ "done /slash-queried/\ncanonical https://" . FIXTURE_HOST . "/slash-queried false\ndone /slash-flushed/\ncanonical https://" . FIXTURE_HOST . "/slash-flushed false\n", "/slash-queried/ as before\n/slash-flushed/ as before\n" ],
             [ (string) file_get_contents( $root . '/events.log' ), (string) file_get_contents( $root . '/slash.log' ) ], 'WordPress is asked about the query of the page, and the query of the template is put back' );
+
+        // PHP-FPM：先把整頁送完再問，訪客不必等，回呼印出的東西也到不了他的頁面。
+        file_put_contents( $root . '/events.log', '' );
+        $fetch( '/slash-fastcgi/' );
+        expect_same( "done /slash-fastcgi/\nfinished\ncanonical https://" . FIXTURE_HOST . "/slash-fastcgi false\n", (string) file_get_contents( $root . '/events.log' ), 'Send the whole page before asking' );
+        // PHP 自己壓縮頁面（zlib.output_compression）、又沒有這種函式：壓縮層關不掉，先清空所有緩衝的回呼會一直試，所以不問。
+        file_put_contents( $root . '/events.log', '' );
+        $rendered = $fetch( '/slash-empties-compressed/', [ 'X-Fixture-Compress: 1' ] );
+        expect_same( [ 'MISS', 'gzip', fixture_page( '<p>原始內容 found</p>' . str_repeat( ' long', 2000 ) ), "done /slash-empties-compressed/\n" ], [ $header( $rendered, 'x-ys-cache' ), $header( $rendered, 'content-encoding' ), $rendered['body'],
+            (string) file_get_contents( $root . '/events.log' ) ], 'Do not ask while an output layer cannot be closed' );
+        expect_same( [ 200, 'MISS' ], [ ( $asked = $fetch( '/slash-empties-compressed' ) )['status'], $header( $asked, 'x-ys-cache' ) ], 'WordPress keeps answering that address' );
 
         // 問過之後，網站自己的轉址照常送出。
         $late = $fetch( '/slash-late-redirect/' );

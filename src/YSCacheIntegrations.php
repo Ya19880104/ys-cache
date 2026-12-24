@@ -970,11 +970,24 @@ final class YSCacheIntegrations {
 	 * 那些篩選器是替真的要轉址的請求寫的：可能送出標頭、改狀態碼、印出文字，甚至自己轉址就結束請求。所以在頁面送出、其他工作都做完
 	 * 之後才問（YSCache::askOtherSlash()）：標頭已經送出，印出的文字丟掉，結束請求也沒有事情會少做。
 	 *
+	 * PHP-FPM 與 LiteSpeed 可以先結束這次回應：訪客不必等這一題，回呼清空緩衝再印出的文字也到不了他的頁面。其他主機把還沒送的送出去；
+	 * PHP 自己壓縮頁面（zlib.output_compression）時，壓縮層送出內容之後就關不掉，先清空所有緩衝的回呼會一直試到執行時間用完，所以不問。
+	 *
 	 * @param string $url   這一頁的網址（標準路徑，沒有查詢字串）。
 	 * @param object $query 這一頁的主查詢，樣板開始之前的樣子。
 	 */
 	public static function redirectsOtherSlash( string $url, object $query ): bool {
 		if ( ! function_exists( 'redirect_canonical' ) || has_action( 'template_redirect', 'redirect_canonical' ) === false ) {
+			return false;
+		}
+		if ( function_exists( 'fastcgi_finish_request' ) ) {
+			fastcgi_finish_request();
+		} elseif ( function_exists( 'litespeed_finish_request' ) ) {
+			litespeed_finish_request();
+		} else {
+			flush();
+		}
+		if ( ob_get_level() > 0 ) {
 			return false;
 		}
 		$bare = rtrim( $url, '/' );
@@ -994,14 +1007,13 @@ final class YSCacheIntegrations {
 		add_filter( 'wp_redirect', $refuse, PHP_INT_MIN );
 		// 這時才送的標頭只會留下「標頭已經送出」的警告。回呼結束請求時，緩衝由 PHP 送出，所以在回呼函式裡丟掉內容。
 		set_error_handler( static fn (): bool => true );
-		$level = ob_get_level();
 		ob_start( static fn (): string => '' );
 		try {
 			$target = redirect_canonical( $other, false );
 		} catch ( \Throwable $failure ) {
 			$target = null;
 		}
-		while ( ob_get_level() > $level && ob_end_clean() ) {
+		while ( ob_get_level() > 0 && ob_end_clean() ) {
 			continue; // 外掛開的緩衝可能關不掉：留著，不能一直試。
 		}
 		restore_error_handler();
