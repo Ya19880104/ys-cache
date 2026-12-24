@@ -180,6 +180,8 @@ final class YSCacheInvalidation {
     /**
      * YS CART 的多溫層分區（ys_ec_cart_partition_capability）與多溫層外掛（ys_mt_policy_enabled）的開關：每一頁的購物車分區屬性與
      * 商品的溫層標籤都跟著換。兩個選項只在站方切換時寫入；外掛自己記的進度與世代（ys_mt_projection_revision 等）不列入。
+     * 溫層改名、分類換溫層與標籤的顯示方式寫在 YS CART 自己的資料表，沒有事件（ys-cart#34）。外掛那時會換 ys_mt_payload_revision，但每次商品
+     * 存檔後的背景重建也會換，不能當成訊號。
      */
     private const YS_CART_OPTIONS = [ 'ys_ec_cart_partition_capability', 'ys_mt_policy_enabled' ];
     /**
