@@ -2,6 +2,8 @@
 
 namespace YangSheep\Cache;
 
+use YangSheep\Cache\Database\YSCacheSettingsRepo;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -2027,8 +2029,8 @@ final class YSCacheInvalidation {
     /**
      * YS CART 的商品存檔。結帳扣庫存、取消訂單補回不經過這裡，YS CART 3.0.6 起另外通知（ys_cache_item_changed）；店家的匯入見 YS_CART_CATALOG。
      * - 只有庫存的欄位（其他外掛或自訂程式同步庫存）：清商品頁，以及連到它或印著它的購買按鈕的頁面，不清整站。值沒有變時 YS CART 照樣通知，
-     *   而同步程式常常每次都重寫所有商品：上次改變早於任何一份副本就不清（beforeAnyCopy()）。最近改變過的照樣清，那次不一定清過：
-     *   3.0.5.1 的訂單不通知，同步程式也可能中途被主機中止。
+     *   而同步程式常常每次都重寫所有商品：上次改變之後清除過就不再清（clearedSince()）。沒有清過的照樣清：3.0.5.1 的訂單不通知，
+     *   同步程式也可能中途被主機中止。有規格的商品例外：規格的庫存改變時，商品自己的時間不會變，YS CART 也沒有事件。
      * - 其他欄位：清整站，商品卡片、組合與嵌入的按鈕都可能印著它。沒有列出欄位時也一樣：匯入檔改了規格的價格、庫存或啟用，
      *   YS CART 補發一次存檔，只說是哪件商品。
      */
@@ -2036,16 +2038,36 @@ final class YSCacheInvalidation {
         $fields = is_array( $changes ) ? array_diff( array_keys( $changes ), [ 'updated_at' ] ) : [];
         if ( ! $update || $fields === [] || array_diff( $fields, [ 'stock_qty', 'stock_reserved', 'low_stock_threshold' ] ) ) {
             $this->mark( (string) (int) $productId );
-        } elseif ( ! $this->dirty && count( $this->items ) <= self::MAX_URLS && ! self::beforeAnyCopy( $changes['updated_at'] ?? '' ) ) {
-            $urls = self::ysCartProductUrls( (int) $productId );
-            $urls === null ? $this->mark( (string) (int) $productId ) : $this->itemsChanged( $urls, $productId );
+            return;
+        }
+        $changed = $changes['updated_at'] ?? null;
+        if ( $this->dirty || count( $this->items ) > self::MAX_URLS || self::clearedSince( $changed, null ) ) {
+            return;
+        }
+        $urls = self::ysCartProductUrls( (int) $productId );
+        if ( $urls === null ) {
+            $this->mark( (string) (int) $productId );
+        } elseif ( array_filter( $urls, static fn ( string $url ): bool => ! self::clearedSince( $changed, $url ) ) ) {
+            $this->itemsChanged( $urls, $productId );
         }
     }
 
-    /** 這個時間（網站時區，current_time( 'mysql' ) 的寫法）早於任何一份還有效的副本：最久留 MAX_TTL，多算一小時給日光節約。看不懂時不算。 */
-    private static function beforeAnyCopy( $time ): bool {
-        $then = is_string( $time ) ? \DateTimeImmutable::createFromFormat( 'Y-m-d H:i:s', $time, wp_timezone() ) : false;
-        return $then !== false && $then->getTimestamp() > 0 && $then->getTimestamp() < time() - YSCacheEarlyStore::MAX_TTL - 3600;
+    /**
+     * 這個時間（網站時區，current_time( 'mysql' ) 的寫法）之後，整站（$url 是 null）或這個網址清除過；或它早於任何一份還有效的副本：最久留
+     * MAX_TTL，多算一小時給日光節約。看不懂時間或沒有紀錄時不算；同一秒分不出先後，紀錄在未來（系統時鐘往回調過）也不算。
+     */
+    private static function clearedSince( $changed, ?string $url ): bool {
+        $then = is_string( $changed ) ? \DateTimeImmutable::createFromFormat( 'Y-m-d H:i:s', $changed, wp_timezone() ) : false;
+        $time = $then === false ? 0 : $then->getTimestamp();
+        if ( $time <= 0 || $time < time() - YSCacheEarlyStore::MAX_TTL - 3600 ) {
+            return $time > 0;
+        }
+        if ( $url === null ) {
+            $cleared = class_exists( YSCacheClears::class ) ? YSCacheClears::recent()[0]['last'] ?? 0 : 0;
+        } else {
+            $cleared = (int) YSCacheSettingsRepo::pageGenerations( (string) wp_parse_url( $url, PHP_URL_PATH ) )[1];
+        }
+        return $cleared > $time && $cleared <= time();
     }
 
     /**

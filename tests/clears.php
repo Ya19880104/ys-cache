@@ -174,11 +174,16 @@ namespace {
         // 選單名稱是中文的後台頁面，WordPress 給的掛鉤名稱是編碼過的。
         [ [ 'load-%e5%95%86%e5%93%81_page_import', 'updated_option' ], 'updated_option in load-商品_page_import' ],
         [ [ 'broken_%ff%fe_page' ], 'broken_ ff fe_page' ],
+        [ [ 'odd%1b%5b31m%3Cb%3E%0a' ], 'odd 31m b' ],
     ] as $n => [ $hooks, $expected ] ) {
         $request( $day + 200000 + $n * 4000, 'visitor', $hooks );
         YSCacheClears::record();
         expect_same( [ $expected, 'visitor' ], $rows( 'reason', 'source' )[0], 'The hook that is running: ' . $expected );
     }
+    // 改變當下記住、請求結束時才清除的原因也一樣。
+    $request( $day + 300000, 'user' );
+    YSCacheClears::record( 'updated_option x in %e5%95%86%e5%93%81_page_import' );
+    expect_same( 'updated_option x in 商品_page_import', $rows( 'reason' )[0][0], 'A reason that was noted before' );
     $GLOBALS['wp_current_filter'] = [ 'nightly_sync', 'updated_option' ];
     expect_same( 'updated_option widget_text in nightly_sync', YSCacheClears::hook( 'widget_text' ), 'What the hook was about' );
     // Action Scheduler（WooCommerce 等外掛的排隊工作）由 WP-Cron 或自己的 AJAX 請求執行：說得出是哪個外掛的是它裡面的工作，不是執行佇列的掛鉤。

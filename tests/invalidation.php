@@ -7,6 +7,8 @@ if ( PHP_SAPI !== 'cli' ) {
 use YangSheep\Cache\YSCacheInvalidation;
 
 define( 'ABSPATH', __DIR__ );
+// WordPress 把 PHP 的預設時區設成 UTC；網站的時區在 wp_timezone()。
+date_default_timezone_set( 'UTC' );
 
 // 警告與通知也算失敗（例如把陣列轉成字串）；以 @ 抑制的除外。
 set_error_handler( static function ( int $severity, string $message, string $file, int $line ): bool {
@@ -94,6 +96,20 @@ final class FixtureDb {
     public string $posts = 'wp_posts';
     public string $postmeta = 'wp_postmeta';
     public string $termmeta = 'wp_termmeta';
+    public string $prefix = 'wp_';
+
+    /** 設定資料表：每一頁最近一次清除的時間（YSCacheSettingsRepo::invalidatePage()）。 */
+    public function replace( string $table, array $row ): int {
+        $GLOBALS['settings_rows'][ $row['setting_name'] ] = $row['setting_value'];
+        return 1;
+    }
+
+    public function query( string $query ): int {
+        if ( ! str_starts_with( $query, 'DELETE FROM wp_ys_cache_settings WHERE setting_name LIKE ' ) ) {
+            throw new RuntimeException( 'Unexpected query: ' . $query );
+        }
+        return 0;
+    }
 
     public function prepare( string $query, ...$args ): string {
         return preg_replace_callback( '/%[sd]/', static function ( array $placeholder ) use ( &$args ): string {
@@ -111,6 +127,10 @@ final class FixtureDb {
      * 圖片的引用：db['thumbnails'] 與 db['galleries'] 是圖片 ID => 文章 ID；featured 是該文章是否以它為精選圖片（MySQL 的布林值是 1／0）。
      */
     public function get_results( string $query ): array {
+        if ( preg_match( "/^SELECT setting_name, setting_value FROM wp_ys_cache_settings WHERE setting_name IN \\('generation', '(page:[0-9a-f]{59})'\\)$/", $query, $match ) ) {
+            $rows = array_intersect_key( $GLOBALS['settings_rows'] ?? [], [ $match[1] => true ] );
+            return array_map( static fn ( string $name, string $value ): object => (object) [ 'setting_name' => $name, 'setting_value' => $value ], array_keys( $rows ), $rows );
+        }
         $GLOBALS['queries'][] = $query;
         if ( preg_match( "/^SELECT post_id, MAX\( meta_key = '_thumbnail_id' \) AS featured FROM wp_postmeta WHERE \( meta_key = '_thumbnail_id' AND meta_value = '(\d+)' \) OR \( meta_key = '_product_image_gallery' AND FIND_IN_SET\( '(\d+)', meta_value \) \) GROUP BY post_id LIMIT (\d+)$/", $query, $match ) && $match[1] === $match[2] ) {
             $featured = $GLOBALS['db']['thumbnails'][ (int) $match[1] ] ?? [];
@@ -379,8 +399,12 @@ function user_trailingslashit( string $url ): string {
     return $GLOBALS['wp_rewrite']->use_trailing_slashes ? $url . '/' : $url;
 }
 
-function wp_parse_url( string $url ): array|false {
-    return parse_url( $url );
+function wp_parse_url( string $url, int $component = -1 ) {
+    return parse_url( $url, $component );
+}
+
+function wp_generate_uuid4(): string {
+    return bin2hex( random_bytes( 16 ) );
 }
 
 /** catalog_term_ids：商品所屬的分類項目（預設是分類 9 與標籤 12）。沒有分類法時跟 WordPress 一樣直接回傳空陣列、不查詢。 */
@@ -654,6 +678,7 @@ function urls( string ...$paths ): array {
 require dirname( __DIR__ ) . '/src/YSCacheClears.php';
 require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
 require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
+require dirname( __DIR__ ) . '/src/Database/YSCacheSettingsRepo.php';
 require dirname( __DIR__ ) . '/src/YSCacheTags.php';
 
 $page = new WP_Post( 10, 'page', 'publish', 0, 'about' );
@@ -4238,7 +4263,7 @@ assert_scoped( [ urls( '/shop/', '/shop/%e8%a5%af%e8%a1%ab/' ) ], 'Both addresse
 $tagCase( 'a restocked product without a slug', [ 'price 33', 'links /shop' ], static fn () => fire( 'ys_ec_product_saved', 33, [ 'stock_qty' => 4 ], true ) );
 expect_nothing( 'ys_ec_product_saved', 99, [ 'stock_qty' => 4 ], true );
 // 值沒有變時 YS CART 照樣通知，updated_at 是上次改變的時間（網站時區）。同步程式常常每次都重寫所有商品：上次改變早於任何一份副本（最久 12 小時，
-// 多算一小時給日光節約）時不清。最近改變過的照樣清：3.0.5.1 的訂單不通知，上一次同步也可能被主機中止，那次的頁面還沒有清過。
+// 多算一小時給日光節約）時不清。其他的照樣清：3.0.5.1 的訂單不通知，上一次同步也可能被主機中止，那次的頁面還沒有清過。
 $ago = static fn ( int $seconds ): string => ( new DateTimeImmutable( '@' . ( time() - $seconds ) ) )->setTimezone( wp_timezone() )->format( 'Y-m-d H:i:s' );
 $stock = [ 'stock_reserved' => 5, 'low_stock_threshold' => 4 ];
 foreach ( [ 13 * 3600 + 60, 86400, 400 * 86400 ] as $seconds ) {
@@ -4247,6 +4272,55 @@ foreach ( [ 13 * 3600 + 60, 86400, 400 * 86400 ] as $seconds ) {
 foreach ( [ $ago( 0 ), $ago( 300 ), $ago( 13 * 3600 - 60 ), $ago( -300 ), '', null, 1700000000, [ '2020-01-01 00:00:00' ], '2020', '0000-00-00 00:00:00' ] as $at ) {
     $tagCase( 'reserved stock, last changed at ' . json_encode( $at ), [ 'price 31', 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => $at ] + $stock, true ) );
 }
+// 改變之後清除過（整站，或商品的每一個網址）就不再清：每十分鐘重寫一次庫存的同步程式，同一次改變不會清好幾次。
+// 逐頁清除的時間在設定資料表（由真的 invalidatePage() 寫入，再改成 $ago 秒之前），整站的在最近幾次清除的紀錄。
+$purged = static function ( ?int $site, array $pages = [] ): void {
+    $clear = static fn ( int $ago ): array => [ 'first' => time() - 90000, 'last' => time() - $ago, 'count' => 3, 'reason' => 'many ' . $ago, 'source' => 'cron' ];
+    $GLOBALS['options']['ys_cache_clears'] = $site === null ? [] : [ $clear( $site ), $clear( 40000 ) ];
+    $GLOBALS['settings_rows'] = [];
+    foreach ( $pages as $path => $ago ) {
+        $before = $GLOBALS['settings_rows'];
+        YangSheep\Cache\Database\YSCacheSettingsRepo::invalidatePage( $path, false );
+        foreach ( array_diff_assoc( $GLOBALS['settings_rows'], $before ) as $name => $value ) {
+            if ( abs( (int) substr( $value, 0, 10 ) - time() ) > 5 ) {
+                throw new RuntimeException( 'A purged page keeps the time of the purge: ' . $value );
+            }
+            $GLOBALS['settings_rows'][ $name ] = sprintf( '%010d', time() - $ago ) . substr( $value, 10 );
+        }
+    }
+};
+$sync = static fn ( int $id, int $seconds ): array => [ 'ys_ec_product_saved', $id, [ 'updated_at' => $ago( $seconds ) ] + $stock, true ];
+$shirt = [ 'price 31', 'links /shop/linen-shirt' ];
+$chinese = [ 'price 32', 'links /shop', 'links /shop/%e8%a5%af%e8%a1%ab' ];
+FixtureYsStockProduct::$lookups = 0;
+$purged( 100 );
+expect_nothing( ...$sync( 31, 300 ) );
+if ( FixtureYsStockProduct::$lookups !== 0 ) {
+    throw new RuntimeException( 'No product is looked up when the whole site was cleared after the change' );
+}
+$tagCase( 'stock that changed after the last purge of the site', $shirt, static fn () => fire( ...$sync( 31, 50 ) ) );
+$purged( null, [ '/shop/linen-shirt/' => 100 ] );
+expect_nothing( ...$sync( 31, 300 ) );
+$tagCase( 'stock that changed after the last purge of its page', $shirt, static fn () => fire( ...$sync( 31, 50 ) ) );
+$purged( 1000, [ '/shop/' => 100, '/' => 100, '/shop/%e8%a5%af%e8%a1%ab/' => 1000 ] );
+$tagCase( 'only other pages were purged since the change', $shirt, static fn () => fire( ...$sync( 31, 300 ) ) );
+$tagCase( 'only the first address was purged since the change', $chinese, static fn () => fire( ...$sync( 32, 300 ) ) );
+$purged( null, [ '/shop/%e8%a5%af%e8%a1%ab/' => 100 ] );
+$tagCase( 'only the last address was purged since the change', $chinese, static fn () => fire( ...$sync( 32, 300 ) ) );
+$purged( null, [ '/shop/%e8%a5%af%e8%a1%ab/' => 100, '/shop/' => 200 ] );
+expect_nothing( ...$sync( 32, 300 ) );
+// 看不懂改變的時間；清除的時間在未來（系統時鐘往回調過）；在同一秒，分不出先後。
+$purged( 100, [ '/shop/linen-shirt/' => 100 ] );
+foreach ( [ '', null, '2020', '0000-00-00 00:00:00' ] as $at ) {
+    $tagCase( 'purged since, but the time of the change cannot be read: ' . json_encode( $at ), $shirt,
+        static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => $at ] + $stock, true ) );
+}
+$purged( -500, [ '/shop/linen-shirt/' => -500 ] );
+$tagCase( 'purged in the future', $shirt, static fn () => fire( ...$sync( 31, 300 ) ) );
+$purged( 300, [ '/shop/linen-shirt/' => 300 ] );
+$same = ( new DateTimeImmutable( '@' . $GLOBALS['options']['ys_cache_clears'][0]['last'] ) )->setTimezone( wp_timezone() )->format( 'Y-m-d H:i:s' );
+$tagCase( 'purged in the second of the change', $shirt, static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => $same ] + $stock, true ) );
+$purged( null );
 // 庫存以外的任何欄位都清整站：卡片、組合與嵌入的按鈕都可能印著它。
 foreach ( [ 'title', 'slug', 'status', 'price', 'sale_price', 'sale_price_from', 'sale_price_to', 'image_url', 'backorder_mode', 'preorder_limit', 'category_ids', 'no_tier_discount' ] as $field ) {
     expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4, $field => '1', 'updated_at' => '2026-12-01 08:00:00' ], true );
@@ -4268,6 +4342,11 @@ if ( ! class_exists( 'YangSheep\\Ecommerce\\Services\\Combo\\YSComboFeature' ) )
 }
 $GLOBALS['ys_combos'] = true;
 expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
+$purged( null, [ '/shop/linen-shirt/' => 100 ] );
+expect_global( ...$sync( 31, 300 ) );
+$purged( 100 );
+expect_nothing( ...$sync( 31, 300 ) );
+$purged( null );
 $GLOBALS['ys_combos'] = null;
 expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
 $GLOBALS['ys_combos'] = false;
