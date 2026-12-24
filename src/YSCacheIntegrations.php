@@ -1495,7 +1495,10 @@ final class YSCacheIntegrations {
 		return false;
 	}
 
-	/** 表單欄位（同一個標籤裡的 name 與 value，順序不拘）或 JSON（"name":"value"）印出這個參數的值。 */
+	/**
+	 * 表單欄位（同一個標籤裡的 name 與 value，順序不拘）或 JSON（"name":"value"）印出這個參數的值。先確認頁面上真的有這個值才組出表達式：
+	 * 廣告的點擊編號每位訪客都不同，PHP 的每個行程會保留最近 4,096 個編譯過的表達式（printsAddress() 相同）。
+	 */
 	private static function printsNamedValue( string $html, string $name, string $value ): bool {
 		if ( $name === '' ) {
 			return false;
@@ -1503,6 +1506,9 @@ final class YSCacheIntegrations {
 		$quotedName = preg_quote( $name, '~' );
 		$end = '(?=["\'\s/>])';
 		foreach ( array_unique( [ $value, htmlspecialchars( $value, ENT_QUOTES, 'UTF-8' ) ] ) as $form ) {
+			if ( stripos( $html, $form ) === false ) {
+				continue;
+			}
 			$quotedValue = preg_quote( $form, '~' );
 			$nameAttribute = '\bname\s*=\s*["\']?' . $quotedName . $end;
 			$valueAttribute = '\bvalue\s*=\s*["\']?' . $quotedValue . $end;
@@ -1511,8 +1517,9 @@ final class YSCacheIntegrations {
 				return true;
 			}
 		}
-		$json = '~"' . preg_quote( substr( (string) json_encode( $name ), 1, -1 ), '~' ) . '"\s*:\s*"' . preg_quote( substr( (string) json_encode( $value ), 1, -1 ), '~' ) . '"~';
-		return preg_match( $json, $html ) === 1;
+		$printed = substr( (string) json_encode( $value ), 1, -1 );
+		return str_contains( $html, '"' . $printed . '"' )
+			&& preg_match( '~"' . preg_quote( substr( (string) json_encode( $name ), 1, -1 ), '~' ) . '"\s*:\s*"' . preg_quote( $printed, '~' ) . '"~', $html ) === 1;
 	}
 
 	/**
@@ -1730,6 +1737,9 @@ final class YSCacheIntegrations {
 	 * 198.51.100.230 或 1.198.51.100.23 裡的 198.51.100.23 不算，句尾的句點可以。
 	 */
 	private static function printsAddress( string $html, string $ip ): bool {
+		if ( stripos( $html, $ip ) === false ) {
+			return false;
+		}
 		$quoted = preg_quote( $ip, '~' );
 		$pattern = str_contains( $ip, ':' )
 			? '~(?<![0-9a-f:])' . $quoted . '(?![0-9a-f:])~i'

@@ -75,6 +75,11 @@ final class YSCache {
     private static array $viewed = [];
     /** 同一次渲染出現過的每一份清單：訪客送來的，與外掛加上目前的商品之後的。 */
     private static array $viewedLists = [];
+    /**
+     * 清單裡兩個編號之間的部分（1 到 16 個字）加上後面的編號。網址（%2C，網址裡的網址是 %252C）、HTML（&#039;）與 JSON（\u0022）的跳脫各算一個字，
+     * 裡面的數字才不會被當成編號。
+     */
+    private const NEXT_IN_LIST = '~\G(?:%(?:25)*(?:\d[\dA-F]|[A-F]\d)|&#(?:\d{1,7}|x[\dA-F]{1,6});|\\\\u[\dA-F]{4}|\D){1,16}+(\d+)~i';
 
     public static function instance(): self {
         return self::$instance ??= new self();
@@ -1130,7 +1135,7 @@ final class YSCache {
 
     /**
      * 頁面還是印出這位訪客看過的商品：外掛在清單拿掉之前就讀走了。一般的比對（printsRequestIdentity()）只認得 12 個字以上的值，兩三件商品
-     * 的清單比較短，所以另外比：同樣的編號、同樣或相反的順序，中間隔著幾個字（逗號、引號、網址裡的 %2C），不管外掛換成哪種寫法。
+     * 的清單比較短，所以另外比：同樣的編號、同樣或相反的順序，中間隔著幾個字（NEXT_IN_LIST），不管外掛換成哪種寫法。
      * 只看過一件時是單獨的商品編號，頁面上到處都有，比不出是誰的；印成一張張商品的清單，編號隔得太遠，也認不出來。
      */
     private static function printsViewed( string $html ): bool {
@@ -1139,11 +1144,38 @@ final class YSCache {
                 continue;
             }
             $ids = (array) preg_split( '~\D~', $list );
-            foreach ( [ $ids, array_reverse( $ids ) ] as $order ) {
-                if ( preg_match( '~(?<!\d)' . implode( '(?:%[\dA-F]{2}|\D){1,16}', $order ) . '(?!\d)~i', $html ) === 1 ) {
-                    return true;
+            foreach ( $ids as $id ) {
+                if ( ! str_contains( $html, $id ) ) {
+                    continue 2;
                 }
             }
+            if ( self::printsInOrder( $html, $ids ) || self::printsInOrder( $html, array_reverse( $ids ) ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 這些編號照順序印在一起。編號不組進正則表達式：每位訪客的清單都不同，而 PHP 的每個行程保留最近 4,096 個編譯過的表達式，清單有 15 件時
+     * 每個行程會多佔約 90 MB（不算在 memory_limit 裡）。
+     */
+    private static function printsInOrder( string $html, array $ids ): bool {
+        $first = (string) array_shift( $ids );
+        for ( $start = strpos( $html, $first ); $start !== false; $start = strpos( $html, $first, $start + 1 ) ) {
+            // 前面緊接著數字：是更長的編號的後半段，除非那個數字屬於跳脫（%22、\u0022）。
+            if ( $start > 0 && ctype_digit( $html[ $start - 1 ] ) &&
+                preg_match( '~(?:%(?:25)*(?:\d[\dA-F]|[A-F]\d)|\\\\u[\dA-F]{4})\z~i', substr( $html, max( 0, $start - 12 ), min( 12, $start ) ) ) !== 1 ) {
+                continue;
+            }
+            $end = $start + strlen( $first );
+            foreach ( $ids as $id ) {
+                if ( preg_match( self::NEXT_IN_LIST, $html, $next, 0, $end ) !== 1 || $next[1] !== $id ) {
+                    continue 2;
+                }
+                $end += strlen( $next[0] );
+            }
+            return true;
         }
         return false;
     }

@@ -1417,7 +1417,10 @@ namespace {
         'a decoded segment' => [ '<p>?utm_campaign=spring sale</p>', 'utm_campaign=spring+sale' ],
         'a form field bound to the parameter' => [ '<form><input type="hidden" name="utm_source" value="fb"></form>', 'utm_source=fb' ],
         'a form field with value first' => [ "<input value='cpc' type='hidden' name='utm_medium'>", 'utm_medium=cpc' ],
+        'a form field with the value escaped' => [ '<input type="hidden" name="utm_campaign" value="soap &amp; oil">', 'utm_campaign=soap+%26+oil' ],
+        'a form field with the value in lowercase' => [ '<input type="hidden" name="utm_campaign" value="spring">', 'utm_campaign=Spring' ],
         'a JSON value bound to the parameter' => [ '<script>var lead = {"utm_source":"fb"};</script>', 'utm_source=fb' ],
+        'a JSON value with escaped characters' => [ '<script>var lead = {"utm_campaign": "soap\/oil"};</script>', 'utm_campaign=soap%2Foil' ],
         'a click id printed alone' => [ '<script>var click = "IwAR0abcdefghijklmnop";</script>', 'fbclid=IwAR0abcdefghijklmnop' ],
         'a Klaviyo profile token printed alone' => [ '<script>var kx = "abcDEF123=.SVaMJW";</script>', '_kx=abcDEF123%3D.SVaMJW' ],
         'a base64 e-mail token printed alone' => [ '<p>bWFpbEBleGFtcGxlLnRlc3Q=</p>', '_ke=bWFpbEBleGFtcGxlLnRlc3Q%3D' ],
@@ -1432,6 +1435,7 @@ namespace {
         'a referring domain that the page also loads' => [ '<script src="https://www.google.com/recaptcha/api.js"></script>', 'sb_referer_host=www.google.com' ],
         'a parameter without a value' => [ '<script>var keys = ["utm_source", "fbclid"];</script>', 'utm_source&fbclid=' ],
         'a field for another parameter' => [ '<input type="hidden" name="utm_medium" value="fb">', 'utm_source=fb' ],
+        'a JSON value of another parameter' => [ '<script>var lead = {"utm_source":"","utm_medium":"fb"};</script>', 'utm_source=fb' ],
     ] as $label => [ $body, $segments ] ) {
         expect_same( false, $stripped( $body, $segments ), 'Keep caching ' . $label );
     }
@@ -1549,6 +1553,7 @@ namespace {
     expect_same( true, $identity( '<p>Your IP: 198.51.100.23</p>', [], [ 'REMOTE_ADDR' => '198.51.100.23' ] ), 'A client IP printed as page text is that visitor\'s identity' );
     expect_same( true, $identity( '<p>Connected from 198.51.100.23.</p>', [], [ 'REMOTE_ADDR' => '198.51.100.23' ] ), 'A sentence-ending period still ends the address' );
     expect_same( true, $identity( '<td>2606:4700:4700::1111</td>', [], [ 'HTTP_CF_CONNECTING_IP' => '2606:4700:4700::1111' ] ), 'An IPv6 client address printed as text is an identity' );
+    expect_same( true, $identity( '<td>2606:4700:4700::AB01</td>', [], [ 'HTTP_CF_CONNECTING_IP' => '2606:4700:4700::ab01' ] ), 'An IPv6 client address is an identity in capital letters too' );
     expect_same( false, $identity( '<p>Version 1.198.51.100.23 notes</p>', [], [ 'REMOTE_ADDR' => '198.51.100.23' ] ), 'An address inside a longer dotted number is not a match' );
     expect_same( false, $identity( '<p>2606:4700:4700::11112</p>', [], [ 'REMOTE_ADDR' => '2606:4700:4700::1111' ] ), 'An IPv6 address inside a longer one is not a match' );
     // 私有與保留位址是代理或內部網路的位址，不是訪客身分：介紹路由器設定的文章印出 192.168.1.1 仍照常快取。
@@ -1639,6 +1644,29 @@ namespace {
     $mixed = proc_open( [ PHP_BINARY, '-d', 'display_errors=1', '-d', 'error_reporting=-1', $root . '/mixed.php', dirname( __DIR__ ) . '/src/autoload.php' ], [ 1 => [ 'pipe', 'w' ], 2 => [ 'redirect', 1 ] ], $pipes );
     expect_same( '{"woocommerce_recently_viewed":"12"}', stream_get_contents( $pipes[1] ), 'The new writer together with the request class of the previous version' );
     proc_close( $mixed );
+    // PHP 的每個行程保留最近 4,096 個編譯過的正則表達式。每位訪客的清單、位址與廣告參數都不同，組進表達式的話，那些編譯結果會讓每個行程多佔上百 MB：
+    // 頁面沒有印出這位訪客的值時，不論是誰，用的都是同一組表達式。
+    file_put_contents( $root . '/patterns.php', '<?php namespace YangSheep\Cache; define( "ABSPATH", __DIR__ );
+        function preg_match( $pattern, $subject, &$matches = null, $flags = 0, $offset = 0 ) { $GLOBALS["patterns"][] = $pattern; return \preg_match( $pattern, $subject, $matches, $flags, $offset ); }
+        require $argv[1]; $printed = new \ReflectionMethod( YSCache::class, "printsViewed" );
+        $page = "<input name=\"fbclid\" value=\"\"><p data-id=\"812\">812 813 814 912 913 914 198.51.100.7 2001:db8::7</p>"; $used = [];
+        foreach ( [ [ "812|813|815", "198.51.100.8", "2001:db8::8", "IwAR0first-visitor" ], [ "912|913|915", "203.0.113.19", "2001:DB8::19", "IwAR0second-visitor" ] ] as [ $list, $ip, $ip6, $click ] ) {
+            $GLOBALS["patterns"] = []; $_COOKIE = [ "woocommerce_recently_viewed" => $list ]; YSCache::hideViewed();
+            $answers[] = [ $printed->invoke( null, $page ), YSCacheIntegrations::printsRequestIdentity( $page, [], [ "REMOTE_ADDR" => $ip, "HTTP_X_FORWARDED_FOR" => $ip6 ], [] ), YSCacheIntegrations::printsStrippedQuery( $page, "fbclid=" . $click ) ];
+            $patterns = array_unique( $GLOBALS["patterns"] ); sort( $patterns ); $used[] = $patterns;
+            foreach ( [ "viewed", "viewedLists" ] as $property ) { ( new \ReflectionProperty( YSCache::class, $property ) )->setValue( null, [] ); }
+        }
+        $_COOKIE = [ "woocommerce_recently_viewed" => "16|15|1500" ]; YSCache::hideViewed(); $wrong = [];
+        foreach ( [ true => [ "16,15,1500", "1500|15|16", "[16, 15, 1500]", "[\"16\",\"15\",\"1500\"]", "&#039;16&#039;,&#039;15&#039;,&#039;1500&#039;", "&#x27;16&#x27;, &#x27;15&#x27;, &#x27;1500&#x27;", "&quot;16&quot;, &quot;15&quot;, &quot;1500&quot;",
+            "[\\u002216\\u0022,\\u002215\\u0022,\\u00221500\\u0022]", "?ids=16%2C15%2c1500", "?ids=%5B%2216%22%2C%2215%22%2C%221500%22%5D", "?next=%2Fshop%3Fids%3D16%257C15%257C1500", "?next=%252522ids%25252216%25252C15%25252C1500",
+            "16,17,16%AB%AB,15 16-15-1500", "116,15,1500 16,15,1500", "16%AB%AB%AB%AB%AB%AB%AB%AB%AB%AB,15,1500 16,15,1500", "16----------------15,1500" ],
+            false => [ "116,15,1500", "16,15,15000", "16,15,150", "16,150,1500", "15,16,1500", "16,&#8211;1,15,1500", "16,&#15;,1500", "16,15", "16-----------------15,1500", "%216,15,1500", "" ] ] as $expected => $pages ) {
+            foreach ( $pages as $printedPage ) { foreach ( [ $printedPage, "<p>7 " . $printedPage . " 7</p>" ] as $html ) { if ( $printed->invoke( null, $html ) !== (bool) $expected ) { $wrong[] = [ (bool) $expected, $html ]; } } }
+        }
+        echo json_encode( [ $answers, array_values( array_diff( $used[0], $used[1] ) ), array_values( array_diff( $used[1], $used[0] ) ), $wrong ] );' );
+    $patterns = proc_open( [ PHP_BINARY, '-d', 'display_errors=1', '-d', 'error_reporting=-1', $root . '/patterns.php', dirname( __DIR__ ) . '/src/autoload.php' ], [ 1 => [ 'pipe', 'w' ], 2 => [ 'redirect', 1 ] ], $pipes );
+    expect_same( '[[[false,false,false],[false,false,false]],[],[],[]]', stream_get_contents( $pipes[1] ), 'No pattern is made for a single visitor, and a list of numbers is found in any notation' );
+    proc_close( $patterns );
 
     $fetch = static function ( string $path, array $extra = [], bool $head = false, ?string $server = null ) use ( $address ): array {
         $curl = curl_init( 'http://' . ( $server ?? $address ) . $path );
@@ -2225,6 +2253,7 @@ namespace {
         foreach ( [ [ '16,15', '16,15', false, 'the short list' ], [ '16,99', '99,16', false, 'the short list with this product moved to the front' ], [ '16,15', '116,15', true, 'another list that ends alike' ],
             [ '16,15', '[15, 16]', false, 'the short list the other way round' ], [ '16,15,14', '["16","15","14"]', false, 'the list with every number in quotes' ],
             [ '16,15', '/?ids=16%7C15', false, 'the short list in an address' ], [ '16,15', '16</li><li class="product">15', true, 'the numbers far apart' ],
+            [ '16,15', "'16','15'", false, 'the short list with the quotes escaped' ],
             [ '16,15,14', '16,14,15', true, 'the same products in another order' ], [ '16,15', '15,160', true, 'another list that starts alike the other way round' ],
             [ '16,15', '16,150', true, 'another list that starts alike' ], [ '16', '16', true, 'one product' ],
             [ '16', '99,16', false, 'the list of one product with this product added' ],
