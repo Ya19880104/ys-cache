@@ -204,6 +204,7 @@ final class YSCacheCli {
             'last_catch_up'   => $late['last'],
         ];
         $report['upkeep'] = YSCacheUpkeep::status();
+        $report['whole_site_purges'] = array_map( [ YSCacheClears::class, 'describe' ], YSCacheClears::recent() );
         return $report;
     }
 

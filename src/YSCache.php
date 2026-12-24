@@ -222,7 +222,7 @@ final class YSCache {
                 self::enableLater();
             }
         } elseif ( ! empty( self::settings()['enabled'] ) ) {
-            YSCacheSettingsRepo::invalidate();
+            YSCacheSettingsRepo::invalidate( 'activated' );
         }
         YSCacheWpConfig::ensure( self::settings( true ) );
     }
@@ -297,7 +297,7 @@ final class YSCache {
     }
 
     private static function persist( array $settings, array $before ): bool {
-        if ( ! YSCacheSettingsRepo::invalidate() ) {
+        if ( ! YSCacheSettingsRepo::invalidate( 'settings' ) ) {
             return false;
         }
         // 早期快取預設開啟；主機無法接上讀取器時（沒有 WP_CACHE、不是 HTTPS、多站台等）仍要能儲存設定，
@@ -746,14 +746,15 @@ final class YSCache {
         );
     }
 
-    public function invalidateOnChange(): void {
+    /** 內容或外觀改變，清除全站（開啟「自動清除」時）。$reason 是記下的原因（YSCacheClears）。 */
+    public function invalidateOnChange( string $reason = '' ): void {
         $settings = self::settings();
         if ( empty( $settings['auto_purge'] ) ) {
             return;
         }
         // Clear the lower layer first so a refilled origin cannot reuse older HTML.
         if ( ( self::usesLocalHtml( $settings ) || self::delegatesHtml( $settings ) || self::usesLiteSpeed( $settings ) || self::hasEdgeHtml( $settings ) ) &&
-            ! YSCacheSettingsRepo::invalidate() ) {
+            ! YSCacheSettingsRepo::invalidate( $reason ) ) {
             return;
         }
         YSCacheEnhancePurge::onContentChange( $settings );
@@ -770,7 +771,7 @@ final class YSCache {
             return false;
         }
         if ( $content && ( self::delegatesToCloud( $settings ) || YSCacheIntegrations::hasUnmappedTranslations() ) ) {
-            $this->invalidateOnChange();
+            $this->invalidateOnChange( 'content' );
             return false;
         }
         $aliases = (array) ( $settings['providers']['alias_hosts'] ?? [] );
@@ -1318,7 +1319,7 @@ final class YSCache {
         if ( in_array( $scope, [ 'local', 'all', 'enhance', 'litespeed', 'nginx', 'cdn' ], true ) ) {
             $nativeOwner = self::usesLiteSpeed( $settings );
             $delegated = $nativeOwner || self::delegatesHtml( $settings );
-            $ok = $delegated && $scope === 'local' ? true : YSCacheSettingsRepo::invalidate();
+            $ok = $delegated && $scope === 'local' ? true : YSCacheSettingsRepo::invalidate( 'manual' );
             $results[] = [
                 'layer'   => 'YS CACHE',
                 'status'  => ! $ok ? 'error' : ( $delegated ? 'skipped' : 'ok' ),

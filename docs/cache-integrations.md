@@ -273,6 +273,8 @@ The `ys_cache_post_is_global` filter can mark more posts as site-wide.
 
 Activating, deactivating or updating a plugin clears the site. Apart from the plugins named above, YS CACHE cannot tell when the settings of another plugin change. After you change a plugin that alters every page, such as a consent, image, CDN or translation plugin, or the site-wide settings of Yoast SEO, use **Purge entire site**.
 
+Under **Automatic purge**, the settings page lists the latest purges of the whole site: when, why, and who started them. `wp ys-cache status` shows the same list. The cause is the name of a WordPress hook, followed by the option, post or term that changed. After `in` comes the AJAX action, scheduled job or other hook that was running around it, for example `updated_option widget_text in wp_ajax_save-widget`. When the cache is emptied again and again, the list shows which plugin does it. The same cause within an hour is counted in one line, and the ten latest lines are kept. The list does not say which user it was or what the content is, and it is deleted when YS CACHE is deactivated.
+
 ### While a page is rebuilt
 
 When several visitors open a page that has just been cleared or has expired, WordPress renders it once. The first visitor waits for the new page. The others get the previous copy at once, with `X-YS-Cache: STALE`, until the new page is stored. YS CACHE sends the previous copy only if it was still current within the last 15 seconds, so nobody sees a page that has been out of date for longer. If the attempt fails, or a security plugin blocks that visitor, the next visitor takes over. If the page now gives an answer that is not stored, such as a 404 or a permanent redirect, nobody gets the previous copy any more.
@@ -453,7 +455,7 @@ In the admin lists of posts, pages, products, other public content and the terms
 
 ### WP-CLI
 
-- `wp ys-cache status` shows the page cache, preload and background job status. Add `--format=json` for scripts; lists keyed by name are JSON objects, also when they are empty.
+- `wp ys-cache status` shows the page cache, preload and background job status, and the latest purges of the whole site. Add `--format=json` for scripts; lists keyed by name are JSON objects, also when they are empty.
 - `wp ys-cache purge <url>...` clears one or more public pages of the site, given without a query string. `wp ys-cache purge --all` clears the whole cache. Without an address or `--all`, the command reports an error and clears nothing.
 - `wp ys-cache preload` runs one preload round now and does not start the next one. `--all` queues every public page instead, and `--status` only shows the queue. When nothing can happen, for example when the early cache is not running, another round is running or preload is paused, the command ends with an error that gives the reason.
 
@@ -740,6 +742,8 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 啟用、停用或更新外掛會清除全站。除了上面列出的外掛，YS CACHE 無法得知其他外掛的設定何時改變。更改會影響每一頁的外掛（例如 Cookie 同意、圖片、CDN 或翻譯外掛，以及 Yoast SEO 的全站設定）之後，請按「清除全站快取」。
 
+設定頁的「自動清除」底下列出最近幾次清除全站的時間、原因，以及由誰觸發；`wp ys-cache status` 也有同一份清單。原因是 WordPress 掛鉤的名稱，後面是改變的選項、文章或分類；`in` 之後是當時在外層執行的 AJAX 動作、排程工作或其他掛鉤，例如 `updated_option widget_text in wp_ajax_save-widget`。快取一再被清空時，可以從這裡看出是哪個外掛造成的。一小時內同樣的原因算在同一行，保留最近 10 行。清單不記是哪一位使用者，也不記內容；停用 YS CACHE 時會刪除。
+
 #### 重做頁面期間
 
 剛清除或過期的頁面同時有好幾位訪客時，WordPress 只重做一次。第一位訪客等新頁面；其他人馬上拿到舊頁（`X-YS-Cache: STALE`），直到新頁面存好為止。舊頁在 15 秒內還有效才會送出，所以沒有人會看到過時超過 15 秒的頁面。重做失敗，或那位訪客被安全外掛擋下時，由下一位訪客接手。頁面現在的結果不能存時（例如 404 或永久轉址），就不再有人看到舊頁。
@@ -920,7 +924,7 @@ WooCommerce 庫存更新會清除受影響的商品頁及已發布的語系版�
 
 #### WP-CLI
 
-- `wp ys-cache status` 顯示頁面快取、預載與背景工作的狀態；加上 `--format=json` 方便程式讀取，以名稱為鍵的清單即使是空的也輸出成 JSON 物件。
+- `wp ys-cache status` 顯示頁面快取、預載與背景工作的狀態，以及最近幾次清除全站的原因；加上 `--format=json` 方便程式讀取，以名稱為鍵的清單即使是空的也輸出成 JSON 物件。
 - `wp ys-cache purge <url>...` 清除本站一個或多個公開頁面，網址不帶查詢字串；`wp ys-cache purge --all` 清除全部快取。沒有網址也沒有 `--all` 時會回報錯誤，什麼都不清除。
 - `wp ys-cache preload` 立刻執行一輪預載，不會接著開始下一輪；加上 `--all` 改為排入所有公開頁面，`--status` 只顯示佇列。什麼都做不了時（例如提前快取沒有運作、另一輪正在執行、預載暫停），指令會以錯誤結束並說明原因。
 

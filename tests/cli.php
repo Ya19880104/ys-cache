@@ -1,7 +1,8 @@
 <?php
 // WP-CLI 指令 wp ys-cache（YSCacheCli）：status、purge、preload。WP_CLI 類別與快取各層都是替身，只記下被呼叫的方式。這裡確認：
 // - status：版本、提前快取與儲存區、各背景工作的逾時；預載的欄位照 YSCachePreload::status() 原樣一鍵一行（新增的欄位不必改這裡）；--format=json。
-// - status 也帶出 OPcache 與物件快取的概況（YSCacheUpkeep::status()，內容見 tests/upkeep.php）。
+// - status 也帶出 OPcache 與物件快取的概況（YSCacheUpkeep::status()，內容見 tests/upkeep.php），以及最近幾次清除全站的時間與原因
+//   （YSCacheClears，內容見 tests/clears.php）。
 // - 儲存區用不了（別的使用者、另一個暫存目錄）時說出來，不去讀、不去寫。
 // - purge：整站與逐頁，印出各層結果，有層失敗就以錯誤結束；沒有參數時不做任何事。
 // - preload：預設跑一輪；--all 排入整批並馬上寫入佇列；--status 只顯示預載；預載關閉或儲存區用不了時以錯誤結束。
@@ -112,6 +113,14 @@ namespace YangSheep\Cache {
             return [ 'hooks' => [ 'ys_cache_preload' => 700 ], 'worst' => 700, 'threshold' => 600, 'late' => true, 'cron_disabled' => true, 'last' => null ];
         }
     }
+    final class YSCacheClears {
+        public static function recent(): array {
+            return $GLOBALS['clears'] ?? [ [ 'reason' => 'manual' ], [ 'reason' => 'many' ] ];
+        }
+        public static function describe( array $clear ): string {
+            return 'because: ' . $clear['reason'];
+        }
+    }
     final class YSCacheUpkeep {
         public static function status(): array {
             return $GLOBALS['upkeep'] ?? [ 'checked' => 1_800_000_000, 'opcache' => [ 'full' => true, 'used' => 134217728 ], 'object' => [] ];
@@ -163,6 +172,7 @@ namespace {
     expect_same( [ '40', '38', '17', '220', '-' ], [ $lines['preload.coverage.checked'], $lines['preload.coverage.cached'], $lines['preload.learned'], $lines['preload.avg_ms'], $lines['preload.notes'] ], 'Fields the command does not know about still show up' );
     expect_same( [ '700', '600', 'yes', '-' ], [ $lines['jobs.overdue_seconds.ys_cache_preload'], $lines['jobs.threshold'], $lines['jobs.cron_disabled'], $lines['jobs.last_catch_up'] ], 'Job lateness' );
     expect_same( [ '1800000000', 'yes', '134217728', '-' ], [ $lines['upkeep.checked'], $lines['upkeep.opcache.full'], $lines['upkeep.opcache.used'], $lines['upkeep.object'] ], 'OPcache and the object cache' );
+    expect_same( [ 'because: manual', 'because: many' ], [ $lines['whole_site_purges.0'] ?? null, $lines['whole_site_purges.1'] ?? null ], 'The latest whole-site purges and their reasons' );
     expect_same( [], array_filter( $out, static fn ( string $line ): bool => strpos( $line, 'Warning' ) === 0 ), 'No warning when the storage is fine' );
 
     // status --format=json。
@@ -173,6 +183,12 @@ namespace {
     expect_same( true, $json['storage']['available'] && $json['jobs']['cron_disabled'], 'JSON keeps real booleans' );
     expect_same( [ true, true, true, true ], [ str_contains( $out[0], '"overdue_seconds":{"ys_cache_preload":700}' ), str_contains( $out[0], '"notes":{}' ),
         str_contains( $out[0], '"opcache":{"full":true,"used":134217728}' ), str_contains( $out[0], '"object":{}' ) ], 'Lists keyed by name are JSON objects, also when empty' );
+    foreach ( [ '["because: manual","because: many"]' => null, '[]' => [] ] as $expected => $clears ) {
+        $GLOBALS['clears'] = $clears;
+        [ , $out ] = $run( 'status', [], [ 'format' => 'json' ] );
+        expect_same( true, str_contains( $out[0], '"whole_site_purges":' . $expected ), 'The whole-site purges are a JSON list: ' . $out[0] );
+    }
+    unset( $GLOBALS['clears'] );
 
     // 儲存區用不了：說出來，不讀預載。
     $GLOBALS['storage'] = '';

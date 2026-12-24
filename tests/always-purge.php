@@ -316,7 +316,7 @@ $GLOBALS['posts'] += $manyPosts;
 $fullPurges = 0;
 $pageBatches = [];
 $invOverflow = new YSCacheInvalidation(
-    static function () use ( &$fullPurges ): void { $fullPurges++; },
+    static function ( string $reason = '' ) use ( &$fullPurges, &$why ): void { $fullPurges++; $why = $reason; },
     static function ( array $urls, bool $content ) use ( &$pageBatches ): bool { $pageBatches[] = [ $urls, $content ]; return true; },
     null,
     static fn (): array => array_map( static fn ( int $i ): string => '/always-' . $i . '/', range( 1, 30 ) )
@@ -326,7 +326,7 @@ for ( $i = 1; $i <= 280; $i++ ) {
     $invOverflow->postSaved( $id, $GLOBALS['posts'][ $id ], true, new WP_Post( $id, 'page', 'publish', 0, 'page-' . $i, 0, '2026-01-01 00:00:00', 'Old' ) );
 }
 $invOverflow->flush();
-expect_same( 1, $fullPurges, 'Content + always-purge URLs exceeding MAX_URLS (300) escalates to full-site purge' );
+expect_same( [ 1, 'many' ], [ $fullPurges, $why ], 'Content + always-purge URLs exceeding MAX_URLS (300) escalates to full-site purge' );
 expect_same( [], $pageBatches, 'No partial batch sent after escalating to full-site purge' );
 
 // 2d. 子目錄安裝且 home_url() 被翻譯外掛加上 /en/ 前綴時，永遠清除路徑不重複加前綴。

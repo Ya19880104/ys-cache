@@ -527,6 +527,15 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     </ul>
                 <?php endif; ?>
             <?php endif; ?>
+            <?php $wholeSitePurges = \YangSheep\Cache\YSCacheClears::recent(); ?>
+            <?php if ( $wholeSitePurges !== [] ) : ?>
+                <p class="description"><?php esc_html_e( 'Latest purges of the whole site. After each one, every page is generated again. The cause is the name of a WordPress hook, followed by the option, post or term that changed.', 'ys-cache' ); ?></p>
+                <ul class="ys-cache-results" data-whole-site-purges>
+                    <?php foreach ( $wholeSitePurges as $wholeSitePurge ) : ?>
+                        <li><?php echo esc_html( \YangSheep\Cache\YSCacheClears::describe( $wholeSitePurge ) ); ?></li>
+                    <?php endforeach; ?>
+                </ul>
+            <?php endif; ?>
         </section>
         <section class="ys-cache-card" role="tabpanel" data-tab-panel="exclusions" id="ys-cache-panel-exclusions" aria-labelledby="ys-cache-tab-exclusions" hidden>
             <h2><?php esc_html_e( 'Exclusions', 'ys-cache' ); ?></h2>

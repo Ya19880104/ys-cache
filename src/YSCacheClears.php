@@ -1,0 +1,129 @@
+<?php
+
+namespace YangSheep\Cache;
+
+defined( 'ABSPATH' ) || exit;
+
+/**
+ * 最近幾次清除全站：什麼時候、被什麼觸發，列在設定頁與 wp ys-cache status。清除全站之後每一頁都要重做；快取一直不見時，先看這裡是
+ * 哪個外掛在改什麼。
+ *
+ * 原因是 WordPress 掛鉤的名稱，加上選項、文章或分類的編號；我們自己的動作（按鈕、存設定、更新）用固定的代號，describe() 換成文字。
+ * 不記是誰，也不記內容。
+ */
+final class YSCacheClears {
+    /** 紀錄。不跟著其他選項一起載入：只有清除全站與看狀態時才讀。 */
+    public const OPTION = 'ys_cache_clears';
+    private const KEEP = 10;
+    /** 同樣的原因在這段時間內又清，算在同一筆：匯入時每個請求都清，不能擠掉之前的紀錄。 */
+    private const TOGETHER = 3600;
+    /** 一個請求會從幾個地方清除，只算一次；命令列一個程序跑很久，隔這麼久再清就是另一次。 */
+    private const SAME = 10;
+    private const LENGTH = 120;
+    /** 這些掛鉤不是原因：清除多半留到請求結束時才做。 */
+    private const NOT_REASONS = [ 'shutdown', 'ys_cache_purged_all' ];
+    private static ?int $recorded = null;
+    private static bool $off = false;
+
+    /**
+     * 正在執行的掛鉤，加上它改的是什麼（$what：選項名稱、文章類型與編號……）。包在別的掛鉤裡時附上最外層的那個：AJAX 動作、排程的工作
+     * 說得出是哪個外掛。要在改變的當下呼叫，請求結束時已經看不出來。
+     */
+    public static function hook( string $what = '' ): string {
+        $hooks = array_values( array_diff( (array) ( $GLOBALS['wp_current_filter'] ?? [] ), self::NOT_REASONS ) );
+        $hook = $hooks === [] ? '' : end( $hooks );
+        return trim( $hook . ' ' . $what ) . ( $hooks !== [] && $hooks[0] !== $hook ? ' in ' . $hooks[0] : '' );
+    }
+
+    /** 清除了全站。$reason 是代號或 hook() 的結果，沒有說明時是正在執行的掛鉤。任何失敗都不影響清除。 */
+    public static function record( string $reason = '' ): void {
+        $now = time();
+        if ( self::$off || ( self::$recorded !== null && $now - self::$recorded < self::SAME ) ) {
+            return;
+        }
+        self::$recorded = $now;
+        try {
+            // 只留名稱會用到的字元：看不懂的位元組與控制字元存不進資料庫，也不能印到終端機上。
+            $reason = trim( (string) preg_replace( '~[^\p{L}\p{N}_./:-]+~u', ' ', $reason === '' ? self::hook() : $reason ) );
+            $clear = [ 'first' => $now, 'last' => $now, 'count' => 1, 'reason' => mb_substr( $reason, 0, self::LENGTH ), 'source' => self::source() ];
+            $clears = self::recent();
+            foreach ( $clears as $n => $old ) {
+                if ( $old['reason'] === $clear['reason'] && $old['source'] === $clear['source'] && $now >= $old['last'] && $now - $old['last'] <= self::TOGETHER ) {
+                    $clear['first'] = $old['first'];
+                    $clear['count'] += $old['count'];
+                    unset( $clears[ $n ] );
+                    break;
+                }
+            }
+            update_option( self::OPTION, array_slice( [ $clear, ...$clears ], 0, self::KEEP ), false );
+        } catch ( \Throwable $failure ) {
+            return;
+        }
+    }
+
+    /** @return array<int,array{first:int,last:int,count:int,reason:string,source:string}> 新的在前面。 */
+    public static function recent(): array {
+        return array_values( array_filter( (array) get_option( self::OPTION, [] ), static fn ( $clear ): bool => is_array( $clear )
+            && is_int( $clear['first'] ?? null ) && is_int( $clear['last'] ?? null ) && is_int( $clear['count'] ?? null )
+            && is_string( $clear['reason'] ?? null ) && is_string( $clear['source'] ?? null ) ) );
+    }
+
+    /** 一筆紀錄的說明（還沒有跳脫）。 */
+    public static function describe( array $clear ): string {
+        $reasons = [
+            'manual'     => __( 'purge button or command', 'ys-cache' ),
+            'settings'   => __( 'YS CACHE settings saved', 'ys-cache' ),
+            'activated'  => __( 'YS CACHE activated', 'ys-cache' ),
+            'updated'    => __( 'YS CACHE updated', 'ys-cache' ),
+            'rules'      => __( 'the cache rules or the languages of the site changed', 'ys-cache' ),
+            'attached'   => __( 'advanced-cache.php was put back', 'ys-cache' ),
+            'many'       => __( 'more than 300 pages changed at once', 'ys-cache' ),
+            'everywhere' => __( 'content that most pages show changed', 'ys-cache' ),
+            'content'    => __( 'content changed, and this site can only be purged as a whole', 'ys-cache' ),
+            ''           => __( 'unknown', 'ys-cache' ),
+        ];
+        $sources = [
+            'cron'    => 'WP-Cron',
+            'cli'     => __( 'command line', 'ys-cache' ),
+            'user'    => __( 'signed-in user', 'ys-cache' ),
+            'visitor' => __( 'request without sign-in', 'ys-cache' ),
+        ];
+        [ $code, $detail ] = explode( ' ', $clear['reason'], 2 ) + [ 1 => '' ];
+        $reason = $reasons[ $code ] ?? $clear['reason'];
+        if ( isset( $reasons[ $code ] ) && $detail !== '' ) {
+            /* translators: 1: what caused the purge, 2: the post types it is about. */
+            $reason = sprintf( __( '%1$s: %2$s', 'ys-cache' ), $reason, $detail );
+        }
+        $text = sprintf(
+            /* translators: 1: date and time, 2: what caused the purge (a sentence, or the name of a WordPress hook), 3: who started it. */
+            __( '%1$s — %2$s (%3$s)', 'ys-cache' ),
+            wp_date( 'Y-m-d H:i', $clear['last'] ),
+            $reason,
+            $sources[ $clear['source'] ] ?? $clear['source']
+        );
+        return $clear['count'] < 2 ? $text : sprintf(
+            /* translators: 1: the sentence about the latest purge, 2: how many times, 3: date and time of the first one. */
+            __( '%1$s, %2$s times since %3$s', 'ys-cache' ),
+            $text,
+            number_format_i18n( $clear['count'] ),
+            wp_date( 'Y-m-d H:i', $clear['first'] )
+        );
+    }
+
+    /** 停用外掛：刪掉紀錄。同一個請求結束時還可能清除全站，不再寫回去。 */
+    public static function forget(): void {
+        self::$off = true;
+        delete_option( self::OPTION );
+    }
+
+    /** 誰觸發的。WordPress 的 init 之前還沒有決定使用者：提早去問會讓其他外掛提早執行。 */
+    private static function source(): string {
+        if ( wp_doing_cron() ) {
+            return 'cron';
+        }
+        if ( YSCacheStorage::commandLine() ) {
+            return 'cli';
+        }
+        return did_action( 'init' ) > 0 && is_user_logged_in() ? 'user' : 'visitor';
+    }
+}

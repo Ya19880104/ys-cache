@@ -294,10 +294,12 @@ final class YSCacheInvalidation {
     /** 正在查詢的上一篇／下一篇：[ 參考文章 ID, 分類法或 null, 詞彙 ID ]；其他時候是 null，暫時篩選器據此判斷是否作用。 */
     private ?array $adjacentQuery = null;
     private bool $dirty = false;
+    /** 清除全站的原因（YSCacheClears）：第一個要求清除全站的改變。 */
+    private ?string $reason = null;
     private bool $flushed = false;
 
     /**
-     * @param callable      $invalidate      清除全站。
+     * @param callable      $invalidate      清除全站：( string $reason )，$reason 是 YSCacheClears 記下的原因。
      * @param callable|null $invalidatePages 立即清除這些網址：( array $urls, bool $content )。$urls 為本站的絕對網址；
      *                                       $content 為 false 表示只有庫存變更，true 表示包含內容變更。回傳 false 表示沒有逐頁清除
      *                                       （關閉自動清除，或已改為清除全站），這時不再計算上一篇／下一篇；其他回傳值（含 void）照常計算。
@@ -447,9 +449,10 @@ final class YSCacheInvalidation {
         add_action( 'shutdown', [ $this, 'flush' ], PHP_INT_MAX );
     }
 
-    /** 要求清除全站。 */
-    public function mark(): void {
+    /** 要求清除全站。$what 是改了什麼（選項名稱、文章類型與編號……），與正在執行的掛鉤一起記成原因。 */
+    public function mark( string $what = '' ): void {
         $this->dirty = true;
+        $this->reason ??= class_exists( YSCacheClears::class ) ? YSCacheClears::hook( $what ) : '';
     }
 
     public function flush(): void {
@@ -459,7 +462,7 @@ final class YSCacheInvalidation {
         }
         $this->flushed = true;
         if ( $this->globalPending() ) {
-            ( $this->invalidate )();
+            ( $this->invalidate )( $this->reason ?? 'many' );
             return;
         }
         // 第二個參數告訴回呼這批網址是否包含庫存以外的內容變更（只能整站清除的層需要改清全站）。
@@ -469,7 +472,7 @@ final class YSCacheInvalidation {
             return;
         }
         if ( $this->invalidatePages === null || count( $urls ) > self::MAX_URLS ) {
-            ( $this->invalidate )();
+            ( $this->invalidate )( 'many' );
             return;
         }
         // 先送本身的網址。回呼回傳 false 表示沒有逐頁清除（關閉自動清除，或已改為清除全站），前後文章不必再算。
@@ -485,7 +488,7 @@ final class YSCacheInvalidation {
             // 這些頁面等自己的快取到期。
         }
         if ( $everywhere ) {
-            ( $this->invalidate )();
+            ( $this->invalidate )( 'everywhere ' . implode( ' ', array_keys( $this->embedded ) ) );
             return;
         }
         // 上一篇／下一篇另送一批：不佔本身網址的 MAX_URLS 名額，排在本身的網址之後，也不會因此改為清除全站。
@@ -1427,7 +1430,7 @@ final class YSCacheInvalidation {
      */
     private function postChanged( \WP_Post $post, int $what, int $depth = 0 ): void {
         if ( $this->isGlobalType( $post->post_type ) ) {
-            $this->mark();
+            $this->mark( $post->post_type . ' ' . $post->ID );
             return;
         }
         if ( in_array( $post->post_type, self::CHILD_POST_TYPES, true ) ) {
@@ -1459,7 +1462,7 @@ final class YSCacheInvalidation {
     /** 標題、網址或公開狀態改變：文章被全站引用時改為清除全站。 */
     private function markIfReferenced( \WP_Post $post ): void {
         if ( ! $this->globalPending() && $this->referencedSiteWide( $post ) ) {
-            $this->mark();
+            $this->mark( $post->post_type . ' ' . $post->ID );
         }
     }
 
@@ -1702,7 +1705,7 @@ final class YSCacheInvalidation {
         $rows = is_array( $rows ) ? $rows : [];
         $termIds = is_array( $termIds ) ? $termIds : [];
         if ( count( $rows ) > self::MAX_REFERENCES || count( $termIds ) > self::MAX_REFERENCES ) {
-            $this->mark();
+            $this->mark( 'attachment ' . $id );
             return;
         }
         // 只是補產生缺少的圖片尺寸（generatingSizes()）：只清用到這張圖片的頁面，不查前後文章。
@@ -1816,7 +1819,7 @@ final class YSCacheInvalidation {
             // 刪除圖片時核心一次移除所有文章的精選圖片（object_id 為 0，$value 為圖片 ID）。delete_attachment 已查出
             // 引用的文章時只清那些文章；否則無法得知是哪些文章，清除全站。
             if ( $key === '_thumbnail_id' && ! empty( $metaId ) && ! ( is_numeric( $value ) && isset( $this->attachments[ (int) $value ] ) ) ) {
-                $this->mark();
+                $this->mark( $key . ( is_numeric( $value ) ? ' ' . $value : '' ) );
             }
             return;
         }
@@ -1949,7 +1952,7 @@ final class YSCacheInvalidation {
         ) );
         $rows = is_array( $rows ) ? $rows : [];
         if ( count( $rows ) > self::MAX_REFERENCES ) {
-            $this->mark();
+            $this->mark( 'product ' . $productId );
             return [];
         }
         $parents = [];
@@ -2001,14 +2004,14 @@ final class YSCacheInvalidation {
         // imports can also emit this generic product event.
         if ( ! $update || ! is_array( $changes )
             || array_diff( array_keys( $changes ), [ 'stock_qty', 'stock_reserved', 'low_stock_threshold', 'updated_at' ] ) ) {
-            $this->mark();
+            $this->mark( (string) (int) $productId );
         }
     }
 
     /** 分類名稱會出現在選單、麵包屑與篩選器，新增、編輯或刪除時清除全站。 */
     public function termChanged( $termId, $taxonomyId, $taxonomy ): void {
         if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || $taxonomy === 'product_visibility' ) ) {
-            $this->mark();
+            $this->mark( $taxonomy . ' ' . (int) $termId );
             return;
         }
         // 沒有自己頁面的內容的分組（常見問題的分類）：名稱印在列出它們的頁面上。
@@ -2024,7 +2027,7 @@ final class YSCacheInvalidation {
      */
     public function termEdited( $termId, $taxonomyId, $taxonomy ): void {
         if ( is_string( $taxonomy ) && str_starts_with( $taxonomy, 'pa_' ) ) {
-            $this->mark();
+            $this->mark( $taxonomy . ' ' . (int) $termId );
             return;
         }
         $this->termChanged( $termId, $taxonomyId, $taxonomy );
@@ -2060,6 +2063,7 @@ final class YSCacheInvalidation {
             return;
         }
         if ( count( $this->termPermalinks ) >= self::MAX_URLS ) {
+            $this->reason ??= 'many';
             $this->mark();
             return;
         }
@@ -2108,7 +2112,7 @@ final class YSCacheInvalidation {
     public function termDeleting( $term, $taxonomy ): void {
         $this->orderSkip[ (int) $term ] = true;
         if ( is_string( $taxonomy ) && is_taxonomy_viewable( $taxonomy ) ) {
-            $this->mark();
+            $this->mark( $taxonomy . ' ' . (int) $term );
         }
     }
 
@@ -2168,7 +2172,7 @@ final class YSCacheInvalidation {
      */
     public function termMetaChanged( $metaId, $termId, $key ): void {
         if ( $key === self::POLYLANG_STRINGS ) {
-            $this->mark();
+            $this->mark( $key );
             return;
         }
         $term = get_term( (int) $termId );
@@ -2181,7 +2185,7 @@ final class YSCacheInvalidation {
         // 新增與刪除依分類法是否公開處理（created_term、pre_delete_term 與分類關係）。
         if ( $key === 'order' && ( in_array( $term->taxonomy, [ 'product_cat', 'product_brand' ], true ) || str_starts_with( $term->taxonomy, 'pa_' ) ) ) {
             if ( ! isset( $this->orderSkip[ (int) $termId ] ) ) {
-                $this->mark();
+                $this->mark( $term->taxonomy . ' ' . (int) $termId );
             }
             return;
         }
@@ -2241,7 +2245,7 @@ final class YSCacheInvalidation {
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
             || ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 && self::editing() ) ) ) {
-            $this->mark();
+            $this->mark( $option );
         }
     }
 
@@ -2253,7 +2257,7 @@ final class YSCacheInvalidation {
             && str_starts_with( $match[1], $wpdb->prefix ) ) {
             $table = substr( $match[1], strlen( $wpdb->prefix ) );
             if ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() ) {
-                $this->mark();
+                $this->mark( $table );
             }
         }
         return $query;
@@ -2274,7 +2278,7 @@ final class YSCacheInvalidation {
         // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- 下面以 wp_verify_nonce() 驗證。
         $nonce = isset( $_REQUEST['pys'], $_REQUEST['_wpnonce'] ) && is_string( $_REQUEST['_wpnonce'] ) ? wp_unslash( $_REQUEST['_wpnonce'] ) : '';
         if ( $nonce !== '' && current_user_can( 'manage_pys' ) && wp_verify_nonce( $nonce, 'pys_save_settings' ) ) {
-            $this->mark();
+            $this->mark( 'pixelyoursite' );
         }
     }
 
@@ -2351,7 +2355,7 @@ final class YSCacheInvalidation {
                 return;
             }
         }
-        $this->mark();
+        $this->mark( $id );
     }
 
     /**
@@ -2369,7 +2373,7 @@ final class YSCacheInvalidation {
     public function fluentFormsRequest( $response, $handler, $request ) {
         if ( ! is_wp_error( $response ) && ( ! $response instanceof \WP_HTTP_Response || $response->get_status() < 400 )
             && in_array( $request->get_method(), [ 'POST', 'PUT', 'PATCH', 'DELETE' ], true ) && preg_match( self::FLUENT_FORM_ROUTES, $request->get_route() ) ) {
-            $this->mark();
+            $this->mark( $request->get_route() );
         }
         return $response;
     }
@@ -2382,7 +2386,7 @@ final class YSCacheInvalidation {
         // phpcs:enable
         if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' && $action === 'wdr_ajax' && is_string( $method )
             && preg_match( self::DISCOUNT_RULE_METHODS, $method ) && current_user_can( 'manage_woocommerce' ) ) {
-            $this->mark();
+            $this->mark( $action . ' ' . $method );
         }
     }
 
@@ -2403,7 +2407,7 @@ final class YSCacheInvalidation {
     /** WooCommerce 的狀態工具「Delete WooCommerce tax rates」直接清空稅率表，不觸發任何稅率掛鉤。其他工具不影響頁面內容。 */
     public function statusToolExecuted( $tool ): void {
         if ( is_array( $tool ) && ( $tool['id'] ?? '' ) === 'delete_taxes' && ! empty( $tool['success'] ) ) {
-            $this->mark();
+            $this->mark( $tool['id'] );
         }
     }
 

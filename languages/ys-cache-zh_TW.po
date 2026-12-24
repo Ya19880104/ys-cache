@@ -2221,3 +2221,74 @@ msgstr "預載已打開公開頁面，但沒有一頁能存進快取，所以每
 
 msgid "None of the public pages could be stored, so every visitor waits for WordPress. The list below shows what happened to each page."
 msgstr "沒有任何一個公開頁面能存進快取，所以每位訪客都要等 WordPress 產生頁面。下面的清單列出了每一頁的情況。"
+
+#: src/YSCacheClears.php:75
+msgid "purge button or command"
+msgstr "清除按鈕或指令"
+
+#: src/YSCacheClears.php:76
+msgid "YS CACHE settings saved"
+msgstr "儲存了 YS CACHE 的設定"
+
+#: src/YSCacheClears.php:77
+msgid "YS CACHE activated"
+msgstr "啟用了 YS CACHE"
+
+#: src/YSCacheClears.php:78
+msgid "YS CACHE updated"
+msgstr "更新了 YS CACHE"
+
+#: src/YSCacheClears.php:79
+msgid "the cache rules or the languages of the site changed"
+msgstr "快取規則或網站的語言改變"
+
+#: src/YSCacheClears.php:80
+msgid "advanced-cache.php was put back"
+msgstr "重新接上 advanced-cache.php"
+
+#: src/YSCacheClears.php:81
+msgid "more than 300 pages changed at once"
+msgstr "一次改變超過 300 頁"
+
+#: src/YSCacheClears.php:82
+msgid "content that most pages show changed"
+msgstr "大多數頁面都會顯示的內容改變"
+
+#: src/YSCacheClears.php:83
+msgid "content changed, and this site can only be purged as a whole"
+msgstr "內容改變，而這個網站只能整站清除"
+
+#: src/YSCacheClears.php:84
+msgid "unknown"
+msgstr "原因不明"
+
+#: src/YSCacheClears.php:88
+msgid "command line"
+msgstr "命令列"
+
+#: src/YSCacheClears.php:89
+msgid "signed-in user"
+msgstr "已登入的使用者"
+
+#: src/YSCacheClears.php:90
+msgid "request without sign-in"
+msgstr "沒有登入的請求"
+
+#: src/YSCacheClears.php:96
+#, php-format
+msgid "%1$s: %2$s"
+msgstr "%1$s：%2$s"
+
+#: src/YSCacheClears.php:100
+#, php-format
+msgid "%1$s — %2$s (%3$s)"
+msgstr "%1$s　%2$s（%3$s）"
+
+#: src/YSCacheClears.php:107
+#, php-format
+msgid "%1$s, %2$s times since %3$s"
+msgstr "%1$s，從 %3$s 起共 %2$s 次"
+
+#: templates/admin/settings.php:532
+msgid "Latest purges of the whole site. After each one, every page is generated again. The cause is the name of a WordPress hook, followed by the option, post or term that changed."
+msgstr "最近幾次清除全站。每次清除之後，所有頁面都要重新產生。原因是 WordPress 掛鉤的名稱，後面是改變的選項、文章或分類。"

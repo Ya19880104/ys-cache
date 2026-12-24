@@ -151,6 +151,7 @@ namespace {
         }
     }
 
+    require dirname( __DIR__ ) . '/src/YSCacheClears.php';
     require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
     require dirname( __DIR__ ) . '/src/YSCacheTags.php';
 
@@ -173,8 +174,9 @@ namespace {
             unset( $_SERVER['REQUEST_METHOD'] );
         }
         $result = [ 0, [] ];
-        ( new YSCacheInvalidation( static function () use ( &$result ): void {
+        ( new YSCacheInvalidation( static function ( string $reason = '' ) use ( &$result ): void {
             ++$result[0];
+            $GLOBALS['purge_reason'] = $reason;
         }, static function ( array $urls ) use ( &$result ): bool {
             array_push( $result[1], ...$urls );
             return true;
@@ -267,6 +269,8 @@ namespace {
     ] as $query ) {
         expect_same( $nothing, changed( $write( $query ) ), 'Not a change: ' . $query );
     }
+    changed( $write( 'UPDATE `wp7_hfcm_scripts` SET a = 1' ) );
+    expect_same( 'hfcm_scripts', $GLOBALS['purge_reason'], 'The reason names the table' );
     // 訪客瀏覽頁面時不接 query 篩選器：每一頁都有幾十到幾百個查詢。
     changed( static fn () => expect_same( false, isset( $GLOBALS['hooks']['query'] ), 'No query is checked while a page is viewed' ), 'browsing' );
     // init 之前（外掛更新自己的資料表）還不知道是誰：不問，也不清除。
@@ -284,6 +288,7 @@ namespace {
     };
     $form = [ 'pys' => [ 'core' => [ 'debug_enabled' => '1' ] ], '_wpnonce' => 'nonce-pys_save_settings' ];
     expect_same( $site, changed( $save( $form ) ), 'PixelYourSite settings are saved' );
+    expect_same( 'pixelyoursite', $GLOBALS['purge_reason'], 'The reason says which form it was' );
     foreach ( [
         'without its nonce' => [ $form, 'edit_posts' ],
         'with another nonce' => [ [ '_wpnonce' => 'nonce-pys_enable_gdpr_ajax' ] + $form, 'manage_pys' ],

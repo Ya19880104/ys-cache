@@ -19,6 +19,19 @@ namespace YangSheep\Cache {
             return $lifetime;
         }
     }
+
+    /** 測試替身：記下每一次清除全站與它的原因。 */
+    final class YSCacheClears {
+        public static array $records = [];
+
+        public static function hook( string $what = '' ): string {
+            return trim( 'hook ' . $what );
+        }
+
+        public static function record( string $reason = '' ): void {
+            self::$records[] = $reason;
+        }
+    }
 }
 
 namespace YangSheep\Ecommerce\Models {
@@ -79,10 +92,12 @@ namespace YangSheep\Cache\Database {
     /** 測試替身：全站清除只轉給早期儲存區，並記錄次數。 */
     final class YSCacheSettingsRepo {
         public static int $purges = 0;
+        public static string $reason = '';
 
-        public static function invalidate(): bool {
+        public static function invalidate( string $reason = '' ): bool {
             self::$purges++;
-            return \YangSheep\Cache\YSCacheEarly::invalidate();
+            self::$reason = $reason;
+            return \YangSheep\Cache\YSCacheEarly::invalidate( null, $reason );
         }
     }
 }
@@ -799,6 +814,7 @@ namespace {
         Early::maybeUpgrade( $settings );
         expect_same( [ true, false, $purges + 1 ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ), \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges ],
             'Once it is off the next web request reattaches the reader and purges the whole site' );
+        expect_same( 'attached', \YangSheep\Cache\Database\YSCacheSettingsRepo::$reason, 'and says why' );
 
         // 網頁請求接回之後、刪除紀錄之前，命令列剛好又卸下了 drop-in 並在同一秒寫入紀錄：補寫紀錄，之後的網頁請求才會再接回。
         expect_same( true, Early::remove(), 'Detach before the race' );
@@ -862,6 +878,7 @@ namespace {
         Early::maybeUpgrade( $settings );
         expect_same( $code, file_get_contents( $dropin ), 'maybeUpgrade rewrites a drop-in that no longer matches the settings' );
         expect_same( $purges + 1, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'A settings drift purges the whole site once' );
+        expect_same( 'rules', \YangSheep\Cache\Database\YSCacheSettingsRepo::$reason, 'and says that only the rules differ' );
         expect_same( true, $beforeResync !== Store::snapshot( $directory, $path ), 'Entries from before the drift are retired' );
         Early::maybeUpgrade( $settings );
         expect_same( $purges + 1, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges, 'A matching drop-in causes no further purges' );
@@ -888,9 +905,11 @@ namespace {
             file_put_contents( $dropin, $older );
             $before = Store::snapshot( $directory, $path );
             $purges = \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges;
+            \YangSheep\Cache\YSCacheClears::$records = [];
             Early::maybeUpgrade( $settings );
             expect_same( [ true, $cleared, $cleared === 0 ], [ file_get_contents( $dropin ) === $code, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges - $purges,
                 Store::snapshot( $directory, $path ) === $before ], 'An update ' . $label );
+            expect_same( $cleared ? [ 'updated' ] : [], \YangSheep\Cache\YSCacheClears::$records, 'The reason of an update ' . $label );
         }
 
         // 語言建議清單：這次請求沒有載入 TranslatePress 或 YS TP Addons 時沿用最近一次算出的清單，drop-in 不會來回改寫、清除全站。
@@ -955,8 +974,10 @@ namespace {
             'password_protected_status' => true, 'jr_ps_settings' => true, 'members_settings' => true, 'niteoCS_subscribers_list' => false,
             'ucp_notices' => false, 'wpmm_settings_redirect' => false ] as $option => $purges ) {
             $beforeOption = Store::snapshot( $directory, $path );
+            \YangSheep\Cache\YSCacheClears::$records = [];
             run_hook( 'updated_option', [ $option ] );
             expect_same( $purges, $beforeOption !== Store::snapshot( $directory, $path ), 'Saving ' . $option );
+            expect_same( $purges ? [ 'hook ' . $option ] : [], \YangSheep\Cache\YSCacheClears::$records, 'The reason names the option ' . $option );
         }
         // Polylang 的設定與語言（language 分類）：讀取器依副本裡記下的預設語言與語言清單送出首頁，改了就清除提前快取（關閉自動清除時也一樣）。
         // 新增語言時 polylang 選項不一定改變。一般分類照「自動清除」設定處理。
@@ -964,8 +985,10 @@ namespace {
             [ 'delete_term', [ 5, 5, 'language', null, [] ], true ], [ 'created_term', [ 6, 6, 'category', [] ], false ], [ 'delete_term', [ 6, 6, 'post_tag', null, [] ], false ],
             [ 'updated_option', [ 'polylang_wpml_strings' ], false ] ] as [ $hook, $args, $purges ] ) {
             $beforeLanguage = Store::snapshot( $directory, $path );
+            \YangSheep\Cache\YSCacheClears::$records = [];
             run_hook( $hook, $args );
             expect_same( $purges, $beforeLanguage !== Store::snapshot( $directory, $path ), $hook . ' ' . ( $args[2] ?? $args[0] ) );
+            expect_same( $purges ? [ 'hook ' . ( isset( $args[2] ) ? 'language 5' : 'polylang' ) ] : [], \YangSheep\Cache\YSCacheClears::$records, 'The reason of ' . $hook . ' ' . ( $args[2] ?? $args[0] ) );
         }
         $resetRows = static function (): void {
             $GLOBALS['ys_products'] = [ 7 => [ 'slug' => 'soap', 'status' => 'publish' ], 9 => [ 'slug' => 'draft-soap', 'status' => 'draft' ],
@@ -1037,8 +1060,11 @@ namespace {
                 run_hook( 'admin_init', [] );
                 $GLOBALS['ys_products'][ $id ] = $after;
             }
+            \YangSheep\Cache\YSCacheClears::$records = [];
             run_hook( $hook, $args );
             expect_same( $expected, $copies(), 'Clear only the affected copies for ' . $label );
+            // 直接清掉整個提前快取的也記下（沒有說明原因時，紀錄用正在執行的掛鉤）；只清幾頁的不記。
+            expect_same( $expected === $none ? [ '' ] : [], \YangSheep\Cache\YSCacheClears::$records, 'Whole-site clears are recorded for ' . $label );
         }
         // 語言網域存成 http:// 時，它觸發的 WP-Cron（YS CART 的排程下架）裡 home_url() 是 http://de.example.test；網站位址是 http、
         // 網頁由代理提供 https 時，命令列也沒有 HTTPS。兩者的 host() 都是空字串：?product= 的副本仍以網站本身的主機（home 選項）確認，

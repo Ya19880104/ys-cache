@@ -130,9 +130,10 @@ final class YSCacheSettingsRepo {
         return is_string( $value ) ? $value : '0';
     }
 
-    public static function invalidate(): bool {
+    /** 清除全站。$reason 是記下的原因（YSCacheClears）；沒有說明時是正在執行的掛鉤。 */
+    public static function invalidate( string $reason = '' ): bool {
         global $wpdb;
-        if ( class_exists( '\YangSheep\Cache\YSCacheEarly' ) && ! \YangSheep\Cache\YSCacheEarly::invalidate() ) {
+        if ( class_exists( '\YangSheep\Cache\YSCacheEarly' ) && ! \YangSheep\Cache\YSCacheEarly::invalidate( null, $reason ) ) {
             return false;
         }
         // 快取標籤的索引：頁面都不在了。
@@ -143,6 +144,10 @@ final class YSCacheSettingsRepo {
             'setting_name'  => 'generation',
             'setting_value' => wp_generate_uuid4(),
         ] );
+        // 提前快取清除時已經記下（同一個請求只記一次）；這裡是沒有提前快取的網站。
+        if ( $saved && class_exists( '\YangSheep\Cache\YSCacheClears' ) ) {
+            \YangSheep\Cache\YSCacheClears::record( $reason );
+        }
         if ( $saved && function_exists( 'do_action' ) ) {
             /** 全站快取已清除（預載會重新排入所有公開網址）。 */
             do_action( 'ys_cache_purged_all' );

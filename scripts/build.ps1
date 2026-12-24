@@ -68,6 +68,7 @@ $mainFiles = @(
     'src/YSCacheAssetOptimization.php',
     'src/YSCacheCatchUp.php',
     'src/YSCacheCdnDiscovery.php',
+    'src/YSCacheClears.php',
     'src/YSCacheCli.php',
     'src/YSCacheEarly.php',
     'src/YSCacheEarlyOutput.php',

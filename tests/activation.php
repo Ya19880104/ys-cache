@@ -40,8 +40,9 @@ namespace YangSheep\Cache {
             return $GLOBALS['reader'];
         }
 
-        public static function invalidate(): bool {
+        public static function invalidate( ?string $path = null, string $reason = '' ): bool {
             $GLOBALS['log'][] = 'clear';
+            $GLOBALS['clear_reason'] = $reason;
             return true;
         }
 
@@ -190,6 +191,7 @@ namespace {
     // 外掛資料夾被直接刪除時，WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更同樣沒有人清除。
     expect_same( [ true, true ], $activate(), 'Activating it without a deactivation keeps the cache on' );
     expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'Copies from before the plugin folder went away are cleared too' );
+    expect_same( 'activated', $GLOBALS['clear_reason'], 'and the reason says so' );
 
     expect_same( true, YSCache::save( [ 'enabled' => false ] ), 'The cache is turned off in the settings' );
     YSCache::disable();

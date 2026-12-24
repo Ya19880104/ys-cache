@@ -263,8 +263,9 @@ namespace {
         $GLOBALS['actions'] = $GLOBALS['embedded_tags'] = [];
         $result = [ 0, [], [] ];
         ( new YSCacheInvalidation(
-            static function () use ( &$result ): void {
+            static function ( string $reason = '' ) use ( &$result ): void {
                 ++$result[0];
+                $GLOBALS['purge_reason'] = $reason;
             },
             static function ( array $urls, bool $content ) use ( &$result ): bool {
                 expect_same( true, $content, 'a content change, not stock' );
@@ -335,6 +336,7 @@ namespace {
     expect_same( [ '=faq', ...$shown( 31 ) ], $GLOBALS['embedded_tags'], 'The index gets its tags' );
     $GLOBALS['everywhere'] = true;
     expect_same( [ 1, $pages, $found[2] ], changed( $changes['saved'] ), 'An item on most pages' );
+    expect_same( 'everywhere faq', $GLOBALS['purge_reason'], 'The reason names the type' );
     $news = $GLOBALS['posts'][12];
     $older = new WP_Post( 12, 'post', 'publish', 'News', 'news', 0, 1, '2026-01-01 00:00:00', '', 'Older' );
     $both = static function () use ( $changes, $news, $older ): void {

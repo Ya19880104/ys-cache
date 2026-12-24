@@ -49,7 +49,7 @@ final class YSCacheEarly {
                     // 關閉自動清除時也要清提前快取，快取頁的 hreflang 與語言切換連結才不會停在舊設定。Polylang 的設定也一樣，
                     // 讀取器還依副本裡記下的預設語言與「偵測瀏覽器語言」決定要不要送出首頁。
                     . 'trp_(?:settings|advanced_settings|language_switcher_settings|add_ons_settings|ald_settings)$|ys_tp_settings$|polylang$)/i', $option ) ) {
-                    self::invalidateSite();
+                    self::invalidateSite( $option );
                 }
             } );
         }
@@ -57,7 +57,7 @@ final class YSCacheEarly {
         foreach ( [ 'created_term', 'edited_term', 'delete_term' ] as $hook ) {
             add_action( $hook, static function ( $term, $termTaxonomy, $taxonomy ): void {
                 if ( $taxonomy === 'language' ) {
-                    self::invalidateSite();
+                    self::invalidateSite( 'language ' . (int) $term );
                 }
             }, 10, 3 );
         }
@@ -66,7 +66,7 @@ final class YSCacheEarly {
             $action = $_POST['action'] ?? '';
             if ( ( $_SERVER['REQUEST_METHOD'] ?? '' ) === 'POST' && current_user_can( 'manage_options' )
                 && ( isset( $_POST['pys'] ) || ( is_string( $action ) && str_starts_with( $action, 'pys_save_' ) ) ) ) {
-                add_action( 'shutdown', static function (): void { self::invalidateSite(); }, PHP_INT_MAX );
+                add_action( 'shutdown', static function (): void { self::invalidateSite( 'pixelyoursite' ); }, PHP_INT_MAX );
             }
         } );
         add_action( 'upgrader_process_complete', static function (): void { self::invalidateSite(); }, 10, 0 );
@@ -1031,8 +1031,13 @@ final class YSCacheEarly {
         // 只在同步真的成功時清除，避免寫不進 drop-in 時每個請求都在清快取。
         // 外掛更新而舊頁面仍然正確時不清除：整站同時重做每一頁，忙碌的網站在更新後的幾分鐘記憶體會不夠。
         if ( self::sync( $settings ) && $code !== null && self::owned() && ! self::keepsPages( $installed, $code ) ) {
-            \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
+            \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate( self::rewriteReason( $installed, $code ) );
         }
+    }
+
+    /** 改寫 drop-in 的原因（YSCacheClears）：版本不同，或同一版但規則、語言不同。後者一再發生時，是有外掛讓設定隨請求改變。 */
+    private static function rewriteReason( string $old, string $new ): string {
+        return preg_match( '~^// YS CACHE early cache v.+$~m', $new, $line ) === 1 && str_contains( $old, $line[0] . "\n" ) ? 'rules' : 'updated';
     }
 
     /** 往新版更新，已存頁面的版本相同，兩份 drop-in 除了外掛版本號與由它算出的編號（dropinId()）之外也完全相同。 */
@@ -1073,7 +1078,7 @@ final class YSCacheEarly {
         }
         update_option( self::REATTACH_OPTION, time(), true );
         if ( self::sync( $settings ) && self::owned() ) {
-            \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate();
+            \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate( 'attached' );
         }
     }
 
@@ -1156,24 +1161,26 @@ final class YSCacheEarly {
      * 影響全站輸出的設定或程式改變（observeChanges()）：提前快取不論設定一律清除（讀取器在 WordPress 載入前送出，不會再檢查
      * 這些設定）。開啟「自動清除」時改清全站，與一般內容變更相同：WordPress 內的本機快取（關閉提前快取的網站、公開表單頁）一併
      * 清除，預載重新排入所有公開網址，Nginx、YS CLOUD、LiteSpeed 與 CDN 也排入整站清除；只換提前快取的世代時，這些層都繼續送出
-     * 舊頁面，預載也不會補回。
+     * 舊頁面，預載也不會補回。$what 是改了什麼，與正在執行的掛鉤一起記成原因（YSCacheClears）。
      */
-    private static function invalidateSite(): void {
+    private static function invalidateSite( string $what = '' ): void {
         $settings = is_callable( [ YSCache::class, 'settings' ] ) ? YSCache::settings() : [];
+        $reason = class_exists( YSCacheClears::class ) ? YSCacheClears::hook( $what ) : '';
         if ( ! empty( $settings['auto_purge'] ) && class_exists( \YangSheep\Cache\Database\YSCacheSettingsRepo::class ) ) {
             // 先清下層，免得重新補滿的上游又拿到舊 HTML（與 YSCache::invalidateOnChange() 相同）。
             // 更新（upgrader_process_complete）的外部整站清除由 YSCacheInvalidation 在請求結束時排入一次：背景自動更新逐項觸發、
             // 整輪可能超過一分鐘，在這裡就排入的話，更新途中執行的 WP-Cron 會多送幾次 YS CLOUD／CDN 整站清除。
-            if ( \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate() && class_exists( YSCacheEnhancePurge::class )
+            if ( \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate( $reason ) && class_exists( YSCacheEnhancePurge::class )
                 && ! ( function_exists( 'doing_action' ) && doing_action( 'upgrader_process_complete' ) ) ) {
                 YSCacheEnhancePurge::onContentChange( $settings );
             }
             return;
         }
-        self::invalidate();
+        self::invalidate( null, $reason );
     }
 
-    public static function invalidate( ?string $path = null ): bool {
+    /** 清除一個路徑群組；$path 是 null 時清除整個提前快取，$reason 是記下的原因（YSCacheClears）。 */
+    public static function invalidate( ?string $path = null, string $reason = '' ): bool {
         // 帶參數的網址屬於同一個路徑群組：清除路徑會連同所有另外快取的參數值一起失效。
         if ( $path !== null ) {
             $path = explode( '?', explode( '#', $path, 2 )[0], 2 )[0];
@@ -1195,6 +1202,9 @@ final class YSCacheEarly {
             }
         }
         if ( $directory !== '' && ( $path === null ? YSCacheEarlyStore::invalidateAll( $directory ) : YSCacheEarlyStore::invalidatePath( $directory, $path ) ) ) {
+            if ( $path === null && class_exists( YSCacheClears::class ) ) {
+                YSCacheClears::record( $reason );
+            }
             return true;
         }
         // 儲存區根本不存在（命令列不一定會建立它，交給網頁請求）：沒有任何副本可清，不必卸下。

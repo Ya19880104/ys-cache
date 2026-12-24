@@ -167,7 +167,7 @@ function add_action( string $name, callable $callback, int $priority = 10, int $
 function fire( string $name, ...$args ): void {
     $actions = $GLOBALS['actions'][ $name ] ?? [];
     ksort( $actions );
-    $GLOBALS['action_stack'][] = $name;
+    $GLOBALS['action_stack'][] = $GLOBALS['wp_current_filter'][] = $name;
     try {
         foreach ( $actions as $callbacks ) {
             foreach ( $callbacks as [ $callback, $accepted ] ) {
@@ -176,6 +176,7 @@ function fire( string $name, ...$args ): void {
         }
     } finally {
         array_pop( $GLOBALS['action_stack'] );
+        array_pop( $GLOBALS['wp_current_filter'] );
     }
 }
 
@@ -533,9 +534,10 @@ function assert_count( int $expected, string $context ): void {
 }
 
 function request( bool $scoped = true ): void {
-    $GLOBALS['actions'] = $GLOBALS['action_stack'] = [];
+    $GLOBALS['actions'] = $GLOBALS['action_stack'] = $GLOBALS['wp_current_filter'] = [];
     unset( $GLOBALS['filters']['rest_request_after_callbacks'] );
     $GLOBALS['purges'] = 0;
+    $GLOBALS['purge_reason'] = null;
     $GLOBALS['scoped_purges'] = $GLOBALS['scoped_content'] = $GLOBALS['catalog_term_queries'] = $GLOBALS['queries'] = [];
     $GLOBALS['filter_overrides'] = [];
     $GLOBALS['adjacent_calls'] = $GLOBALS['adjacent_attempts'] = $GLOBALS['tagged'] = [];
@@ -547,8 +549,9 @@ function request( bool $scoped = true ): void {
     $_SERVER['REQUEST_METHOD'] = 'GET';
     // 逐頁清除的回呼：回傳 scoped_result（預設 null，等於舊版沒有回傳值的回呼；false 表示沒有逐頁清除）。
     // 快取標籤的回呼：記下標籤，鍵是當時已經送出幾批網址；tags_fail 時丟出例外。
-    $GLOBALS['invalidation'] = new YSCacheInvalidation( static function (): void {
+    $GLOBALS['invalidation'] = new YSCacheInvalidation( static function ( string $reason = '' ): void {
         ++$GLOBALS['purges'];
+        $GLOBALS['purge_reason'] = $reason;
     }, $scoped ? static function ( array $urls, bool $content ): ?bool {
         $GLOBALS['scoped_purges'][] = $urls;
         $GLOBALS['scoped_content'][] = $content;
@@ -571,6 +574,13 @@ function expect_global( string $hook, ...$args ): void {
     assert_scoped( [], $hook );
     if ( $GLOBALS['tagged'] !== [] ) {
         throw new RuntimeException( $hook . ': no cache tags when the whole site is purged' );
+    }
+}
+
+/** 清除全站的原因（YSCacheClears 記下的）。 */
+function assert_why( string $expected ): void {
+    if ( $expected !== $GLOBALS['purge_reason'] ) {
+        throw new RuntimeException( 'Expected the reason "' . $expected . '", got ' . var_export( $GLOBALS['purge_reason'], true ) );
     }
 }
 
@@ -637,6 +647,7 @@ function urls( string ...$paths ): array {
     return array_map( 'home_url', $paths );
 }
 
+require dirname( __DIR__ ) . '/src/YSCacheClears.php';
 require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
 require dirname( __DIR__ ) . '/src/YSCacheTags.php';
 
@@ -703,6 +714,28 @@ expect_global( 'wp_after_insert_post', $header->ID, $header, true, $header );
 expect_global( 'deleted_post', $menuItem->ID, $menuItem );
 expect_global( 'edited_term', 1, 2, 'category' );
 expect_global( 'created_term', 7, 7, 'product_cat' );
+// 原因：掛鉤，加上改的是哪個選項、哪一篇、哪個分類。
+foreach ( [
+    'wp_after_insert_post wp_template 19' => [ $template->ID, $template, true, $template ],
+    'deleted_post nav_menu_item 40' => [ $menuItem->ID, $menuItem ],
+    'added_post_meta elementor_library 25' => [ 1, 25, '_elementor_conditions', [ 'include/general' ] ],
+    'deleted_post_meta _thumbnail_id 20' => [ [ 81, 82 ], 0, '_thumbnail_id', 20 ],
+    'created_term product_cat 7' => [ 7, 7, 'product_cat' ],
+    'edited_term category 1' => [ 1, 2, 'category' ],
+    'edited_term pa_color 71' => [ 71, 71, 'pa_color' ],
+    'pre_delete_term category 2' => [ 2, 'category' ],
+    'updated_term_meta product_cat 9' => [ 3, 9, 'order' ],
+    'added_term_meta _pll_strings_translations' => [ 3, 9, '_pll_strings_translations' ],
+    'updated_option show_on_front' => [ 'show_on_front', 'posts', 'page' ],
+    'deleted_option theme_mods_blocksy' => [ 'theme_mods_blocksy' ],
+    'update_option_trp_taxonomy_slug_translation' => [ [ 'before' ], false, 'trp_taxonomy_slug_translation' ],
+    'ys_ec_product_saved 21' => [ 21, [ 'price' => 34 ], true ],
+    'woocommerce_system_status_tool_executed delete_taxes' => [ [ 'id' => 'delete_taxes', 'success' => true ] ],
+    'wp_update_nav_menu_item' => [ 1, 2, [] ],
+] as $why => $arguments ) {
+    expect_global( strtok( $why, ' ' ), ...$arguments );
+    assert_why( $why );
+}
 expect_global( 'delete_term', 12, 12, 'product_tag' );
 expect_global( 'added_option', 'widget_block', [] );
 expect_global( 'updated_option', 'show_on_front', 'posts', 'page' );
@@ -817,6 +850,7 @@ foreach ( [ [ 'POST', 'forms/3' ], [ 'PUT', 'forms/3' ], [ 'PATCH', 'forms/3' ],
     [ 'POST', 'settings/3/save-preset' ] ] as [ $method, $route ] ) {
     $formRequest( $method, '/fluentform/v1/' . $route );
     assert_count( 1, 'Clear the site after ' . $method . ' ' . $route );
+    assert_why( '/fluentform/v1/' . $route );
     assert_scoped( [], 'Clear the site after ' . $method . ' ' . $route );
 }
 foreach ( [ [ 'GET', '/fluentform/v1/forms/3' ], [ 'HEAD', '/fluentform/v1/forms/3' ], [ 'GET', '/fluentform/v1/settings/3/general' ], [ 'POST', '/fluentform/v1/forms' ],
@@ -1112,6 +1146,7 @@ foreach ( [ 'save_rule', 'manage_status', 'delete_rule', 'duplicate_rule', 'impo
     fire( 'admin_init' );
     fire( 'shutdown' );
     assert_count( 1, 'Woo Discount Rules change via ' . $method );
+    assert_why( 'admin_init wdr_ajax ' . $method );
 }
 foreach ( [
     [ 'POST', 'wdr_ajax', 'get_products', true ],
@@ -1337,6 +1372,7 @@ expect_scoped( $productUrls, 'attachment_updated', $productImage->ID, $captioned
 // 引用超過 100 筆：改為清除全站。
 $GLOBALS['db'] = [ 'galleries' => [ $media->ID => range( 3000, 3100 ) ] ];
 expect_global( 'attachment_updated', $media->ID, $titled, $media );
+assert_why( 'attachment_updated attachment 18' );
 // 不是圖片：其他類型由 wp_after_insert_post 處理。
 $GLOBALS['db'] = [];
 expect_nothing( 'attachment_updated', $page->ID, $retitled, $page );
@@ -1531,6 +1567,7 @@ foreach ( [
     fire( 'wp_after_insert_post', $after->ID, $after, true, $page );
     fire( 'shutdown' );
     assert_count( 1, 'menu page ' . $change );
+    assert_why( 'pre_post_update page 10' );
     assert_scoped( [], 'menu page ' . $change . ' purges the whole site' );
     if ( count( $GLOBALS['queries'] ) !== 1 ) {
         throw new RuntimeException( 'menu page ' . $change . ': expected one bounded menu lookup, got ' . json_encode( $GLOBALS['queries'] ) );
@@ -1658,6 +1695,7 @@ for ( $i = 0; $i < 301; $i++ ) {
 $GLOBALS['permalink_calls'] = 0;
 fire( 'shutdown' );
 assert_count( 1, 'bulk publish of 301 products' );
+assert_why( 'many' );
 if ( $GLOBALS['permalink_calls'] !== 0 ) {
     throw new RuntimeException( 'A bulk change should not compute every permalink at shutdown.' );
 }
@@ -1670,6 +1708,7 @@ fire( 'updated_post_meta', 1, $product->ID, '_price' );
 fire( 'updated_option', 'sidebars_widgets', [], [] );
 fire( 'shutdown' );
 assert_count( 1, 'global wins over page purges' );
+assert_why( 'updated_option sidebars_widgets' );
 assert_scoped( [], 'no page purge when the whole site is purged' );
 
 // 沒有逐頁清除的回呼時，一般內容改為全站清除；只有庫存變更時維持不清除。
@@ -1812,6 +1851,9 @@ foreach ( [ 100 => [ 0, 1 ], 101 => [ 1, 0 ] ] as $count => [ $global, $scopedCa
     fire( 'woocommerce_product_set_stock', new WC_Product( $product->ID ) );
     fire( 'shutdown' );
     assert_count( $global, $count . ' grouped products contain the product' );
+    if ( $global ) {
+        assert_why( 'woocommerce_product_set_stock product 21' );
+    }
     if ( count( $GLOBALS['scoped_purges'] ) !== $scopedCalls || ( $scopedCalls && count( $GLOBALS['scoped_purges'][0] ) !== $count + 1 ) ) {
         throw new RuntimeException( $count . ' grouped products contain the product: unexpected scoped purge ' . json_encode( $GLOBALS['scoped_purges'] ) );
     }
@@ -1884,6 +1926,7 @@ for ( $i = 0; $i < 320; $i++ ) {
 }
 fire( 'shutdown' );
 assert_count( 1, 'category changes on 320 posts' );
+assert_why( 'many' );
 if ( $GLOBALS['permalink_calls'] > 300 ) {
     throw new RuntimeException( 'Category changes on many posts should stop computing permalinks: ' . $GLOBALS['permalink_calls'] );
 }
@@ -4088,6 +4131,7 @@ request();
 fire( 'ys_cache_purge_urls', array_map( static fn ( int $i ): string => '/models/' . $i . '-x/', range( 1, 301 ) ) );
 fire( 'shutdown' );
 assert_count( 1, 'More than 300 addresses clear the whole site' );
+assert_why( 'many' );
 // 不是本站的網址（YSCache::ownAddress()）不算：不計入 300 個，單獨給時也不帶出「永遠清除」的頁面。
 $GLOBALS['own_address'] = static fn ( string $url ): ?string => preg_match( '~\Ahttps://(?:store|alias)\.example\.test(/.*)~', $url, $part ) === 1 ? home_url( $part[1] ) : null;
 $GLOBALS['always_purge'] = static fn (): array => [ '/always/' ];

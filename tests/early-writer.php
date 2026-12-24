@@ -209,6 +209,9 @@ namespace {
         function is_front_page() { return false; }
         function post_password_required() { return false; }
         function get_option( string $name, $default = false ) { return $GLOBALS['fixture_options'][ $name ] ?? ( $name === 'home' ? 'https://' . FIXTURE_HOST : $default ); }
+        function update_option( string $name, $value, $autoload = null ) { $GLOBALS['fixture_options'][ $name ] = $value; return true; }
+        function wp_doing_cron() { return false; }
+        function did_action( string $hook ) { return 0; }
         function get_site_option( string $name, $default = false ) { return $default; }
         function wp_parse_url( string $url, int $component = -1 ) { return parse_url( $url, $component ); }
         // TranslatePress Multiple Domains 在語言網域的請求把 home_url() 換成語言網域（fixture_home_host）。
@@ -536,7 +539,8 @@ namespace {
             // 內容變更改清全站時回傳 false（不再計算上一篇／下一篇），純庫存變更逐頁清除時回傳 true。
             $content = YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], true );
             $stock = YangSheep\Cache\YSCache::instance()->invalidateStockOnChange( [ home_url( '/stock-item/' ) ], false );
-            echo $content === false && $stock === true ? 'ok' : 'unexpected result';
+            $reason = YangSheep\Cache\YSCacheClears::recent()[0]['reason'] ?? null;
+            echo $content === false && $stock === true && $reason === 'content' ? 'ok' : 'unexpected result: ' . var_export( $reason, true );
             return;
         }
         if ( $path === '/__translation-service-change/' ) {

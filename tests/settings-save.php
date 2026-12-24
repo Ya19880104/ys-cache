@@ -6,6 +6,8 @@
 //   設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
 // - 電腦與手機共用一份（share_devices）：預設關閉；改變時清除頁面與 CDN。
 // - 搜尋結果也快取（cache_search）：預設關閉；只在提前快取，改變時不清 CDN。
+// - 清除全站的紀錄（YSCacheClears，內容見 tests/clears.php）：按鈕、存設定、內容變更各記下自己的原因；只清單頁、只改整理的設定不算。
+//   設定頁列出來。
 // - 「不要快取這個頁面」：不論從哪裡勾選，每個請求都會清掉那些頁面，CDN 只排一筆工作；自動清除關著也一樣（判斷本身見 tests/post-admin.php）。
 
 namespace YangSheep\Cache {
@@ -26,6 +28,7 @@ namespace YangSheep\Cache {
 
 namespace {
     use YangSheep\Cache\Admin\YSCacheAdmin;
+    use YangSheep\Cache\YSCacheClears;
     use YangSheep\Cache\Admin\YSCachePostAdmin;
     use YangSheep\Cache\Database\YSCacheSettingsRepo;
     use YangSheep\Cache\YSCache;
@@ -157,6 +160,7 @@ namespace {
     function is_customize_preview() { return false; }
     function doing_action( $hook ) { return false; }
     function did_action( $hook ) { return 0; }
+    function wp_doing_cron() { return false; }
     function is_user_logged_in() { return true; }
     function get_file_data( $file, $headers ) { return array_map( static fn (): string => 'Example Object Cache Drop-In', $headers ); }
     function wp_using_ext_object_cache() { return $GLOBALS['external_cache']; }
@@ -386,6 +390,36 @@ namespace {
     $GLOBALS['opcache_status'] = [ 'opcache_enabled' => true, 'cache_full' => true, 'memory_usage' => [ 'used_memory' => 128 * MB ] ];
     $result = YSCacheSiteHealth::upkeep();
     expect_same( [ 'recommended', true ], [ $result['status'], str_contains( $result['description'], 'opcache.memory_consumption' ) ], 'OPcache is too small' );
+
+    // 清除全站的紀錄。沒有 CDN：這裡只看頁面快取。
+    expect_same( true, YSCache::save( [ 'auto_purge' => true, 'providers' => [ 'cdn' => [] ] ] ), 'without a CDN' );
+    $reason = static function ( callable $act ): ?string {
+        ( new ReflectionProperty( YSCacheClears::class, 'recorded' ) )->setValue( null, null );
+        unset( $GLOBALS['options'][ YSCacheClears::OPTION ] );
+        $act();
+        return YSCacheClears::recent()[0]['reason'] ?? null;
+    };
+    foreach ( [
+        'the purge button' => [ 'manual', static fn () => YSCache::purge( 'all' ) ],
+        'the CDN button (the pages go too)' => [ 'manual', static fn () => YSCache::purge( 'cdn' ) ],
+        'other settings' => [ 'settings', static fn () => YSCache::save( [ 'ttl_seconds' => 7200 ] ) ],
+        'only the upkeep settings' => [ null, static fn () => YSCache::save( [ 'upkeep_hour' => 4 ] ) ],
+        'a change that YSCacheInvalidation explains' => [ 'updated_option blogname', static fn () => YSCache::instance()->invalidateOnChange( 'updated_option blogname' ) ],
+        'a change without an explanation' => [ 'wp_ajax_ys_cache_enhance', static function (): void {
+            $GLOBALS['wp_current_filter'] = [ 'wp_ajax_ys_cache_enhance' ];
+            YSCache::instance()->invalidateOnChange();
+            unset( $GLOBALS['wp_current_filter'] );
+        } ],
+        'one page' => [ null, static fn () => YSCacheSettingsRepo::invalidatePage( '/about/' ) ],
+        'the OPcache button' => [ null, static fn () => YSCache::purge( 'opcache' ) ],
+    ] as $label => [ $expected, $act ] ) {
+        expect_same( $expected, $reason( $act ), 'The reason of ' . $label );
+        expect_same( $expected === null ? 0 : 1, YSCacheClears::recent()[0]['count'] ?? 0, 'Counted once: ' . $label );
+    }
+    // 沒有提前快取的網站（HTML 由 WordPress 或伺服器保存）一樣記下。
+    expect_same( [ true, false ], [ YSCache::save( [ 'early' => false ] ), YSCacheEarly::owned() ], 'without the early cache' );
+    expect_same( 'manual', $reason( static fn () => YSCache::purge( 'all' ) ), 'The reason without the early cache' );
+    expect_same( [ true, true ], [ YSCache::save( [ 'early' => true ] ), YSCacheEarly::owned() ], 'and with it again' );
 
     // 命令列的 status：命令列有自己的 OPcache，顯示的是網頁上一次檢查記下的用量。
     ( new ReflectionProperty( YSCacheStorage::class, 'sapi' ) )->setValue( null, null );

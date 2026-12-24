@@ -57,6 +57,7 @@ namespace {
     function home_url( $path = '/' ) { return 'https://store.example.test' . $path; }
     function get_option( $name, $default = false ) { return $default; }
 
+    require dirname( __DIR__ ) . '/src/YSCacheClears.php';
     require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
 
     function expect_same( $expected, $actual, string $label ): void {
@@ -82,7 +83,7 @@ namespace {
         $fullPurges = 0;
         $pagePurges = 0;
         $inv = new YSCacheInvalidation(
-            static function () use ( &$fullPurges ): void { $fullPurges++; },
+            static function ( string $reason = '' ) use ( &$fullPurges ): void { $fullPurges++; $GLOBALS['purge_reason'] = $reason; },
             static function ( array $urls, bool $content ) use ( &$pagePurges ): bool { $pagePurges++; return true; }
         );
         $inv->register();
@@ -101,6 +102,7 @@ namespace {
         fire( 'acf/save_post', $postId );
         fire( 'shutdown' );
         expect_same( [ 1, 0 ], [ $fullPurges, $pagePurges ], 'ACF options page post_id purges whole site: ' . var_export( $postId, true ) );
+        expect_same( trim( $postId ), $GLOBALS['purge_reason'], 'The reason names the options page' );
     }
 
     // 三、非選項頁的 post_id（數字、數字字串、user_／term_／comment_／block_、空白、非字串型別）不觸發全站清除。
