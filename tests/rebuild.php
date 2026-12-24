@@ -271,12 +271,15 @@ try {
         $multi = curl_multi_init();
         curl_multi_add_handle( $multi, $curl );
         $running = 1;
-        for ( $i = 0; $i < 400 && ! file_exists( $root . '/rendering' ); $i++ ) {
+        $started = false;
+        for ( $i = 0; $i < 400 && ! $started; $i++ ) {
             curl_multi_exec( $multi, $running );
             usleep( 5000 );
             clearstatcache();
+            // 渲染端的 touch() 還沒關上檔案時，Windows 不讓刪：下一圈再刪。
+            $started = file_exists( $root . '/rendering' ) && @unlink( $root . '/rendering' );
         }
-        expect_same( true, unlink( $root . '/rendering' ), 'WordPress renders ' . $uri );
+        expect_same( true, $started, 'WordPress renders ' . $uri );
         $meanwhile();
         curl_multi_exec( $multi, $running );
         expect_same( 1, $running, 'The slow rendering was still going on' );
