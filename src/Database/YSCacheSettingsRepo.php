@@ -206,6 +206,30 @@ final class YSCacheSettingsRepo {
         return true;
     }
 
+    /**
+     * 這些商品（YS CART 的編號）到 $at 為止的改變處理完了：頁面清了，連到它們的頁面也排入了。不能用頁面世代代替：頁面也會因為別的原因清除
+     * （清除此頁；代稱是數字的商品和商店頁同一組），那時連到它的頁面沒有清。名稱以 page: 開頭，過期的由 invalidatePage() 一起刪除。
+     */
+    public static function noteItems( array $ids, int $at ): void {
+        global $wpdb;
+        $table = self::table();
+        foreach ( array_chunk( $ids, 300 ) as $some ) {
+            $values = [];
+            foreach ( $some as $id ) {
+                array_push( $values, self::groupKey( 'item ' . $id ), sprintf( '%010d:', $at ) );
+            }
+            $rows = implode( ', ', array_fill( 0, count( $some ), '(%s, %s)' ) );
+            $wpdb->query( $wpdb->prepare( "REPLACE INTO {$table} (setting_name, setting_value) VALUES {$rows}", $values ) );
+        }
+    }
+
+    /** noteItems() 記下的時間；沒有時是 0。 */
+    public static function itemTime( int $id ): int {
+        global $wpdb;
+        $table = self::table();
+        return (int) $wpdb->get_var( $wpdb->prepare( "SELECT setting_value FROM {$table} WHERE setting_name = %s", self::groupKey( 'item ' . $id ) ) );
+    }
+
     private static function pageKey( string $path ): string {
         // 與早期儲存區相同的群組規則：大小寫變體、分頁與留言分頁跟主頁共用同一個世代。
         $path = class_exists( '\YangSheep\Cache\YSCacheEarlyStore' )

@@ -282,11 +282,11 @@ Under **Automatic purge**, the settings page lists the latest purges of the whol
 When only the stock of a product changes, YS CACHE clears just the pages that show it:
 
 - **Orders.** From YS CART 3.0.6 on, an order or its cancellation clears the page of the product. If the product sells out or is back in stock, the pages that link to it are cleared too. Earlier versions do not tell YS CACHE, so pages keep the old stock until they expire.
-- **Other code, such as a stock sync,** that saves the stock with `YSProduct::update()`. YS CACHE clears the page of the product and the pages that link to it or show its purchase button. A sync may save every product each time: a number that has not changed since the pages were last cleared clears nothing.
+- **Other code, such as a stock sync,** that saves the stock with `YSProduct::update()`. YS CACHE clears the page of the product and the pages that link to it or show its purchase button. A sync may save every product each time: once it has cleared a change, saving the same number again clears nothing.
 
 YS CART links a product as `/shop/?product=` when its slug is Chinese, and links every product that way while **商品友善連結** (friendly product links) is off. For such a product, the pages that link to it are all pages that link to the shop page.
 
-The whole site is cleared instead when code saves the stock of more than 300 products in one request, or saves any stock while combos are turned on in YS CART, because the page of a combo does not show which products are in it. With YS CLOUD, Weglot or ConveyThis, every change of the stock clears the whole site.
+The whole site is cleared instead when one request changes the stock of more than 300 products, or changes any stock while combos are turned on in YS CART, because the page of a combo does not show which products are in it. With YS CLOUD, Weglot or ConveyThis, every change of the stock clears the whole site.
 
 YS CACHE cannot see code that changes the stock of variants or writes to the database itself. Let it call `ys_cache_item_changed` for the products whose stock really changed, not for all products each time (see [Clear pages from another plugin](#clear-pages-from-another-plugin)).
 
@@ -769,11 +769,11 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 只有庫存改變時，YS CACHE 只清除看得到它的頁面：
 
 - **訂單**：YS CART 3.0.6 起，下單或取消訂單會清除商品頁；商品因此賣完或恢復有貨時，連到它的頁面也會清除。更早的版本不會通知 YS CACHE，頁面在到期前一直是舊的庫存。
-- **其他程式（例如庫存同步）**用 `YSProduct::update()` 存庫存：清除商品頁，以及連到它或放了它的購買按鈕的頁面。同步程式可以每次都存全部商品：上次清除之後數字沒有變過的，什麼都不清除。
+- **其他程式（例如庫存同步）**用 `YSProduct::update()` 存庫存：清除商品頁，以及連到它或放了它的購買按鈕的頁面。同步程式可以每次都存全部商品：一次改變清除過之後，再存同樣的數字什麼都不清除。
 
 商品的代稱是中文時，YS CART 連到 `/shop/?product=`；關閉「商品友善連結」時，每件商品都這樣連。這種商品的「連到它的頁面」，就是所有連到商店頁的頁面。
 
-下列情況改為清除全站：程式在同一個請求存超過 300 件商品的庫存，或 YS CART 開著組合購時存了任何庫存，因為從組合的頁面看不出含有哪些商品。使用 YS CLOUD、Weglot 或 ConveyThis 時，每次庫存改變都清除全站。
+下列情況改為清除全站：同一個請求裡有超過 300 件商品的庫存改變，或 YS CART 開著組合購時有任何庫存改變，因為從組合的頁面看不出含有哪些商品。使用 YS CLOUD、Weglot 或 ConveyThis 時，每次庫存改變都清除全站。
 
 改規格庫存、或自己寫入資料庫的程式，YS CACHE 看不到。請它只替庫存真的改變的商品呼叫 `ys_cache_item_changed`，不要每次都替全部商品呼叫（見[從其他外掛清除頁面](#從其他外掛清除頁面)）。
 
