@@ -101,7 +101,7 @@ namespace {
             }
         }
 
-        // 標記的時間在未來（另一台主機的時鐘比較快，或系統時鐘調回來過）：只有一次不寫入，檔案伺服器的時鐘走快時也一樣。
+        // 標記的時間在未來一分鐘以上：系統時鐘調回來過。只有一次不寫入，檔案伺服器的時鐘走快時也一樣。
         foreach ( [ -90, 0 ] as $offset ) {
             $GLOBALS['now'] = \time() + $offset;
             $fresh();
@@ -114,10 +114,28 @@ namespace {
                 $GLOBALS['now'] += 60;
             }
         }
+        // 只在未來一分鐘以內：共用資料夾的另一台主機，時鐘快了一點。標記保持那台主機寫的時間，等我們的時鐘走過它；改掉的話，那台主機上清除
+        // 之前就開始的渲染看起來就在清除之後。
+        foreach ( [ 2, 60 ] as $ahead ) {
+            $GLOBALS['now'] = \time();
+            $fresh();
+            Store::invalidatePath( $directory, '/soap/' );
+            foreach ( [ '.epoch' => $directory . '/.epoch', 'the mark of the page' => $mark( '/soap/' ) ] as $label => $target ) {
+                $written = $GLOBALS['now'] + $ahead;
+                touch( $target, $written );
+                expect_same( [ false, true, $written ], [ $write( '/soap/' ), Store::invalidatePath( $directory, '/another/' ), modified( $target ) ], "$label from a server $ahead seconds ahead keeps its time" );
+                $GLOBALS['now'] += $ahead;
+                expect_same( false, $write( '/soap/' ), "Nothing is stored until our clock has passed $label ($ahead)" );
+                $GLOBALS['now'] += 1;
+                expect_same( true, $write( '/soap/' ), "and then it is ($label, $ahead)" );
+                $GLOBALS['now'] += 60;
+            }
+        }
 
         // 清除全站時系統時鐘快了 $ahead 秒，之後調回來：調回來之後清除的頁面，標記比那次全站清除「早」，但不能因此被回收，否則舊的價格會
-        // 復活。不論中間有沒有人渲染別的頁面，也不論回收的時候時鐘走到那個時間了沒有。
-        foreach ( [ 600, 30, -600 ] as $ahead ) {
+        // 復活。不論中間有沒有人渲染別的頁面，也不論回收的時候時鐘走到那個時間了沒有。清除頁面時離那次全站清除 15 秒：76 與 75 剛好是相差
+        // 一分鐘以上與以內。
+        foreach ( [ 600, 76, 75, 30, -600 ] as $ahead ) {
             foreach ( [ 'a render soon after' => [ 120, 60 ], 'no render until much later' => [ 0, 1300 ] ] as $label => [ $quiet, $later ] ) {
                 $GLOBALS['now'] = \time();
                 $fresh();
@@ -127,7 +145,7 @@ namespace {
                 expect_same( true, $write( '/soap/', 'price 100' ), "Store a page while the clock is $ahead seconds ahead" );
                 $GLOBALS['now'] += 10 - $ahead;
                 expect_same( true, Store::invalidatePath( $directory, '/soap/' ), 'Purge it after the clock was set right' );
-                expect_same( true, modified( $directory . '/.epoch' ) <= modified( $mark( '/soap/' ) ), "The purge of the site is not later than this one ($ahead seconds, $label)" );
+                expect_same( true, modified( $directory . '/.epoch' ) <= modified( $mark( '/soap/' ) ) + 60, "The purge of the site is not much later than this one ($ahead seconds, $label)" );
                 if ( $quiet > 0 ) {
                     $GLOBALS['now'] += $quiet;
                     $write( '/other/' );

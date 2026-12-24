@@ -346,7 +346,6 @@ namespace {
     define( 'WPMU_PLUGIN_DIR', ABSPATH . 'wp-content/../wp-content/./mu-plugins' );
     define( 'YS_CACHE_STORAGE_ROOT', $root . '/storage' );
     define( 'YS_CACHE_DIR', dirname( __DIR__ ) . '/' );
-    define( 'WP_CACHE', true );
     $_SERVER['DOCUMENT_ROOT'] = ABSPATH;
     if ( ! mkdir( WP_CONTENT_DIR, 0700, true ) || ! mkdir( YS_CACHE_STORAGE_ROOT, 0700 ) ) {
         throw new RuntimeException( 'Could not set up isolated WordPress fixture directories.' );
@@ -382,6 +381,11 @@ namespace {
         $current = '<!doctype html><html><body>After the content edit</body></html>';
 
         expect_same( 0, file_put_contents( $dropin, '' ), 'Create an existing empty host drop-in' );
+        // wp-config.php 剛開啟 WP_CACHE（attachSoon() 把紀錄記成 0），這個請求在那之前就開始：接不上，也不佔用這次機會。
+        Early::attachSoon();
+        Early::maybeUpgrade( $settings );
+        expect_same( [ false, 0 ], [ Early::owned(), $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ], 'A request that began before WP_CACHE was turned on does not use up the attach' );
+        define( 'WP_CACHE', true );
         expect_same( true, Early::sync( $settings ), 'Attach the early reader' );
         expect_same( true, Early::owned(), 'Identify the installed reader as ours' );
         $directory = Early::directory();
@@ -805,7 +809,7 @@ namespace {
         expect_same( false, Early::owned(), 'Without the record a missing drop-in is left alone' );
         expect_same( true, Early::sync( $settings ), 'Reattach for the following checks' );
 
-        // wp-config.php 剛開啟 WP_CACHE（attachSoon() 把紀錄記成 0）：本來就接不上的請求（沒有 HTTPS、WP_CACHE 仍是 false）
+        // wp-config.php 剛開啟 WP_CACHE（attachSoon() 把紀錄記成 0）：本來就接不上的請求（沒有 HTTPS；WP_CACHE 仍是 false 的在最前面測過）
         // 不佔用這次機會，下一個能接上的請求立刻接上，不必等 5 分鐘。
         expect_same( true, Early::remove(), 'Detach before WP_CACHE is turned on' );
         Early::attachSoon();

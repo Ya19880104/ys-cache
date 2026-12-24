@@ -41,6 +41,8 @@ final class YSCacheEarlyStore {
     private const OLD_COPY_SECONDS = 15;
     /** 訪客命中時，隔這麼多秒才更新一次副本的修改時間。 */
     private const VALID_AGAIN_SECONDS = 5;
+    /** 兩台主機共用資料夾時，時鐘差這麼多秒以內算正常；超過就是系統時鐘調過。 */
+    private const CLOCK_SLACK = 60;
     /** 見 tookAll()。 */
     private static string $tookAll = '';
     /**
@@ -508,8 +510,8 @@ final class YSCacheEarlyStore {
             $info = self::stat( $marker );
             if ( $info !== false && $info['mtime'] >= $second ) {
                 // 時間在未來：清除之後系統時鐘往回調過，分不出是這次請求之前還是之後清除的。這一次不寫入；標記改成現在的時間，之後的請求
-                // 就能寫入，不必等到時鐘走到那個時間。
-                if ( $info['mtime'] > time() ) {
+                // 就能寫入，不必等到時鐘走到那個時間。只差一點的是另一台主機寫的，不改：等我們的時鐘走過它。
+                if ( $info['mtime'] > time() + self::CLOCK_SLACK ) {
                     @touch( $marker, time() );
                 }
                 return true;
@@ -581,10 +583,10 @@ final class YSCacheEarlyStore {
 
     private static function invalidateGroup( string $directory, string $key ): bool {
         return self::locked( $directory, LOCK_EX, static function ( string $directory ) use ( $key ): bool {
-            // 上一次全站清除的時間在未來（清除時系統時鐘走快，之後調回來）：先改成現在。之後留下的標記就不會比它早，下面回收標記時才不會把全站
-            // 清除之後的當成之前的。既有的標記這一次還分不出來，所以這一次不看它。
+            // 上一次全站清除的時間在未來（清除時系統時鐘走快，之後調回來）：先改成現在。之後留下的標記就不會比它早 CLOCK_SLACK 秒以上，下面回收
+            // 標記時才不會把全站清除之後的當成之前的。既有的標記這一次還分不出來，所以這一次不看它。
             $cleared = self::stat( $directory . '/.epoch' );
-            if ( $cleared !== false && $cleared['mtime'] > time() ) {
+            if ( $cleared !== false && $cleared['mtime'] > time() + self::CLOCK_SLACK ) {
                 @touch( $directory . '/.epoch', time() );
                 $cleared = false;
             }
@@ -595,10 +597,10 @@ final class YSCacheEarlyStore {
             $marker = $bucket . '/' . $key . '.generation';
             if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::limits()['markers'] ) {
                 // 桶裡的標記滿了：先回收用不到的。超過最長效期（再加一小時）沒有更新的，在它之前寫入的項目都已過期；比上一次全站清除早
-                // 一分鐘以上的（一分鐘留給往回調的時鐘），在它之前寫入的項目世代早就不同。刪掉它不會讓舊副本復活；之後寫入的項目世代
+                // CLOCK_SLACK 秒以上的，在它之前寫入的項目世代早就不同。刪掉它不會讓舊副本復活；之後寫入的項目世代
                 // 對不上，最多多一次 MISS。寫入中的回應會在 write() 比對世代時被擋下。少了第二種，一次更新上萬個商品的商店每滿一個桶就
                 // 再清一次全站。
-                $cutoff = max( time() - self::MAX_TTL - 3600, $cleared !== false ? $cleared['mtime'] - 60 : 0 );
+                $cutoff = max( time() - self::MAX_TTL - 3600, $cleared !== false ? $cleared['mtime'] - self::CLOCK_SLACK : 0 );
                 foreach ( glob( $bucket . '/*.generation' ) ?: [] as $old ) {
                     $info = self::stat( $old );
                     if ( $info !== false && $info['mtime'] < $cutoff && self::safeEntry( $old, 0100000 ) ) {
