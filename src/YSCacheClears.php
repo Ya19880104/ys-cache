@@ -99,6 +99,8 @@ final class YSCacheClears {
             'many'       => __( 'more than 300 pages changed at once', 'ys-cache' ),
             'everywhere' => __( 'content that most pages show changed', 'ys-cache' ),
             'content'    => __( 'content changed, and this site can only be purged as a whole', 'ys-cache' ),
+            'pages'      => __( 'too many pages were purged one by one', 'ys-cache' ),
+            'folder'     => __( 'a single page could not be purged in the cache folder', 'ys-cache' ),
             ''           => __( 'unknown', 'ys-cache' ),
         ];
         $sources = [

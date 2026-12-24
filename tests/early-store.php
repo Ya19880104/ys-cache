@@ -221,6 +221,9 @@ try {
         'no fragments' => [ $jsonHeaders, '{"cart_hash":""}' ],
         'a per-response script nonce' => [ $jsonHeaders, str_replace( '<p>', '<script nonce=\"abc\"><\/script><p>', $json ) ],
         'invalid JSON' => [ $jsonHeaders, '{"fragments":' ],
+        'the item of another zone' => [ $jsonHeaders, str_replace( '<p>', '<p data-ys-ec-partition-key=\\"frozen\\">', $json ) ],
+        'the item of another zone right after a quote' => [ $jsonHeaders, str_replace( '<p>', '<p class=\\"item\\"data-ys-ec-partition-key=\\"frozen\\">', $json ) ],
+        'the item of another zone on a line of its own' => [ $jsonHeaders, str_replace( '<p>', '<p\\ndata-ys-ec-partition-generation=\\"3\\">', $json ) ],
         'TranslatePress markers' => [ $jsonHeaders, str_replace( 'No products in the cart.', '#!trpst#trp-gettext data-trpgettextoriginal=0#!trpen#No products#!trpst#\/trp-gettext#!trpen#', $json ) ],
     ] as $label => [ $fragmentHeaders, $fragmentBody ] ) {
         expect_same( false, YSCacheEarlyStore::write( $directory, $host, '/', $homeSnapshot, $fragmentHeaders, $fragmentBody, 600, 'm', '', null, $fq ), 'Reject fragments with ' . $label );
@@ -409,8 +412,11 @@ try {
     foreach ( glob( $directory . '/' . $markerBucket . '/*.generation' ) ?: [] as $old ) {
         touch( $old, time() - YSCacheEarlyStore::MAX_TTL - 7200 );
     }
+    // 全站更久以前清過：這裡只看標記自己的時間。
+    touch( $directory . '/.epoch', time() - YSCacheEarlyStore::MAX_TTL - 10800 );
     clearstatcache();
     expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, $fill[64] ), 'Purge another group in the full bucket' );
+    expect_same( '', YSCacheEarlyStore::tookAll(), 'Only that page was purged' );
     expect_same( [ 1, $html ], [ count( glob( $directory . '/' . $markerBucket . '/*.generation' ) ?: [] ), stored_html( YSCacheEarlyStore::read( $directory, $host, $keeper, 'd' ) ) ],
         'Reclaim markers older than the longest lifetime instead of clearing the site' );
     $more = $sameBucket( $markerBucket, 64, 'fresh' );
@@ -418,6 +424,62 @@ try {
         YSCacheEarlyStore::invalidatePath( $directory, $route );
     }
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $keeper, 'd' ), 'A bucket full of recent markers still clears the site' );
+    expect_same( 'pages', YSCacheEarlyStore::tookAll(), 'The store says that it cleared more than the page' );
+    YSCacheEarlyStore::invalidatePath( $directory, '/' );
+    expect_same( '', YSCacheEarlyStore::tookAll(), 'And forgets it with the next page' );
+
+    // 全站剛清過時，更早的標記都用不到了：其他桶接著滿的時候先回收，不必再清一次全站（一次更新上萬個商品的商店，每個桶都會滿）。
+    $marks = static fn (): array => glob( $directory . '/' . $markerBucket . '/*.generation' ) ?: [];
+    $token = static fn (): string => (string) file_get_contents( $directory . '/.epoch' );
+    $purged = $sameBucket( $markerBucket, 1, 'purged' )[0];
+    $purgedKey = hash( 'sha256', $host . "\n" . $purged . "\nd" );
+    $purgedFile = $directory . '/' . substr( $purgedKey, 0, 2 ) . '/' . $purgedKey . '.page';
+    foreach ( [
+        // 標記的時間、全站清除的時間（都是幾秒前） => 是否再清一次全站
+        'long before the site was cleared' => [ 300, 100, false ],
+        'one second more than a minute before it' => [ 161, 100, false ],
+        'within the minute before it' => [ 155, 100, true ],
+        'after it' => [ 40, 100, true ],
+        'before a clearing that seems to be in the future' => [ 300, -100, true ],
+    ] as $label => [ $marked, $cleared, $again ] ) {
+        array_map( 'unlink', $marks() );
+        YSCacheEarlyStore::invalidateAll( $directory );
+        // 一頁在全站清除前就存著、被清掉（舊世代），清除全站之後又存了一份。
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $purged, YSCacheEarlyStore::snapshot( $directory, $purged ), $headers, $html, 600, 'd' ), 'Store a page' );
+        $old = (string) file_get_contents( $purgedFile );
+        YSCacheEarlyStore::invalidatePath( $directory, $purged );
+        foreach ( array_slice( $fill, 0, 63 ) as $route ) {
+            YSCacheEarlyStore::invalidatePath( $directory, $route );
+        }
+        YSCacheEarlyStore::invalidateAll( $directory );
+        foreach ( [ $purged, $keeper ] as $route ) {
+            expect_same( true, YSCacheEarlyStore::write( $directory, $host, $route, YSCacheEarlyStore::snapshot( $directory, $route ), $headers, $html, 600, 'd' ), 'Store the pages after the site was cleared' );
+        }
+        foreach ( $marks() as $mark ) {
+            touch( $mark, time() - $marked );
+        }
+        touch( $directory . '/.epoch', time() - $cleared );
+        clearstatcache();
+        $epoch = $token();
+        expect_same( [ 64, true ], [ count( $marks() ), YSCacheEarlyStore::invalidatePath( $directory, $fill[64] ) ], 'Purge another page while the bucket is full of marks from ' . $label );
+        expect_same( [ $again, $again ? 'pages' : '', $again ? 0 : 1 ], [ $epoch !== $token(), YSCacheEarlyStore::tookAll(), count( $marks() ) ], 'Is the whole site cleared again with marks from ' . $label );
+        expect_same( $again ? null : $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $keeper, 'd' ) ), 'The other pages with marks from ' . $label );
+        // 標記回收後，清除全站之前的那一份不會復活；之後存的那一份多一次 MISS，重新存好後照常可以清掉。
+        expect_same( null, YSCacheEarlyStore::read( $directory, $host, $purged, 'd' ), 'The page has no usable copy with marks from ' . $label );
+        file_put_contents( $purgedFile, $old );
+        expect_same( null, YSCacheEarlyStore::read( $directory, $host, $purged, 'd' ), 'A copy from before the clearing never comes back with marks from ' . $label );
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $purged, YSCacheEarlyStore::snapshot( $directory, $purged ), $headers, $html, 600, 'd' ), 'Store it again' );
+        expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $purged, 'd' ) ), 'It can be used' );
+        YSCacheEarlyStore::invalidatePath( $directory, $purged );
+        expect_same( null, YSCacheEarlyStore::read( $directory, $host, $purged, 'd' ), 'And purged' );
+    }
+    array_map( 'unlink', $marks() );
+    // 桶或標記寫不進去（例如另一個使用者建立的資料夾）：清不了單一頁面，只能清全站，原因不同。
+    $blocked = $directory . '/' . $markerBucket . '/' . hash( 'sha256', YSCacheEarlyStore::groupPath( $fill[0] ) ) . '.generation';
+    mkdir( $blocked );
+    $epoch = $token();
+    expect_same( [ true, true, 'folder' ], [ YSCacheEarlyStore::invalidatePath( $directory, $fill[0] ), $epoch !== $token(), YSCacheEarlyStore::tookAll() ], 'A mark that cannot be written clears the site' );
+    rmdir( $blocked );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, YSCacheEarlyStore::snapshot( $directory, $path ), $headers, $html, 600, 'd' ), 'Store the guest page again after the site-wide change' );
 
     // 審查修正：請求開始之後才發生的清除，代表 WordPress 可能讀到清除前的設定，不能寫入。
@@ -426,6 +488,17 @@ try {
     $raceSnapshot = YSCacheEarlyStore::snapshot( $directory, $race );
     expect_same( false, YSCacheEarlyStore::write( $directory, $host, $race, $raceSnapshot, $headers, $html, 600, 'd', '', microtime( true ) - 10 ), 'Refuse a render that started before the purge' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $race, $raceSnapshot, $headers, $html, 600, 'd', '', microtime( true ) + 2 ), 'Accept a render that started after the purge' );
+    // 系統時鐘走快時清除過、之後才調回來：標記的時間在未來，分不出是這次請求之前還是之後清除的。只有這一次不寫入，不必等到時鐘走到那個時間。
+    $raceKey = hash( 'sha256', YSCacheEarlyStore::groupPath( $race ) );
+    foreach ( [ 'the site' => '.epoch', 'the page' => substr( $raceKey, 0, 2 ) . '/' . $raceKey . '.generation' ] as $label => $mark ) {
+        $mark = $directory . '/' . $mark;
+        touch( $mark, time() + 3600 );
+        $write = static fn ( float $startedAt ): bool => YSCacheEarlyStore::write( $directory, $host, $race, $raceSnapshot, $headers, $html, 600, 'd', '', $startedAt );
+        expect_same( [ false, true ], [ $write( microtime( true ) + 2 ), $write( microtime( true ) + 3 ) ], 'A purge of ' . $label . ' that seems to be in the future holds back one render only' );
+        clearstatcache();
+        expect_same( [ true, false ], [ filemtime( $mark ) <= time(), $write( microtime( true ) - 10 ) ], 'and counts as a purge of ' . $label . ' at this moment' );
+        touch( $mark, time() - 60 );
+    }
 
     // 審查修正：每份項目記錄寫入時的安全政策雜湊，讀取器據此判斷標頭是否仍適用。
     $policy = str_repeat( 'b', 64 );

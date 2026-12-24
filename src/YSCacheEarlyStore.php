@@ -41,6 +41,8 @@ final class YSCacheEarlyStore {
     private const OLD_COPY_SECONDS = 15;
     /** 訪客命中時，隔這麼多秒才更新一次副本的修改時間。 */
     private const VALID_AGAIN_SECONDS = 5;
+    /** 見 tookAll()。 */
+    private static string $tookAll = '';
     /**
      * 這個請求正在重做的頁面：握著鎖的記號檔、副本的檔案、頁面的鍵與開始時的世代；refused 表示頁面可以存，只是這次沒寫成。
      *
@@ -505,6 +507,11 @@ final class YSCacheEarlyStore {
         foreach ( $markers as $marker ) {
             $info = self::stat( $marker );
             if ( $info !== false && $info['mtime'] >= $second ) {
+                // 時間在未來：清除之後系統時鐘往回調過，分不出是這次請求之前還是之後清除的。這一次不寫入；標記改成現在的時間，之後的請求
+                // 就能寫入，不必等到時鐘走到那個時間。
+                if ( $info['mtime'] > time() ) {
+                    @touch( $marker );
+                }
                 return true;
             }
         }
@@ -517,6 +524,7 @@ final class YSCacheEarlyStore {
 
     /** 清除路徑所屬的群組（含該路徑的所有分頁與裝置變體，見 purgeGroups()）。 */
     public static function invalidatePath( string $directory, string $path ): bool {
+        self::$tookAll = '';
         if ( ! self::validPathForInvalidation( $path ) ) {
             return false;
         }
@@ -525,6 +533,22 @@ final class YSCacheEarlyStore {
                 return false;
             }
         }
+        return true;
+    }
+
+    /**
+     * 最近一次 invalidatePath() 不只清了那一頁，而是清掉整個儲存區：'pages' 是逐頁清除的網址多到標記放不下，'folder' 是桶或標記寫不進去。
+     * 其他時候是空字串。YSCacheEarly::invalidate() 據此記進清除全站的清單（YSCacheClears）。
+     */
+    public static function tookAll(): string {
+        return self::$tookAll;
+    }
+
+    private static function takeAll( string $directory, string $reason ): bool {
+        if ( ! self::rotateEpoch( $directory ) ) {
+            return false;
+        }
+        self::$tookAll = $reason;
         return true;
     }
 
@@ -559,13 +583,16 @@ final class YSCacheEarlyStore {
         return self::locked( $directory, LOCK_EX, static function ( string $directory ) use ( $key ): bool {
             $bucket = $directory . '/' . substr( $key, 0, 2 );
             if ( ! self::createBucket( $bucket ) ) {
-                return self::rotateEpoch( $directory );
+                return self::takeAll( $directory, 'folder' );
             }
             $marker = $bucket . '/' . $key . '.generation';
             if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::limits()['markers'] ) {
-                // 桶裡的標記滿了：先回收超過最長效期（再加一小時）沒有更新的標記。在它之前寫入的項目都已過期，刪掉它不會讓舊副本
-                // 復活；之後寫入的項目世代對不上，最多多一次 MISS。寫入中的回應會在 write() 比對世代時被擋下。
-                $cutoff = time() - self::MAX_TTL - 3600;
+                // 桶裡的標記滿了：先回收用不到的。超過最長效期（再加一小時）沒有更新的，在它之前寫入的項目都已過期；比上一次全站清除早
+                // 一分鐘以上的（一分鐘留給往回調的時鐘），在它之前寫入的項目世代早就不同。刪掉它不會讓舊副本復活；之後寫入的項目世代
+                // 對不上，最多多一次 MISS。寫入中的回應會在 write() 比對世代時被擋下。少了第二種，一次更新上萬個商品的商店每滿一個桶就
+                // 再清一次全站。
+                $cleared = self::stat( $directory . '/.epoch' );
+                $cutoff = max( time() - self::MAX_TTL - 3600, $cleared !== false && $cleared['mtime'] <= time() ? $cleared['mtime'] - 60 : 0 );
                 foreach ( glob( $bucket . '/*.generation' ) ?: [] as $old ) {
                     $info = self::stat( $old );
                     if ( $info !== false && $info['mtime'] < $cutoff && self::safeEntry( $old, 0100000 ) ) {
@@ -575,7 +602,7 @@ final class YSCacheEarlyStore {
             }
             if ( self::stat( $marker ) === false && count( glob( $bucket . '/*.generation' ) ?: [] ) >= self::limits()['markers'] ) {
                 // 仍然是滿的：其餘標記可能還有對應的項目，不能直接遺忘，改為全站換代後再清空。
-                if ( ! self::rotateEpoch( $directory ) ) {
+                if ( ! self::takeAll( $directory, 'pages' ) ) {
                     return false;
                 }
                 foreach ( glob( $bucket . '/*.generation' ) ?: [] as $old ) {
@@ -585,7 +612,7 @@ final class YSCacheEarlyStore {
                 }
                 return true;
             }
-            return self::replace( $marker, bin2hex( random_bytes( 16 ) ) ) || self::rotateEpoch( $directory );
+            return self::replace( $marker, bin2hex( random_bytes( 16 ) ) ) || self::takeAll( $directory, 'folder' );
         } ) === true;
     }
 
@@ -802,7 +829,7 @@ final class YSCacheEarlyStore {
     private static function validFragments( string $json ): bool {
         // TranslatePress 的翻譯標記（#!trpst#…#!trpen#）只在它自己的輸出緩衝裡拿掉：帶著標記的內容是處理前的回應，不能送給訪客。
         if ( $json === '' || strlen( $json ) > self::MAX_HTML || self::responseNonce( $json ) ||
-            preg_match( '~\sdata-ys-ec-partition-(?:key|generation)\s*=~i', $json ) === 1 || str_contains( $json, '#!trpst#' ) || str_contains( $json, '#!trpen#' ) ) {
+            preg_match( '~data-ys-ec-partition-(?:key|generation)\s*=~i', $json ) === 1 || str_contains( $json, '#!trpst#' ) || str_contains( $json, '#!trpen#' ) ) {
             return false;
         }
         $data = json_decode( $json, true, 16 );

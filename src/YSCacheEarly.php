@@ -1073,8 +1073,7 @@ final class YSCacheEarly {
             delete_option( self::REATTACH_OPTION );
             return;
         }
-        if ( (int) $noted > time() - self::REATTACH_RETRY || self::directory() === ''
-            || ! ( defined( 'WP_CACHE' ) && WP_CACHE ) || self::host() === '' || YSCache::blockingCache( $settings ) !== '' ) {
+        if ( (int) $noted > time() - self::REATTACH_RETRY || ! self::attachable( $settings ) ) {
             return;
         }
         update_option( self::REATTACH_OPTION, time(), true );
@@ -1083,13 +1082,19 @@ final class YSCacheEarly {
         }
     }
 
+    /** 這個請求接得上 drop-in：WP_CACHE 已經開啟、不是多站台、有 HTTPS、用得了儲存區，也沒有另一個頁面快取在運作。 */
+    private static function attachable( array $settings ): bool {
+        return defined( 'WP_CACHE' ) && WP_CACHE && ! is_multisite() && self::host() !== '' && self::directory() !== '' && YSCache::blockingCache( $settings ) === '';
+    }
+
     /**
      * 資料庫裡的接回紀錄。卸下 drop-in 的命令列用不到網頁的物件快取（Redis）時，紀錄只寫進了資料庫，網頁讀到的自動載入選項裡沒有。只在網站有
-     * 物件快取、drop-in 該在卻不在時才查；沒有物件快取時，那份清單就是這個請求剛從資料庫讀的。
+     * 物件快取、drop-in 該在卻不在，而且這個請求接得上時才查：永遠接不上的網站（例如另一個外掛的 advanced-cache.php 在運作）不必每個請求
+     * 多一次查詢。沒有物件快取時，那份清單就是這個請求剛從資料庫讀的。
      */
     private static function storedNote( array $settings ): ?string {
         global $wpdb;
-        return wp_using_ext_object_cache() && self::wanted( $settings )
+        return wp_using_ext_object_cache() && self::wanted( $settings ) && self::attachable( $settings )
             ? $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::REATTACH_OPTION ) ) : null;
     }
 
@@ -1203,7 +1208,11 @@ final class YSCacheEarly {
             }
         }
         if ( $directory !== '' && ( $path === null ? YSCacheEarlyStore::invalidateAll( $directory ) : YSCacheEarlyStore::invalidatePath( $directory, $path ) ) ) {
-            if ( $path === null && class_exists( YSCacheClears::class ) ) {
+            // 清除一個路徑時，儲存區也可能不得不連全站一起清（YSCacheEarlyStore::tookAll()）：同樣記下。
+            if ( $path !== null ) {
+                $reason = is_callable( [ YSCacheEarlyStore::class, 'tookAll' ] ) ? YSCacheEarlyStore::tookAll() : '';
+            }
+            if ( ( $path === null || $reason !== '' ) && class_exists( YSCacheClears::class ) ) {
                 YSCacheClears::record( $reason );
             }
             return true;
@@ -1241,8 +1250,7 @@ final class YSCacheEarly {
      * 不能寫入時也不記錄（反正接不上，不必每 5 分鐘重試一次）。回傳是否記下了。
      */
     public static function attachIfDetached( array $settings ): bool {
-        if ( ! self::wanted( $settings ) || ! defined( 'WP_CACHE' ) || ! WP_CACHE || is_multisite() || self::host() === '' || self::owned()
-            || YSCache::blockingCache( $settings ) !== '' || self::directory() === '' || ! is_writable( WP_CONTENT_DIR ) ) {
+        if ( ! self::wanted( $settings ) || self::owned() || ! self::attachable( $settings ) || ! is_writable( WP_CONTENT_DIR ) ) {
             return false;
         }
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
@@ -1250,7 +1258,7 @@ final class YSCacheEarly {
         if ( is_link( $file ) || ( is_file( $file ) && filesize( $file ) > 0 ) ) {
             return false;
         }
-        if ( ! function_exists( 'wp_load_alloptions' ) || array_key_exists( self::REATTACH_OPTION, (array) wp_load_alloptions() ) ) {
+        if ( ! function_exists( 'wp_load_alloptions' ) || array_key_exists( self::REATTACH_OPTION, (array) wp_load_alloptions() ) || self::storedNote( $settings ) !== null ) {
             return false;
         }
         self::attachSoon();

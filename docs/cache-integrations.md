@@ -179,7 +179,7 @@ Callbacks of `ys_cache_allow_html` and `ys_cache_personal_response_cookies` run 
 
 Copies stay outside the web root, compressed with gzip. Each hit checks the copy's integrity hash and replays the compatible security headers of the original response.
 
-The early cache holds about 8,000 copies per site, and at most 1 GB. With a directory of your own (`YS_CACHE_STORAGE_ROOT`), it holds about 65,000 copies and at most 8 GB, because the server's temporary directory is often kept in memory. Each page has one copy for computers and one for phones, unless both share a copy. Every translated address, every separately cached query parameter value and every language that Linguise or GTranslate fetches adds more. When there is no room left, a new copy replaces the oldest ones: pages that are rarely visited are then rendered more often.
+The early cache holds about 8,000 copies per site, and at most 1 GB. With a directory of your own (`YS_CACHE_STORAGE_ROOT`), it holds about 65,000 copies and at most 8 GB, because the server's temporary directory is often kept in memory. Each page has one copy for computers and one for phones, unless both share a copy. Every translated address, every separately cached query parameter value and every language that Linguise or GTranslate fetches adds more. When there is no room left, a new copy replaces the oldest ones: pages that are rarely visited are then rendered more often. The early cache also remembers which pages were purged one by one. When more than about 10,000 different addresses are purged within half a day, for example by an import that updates every product, it starts over once and all pages are rendered again; with a directory of your own the number is about 50,000. The list under **Automatic purge** then says that too many pages were purged one by one.
 
 ### Lifetime
 
@@ -650,7 +650,7 @@ Password Protected、LightStart、Maintenance、Minimal Coming Soon 或 WP Maint
 
 快取存放在網站目錄外並以 gzip 壓縮。每次命中都會檢查完整性雜湊，並重播原始回應中相容的安全標頭。
 
-提前快取每個網站約可存放 8,000 份副本，最多 1 GB。用 `YS_CACHE_STORAGE_ROOT` 指定自己的目錄時，約可存放 65,000 份、最多 8 GB，因為伺服器的暫存目錄常常放在記憶體裡。每頁有電腦版與手機版各一份（共用同一份時只有一份），每個翻譯頁網址、每個另外快取的查詢參數值，以及 Linguise 或 GTranslate 抓取的每種語言都會再增加副本。沒有空間時，新的副本會取代最舊的副本，較少造訪的頁面因此會更常重新產生。
+提前快取每個網站約可存放 8,000 份副本，最多 1 GB。用 `YS_CACHE_STORAGE_ROOT` 指定自己的目錄時，約可存放 65,000 份、最多 8 GB，因為伺服器的暫存目錄常常放在記憶體裡。每頁有電腦版與手機版各一份（共用同一份時只有一份），每個翻譯頁網址、每個另外快取的查詢參數值，以及 Linguise 或 GTranslate 抓取的每種語言都會再增加副本。沒有空間時，新的副本會取代最舊的副本，較少造訪的頁面因此會更常重新產生。提前快取也會記住逐頁清除過哪些頁面：半天內清除超過大約 10,000 個不同的網址時（例如匯入時更新了所有商品），會全部重新開始一次，所有頁面都要再產生；指定自己的目錄時大約是 50,000 個。「自動清除」底下的清單會寫逐頁清除的頁面太多。
 
 #### 效期上限
 

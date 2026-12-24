@@ -171,8 +171,8 @@ try {
     ] as $uri => $target ) {
         foreach ( [ 'GET' => false, 'HEAD' => true ] as $method => $onlyHead ) {
             $moved = $fetch( $uri, [ 'Cookie: _ga=GA1.1.1.1; cookieyes-consent=consent:yes' ], $onlyHead );
-            expect_same( [ 301, 'https://' . $host . $target, 'HIT', 'early', 'private, no-cache', '' ],
-                [ $moved['status'], $header( $moved, 'location' ), $header( $moved, 'x-ys-cache' ), $header( $moved, 'x-ys-cache-engine' ), $header( $moved, 'cache-control' ), $moved['body'] ],
+            expect_same( [ 301, 'https://' . $host . $target, 'HIT', 'early', 'private, no-cache', '0', '' ],
+                [ $moved['status'], $header( $moved, 'location' ), $header( $moved, 'x-ys-cache' ), $header( $moved, 'x-ys-cache-engine' ), $header( $moved, 'cache-control' ), $header( $moved, 'x-accel-expires' ), $moved['body'] ],
                 'Redirect to the stored page without WordPress: ' . $method . ' ' . $uri );
         }
     }

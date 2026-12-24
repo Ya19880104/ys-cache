@@ -451,6 +451,12 @@ final class YSCacheStorage {
         return is_dir( $bucket ) && ! is_link( $bucket ) ? $bucket : '';
     }
 
+    /** 還在壽命之內。修改時間在未來一分鐘以上時（寫入後系統時鐘往回調過），說不出是多久以前寫的，當成過期。 */
+    private static function fresh( int $modified, int $ttl ): bool {
+        $age = time() - $modified;
+        return $age < $ttl && $age >= -60;
+    }
+
     public static function read( string $directory, string $key, int $ttl, ?int &$remaining = null ): ?string {
         $bucket = self::bucket( $directory, $key, false );
         if ( $bucket === '' ) {
@@ -459,7 +465,7 @@ final class YSCacheStorage {
         $file = $bucket . DIRECTORY_SEPARATOR . $key . '.html';
         clearstatcache( true, $file );
         $modified = is_link( $file ) ? false : @filemtime( $file );
-        if ( ! $modified || time() - $modified >= $ttl ) {
+        if ( ! $modified || ! self::fresh( $modified, $ttl ) ) {
             return null;
         }
         $html = @file_get_contents( $file, false, null, 0, self::MAX_BYTES + 1 );
@@ -509,7 +515,7 @@ final class YSCacheStorage {
                     $modified = @filemtime( $file );
                     $size = @filesize( $file );
                     $stale = $page
-                        ? ! $modified || time() - $modified >= $ttl || ! is_int( $size ) || $size === 0 || $size > self::MAX_BYTES
+                        ? ! $modified || ! self::fresh( $modified, $ttl ) || ! is_int( $size ) || $size === 0 || $size > self::MAX_BYTES
                         : $modified && time() - $modified >= 3600;
                     if ( $stale && @unlink( $file ) ) {
                         $removed++;

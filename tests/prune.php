@@ -52,13 +52,16 @@ namespace {
 
     // 用真的 write() 寫入，再調整修改時間。
     $keys = [];
-    foreach ( [ 'fresh', 'almost', 'exact', 'old' ] as $n => $name ) {
+    foreach ( [ 'fresh', 'almost', 'exact', 'old', 'ahead', 'future' ] as $n => $name ) {
         $keys[ $name ] = $key( 'a', $n );
         Storage::write( $directory, $keys[ $name ], '<html>' . $name . '</html>' );
     }
     touch( $page( $keys['almost'] ), time() - $ttl + 30 );
     touch( $page( $keys['exact'] ), time() - $ttl );
     touch( $page( $keys['old'] ), time() - 86400 );
+    // 系統時鐘走快時寫入、之後才調回來：說不出是多久以前寫的，超過一分鐘就當成沒有，不然會比設定的壽命多留那麼久。
+    touch( $page( $keys['ahead'] ), time() + 50 );
+    touch( $page( $keys['future'] ), time() + 3600 );
     // 另一頁寫入時比設定的壽命短（頁面裡的 nonce 較早失效）：修改時間已往前調，讀取時提早過期，清理也一樣。
     $keys['bucket-b'] = $key( 'b', 1 );
     Storage::write( $directory, $keys['bucket-b'], '<html>b</html>', $ttl );
@@ -107,8 +110,8 @@ namespace {
     }
     sort( $stale );
     sort( $kept );
-    expect_same( [ 'bucket-b', 'empty', 'exact', 'huge', 'old' ], $stale, 'The reader treats these as missing (expired, shortened, empty, over the size limit)' );
-    expect_same( [ 'almost', 'fresh', 'limit' ], $kept, 'And serves these' );
+    expect_same( [ 'bucket-b', 'empty', 'exact', 'future', 'huge', 'old' ], $stale, 'The reader treats these as missing (expired, shortened, empty, over the size limit, from the future)' );
+    expect_same( [ 'ahead', 'almost', 'fresh', 'limit' ], $kept, 'And serves these' );
 
     $removed = Storage::prune( $directory, $ttl, 1000.0 );
     $left = [];
@@ -119,7 +122,7 @@ namespace {
     }
     sort( $left );
     expect_same( $kept, $left, 'Prune removes exactly the pages the reader no longer serves' );
-    expect_same( 6, $removed, 'Five pages plus the old leftover temporary file' );
+    expect_same( 7, $removed, 'Six pages plus the old leftover temporary file' );
     foreach ( [ 'a/notes.txt', 'a/abc.html', 'a/.ys-new', 'early/00/' . str_repeat( 'a', 64 ) . '.page', 'tag-index.txt', 'ab/' . str_repeat( 'a', 64 ) . '.html', 'outside-target.txt' ] as $other ) {
         expect_same( true, is_file( $directory . '/' . $other ), 'Prune leaves ' . $other . ' alone' );
     }

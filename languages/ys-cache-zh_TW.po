@@ -2259,6 +2259,14 @@ msgid "content changed, and this site can only be purged as a whole"
 msgstr "內容改變，而這個網站只能整站清除"
 
 #: src/YSCacheClears.php:84
+msgid "too many pages were purged one by one"
+msgstr "逐頁清除的頁面太多"
+
+#: src/YSCacheClears.php:85
+msgid "a single page could not be purged in the cache folder"
+msgstr "快取資料夾裡清不掉單一頁面"
+
+#: src/YSCacheClears.php:84
 msgid "unknown"
 msgstr "原因不明"
 

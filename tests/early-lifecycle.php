@@ -163,7 +163,7 @@ namespace {
     }
 
     function is_multisite(): bool {
-        return false;
+        return $GLOBALS['multisite'] ?? false;
     }
 
     function wp_parse_url( string $url, int $component = -1 ) {
@@ -756,7 +756,26 @@ namespace {
         expect_same( 1, $GLOBALS['wpdb']->asked, 'nor when the early cache is not wanted' );
         Early::maybeUpgrade( $settings );
         expect_same( [ false, 2 ], [ Early::owned(), $GLOBALS['wpdb']->asked ], 'Without a record anywhere a missing drop-in is left alone' );
-        unset( $GLOBALS['external_cache'], $GLOBALS['wpdb'] );
+        // 這個請求本來就接不上時不問資料庫：這種網站（例如另一個外掛的 advanced-cache.php 在運作、網站位址沒有 HTTPS）每個請求都會走到這裡。
+        $GLOBALS['options'][ Early::REATTACH_OPTION ] = time() - 301;
+        foreach ( [ 'another page cache runs' => [ 'blocking', 'other-cache' ], 'the address has no HTTPS' => [ 'home_url_scheme', 'http' ], 'the site is a network' => [ 'multisite', true ] ] as $label => [ $name, $value ] ) {
+            $GLOBALS[ $name ] = $value;
+            Early::maybeUpgrade( $settings );
+            unset( $GLOBALS[ $name ] );
+            expect_same( [ false, 2 ], [ Early::owned(), $GLOBALS['wpdb']->asked ], 'Nothing is asked while ' . $label );
+        }
+        $setDirectory( '' );
+        Early::maybeUpgrade( $settings );
+        $setDirectory( null );
+        $resetStore();
+        expect_same( [ false, 2 ], [ Early::owned(), $GLOBALS['wpdb']->asked ], 'Nothing is asked without a cache folder' );
+        // 後台頁面：命令列剛卸下、紀錄只在資料庫時，不能把等待時間蓋成 0（下一個請求就會接上並清除全站）。
+        $noted = $GLOBALS['options'][ Early::REATTACH_OPTION ] = time() - 200;
+        expect_same( [ false, $noted, false ], [ Early::attachIfDetached( $settings ), $GLOBALS['options'][ Early::REATTACH_OPTION ], isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ],
+            'An administrator keeps the wait that only the database knows' );
+        unset( $GLOBALS['options'][ Early::REATTACH_OPTION ] );
+        expect_same( [ true, 0 ], [ Early::attachIfDetached( $settings ), $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null ], 'and without a record the next request may attach' );
+        unset( $GLOBALS['options'][ Early::REATTACH_OPTION ], $GLOBALS['alloptions'][ Early::REATTACH_OPTION ], $GLOBALS['external_cache'], $GLOBALS['wpdb'] );
         expect_same( true, Early::sync( $settings ), 'Attach for the following checks' );
         expect_same( true, Early::remove(), 'Detach again' );
         update_option( Early::REATTACH_OPTION, 0, true );
@@ -910,6 +929,26 @@ namespace {
             expect_same( [ true, $cleared, $cleared === 0 ], [ file_get_contents( $dropin ) === $code, \YangSheep\Cache\Database\YSCacheSettingsRepo::$purges - $purges,
                 Store::snapshot( $directory, $path ) === $before ], 'An update ' . $label );
             expect_same( $cleared ? [ 'updated' ] : [], \YangSheep\Cache\YSCacheClears::$records, 'The reason of an update ' . $label );
+        }
+
+        // 清除一頁時儲存區不得不連全站一起清（逐頁清除的標記滿了，或寫不進去）：也記下，原因是儲存區說的那一種。只清一頁的不記。
+        $group = hash( 'sha256', Store::groupPath( '/one-more-page/' ) );
+        $bucket = $directory . '/' . substr( $group, 0, 2 );
+        foreach ( [ 'a purged page' => [ null, [] ], 'too many purged pages' => [ 256, [ 'pages' ] ], 'a page whose mark cannot be written' => [ 0, [ 'folder' ] ], 'the next page' => [ null, [] ] ] as $label => [ $marks, $records ] ) {
+            is_dir( $bucket ) || mkdir( $bucket, 0700 );
+            array_map( 'unlink', glob( $bucket . '/*.generation' ) ?: [] );
+            for ( $i = 0; $i < (int) $marks; $i++ ) {
+                file_put_contents( $bucket . '/' . substr( $group, 0, 2 ) . hash( 'sha256', 'mark ' . $i ) . '.generation', md5( (string) $i ) );
+            }
+            if ( $marks === 0 ) {
+                mkdir( $bucket . '/' . $group . '.generation' );
+            }
+            $before = Store::snapshot( $directory, '/' );
+            \YangSheep\Cache\YSCacheClears::$records = [];
+            expect_same( [ true, $records !== [], $records ], [ Early::invalidate( '/one-more-page/' ), Store::snapshot( $directory, '/' ) !== $before, \YangSheep\Cache\YSCacheClears::$records ], 'The list after ' . $label );
+            if ( $marks === 0 ) {
+                rmdir( $bucket . '/' . $group . '.generation' );
+            }
         }
 
         // 語言建議清單：這次請求沒有載入 TranslatePress 或 YS TP Addons 時沿用最近一次算出的清單，drop-in 不會來回改寫、清除全站。

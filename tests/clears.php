@@ -247,6 +247,12 @@ namespace {
     expect_same( false, isset( $options[ YSCacheClears::OPTION ] ), 'Deactivation leaves nothing behind, not even when the request goes on to clear the site' );
     expect_same( 1, preg_match( '~register_deactivation_hook\( __FILE__, static function \(\): void \{[^}]*YSCacheClears::forget\(\);~', (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' ) ),
         'The plugin forgets the list when it is deactivated' );
+    // 退回舊版的那幾秒，OPcache 裡的新設定頁與主檔案可能配上沒有這個類別的舊資料夾：少一段清單，頁面和停用都照常完成。
+    foreach ( [ 'ys-cache.php' => 'YSCacheClears::forget()', 'templates/admin/settings.php' => 'YSCacheClears::recent()' ] as $file => $call ) {
+        $code = (string) file_get_contents( dirname( __DIR__ ) . '/' . $file );
+        $guard = strpos( $code, 'class_exists( \YangSheep\Cache\YSCacheClears::class )' );
+        expect_same( [ 1, true ], [ substr_count( $code, $call ), $guard !== false && $guard < strpos( $code, $call ) && strpos( $code, $call ) - $guard < 120 ], $file . ' asks whether the list exists' );
+    }
 
     // 給人看的說明。
     foreach ( [
@@ -259,6 +265,8 @@ namespace {
         [ 'rules', 'visitor', 1, '2026-12-24 07:44 — the cache rules or the languages of the site changed (request without sign-in)' ],
         [ 'attached', 'visitor', 1, '2026-12-24 07:44 — advanced-cache.php was put back (request without sign-in)' ],
         [ 'content', 'user', 1, '2026-12-24 07:44 — content changed, and this site can only be purged as a whole (signed-in user)' ],
+        [ 'pages', 'cron', 1, '2026-12-24 07:44 — too many pages were purged one by one (WP-Cron)' ],
+        [ 'folder', 'cli', 1, '2026-12-24 07:44 — a single page could not be purged in the cache folder (command line)' ],
         [ 'everywhere popup faq', 'user', 1, '2026-12-24 07:44 — content that most pages show changed: popup faq (signed-in user)' ],
         [ '', 'visitor', 1, '2026-12-24 07:44 — unknown (request without sign-in)' ],
         [ 'a', 'something new', 1, '2026-12-24 07:44 — a (something new)' ],
