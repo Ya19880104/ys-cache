@@ -75,6 +75,8 @@ final class YSCache {
     private static array $viewed = [];
     /** 同一次渲染出現過的每一份清單：訪客送來的，與外掛加上目前的商品之後的。 */
     private static array $viewedLists = [];
+    /** 一份清單最多比這麼多次（printsInOrder()）。 */
+    private const VIEWED_CHECKS = 50000;
     /**
      * 清單裡兩個編號之間的部分（1 到 16 個字）加上後面的編號。網址（%2C，網址裡的網址是 %252C）、HTML（&#039;）與 JSON（\u0022）的跳脫各算一個字，
      * 裡面的數字才不會被當成編號。
@@ -1180,10 +1182,15 @@ final class YSCache {
     /**
      * 這些編號照順序印在一起。編號不組進正則表達式：每位訪客的清單都不同，而 PHP 的每個行程保留最近 4,096 個編譯過的表達式，清單有 15 件時
      * 每個行程會多佔約 90 MB（不算在 memory_limit 裡）。
+     * 清單是訪客送來的，可以刻意排得讓頁面上的每個數字都比到底：比了 VIEWED_CHECKS 次還沒有結果，就當作印出來了，這一頁不存。
      */
     private static function printsInOrder( string $html, array $ids ): bool {
         $first = (string) array_shift( $ids );
+        $checks = 0;
         for ( $start = strpos( $html, $first ); $start !== false; $start = strpos( $html, $first, $start + 1 ) ) {
+            if ( ++$checks > self::VIEWED_CHECKS ) {
+                return true;
+            }
             // 前面緊接著數字：是更長的編號的後半段，除非那個數字屬於跳脫（%22、\u0022）。
             if ( $start > 0 && ctype_digit( $html[ $start - 1 ] ) &&
                 preg_match( '~(?:%(?:25)*(?:\d[\dA-F]|[A-F]\d)|\\\\u[\dA-F]{4})\z~i', substr( $html, max( 0, $start - 12 ), min( 12, $start ) ) ) !== 1 ) {
@@ -1191,6 +1198,7 @@ final class YSCache {
             }
             $end = $start + strlen( $first );
             foreach ( $ids as $id ) {
+                ++$checks;
                 if ( preg_match( self::NEXT_IN_LIST, $html, $next, 0, $end ) !== 1 || $next[1] !== $id ) {
                     continue 2;
                 }
