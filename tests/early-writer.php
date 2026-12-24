@@ -90,12 +90,21 @@ namespace {
         }
         // 寫入端用自己的回呼（YSCache::skipPixelSession）；預載與其他外掛加上的 __return_true 不能被它撤掉。
         function remove_filter( string $hook, $callback, ...$args ) {
+            if ( $hook === 'wp_redirect' ) {
+                $kept = array_filter( $GLOBALS['fixture_redirect_filters'][ $args[0] ?? 10 ] ?? [], static fn ( $one ): bool => $one !== $callback );
+                $GLOBALS['fixture_redirect_filters'][ $args[0] ?? 10 ] = $kept;
+            }
             if ( $hook === 'pys_skip_session' ) {
                 header( $callback === [ 'YangSheep\Cache\YSCache', 'skipPixelSession' ] ? 'X-Fixture-Pys-Skip-Session-Removed: yes' : 'X-Fixture-Pys-Foreign-Filter-Removed: yes' );
             }
             return true;
         }
+        // wp_redirect 的回呼照優先序記下來，供 wp_redirect() 使用（結尾斜線的測試）。
         function add_filter( string $hook, $callback, ...$args ) {
+            if ( $hook === 'wp_redirect' ) {
+                $GLOBALS['fixture_redirect_filters'][ $args[0] ?? 10 ][] = $callback;
+                ksort( $GLOBALS['fixture_redirect_filters'] );
+            }
             if ( $hook === 'pys_skip_session' ) {
                 header( 'X-Fixture-Pys-Skip-Session: ' . ( $callback === [ 'YangSheep\Cache\YSCache', 'skipPixelSession' ] ? 'yes' : 'other' ) );
             }
@@ -156,6 +165,34 @@ namespace {
             }
         }
         function is_user_logged_in() { return $GLOBALS['path'] === '/logged-in/'; }
+        // 結尾斜線（/slash-*）：WordPress 的 redirect_canonical()。只問（第二個參數是 false）時回傳會轉去的網址，不轉時是 null。
+        if ( str_starts_with( $path, '/slash-' ) || $path === '/' ) {
+            function has_action( string $hook, $callback = false ) {
+                return $hook === 'template_redirect' && $callback === 'redirect_canonical' && ! str_starts_with( $GLOBALS['path'], '/slash-unhooked' ) ? 10 : false;
+            }
+            function wp_redirect( string $location, int $status = 302 ): bool {
+                foreach ( array_merge( ...array_values( $GLOBALS['fixture_redirect_filters'] ?? [] ) ) as $callback ) {
+                    $location = $callback( $location, $status );
+                }
+                header( 'Location: ' . $location, true, $status );
+                return true;
+            }
+            function redirect_canonical( $requested = null, $redirect = true ) {
+                fixture_log( 'canonical ' . $requested . ' ' . json_encode( $redirect ) );
+                $case = trim( $GLOBALS['path'], '/' );
+                if ( $case === 'slash-cancelled' ) {
+                    return null; // 外掛的篩選器取消了轉址（YS CART 的商品頁）。
+                }
+                if ( $case === 'slash-fails' ) {
+                    throw new TypeError( 'fixture: a redirect_canonical callback failed' );
+                }
+                if ( $case === 'slash-redirects' ) {
+                    wp_redirect( home_url( $GLOBALS['path'] ), 301 ); // 外掛在篩選器裡自己轉址就結束。
+                    exit;
+                }
+                return home_url( $case === 'slash-elsewhere' ? '/somewhere-else/' : $GLOBALS['path'] );
+            }
+        }
         function wp_is_mobile() { return false; }
         function is_404() { return in_array( $GLOBALS['path'], [ '/missing/', '/viewed-missing/' ], true ); }
         function is_search() { return ( isset( $_GET['s'] ) && ! isset( $_SERVER['HTTP_X_FIXTURE_NO_SEARCH'] ) ) || str_starts_with( $GLOBALS['path'], '/search/' ); }
@@ -1116,6 +1153,10 @@ namespace {
             }
         }
         $cache->serveOrCapture( 'fixture-template.php' );
+        if ( $path === '/slash-late-redirect/' ) {
+            wp_redirect( home_url( '/somewhere-else/' ) ); // 佈景的樣板自己轉址。
+            return;
+        }
         if ( isset( $_SERVER['HTTP_X_FIXTURE_NONCE'] ) ) {
             [ $nonceAction, $nonceLife ] = explode( '=', (string) $_SERVER['HTTP_X_FIXTURE_NONCE'] );
             $GLOBALS['fixture_nonce_lives'][ $nonceAction ] = (int) $nonceLife;
@@ -1635,6 +1676,35 @@ namespace {
             [ $redirect['status'], $header( $redirect, 'location' ), $header( $redirect, 'x-fixture-redirect-filter' ) ], 'Restore tracking parameters on same-site redirects' );
         expect_same( [ 'https://' . FIXTURE_HOST . '/redirect-target/', '' ], [ $header( $fetch( '/redirect-canonical/' ), 'location' ), $header( $fetch( '/redirect-canonical/' ), 'x-fixture-redirect-filter' ) ],
             'Leave redirects alone when nothing was stripped' );
+
+        // 只差結尾斜線的網址（/slash-page 而不是 /slash-page/）：寫入時問 WordPress 會不會從那裡轉到這一頁，會的話讀取器之後直接回 301。
+        // 兩種固定網址（有或沒有結尾斜線）都一樣；WordPress 回傳的百分比編碼大小寫不影響。
+        file_put_contents( $root . '/events.log', '' );
+        foreach ( [ '/slash-page/' => '/slash-page', '/slash-none' => '/slash-none/', '/slash-%E8%82%A5%E7%9A%82/' => '/slash-%E8%82%A5%E7%9A%82' ] as $page => $typed ) {
+            expect_same( 'MISS', $header( $fetch( $page ), 'x-ys-cache' ), 'Render ' . $page );
+            $moved = $fetch( $typed . '?utm_source=fb' );
+            expect_same( [ 301, 'https://' . FIXTURE_HOST . $page . '?utm_source=fb', 'HIT' ], [ $moved['status'], $header( $moved, 'location' ), $header( $moved, 'x-ys-cache' ) ],
+                'The reader redirects the other slash: ' . $typed );
+        }
+        expect_same( "canonical https://" . FIXTURE_HOST . "/slash-page false\ncanonical https://" . FIXTURE_HOST . "/slash-none/ false\ncanonical https://" . FIXTURE_HOST . "/slash-%e8%82%a5%e7%9a%82 false\n",
+            (string) file_get_contents( $root . '/events.log' ), 'Ask WordPress once per stored page, without redirecting' );
+        // 其他情況不標記，那個網址照舊由 WordPress 回答；頁面本身照常產生、照常存下來。
+        foreach ( [ 'cancelled' => 'a plugin cancels the redirect', 'elsewhere' => 'WordPress redirects elsewhere', 'unhooked' => 'the site turned the redirect off',
+            'fails' => 'a plugin callback fails', 'redirects' => 'a plugin redirects by itself while it is only asked' ] as $case => $label ) {
+            $rendered = $fetch( '/slash-' . $case . '/' );
+            expect_same( [ 200, 'MISS', '', true ], [ $rendered['status'], $header( $rendered, 'x-ys-cache' ), $header( $rendered, 'location' ), is_array( $stored( '/slash-' . $case . '/' ) ) ], 'Store the page as usual when ' . $label );
+            $asked = $fetch( '/slash-' . $case );
+            expect_same( 'miss', $header( $asked, 'x-ys-cache-early' ), 'Leave the other slash to WordPress when ' . $label );
+        }
+        // 問過之後，網站自己的轉址照常送出。
+        $late = $fetch( '/slash-late-redirect/' );
+        expect_same( [ 302, 'https://' . FIXTURE_HOST . '/somewhere-else/' ], [ $late['status'], $header( $late, 'location' ) ], 'A template that redirects still can' );
+        // 另外快取的參數、首頁：不問。
+        file_put_contents( $root . '/events.log', '' );
+        expect_same( [ 'MISS', 'miss', '' ], [ $header( $fetch( '/slash-query/?color=red' ), 'x-ys-cache' ), $header( $fetch( '/slash-query?color=red' ), 'x-ys-cache-early' ), (string) file_get_contents( $root . '/events.log' ) ],
+            'Do not ask for a page with a content parameter' );
+        expect_same( [ 'MISS', '' ], [ $header( $fetch( '/', [ 'X-YS-Cache-Preload: fixture' ] ), 'x-ys-cache' ), (string) file_get_contents( $root . '/events.log' ) ], 'The home page has no other form' );
+        expect_same( false, str_contains( (string) file_get_contents( $root . '/server.log' ), 'fixture: a redirect_canonical callback failed' ), 'A failing callback is not an error of the page' );
 
         // YS CART 的 ?product=、?ys_ec_cat=、?ys_ec_page= 與設定的參數：依參數值各存一份。
         foreach ( [

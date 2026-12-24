@@ -42,8 +42,9 @@ if ( isset( $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] ) ) {
     }
 }
 $levels = ob_get_level();
-$read = require dirname( __DIR__, 2 ) . '/templates/early-cache.php';
-$read( [
+// YS_TEST_READER：換成另一個資料夾裡的讀取器（新的讀取器配舊的類別）。
+$read = require ( getenv( 'YS_TEST_READER' ) ?: dirname( __DIR__, 2 ) ) . '/templates/early-cache.php';
+$read( ( isset( $_SERVER['HTTP_X_TEST_SERVE_CARTS'] ) ? [ 'deny_cookies' => YangSheep\Cache\YSCacheEarlyRequest::DENY_COOKIES ] : [] ) + [
     'directory'     => (string) getenv( 'YS_TEST_DIRECTORY' ),
     'host'          => (string) getenv( 'YS_TEST_HOST' ),
     'policy_file'   => (string) getenv( 'YS_TEST_POLICY' ),

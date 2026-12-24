@@ -962,6 +962,34 @@ final class YSCacheIntegrations {
 		}
 	}
 
+	/**
+	 * 只差結尾斜線的那個網址（/product/soap 對 /product/soap/），WordPress 會不會 301 轉到這一頁。會的話，讀取器之後直接回這個轉址，
+	 * 不必每次為了它載入 WordPress（YSCacheEarlyStore::otherSlash()）。用 WordPress 自己檢查「轉過去之後還會不會再轉」的問法：
+	 * redirect_canonical( 網址, false ) 只回答、不轉址，外掛的 redirect_canonical 篩選器照樣參與（例如 YS CART 的商品頁不讓它轉）。
+	 * 在主查詢之後、樣板輸出之前呼叫：它看的是這次請求找到的內容。
+	 *
+	 * @param string $url 這一頁的網址（標準路徑，沒有查詢字串）。
+	 */
+	public static function redirectsOtherSlash( string $url ): bool {
+		$bare = rtrim( $url, '/' );
+		if ( ! function_exists( 'redirect_canonical' ) || has_action( 'template_redirect', 'redirect_canonical' ) === false ) {
+			return false;
+		}
+		// 外掛在那個篩選器裡自己轉址就結束的話，會把這一頁轉到它自己：不讓它送出，當作不會轉。
+		$refuse = static function (): void {
+			throw new \RuntimeException( 'Only asking' );
+		};
+		add_filter( 'wp_redirect', $refuse, PHP_INT_MIN );
+		try {
+			$target = redirect_canonical( $bare === $url ? $url . '/' : $bare, false );
+			return is_string( $target ) && YSCacheEarlyStore::canonicalPath( $target ) === $url;
+		} catch ( \Throwable $failure ) {
+			return false;
+		} finally {
+			remove_filter( 'wp_redirect', $refuse, PHP_INT_MIN );
+		}
+	}
+
 	private static function usesTranslatePressAutomaticDetection(): bool {
 		return class_exists( '\TRP_IN_Automatic_Language_Detection' ) || class_exists( '\TRP_Automatic_Language_Detection' );
 	}

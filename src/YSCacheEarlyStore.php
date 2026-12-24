@@ -172,9 +172,10 @@ final class YSCacheEarlyStore {
      * @param float|null $startedAt 請求開始時間（REQUEST_TIME_FLOAT）。之後若有清除，WordPress 可能已讀入清除前的設定，不寫入。
      * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組（搜尋結果除外）。
      * @param array      $language  這一頁的語言依訪客的偏好決定時，讀取器送出前要比對的資料（YSCacheIntegrations::languagePreference()）。
+     * @param bool       $slash     只差結尾斜線的那個網址，WordPress 會轉到這一頁（YSCacheIntegrations::redirectsOtherSlash()）。
      */
-    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [] ): bool {
-        $record = self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language );
+    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [], bool $slash = false ): bool {
+        $record = self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language, $slash );
         if ( $record === null ) {
             return false;
         }
@@ -252,7 +253,7 @@ final class YSCacheEarlyStore {
      *
      * @return array{0:string,1:string,2:string,3:string}|null
      */
-    private static function record( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy, string $query, array $language ): ?array {
+    private static function record( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy, string $query, array $language, bool $slash = false ): ?array {
         // 迷你購物車片段（FRAGMENTS_QUERY）是 JSON，其他一律是完整 HTML：兩種內容只能存在各自的鍵底下。
         $fragments = $query === self::FRAGMENTS_QUERY;
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
@@ -276,13 +277,14 @@ final class YSCacheEarlyStore {
         }
         $host = strtolower( $host );
         $now = time();
-        // 沒有參數、語言與訪客無關、沒有協商的項目不寫 query、language 與 negotiated 欄位，與舊版寫入的項目格式相同。
+        // 沒有參數、語言與訪客無關、沒有協商、WordPress 不轉結尾斜線的項目不寫 query、language、negotiated 與 slash 欄位，與舊版寫入的
+        // 項目格式相同。
         $metadata = json_encode( [
             'format' => self::FORMAT,
             'host' => $host,
             'path' => $path,
         ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) +
-            ( $negotiated ? [ 'negotiated' => true ] : [] ) + [
+            ( $negotiated ? [ 'negotiated' => true ] : [] ) + ( $slash ? [ 'slash' => true ] : [] ) + [
             'variant' => $variant,
             'generation' => $snapshot,
             'created' => $now,
@@ -407,12 +409,29 @@ final class YSCacheEarlyStore {
      * 只讀第一行的中繼資料，不讀也不驗證內容；送出前仍由 read() 完整檢查。
      */
     public static function cached( string $directory, string $host, string $path, string $variant, ?string $policy = null, string $query = '' ): bool {
+        return self::current( $directory, $host, $path, $variant, $policy, $query ) !== null;
+    }
+
+    /**
+     * 沒有存這個網址，但只差結尾斜線的那一頁存著、還有效，而且寫入時 WordPress 說會從這個網址轉過去：回傳那一頁的路徑。語言依訪客的偏好
+     * 決定的頁面除外：WordPress 可能轉到另一個語言。
+     */
+    public static function otherSlash( string $directory, string $host, string $path, string $variant ): ?string {
+        // 首頁沒有另一種寫法：拿掉斜線就不是路徑了，current() 不會有它。
+        $bare = rtrim( $path, '/' );
+        $other = $bare === $path ? $path . '/' : $bare;
+        $data = self::current( $directory, $host, $other, $variant );
+        return ( $data['slash'] ?? false ) === true && ( $data['language'] ?? [] ) === [] ? $other : null;
+    }
+
+    /** 目前有效的項目的中繼資料（見 cached()）；沒有、過期或已被清除時回傳 null。 */
+    private static function current( string $directory, string $host, string $path, string $variant, ?string $policy = null, string $query = '' ): ?array {
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) || ! self::validCacheQuery( $query ) ) {
-            return false;
+            return null;
         }
         $directory = self::directory( $directory );
         if ( $directory === null ) {
-            return false;
+            return null;
         }
         $host = strtolower( $host );
         $path = self::canonicalPath( $path );
@@ -424,7 +443,7 @@ final class YSCacheEarlyStore {
             && ( $data['path'] ?? null ) === $path && ( $data['query'] ?? '' ) === $query && ( $data['variant'] ?? null ) === $variant
             && is_int( $data['expires'] ?? null ) && $data['expires'] > $now && $data['expires'] <= $now + self::MAX_TTL
             && is_array( $data['generation'] ?? null ) && $data['generation'] === self::generations( $directory, $path, $query )
-            && ( $policy === null || ( $data['policy'] ?? null ) === $policy );
+            && ( $policy === null || ( $data['policy'] ?? null ) === $policy ) ? $data : null;
     }
 
     private static function readEntry( string $directory, string $host, string $path, string $variant, string $query, string $key, bool $visitor = false ): ?array {

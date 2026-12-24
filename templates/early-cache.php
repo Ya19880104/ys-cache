@@ -157,6 +157,20 @@ return static function ( $config = null ): void {
             YSCacheEarlyRequest::storablePage( $_SERVER, $config, (string) $request['path'] ) && YSCacheEarlyRequest::strippable( $_SERVER, $_COOKIE, $config, (string) $request['path'] ) ] );
     }
     if ( $entry === null ) {
+        // 網址只差結尾斜線（/product/soap 而不是 /product/soap/）：WordPress 會載入全部外掛，只為了回一個 301。那一頁就在快取裡、寫入時
+        // WordPress 也說會這樣轉的話，在這裡回同樣的 301。路徑與查詢字串照訪客送來的寫法，主機用設定的。
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的儲存區類別。
+        if ( $copy[4] === '' && ! YSCacheEarlyRequest::dataRequest( $_SERVER ) && is_callable( [ YSCacheEarlyStore::class, 'otherSlash' ] )
+            && ( $other = YSCacheEarlyStore::otherSlash( ...array_slice( $copy, 0, 4 ) ) ) !== null ) {
+            $parts = explode( '?', (string) ( $_SERVER['REQUEST_URI'] ?? '' ), 2 );
+            header( 'Cache-Control: private, no-cache', true );
+            header( 'X-Accel-Expires: 0', true );
+            header( 'X-YS-Cache: HIT', true );
+            header( 'X-YS-Cache-Engine: early', true );
+            header( 'Location: https://' . $config['host'] . ( str_ends_with( $other, '/' ) ? $parts[0] . '/' : rtrim( $parts[0], '/' ) )
+                . ( ( $parts[1] ?? '' ) === '' ? '' : '?' . $parts[1] ), true, 301 );
+            exit;
+        }
         $handoff( 'miss' );
         return;
     }

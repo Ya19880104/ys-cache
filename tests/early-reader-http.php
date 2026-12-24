@@ -48,6 +48,14 @@ try {
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/actor/', YSCacheEarlyStore::snapshot( $directory, '/actor/' ), [ ...$headers, 'Vary: Accept' ], $html, 600, 'd', hash_file( 'sha256', $policy ) ),
         'Seed a page that negotiates by the Accept header' );
 
+    // 結尾斜線不同的網址，WordPress 會轉到這一頁（寫入時問過 WordPress，write() 的最後一個參數）。
+    foreach ( [ '/product/soap/', '/product/%e8%82%a5%e7%9a%82/', '/no-slash-site' ] as $path ) {
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, YSCacheEarlyStore::snapshot( $directory, $path ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '', [], true ),
+            'Seed a page that WordPress redirects the other slash to: ' . $path );
+    }
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/preferred/', YSCacheEarlyStore::snapshot( $directory, '/preferred/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '',
+        [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ], true ), 'Seed one whose language depends on the visitor' );
+
     $fragments = (string) json_encode( [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content">' . str_repeat( 'No products in the cart. ', 40 ) . '</div>' ], 'cart_hash' => '' ] );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/', YSCacheEarlyStore::snapshot( $directory, '/' ), [ 'Content-Type: application/json; charset=UTF-8' ], $fragments, 600, 'd', hash_file( 'sha256', $policy ), null,
         YSCacheEarlyStore::FRAGMENTS_QUERY ), 'Seed the mini-cart fragments of an empty cart' );
@@ -60,7 +68,7 @@ try {
         'YS_TEST_BIG_FILE' => $root . '/big.zip',
     ] );
     // 各種 php.ini 設定各開一個伺服器；請求的 Host 一律是設定的主機。
-    $serve = static function ( string $address, array $ini = [] ) use ( &$servers, $root, $env ): void {
+    $serve = static function ( string $address, array $ini = [] ) use ( &$servers, $root, &$env ): void {
         $options = [];
         foreach ( $ini as $setting ) {
             array_push( $options, '-d', $setting );
@@ -151,6 +159,66 @@ try {
 
     $tracked = $fetch( '/hello/?utm_source=fb&fbclid=abc', [ 'Cookie: _ga=GA1.1.1.1; PHPSESSID=abc; pys_first_visit=1' ] );
     expect_same( 'HIT', $header( $tracked, 'x-ys-cache' ), 'Serve ad landings with analytics cookies' );
+
+    // 網址只差結尾斜線、存好的那一頁就在快取裡：讀取器自己回 301，和 WordPress 會做的一樣，但不必載入 WordPress（每次一秒以上）。
+    // 查詢字串原樣帶過去；路徑保留訪客打的寫法。
+    foreach ( [
+        '/product/soap'                                      => '/product/soap/',
+        '/product/soap?utm_source=fb&gclid=a%20b'            => '/product/soap/?utm_source=fb&gclid=a%20b',
+        '/product/soap?&fbclid=abc&'                         => '/product/soap/?&fbclid=abc&',
+        '/product/%E8%82%A5%E7%9A%82'                        => '/product/%E8%82%A5%E7%9A%82/',
+        '/no-slash-site/?utm_medium=email'                   => '/no-slash-site?utm_medium=email',
+    ] as $uri => $target ) {
+        foreach ( [ 'GET' => false, 'HEAD' => true ] as $method => $onlyHead ) {
+            $moved = $fetch( $uri, [ 'Cookie: _ga=GA1.1.1.1; cookieyes-consent=consent:yes' ], $onlyHead );
+            expect_same( [ 301, 'https://' . $host . $target, 'HIT', 'early', 'private, no-cache', '' ],
+                [ $moved['status'], $header( $moved, 'location' ), $header( $moved, 'x-ys-cache' ), $header( $moved, 'x-ys-cache-engine' ), $header( $moved, 'cache-control' ), $moved['body'] ],
+                'Redirect to the stored page without WordPress: ' . $method . ' ' . $uri );
+        }
+    }
+    expect_same( 'HIT', $header( $fetch( '/product/soap/' ), 'x-ys-cache' ), 'The page itself is served as before' );
+    // 「對購物車內有商品的顧客也送出快取頁面」開著時，他們也直接轉；關著時照舊進 WordPress。
+    $cart = 'Cookie: woocommerce_items_in_cart=1; woocommerce_cart_hash=abc; wp_woocommerce_session_abc=x';
+    expect_same( [ 301, 'HIT' ], [ $fetch( '/product/soap', [ $cart, 'X-Test-Serve-Carts: 1' ] )['status'], $header( $fetch( '/product/soap', [ $cart, 'X-Test-Serve-Carts: 1' ] ), 'x-ys-cache' ) ],
+        'Customers with a cart are redirected while they are served cached pages' );
+    expect_same( [ 200, 'WORDPRESS', 'cookie' ], [ $fetch( '/product/soap', [ $cart ] )['status'], $fetch( '/product/soap', [ $cart ] )['body'], $header( $fetch( '/product/soap', [ $cart ] ), 'x-ys-cache-early' ) ],
+        'Customers with a cart go to WordPress while they are not' );
+    // 其他情況照舊交給 WordPress：寫入時 WordPress 沒有說會轉、只有另外快取的參數那一份、不是頁面的參數、登入的人、要 JSON 的請求、
+    // 語言依訪客的偏好決定的頁面、沒有存那一頁。
+    foreach ( [
+        '/hello'                       => [ [], 'miss' ],
+        '/shop?product=abc-soap'       => [ [], 'miss' ],
+        '/product/soap?product=x'      => [ [], 'miss' ],
+        '/product/soap?add-to-cart=12' => [ [], 'query' ],
+        '/product/soap?a'              => [ [], 'query' ],
+        '/product/soap'                => [ [ 'Cookie: wordpress_logged_in_abc=1' ], 'cookie' ],
+        '/product/soap?utm_source=x'   => [ [ 'Accept: application/json, text/plain, */*' ], 'miss' ],
+        '/preferred'                   => [ [], 'miss' ],
+        '/product/unknown'             => [ [], 'miss' ],
+    ] as $uri => [ $sent, $reason ] ) {
+        $left = $fetch( $uri, $sent );
+        expect_same( [ 200, 'WORDPRESS', $reason ], [ $left['status'], $left['body'], $header( $left, 'x-ys-cache-early' ) ], 'Leave the other slash to WordPress: ' . $uri . ' ' . implode( $sent ) );
+    }
+    // 更新外掛的那幾秒，OPcache 裡可能還是舊版的儲存區類別，它不認得這種轉址：照舊交給 WordPress，沒有 PHP 錯誤。
+    foreach ( [ 'templates', 'src' ] as $folder ) {
+        mkdir( $root . '/mixed/' . $folder, 0700, true );
+    }
+    foreach ( [ 'templates/early-cache.php', 'src/YSCacheEarlyRequest.php', 'src/YSCacheEarlyOutput.php' ] as $file ) {
+        copy( dirname( __DIR__ ) . '/' . $file, $root . '/mixed/' . $file );
+    }
+    $current = (string) file_get_contents( dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php' );
+    file_put_contents( $root . '/mixed/src/YSCacheEarlyStore.php', str_replace( 'function otherSlash(', 'function renamed(', $current, $renamed ) );
+    $probe = stream_socket_server( 'tcp://127.0.0.1:0' );
+    $older = stream_socket_get_name( $probe, false );
+    fclose( $probe );
+    $env['YS_TEST_READER'] = $root . '/mixed';
+    $serve( $older, [ 'log_errors=1', 'display_errors=0', 'error_log=' . $root . '/mixed.log' ] );
+    unset( $env['YS_TEST_READER'] );
+    expect_same( [ 1, 200, 'WORDPRESS', 'miss', 'HIT', '' ], [ $renamed, $fetch( '/product/soap', [], false, $older )['status'], $fetch( '/product/soap', [], false, $older )['body'],
+        $header( $fetch( '/product/soap', [], false, $older ), 'x-ys-cache-early' ), $header( $fetch( '/product/soap/', [], false, $older ), 'x-ys-cache' ), trim( (string) @file_get_contents( $root . '/mixed.log' ) ) ],
+        'The new reader together with the store class of the previous version' );
+    expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, '/product/soap/' ), 'Purge the page' );
+    expect_same( [ 200, 'WORDPRESS', 'miss' ], [ $fetch( '/product/soap' )['status'], $fetch( '/product/soap' )['body'], $header( $fetch( '/product/soap' ), 'x-ys-cache-early' ) ], 'A purged page may have moved: ask WordPress' );
 
     // 依請求的類型協商的頁面：瀏覽器照常命中。JSON、XML 請求（Mastodon 以網址查詢時把 text/html 列在低 q 值）原樣交給 WordPress，
     // 由外掛回它自己的格式。沒有協商的頁面照常送給這種請求：WordPress 對它們也回同一份 HTML。
@@ -280,6 +348,7 @@ try {
     $bare = $raw( '/landing/?' );
     expect_same( [ 'miss', '/landing/', '', '-' ], [ $header( $bare, 'x-ys-cache-early' ), $seen( $bare, 'x-test-uri' ), $seen( $bare, 'x-test-query' ), $seen( $bare, 'x-test-stripped' ) ],
         'Drop a bare question mark before WordPress renders' );
+    expect_same( 'https://' . $host . '/no-slash-site', $header( $raw( '/no-slash-site/?' ), 'location' ), 'Drop a bare question mark from the redirect too' );
     $bareConsent = $raw( '/landing/?', [ 'Cookie: cookieyes-consent=consent:yes' ] );
     expect_same( '/landing/?', $seen( $bareConsent, 'x-test-uri' ), 'Keep a bare question mark when the render is never stored' );
     // PHP session cookie 的訪客也可能寫入（寫入端在輸出時確認渲染沒有開啟這個 session），所以一樣整理。

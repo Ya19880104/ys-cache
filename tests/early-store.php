@@ -260,6 +260,25 @@ try {
     expect_same( [ true, false, '' ], [ YSCacheEarlyStore::cached( $directory, $host, $other, 'd', '' ), YSCacheEarlyStore::cached( $directory, $host, $other, 'd', $otherPolicy ),
         YSCacheEarlyStore::read( $directory, $host, $other, 'd' )['policy'] ], 'Treat copies written under another security policy as missing' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $other, 'd' ) ), 'Preserve unrelated paths on a scoped purge' );
+    // 只差結尾斜線的那一頁：寫入時標記過、還有效，才回傳它的路徑（讀取器據此直接轉址）。兩種固定網址（有或沒有結尾斜線）都一樣。
+    $moves = static fn ( string $from, string $device = 'd', ?string $of = null ): ?string => YSCacheEarlyStore::otherSlash( $directory, $of ?? $host, $from, $device );
+    foreach ( [ '/slash/soap/' => '/slash/soap', '/slash/oil' => '/slash/oil/', '/slash/%e7%9a%82/' => '/slash/%E7%9A%82' ] as $route => $typed ) {
+        expect_same( [ true, $route ], [ YSCacheEarlyStore::write( $directory, $host, $route, YSCacheEarlyStore::snapshot( $directory, $route ), $headers, $html, 600, 'd', '', null, '', [], true ),
+            YSCacheEarlyStore::canonicalPath( (string) $moves( $typed ) ) ], 'Find the page whose address differs by the final slash: ' . $typed );
+    }
+    expect_same( [ null, null, null, null, null ], [ $moves( '/slash/soap', 'm' ), $moves( '/slash/soap', 'd', 'other.example.test' ), $moves( '/slash/none' ), $moves( rtrim( $other, '/' ) ), $moves( '/' ) ],
+        'Only the same device and host, a stored page that WordPress redirects to, and never the home page' );
+    $slashKey = hash( 'sha256', $host . "\n/slash/soap/\nd" );
+    $slashFile = $directory . '/' . substr( $slashKey, 0, 2 ) . '/' . $slashKey . '.page';
+    $slashRecord = (string) file_get_contents( $slashFile );
+    expect_same( [ 1, false ], [ substr_count( $slashRecord, '"slash":true' ), str_contains( (string) file_get_contents( $directory . '/' . substr( hash( 'sha256', $host . "\n" . $other . "\nd" ), 0, 2 ) . '/' . hash( 'sha256', $host . "\n" . $other . "\nd" ) . '.page' ), '"slash"' ) ],
+        'Mark only the pages that WordPress redirects to' );
+    foreach ( [ 'expired' => [ '~"expires":\d+~', '"expires":' . ( time() - 1 ) ], 'another mark' => [ '~"slash":true~', '"slash":1' ], 'a language of its own' => [ '~"slash":true~', '"slash":true,"language":' . json_encode( $preference ) ] ] as $label => [ $from, $to ] ) {
+        file_put_contents( $slashFile, (string) preg_replace( $from, $to, $slashRecord, 1 ) );
+        expect_same( null, $moves( '/slash/soap' ), 'Do not redirect to a page with ' . $label );
+    }
+    file_put_contents( $slashFile, $slashRecord );
+    expect_same( [ '/slash/soap/', true, null ], [ $moves( '/slash/soap' ), YSCacheEarlyStore::invalidatePath( $directory, '/slash/soap/' ), $moves( '/slash/soap' ) ], 'A purged page may have moved' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $path, 'm' ) ), 'Preserve other cached pages on a scoped purge' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $category, YSCacheEarlyStore::snapshot( $directory, $category ), $headers, $html, 600, 'd' ), 'Refill after a scoped purge' );
 
