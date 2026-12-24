@@ -438,7 +438,7 @@ try {
         // 標記的時間、全站清除的時間（都是幾秒前） => 是否再清一次全站
         'long before the site was cleared' => [ 300, 100, false ],
         'one second more than a minute before it' => [ 161, 100, false ],
-        'within the minute before it' => [ 155, 100, true ],
+        'exactly a minute before it' => [ 160, 100, true ],
         'after it' => [ 40, 100, true ],
         'before a clearing that seems to be in the future' => [ 300, -100, true ],
     ] as $label => [ $marked, $cleared, $again ] ) {
@@ -455,10 +455,11 @@ try {
         foreach ( [ $purged, $keeper ] as $route ) {
             expect_same( true, YSCacheEarlyStore::write( $directory, $host, $route, YSCacheEarlyStore::snapshot( $directory, $route ), $headers, $html, 600, 'd' ), 'Store the pages after the site was cleared' );
         }
+        $now = time();
         foreach ( $marks() as $mark ) {
-            touch( $mark, time() - $marked );
+            touch( $mark, $now - $marked );
         }
-        touch( $directory . '/.epoch', time() - $cleared );
+        touch( $directory . '/.epoch', $now - $cleared );
         clearstatcache();
         $epoch = $token();
         expect_same( [ 64, true ], [ count( $marks() ), YSCacheEarlyStore::invalidatePath( $directory, $fill[64] ) ], 'Purge another page while the bucket is full of marks from ' . $label );
@@ -480,6 +481,11 @@ try {
     $epoch = $token();
     expect_same( [ true, true, 'folder' ], [ YSCacheEarlyStore::invalidatePath( $directory, $fill[0] ), $epoch !== $token(), YSCacheEarlyStore::tookAll() ], 'A mark that cannot be written clears the site' );
     rmdir( $blocked );
+    for ( $n = 0; file_exists( $blocked = $directory . '/' . substr( hash( 'sha256', YSCacheEarlyStore::groupPath( $route = '/no-bucket-' . $n . '/' ) ), 0, 2 ) ); $n++ );
+    touch( $blocked );
+    $epoch = $token();
+    expect_same( [ true, true, 'folder' ], [ YSCacheEarlyStore::invalidatePath( $directory, $route ), $epoch !== $token(), YSCacheEarlyStore::tookAll() ], 'A bucket that cannot be made clears the site' );
+    unlink( $blocked );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, YSCacheEarlyStore::snapshot( $directory, $path ), $headers, $html, 600, 'd' ), 'Store the guest page again after the site-wide change' );
 
     // 審查修正：請求開始之後才發生的清除，代表 WordPress 可能讀到清除前的設定，不能寫入。
