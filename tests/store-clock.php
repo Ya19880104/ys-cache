@@ -182,7 +182,8 @@ namespace {
                 expect_same( true, $write( '/soap/', 'price 100' ), "Store a page while the clock is $ahead seconds ahead" );
                 $GLOBALS['now'] += 10 - $ahead;
                 expect_same( true, Store::invalidatePath( $directory, '/soap/' ), 'Purge it after the clock was set right' );
-                expect_same( true, modified( $directory . '/.epoch' ) <= modified( $mark( '/soap/' ) ) + 60, "The purge of the site is not much later than this one ($ahead seconds, $label)" );
+                expect_same( $ahead - 15 > 60 ? 0 : max( 0, $ahead - 15 ), max( 0, modified( $directory . '/.epoch' ) - modified( $mark( '/soap/' ) ) ),
+                    "The time of the site's purge is set to now when it is more than a minute ahead ($ahead seconds, $label)" );
                 if ( $quiet > 0 ) {
                     $GLOBALS['now'] += $quiet;
                     $write( '/other/' );

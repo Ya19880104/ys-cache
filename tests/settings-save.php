@@ -455,8 +455,10 @@ namespace {
     // YS CLOUD 連上了、頁面卻由 CDN（Cloudflare）保存：YS CLOUD 自己的伺服器快取裡沒有這些頁面（交給 CDN 的頁面都帶 X-Accel-Expires: 0），開著、
     // 關著或沒有回答都不必問它，照常逐頁清除 CDN：背景工作（內容或庫存改變）和「清除這一頁」（按鈕、命令、剛勾選「不要快取這個頁面」）都一樣。
     // 沒有 CDN 保存頁面時才問，它只能清除整站；HTML 交給它的網站不必問。只清本機（第二個參數是 false）時哪裡都不連。
+    // CDN 連上了、但沒有確認過它會存頁面：照樣問。它的伺服器快取開著時，背景工作仍然逐頁清除 CDN；它沒有回答時先不清（CDN 會從它那裡拿回舊頁），稍後重試。
     $edge = [ 'provider' => 'cloudflare', 'enabled' => true, 'zone_id' => '0123456789abcdef0123456789abcdef', 'token' => str_repeat( 'e', 40 ), 'hostname' => 'store.example.test',
         'scope' => 'all', 'html_cache_verified' => true ];
+    $unsure = [ 'html_cache_verified' => false ] + $edge;
     $single = [ [ 'YS CACHE ok', 'Cloudflare (store.example.test) ok' ], [ 'POST cloudflare' ] ];
     foreach ( [
         'a CDN, its server cache off' => [ false, false, [ $edge ], $single, $single ],
@@ -466,10 +468,13 @@ namespace {
         'no CDN, its server cache off' => [ false, false, [], [ [ 'YS CACHE ok' ], [ 'GET cloud' ] ], [ [ 'YS CACHE ok' ], [ 'GET cloud' ] ] ],
         'no CDN, its server cache on' => [ false, true, [], [ [ 'YS CACHE ok', 'YS CLOUD skipped' ], [ 'GET cloud' ] ], [ [ 'YS CACHE ok', 'YS CLOUD error' ], [ 'GET cloud' ] ] ],
         'no CDN, no answer from it' => [ false, null, [], [ [ 'YS CACHE ok', 'YS CLOUD error, later again' ], [ 'GET cloud' ] ], [ [ 'YS CACHE ok', 'YS CLOUD error' ], [ 'GET cloud' ] ] ],
+        'a CDN that may not keep pages, its server cache off' => [ false, false, [ $unsure ], [ $single[0], [ 'GET cloud', 'POST cloudflare' ] ], [ $single[0], [ 'GET cloud', 'POST cloudflare' ] ] ],
+        'a CDN that may not keep pages, its server cache on' => [ false, true, [ $unsure ], [ [ 'YS CACHE ok', 'YS CLOUD skipped', $single[0][1] ], [ 'GET cloud', 'POST cloudflare' ] ], [ [ 'YS CACHE ok', 'YS CLOUD error' ], [ 'GET cloud' ] ] ],
+        'a CDN that may not keep pages, no answer from it' => [ false, null, [ $unsure ], [ [ 'YS CACHE ok', 'YS CLOUD error, later again' ], [ 'GET cloud' ] ], [ [ 'YS CACHE ok', 'YS CLOUD error' ], [ 'GET cloud' ] ] ],
     ] as $label => [ $delegated, $state, $layers, $job, $button ] ) {
         expect_same( true, YSCache::save( [ 'providers' => [ 'enhance' => [ 'delegate_html' => $delegated ] + $cloud, 'cdn' => $layers ] ] ), 'YS CLOUD connected: ' . $label );
         $settings = YSCache::settings( true );
-        expect_same( [ $delegated, $layers !== [] ], [ YSCache::delegatesToCloud( $settings ), YSCache::hasEdgeHtml( $settings ) ], 'the settings are stored: ' . $label );
+        expect_same( [ $delegated, $layers === [ $edge ], $layers !== [] ], [ YSCache::delegatesToCloud( $settings ), YSCache::hasEdgeHtml( $settings ), ! empty( $settings['providers']['cdn'][0]['enabled'] ) ], 'the settings are stored: ' . $label );
         $asked = [];
         $files = [];
         $GLOBALS['cloud_api'] = static function ( string $url, array $args ) use ( &$asked, &$files, $state ): array {
