@@ -962,7 +962,8 @@ namespace {
             is_dir( $bucket ) || mkdir( $bucket, 0700 );
             array_map( 'unlink', glob( $bucket . '/*.generation' ) ?: [] );
             for ( $i = 0; $i < (int) $marks; $i++ ) {
-                file_put_contents( $bucket . '/' . substr( $group, 0, 2 ) . hash( 'sha256', 'mark ' . $i ) . '.generation', md5( (string) $i ) );
+                file_put_contents( $mark = $bucket . '/' . substr( $group, 0, 2 ) . hash( 'sha256', 'mark ' . $i ) . '.generation', md5( (string) $i ) );
+                chmod( $mark, 0600 );
             }
             if ( $marks === 0 ) {
                 mkdir( $bucket . '/' . $group . '.generation' );

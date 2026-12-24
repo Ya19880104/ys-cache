@@ -193,7 +193,7 @@ namespace {
     $cli = static fn ( callable $work ) => $process( 'cli', $work );
     $record = static fn (): ?array => isset( $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ] ) ? unserialize( $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ][0] ) : null;
     $noted = static fn (): bool => isset( $GLOBALS['db'][ YSCacheStorage::COMMAND_LINE_MISMATCH_OPTION . '_root' ] );
-    $old = serialize( [ 'user' => 0, 'root' => 'old:root' ] );
+    $old = serialize( [ 'user' => posix_geteuid(), 'root' => 'old:root' ] );
     /** 另一個外掛的選項：兩個請求重疊時多存了一份，之後它刪掉了自己的選項。 */
     $leave = static function () use ( $web ): void {
         $GLOBALS['db']['other_plugin'] = [ 'deleted value', true ];
@@ -262,7 +262,7 @@ namespace {
         // 「沒有這個選項」的清單是舊的，整批的副本裡也沒有：命令列不能當成還沒有紀錄。
         unset( $GLOBALS['redis']['alloptions'][ YSCacheStorage::WEB_OPTION ] );
         $GLOBALS['redis']['notoptions'] = [ YSCacheStorage::WEB_OPTION => true ];
-        $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ][0] = serialize( [ 'user' => 0, 'root' => 'another:root' ] );
+        $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ][0] = serialize( [ 'user' => posix_geteuid(), 'root' => 'another:root' ] );
         expect_same( [ '', true ], [ $cli( [ YSCacheStorage::class, 'directory' ] ), $noted() ], 'A record missing from the object cache still tells a foreign command line' );
 
         // 真的是另一個儲存根目錄：照舊不用，每個程序只向資料庫確認一次。
