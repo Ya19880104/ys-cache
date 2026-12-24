@@ -2047,6 +2047,7 @@ namespace {
         $history = [ 'Cookie: _ga=GA1.1.1; woocommerce_recently_viewed=12%7C13%7C14%7C15%7C16; se-recently-viewed-products=16%2C15%2C14%2C13%2C12' ];
         foreach ( [ [ [ ...$history, 'X-Fixture-Printed-History: 1', 'X-Fixture-History: 1' ], 'none', false, 'printed from the header' ],
             [ [ 'Cookie: se-recently-viewed-products=16%2C15', 'X-Fixture-Printed-History: 1', 'X-Fixture-History: 1' ], 'none', false, 'a short list printed from the header' ],
+            [ [ 'Cookie: se-recently-viewed-products=' . rawurlencode( 'A16;B15;C14;D13' ), 'X-Fixture-Printed-History: 1', 'X-Fixture-History: 1' ], 'none', false, 'a list of other values printed from the header' ],
             [ [ 'Cookie: se-recently-viewed-products=16', 'X-Fixture-History: 1', 'X-Fixture-Cart-Items: 1' ], '16', false, 'with products in the cart' ],
             [ [ 'Cookie: se-recently-viewed-products=16', 'X-Fixture-History: 1' ], 'none', true, 'with one product viewed' ] ] as [ $extra, $list, $expected, $label ] ) {
             $historyFragments = $post( $fragmentsUrl, $extra );
@@ -2226,7 +2227,8 @@ namespace {
             [ '16,15', '/?ids=16%7C15', false, 'the short list in an address' ], [ '16,15', '16</li><li class="product">15', true, 'the numbers far apart' ],
             [ '16,15,14', '16,14,15', true, 'the same products in another order' ], [ '16,15', '15,160', true, 'another list that starts alike the other way round' ],
             [ '16,15', '16,150', true, 'another list that starts alike' ], [ '16', '16', true, 'one product' ],
-            [ '16', '99,16', false, 'the list of one product with this product added' ] ] as [ $sent, $printed, $expected, $label ] ) {
+            [ '16', '99,16', false, 'the list of one product with this product added' ],
+            [ 'A16;B15;C14;D13', 'A16;B15;C14;D13', false, 'a list that is not made of product numbers' ] ] as [ $sent, $printed, $expected, $label ] ) {
             $short = $fetch( '/viewed-remembered/', [ 'Cookie: se-recently-viewed-products=' . rawurlencode( $sent ), 'X-Fixture-Printed-List: ' . $printed ] );
             expect_same( [ $expected ? 'MISS' : 'BYPASS', $expected ], [ $header( $short, 'x-ys-cache' ), is_array( $stored( '/viewed-remembered/' ) ) ], 'A page that prints ' . $label );
             expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/viewed-remembered/' ] ) )['body'], 'Clear it again' );
