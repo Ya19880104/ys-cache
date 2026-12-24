@@ -101,7 +101,7 @@ namespace {
         if ( $display ) { echo $out; }
         return $out;
     }
-    function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['actions'][ $hook ][] = $cb; }
+    function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['actions'][ $hook ][] = $cb; $GLOBALS['priority'][ $hook ] = $prio; }
     function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['filters'][ $hook ][] = $cb; }
     function do_action( $hook, ...$args ) { $GLOBALS['fired'][] = [ $hook, ...$args ]; }
     function add_meta_box( $id, $title, $cb, $screen, $context, $priority ) {
@@ -368,6 +368,7 @@ namespace {
         update_post_meta( $id, '_ys_cache_never_cache', '1' );
     }
     expect_same( [ [], [], [] ], [ YSCache::$purgedUrls, YSCache::$purges, $GLOBALS['fired'] ], 'Pages that cannot be purged one by one wait for the end of the request' );
+    expect_same( PHP_INT_MAX, $GLOBALS['priority']['shutdown'] ?? null, 'After every other plugin, so that a page marked inside the shutdown action counts too' );
     $end();
     expect_same( [ [ 'all', 'added_post_meta _ys_cache_never_cache 10 in wp_ajax_mark_pages' ] ], YSCache::$purges, 'The site is purged once, with the page that caused it' );
     // 同一個程序裡之後再勾選（命令列）：再清一次。沒有要清的，或文章沒有公開網址時不清。
@@ -382,6 +383,32 @@ namespace {
     YSCachePostAdmin::purgeMarkedSite();
     expect_same( [ 2, [ 'all', 'added_post_meta _ys_cache_never_cache 11' ] ], [ count( YSCache::$purges ), YSCache::$purges[1] ?? null ], 'Marking another page later purges once more' );
     YSCache::$wholeSite = false;
+    // HTML 由 YS CACHE 保存，但 YS CLOUD 的伺服器快取也開著，或問不到它的狀態：逐頁清除只清得到本機，YS CLOUD 與 CDN 的副本還在。同樣改成請求
+    // 結束時清除整站一次；已經知道要清除整站時，後面的頁面不再各問一次。其他服務的錯誤（例如 CDN 的金鑰過期）清除整站也沒有用，不清。
+    $results = YSCache::$purgeResults;
+    $mark = static function ( int ...$ids ): void {
+        YSCache::$purgedUrls = YSCache::$purges = [];
+        foreach ( $ids as $id ) {
+            unset( $GLOBALS['meta'][ $id ] );
+            $GLOBALS['wp_current_filter'] = [ 'added_post_meta' ];
+            update_post_meta( $id, '_ys_cache_never_cache', '1' );
+        }
+    };
+    YSCache::$purgeResults = [ $results[0], [ 'layer' => 'YS CLOUD', 'status' => 'error', 'message' => 'YS CLOUD uses entire-site purges.', 'http' => 0 ] ];
+    $mark( 10, 11 );
+    expect_same( [ [ 'https://store.example.test/hello-world/' ], [] ], [ YSCache::$purgedUrls, YSCache::$purges ], 'YS CLOUD keeps pages as well: the first page tells' );
+    $end();
+    expect_same( [ [ 'all', 'added_post_meta _ys_cache_never_cache 10' ] ], YSCache::$purges, 'and the site is purged once' );
+    $mark( 11 );
+    $end();
+    expect_same( [ [ 'https://store.example.test/landing/' ], 1 ], [ YSCache::$purgedUrls, count( YSCache::$purges ) ], 'A later request asks again' );
+    foreach ( [ 'Another service that fails' => [ 'Cloudflare', 'error', 403 ], 'YS CLOUD that did its part' => [ 'YS CLOUD', 'ok', 200 ] ] as $label => [ $layer, $status, $http ] ) {
+        YSCache::$purgeResults = [ $results[0], [ 'layer' => $layer, 'status' => $status, 'message' => 'Answer.', 'http' => $http ] ];
+        $mark( 10, 11 );
+        $end();
+        expect_same( [ 2, [] ], [ count( YSCache::$purgedUrls ), YSCache::$purges ], $label . ' does not cost the whole site its cache' );
+    }
+    YSCache::$purgeResults = $results;
     $GLOBALS['can_manage'] = $GLOBALS['can_edit'] = true;
     YSCache::$purgedUrls = [ 'https://store.example.test/hello-world/' ];
 
