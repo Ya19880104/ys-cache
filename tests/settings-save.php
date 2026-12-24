@@ -124,7 +124,12 @@ namespace {
             $callback( ...$args );
         }
     }
+    function wp_login_url() { return site_url( 'wp-login.php' ); }
+    function rest_url() { return home_url( '/wp-json/' ); }
     function wp_safe_remote_request( $url, $args ) {
+        if ( isset( $GLOBALS['cloud_api'] ) ) {
+            return $GLOBALS['cloud_api']( $url, $args );
+        }
         $GLOBALS['http'][] = json_decode( $args['body'], true );
         return [ 'code' => 200, 'body' => '{"success":true}' ];
     }
@@ -329,7 +334,7 @@ namespace {
     $layer = array_replace( $layer, [ 'provider' => 'cloudflare', 'zone_id' => str_repeat( 'a', 32 ), 'scope' => 'all', 'hostname' => '' ] );
     expect_same( true, YSCache::save( [ 'auto_purge' => false, 'providers' => [ 'cdn' => [ $layer ] ] ] ), 'a CDN that keeps the pages, automatic purges off' );
     $mark = static function ( int $post, string $hook ): void {
-        $listeners = array_filter( $GLOBALS['actions'][ $hook ][10] ?? [], static fn ( $callback ): bool => $callback === [ YSCachePostAdmin::class, 'marked' ] );
+        $listeners = array_filter( $GLOBALS['actions'][ $hook ][10] ?? [], static fn ( $callback ): bool => $callback instanceof Closure );
         expect_same( 1, count( $listeners ), 'every request listens to ' . $hook );
         array_values( $listeners )[0]( 1, $post, YSCache::NEVER_CACHE_META, '1' );
     };
@@ -402,6 +407,7 @@ namespace {
     foreach ( [
         'the purge button' => [ 'manual', static fn () => YSCache::purge( 'all' ) ],
         'the CDN button (the pages go too)' => [ 'manual', static fn () => YSCache::purge( 'cdn' ) ],
+        'a purge by YS CACHE itself' => [ 'added_post_meta _ys_cache_never_cache 10', static fn () => YSCache::purge( 'all', 'added_post_meta _ys_cache_never_cache 10' ) ],
         'other settings' => [ 'settings', static fn () => YSCache::save( [ 'ttl_seconds' => 7200 ] ) ],
         'only the upkeep settings' => [ null, static fn () => YSCache::save( [ 'upkeep_hour' => 4 ] ) ],
         'a change that YSCacheInvalidation explains' => [ 'updated_option blogname', static fn () => YSCache::instance()->invalidateOnChange( 'updated_option blogname' ) ],
@@ -421,6 +427,31 @@ namespace {
     expect_same( 'manual', $reason( static fn () => YSCache::purge( 'all' ) ), 'The reason without the early cache' );
     expect_same( [ true, true ], [ YSCache::save( [ 'early' => true ] ), YSCacheEarly::owned() ], 'and with it again' );
 
+    // YS CLOUD 保存 HTML 時按「同步排除路徑」：新的路徑要整站清除一次才生效，原因是改了 YS CACHE 的設定，不是一個看不懂的掛鉤名稱。
+    $cloud = [ 'enabled' => true, 'delegate_html' => true, 'url' => 'https://cloud.example.test', 'org_id' => 'a1b2c3d4-0000-4000-8000-000000000001',
+        'domain_id' => 'a1b2c3d4-0000-4000-8000-000000000002', 'token' => str_repeat( 'f', 40 ) ];
+    $before = $GLOBALS['wpdb']->rows;
+    expect_same( true, YSCache::save( [ 'providers' => [ 'enhance' => $cloud ] ] ), 'a site whose pages are kept by YS CLOUD' );
+    expect_same( [ true, true ], [ YSCache::delegatesToCloud( YSCache::settings( true ) ), YSCache::purgesWholeSite( YSCache::settings() ) ], 'which can only be purged as a whole' );
+    $known = [];
+    $GLOBALS['cloud_api'] = static function ( string $url, array $args ) use ( &$known ): array {
+        if ( $args['method'] === 'POST' ) {
+            $known[] = json_decode( $args['body'] );
+        }
+        return [ 'code' => 200, 'body' => json_encode( str_ends_with( $url, 'excluded_paths' ) ? $known : true ) ];
+    };
+    expect_same( 'settings', $reason( static function (): void {
+        $GLOBALS['wp_current_filter'] = [ 'wp_ajax_ys_cache_enhance' ];
+        $answer = endpoint( [ YSCacheAdmin::class, 'enhance' ], [ 'operation' => 'sync' ] );
+        unset( $GLOBALS['wp_current_filter'] );
+        expect_same( [ true, true ], [ $answer->ok, ( $answer->data['added'] ?? [] ) !== [] ], 'the paths are sent to YS CLOUD' );
+    } ), 'The reason of a purge after new YS CLOUD exclusions' );
+    unset( $GLOBALS['cloud_api'] );
+    $GLOBALS['wpdb']->rows = $before;
+    // 沒有把 HTML 交給 YS CLOUD 時可以逐頁清除；Weglot、ConveyThis 的翻譯頁網址換算不出來，也只能清除整站（檔尾）。
+    expect_same( [ false, false ], [ YSCache::purgesWholeSite( YSCache::settings( true ) ), YSCache::purgesWholeSite( [ 'providers' => [ 'enhance' => [ 'delegate_html' => false ] + $cloud ] ] ) ],
+        'other sites can purge single pages' );
+
     // 命令列的 status：命令列有自己的 OPcache，顯示的是網頁上一次檢查記下的用量。
     ( new ReflectionProperty( YSCacheStorage::class, 'sapi' ) )->setValue( null, null );
     $GLOBALS['options'][ YSCacheUpkeep::OPTION ]['opcache']['seen'] = [ 'full' => true, 'names_full' => false, 'used' => 120 * MB, 'total' => 128 * MB, 'files' => 2700, 'rate' => 55.3, 'restarting' => false, 'limits' => '128|10000' ];
@@ -428,6 +459,9 @@ namespace {
     $shown = YSCacheCli::report()['upkeep'];
     expect_same( [ 1_800_000_000, 128 * MB, true, 7000, [] ], [ $shown['checked'], $shown['opcache']['total'], $shown['opcache']['full'], $shown['opcache']['refilled'], $shown['object'] ],
         'wp ys-cache status shows what the website saw' );
+
+    define( 'WEGLOT_VERSION', '6.5.1' );
+    expect_same( true, YSCache::purgesWholeSite( YSCache::settings() ), 'translated addresses that nobody can work out need a purge of the whole site' );
 
     echo "Settings tests passed.\n";
 }

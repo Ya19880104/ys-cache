@@ -2273,7 +2273,7 @@ namespace {
         foreach ( [
             '/ys-cart-session-header/' => [ 'MISS', $marked, 'A session made in the header' ],
             '/ys-cart-session-footer/' => [ 'MISS', $marked, 'A session made in the footer' ],
-            '/ys-cart-session-items/' => [ 'BYPASS', [ $marked[0] ], 'A session that already has items' ],
+            '/ys-cart-session-items/' => [ 'BYPASS', [ $marked[0], 'ys_cache_empty_cart=deleted' ], 'A session that already has items' ],
             // 不寫入的頁面沒有留住：標頭在渲染途中就送出，標記由下一個回應補上。
             '/ys-cart-session-header/?ysck=1' => [ 'BYPASS', [ $marked[0] ], 'A page that is not held back' ],
         ] as $url => [ $state, $cookies, $label ] ) {

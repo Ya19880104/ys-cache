@@ -22,6 +22,8 @@ final class YSCacheClears {
     private const LENGTH = 120;
     /** 這些掛鉤不是原因：清除多半留到請求結束時才做。 */
     private const NOT_REASONS = [ 'shutdown', 'ys_cache_purged_all' ];
+    /** Action Scheduler（WooCommerce 等外掛的排隊工作）執行佇列的掛鉤：說得出是哪個外掛的是包在裡面的那個工作。 */
+    private const QUEUES = [ 'action_scheduler_run_queue', 'wp_ajax_as_async_request_queue_runner', 'wp_ajax_nopriv_as_async_request_queue_runner' ];
     private static ?int $recorded = null;
     private static bool $off = false;
 
@@ -31,8 +33,9 @@ final class YSCacheClears {
      */
     public static function hook( string $what = '' ): string {
         $hooks = array_values( array_diff( (array) ( $GLOBALS['wp_current_filter'] ?? [] ), self::NOT_REASONS ) );
-        $hook = $hooks === [] ? '' : end( $hooks );
-        return trim( $hook . ' ' . $what ) . ( $hooks !== [] && $hooks[0] !== $hook ? ' in ' . self::rest( $hooks[0] ) : '' );
+        $hook = (string) array_pop( $hooks );
+        $around = array_values( array_diff( $hooks, self::QUEUES ) )[0] ?? $hooks[0] ?? $hook;
+        return trim( $hook . ' ' . $what ) . ( $around !== $hook ? ' in ' . self::rest( $around ) : '' );
     }
 
     /** REST API 的請求都包在 parse_request 裡：換成命名空間，才看得出是哪個外掛。網址的其他部分可能有權杖，不記。 */

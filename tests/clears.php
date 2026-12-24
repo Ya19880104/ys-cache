@@ -178,6 +178,21 @@ namespace {
     }
     $GLOBALS['wp_current_filter'] = [ 'nightly_sync', 'updated_option' ];
     expect_same( 'updated_option widget_text in nightly_sync', YSCacheClears::hook( 'widget_text' ), 'What the hook was about' );
+    // Action Scheduler（WooCommerce 等外掛的排隊工作）由 WP-Cron 或自己的 AJAX 請求執行：說得出是哪個外掛的是它裡面的工作，不是執行佇列的掛鉤。
+    foreach ( [
+        'updated_option x in acme_feed_import' => [ [ 'action_scheduler_run_queue', 'acme_feed_import', 'updated_option' ], [ 'wp_ajax_nopriv_as_async_request_queue_runner', 'action_scheduler_run_queue', 'acme_feed_import', 'updated_option' ],
+            [ 'wp_ajax_as_async_request_queue_runner', 'action_scheduler_run_queue', 'acme_feed_import', 'save_post', 'updated_option' ] ],
+        'updated_option x in action_scheduler_run_queue' => [ [ 'action_scheduler_run_queue', 'updated_option' ] ],
+        'acme_feed_import x in action_scheduler_run_queue' => [ [ 'action_scheduler_run_queue', 'acme_feed_import' ] ],
+        'updated_option x in wp_ajax_acme' => [ [ 'wp_ajax_acme', 'action_scheduler_run_queue', 'updated_option' ] ],
+        'acme_feed_import x' => [ [ 'acme_feed_import' ], [ 'acme_feed_import', 'acme_feed_import' ] ],
+    ] as $expected => $stacks ) {
+        foreach ( $stacks as $stack ) {
+            $GLOBALS['wp_current_filter'] = $stack;
+            expect_same( $expected, YSCacheClears::hook( 'x' ), 'Hooks ' . implode( ' > ', $stack ) );
+        }
+    }
+    $GLOBALS['wp_current_filter'] = [ 'nightly_sync', 'updated_option' ];
     // REST API 的請求都包在 parse_request 裡：改記命名空間，才看得出是哪個外掛；網址的其他部分可能有權杖，不記。
     foreach ( [
         '/wc/v3/settings/general/x' => 'updated_option x in REST wc/v3',

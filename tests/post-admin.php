@@ -12,8 +12,21 @@ namespace YangSheep\Cache {
             [ 'layer' => 'Cloudflare', 'status' => 'ok', 'message' => 'Purged 1 URL.', 'http' => 200 ],
         ];
 
+        /** 只能清除整站的網站（YS CLOUD 保存 HTML，或有換算不出網址的翻譯頁）。 */
+        public static bool $wholeSite = false;
+        public static array $purges = [];
+
         public static function settings(): array {
             return [ 'auto_purge' => self::$autoPurge ];
+        }
+
+        public static function purgesWholeSite( array $settings ): bool {
+            return self::$wholeSite && $settings === self::settings();
+        }
+
+        public static function purge( string $scope, string $reason = 'manual' ): array {
+            self::$purges[] = [ $scope, $reason ];
+            return self::$purgeResults;
         }
 
         public static function purgePage( string $url ): array {
@@ -188,6 +201,7 @@ namespace {
     function wp_die( $message, $title = '', $args = [] ) { throw new DieSignal( (string) $message, (int) ( $args['response'] ?? 500 ) ); }
 
     require dirname( __DIR__ ) . '/src/Admin/YSCachePostAdmin.php';
+    require dirname( __DIR__ ) . '/src/YSCacheClears.php';
 
     function expect_same( $expected, $actual, string $label ): void {
         if ( $expected !== $actual ) {
@@ -340,6 +354,34 @@ namespace {
         [ $GLOBALS['fired'] ?? [], YSCache::$purgedUrls ], 'With automatic purges on, the marked pages are handed to the purge of this request' );
     YSCache::$autoPurge = false;
     unset( $GLOBALS['translations'] );
+    // 自動清除關著，而且只能清除整站：逐頁清除只會得到一個沒有人看到的錯誤，公開的副本會留到到期。改成請求結束時清除整站一次，不論勾了幾頁。
+    $end = static function (): void {
+        $GLOBALS['wp_current_filter'] = [ 'shutdown' ];
+        foreach ( array_unique( $GLOBALS['hooks']['actions']['shutdown'] ?? [], SORT_REGULAR ) as $callback ) { $callback(); }
+        unset( $GLOBALS['wp_current_filter'], $GLOBALS['hooks']['actions']['shutdown'] );
+    };
+    YSCache::$wholeSite = true;
+    YSCache::$purgedUrls = $GLOBALS['fired'] = [];
+    foreach ( [ 10, 11, 12, 999 ] as $id ) {
+        unset( $GLOBALS['meta'][ $id ] );
+        $GLOBALS['wp_current_filter'] = [ 'wp_ajax_mark_pages', 'added_post_meta' ];
+        update_post_meta( $id, '_ys_cache_never_cache', '1' );
+    }
+    expect_same( [ [], [], [] ], [ YSCache::$purgedUrls, YSCache::$purges, $GLOBALS['fired'] ], 'Pages that cannot be purged one by one wait for the end of the request' );
+    $end();
+    expect_same( [ [ 'all', 'added_post_meta _ys_cache_never_cache 10 in wp_ajax_mark_pages' ] ], YSCache::$purges, 'The site is purged once, with the page that caused it' );
+    // 同一個程序裡之後再勾選（命令列）：再清一次。沒有要清的，或文章沒有公開網址時不清。
+    unset( $GLOBALS['meta'][12] );
+    update_post_meta( 12, '_ys_cache_never_cache', '1' );
+    $end();
+    expect_same( 1, count( YSCache::$purges ), 'A draft purges nothing' );
+    unset( $GLOBALS['meta'][11] );
+    $GLOBALS['wp_current_filter'] = [ 'added_post_meta' ];
+    update_post_meta( 11, '_ys_cache_never_cache', '1' );
+    $end();
+    YSCachePostAdmin::purgeMarkedSite();
+    expect_same( [ 2, [ 'all', 'added_post_meta _ys_cache_never_cache 11' ] ], [ count( YSCache::$purges ), YSCache::$purges[1] ?? null ], 'Marking another page later purges once more' );
+    YSCache::$wholeSite = false;
     $GLOBALS['can_manage'] = $GLOBALS['can_edit'] = true;
     YSCache::$purgedUrls = [ 'https://store.example.test/hello-world/' ];
 

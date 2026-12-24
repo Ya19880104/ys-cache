@@ -327,6 +327,11 @@ final class YSCache {
         return ! empty( $enhance['enabled'] ) && ! empty( $enhance['delegate_html'] );
     }
 
+    /** 內容改變時不能逐頁清除：YS CLOUD 只能清除整站；Weglot、ConveyThis 的翻譯頁網址換算不出來。 */
+    public static function purgesWholeSite( array $settings ): bool {
+        return self::delegatesToCloud( $settings ) || YSCacheIntegrations::hasUnmappedTranslations();
+    }
+
     public static function usesNginx( array $settings ): bool {
         return ! empty( $settings['providers']['nginx']['enabled'] );
     }
@@ -776,7 +781,7 @@ final class YSCache {
         if ( empty( $settings['auto_purge'] ) ) {
             return false;
         }
-        if ( $content && ( self::delegatesToCloud( $settings ) || YSCacheIntegrations::hasUnmappedTranslations() ) ) {
+        if ( $content && self::purgesWholeSite( $settings ) ) {
             $this->invalidateOnChange( 'content' );
             return false;
         }
@@ -1324,7 +1329,8 @@ final class YSCache {
         return false;
     }
 
-    public static function purge( string $scope ): array {
+    /** @param string $reason 清除整站的原因（YSCacheClears）：按鈕與命令是 manual。 */
+    public static function purge( string $scope, string $reason = 'manual' ): array {
         $settings = self::settings();
         $providers = $settings['providers'];
         $results = [];
@@ -1332,7 +1338,7 @@ final class YSCache {
         if ( in_array( $scope, [ 'local', 'all', 'enhance', 'litespeed', 'nginx', 'cdn' ], true ) ) {
             $nativeOwner = self::usesLiteSpeed( $settings );
             $delegated = $nativeOwner || self::delegatesHtml( $settings );
-            $ok = $delegated && $scope === 'local' ? true : YSCacheSettingsRepo::invalidate( 'manual' );
+            $ok = $delegated && $scope === 'local' ? true : YSCacheSettingsRepo::invalidate( $reason );
             $results[] = [
                 'layer'   => 'YS CACHE',
                 'status'  => ! $ok ? 'error' : ( $delegated ? 'skipped' : 'ok' ),

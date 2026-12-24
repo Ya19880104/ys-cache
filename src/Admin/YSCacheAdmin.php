@@ -402,7 +402,7 @@ final class YSCacheAdmin {
             $result = YSCacheEnhanceIntegration::sync( $providers, $settings );
             if ( ! empty( $result['added'] ) && YSCache::delegatesToCloud( $settings ) ) {
                 if ( ! empty( $settings['auto_purge'] ) ) {
-                    YSCache::instance()->invalidateOnChange();
+                    YSCache::instance()->invalidateOnChange( 'settings' );
                 } else {
                     $result['purge'] = YSCache::purge( 'enhance' );
                 }

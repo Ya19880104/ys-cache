@@ -3,6 +3,7 @@
 namespace YangSheep\Cache\Admin;
 
 use YangSheep\Cache\YSCache;
+use YangSheep\Cache\YSCacheClears;
 use YangSheep\Cache\YSCacheIntegrations;
 
 defined( 'ABSPATH' ) || exit;
@@ -19,6 +20,8 @@ final class YSCachePostAdmin {
     private const ROW_ACTION = 'ys_cache_row_purge';
     private const RESULT = 'ys_cache_purged';
     private const NOTICE_PREFIX = 'ys_cache_row_purge_notice_';
+    /** 請求結束時要清除整站的原因（marked()）；null 是不必。 */
+    private static ?string $siteReason = null;
 
     public static function register(): void {
         add_action( 'add_meta_boxes', [ self::class, 'addMetaBox' ], 10, 2 );
@@ -127,14 +130,29 @@ final class YSCachePostAdmin {
         }
         // 與內容變更走同一條路（YSCacheInvalidation）：請求結束時一次清除，一次勾很多頁不會逐頁連外；CDN 與主機層清不掉時會重試，
         // 只能整站清除的也清得到。
-        if ( ! empty( YSCache::settings()['auto_purge'] ) ) {
+        $settings = YSCache::settings();
+        if ( ! empty( $settings['auto_purge'] ) ) {
             do_action( 'ys_cache_purge_urls', $url );
             return;
         }
-        // 自動清除關著時那條路不動作：這裡直接清除一次，不重試。
+        // 自動清除關著時那條路不動作：這裡直接清除一次，不重試。只能清除整站的網站留到請求結束，不論勾了幾頁都只清一次。
+        if ( YSCache::purgesWholeSite( $settings ) ) {
+            self::$siteReason ??= class_exists( YSCacheClears::class ) ? YSCacheClears::hook( self::META_KEY . ' ' . $post->ID ) : '';
+            add_action( 'shutdown', [ self::class, 'purgeMarkedSite' ], 10, 0 );
+            return;
+        }
         $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
         foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
             YSCache::purgePage( $address );
+        }
+    }
+
+    /** 請求結束：這次勾選了不要快取的頁面，而這個網站只能清除整站（marked()）。 */
+    public static function purgeMarkedSite(): void {
+        $reason = self::$siteReason;
+        self::$siteReason = null;
+        if ( $reason !== null ) {
+            YSCache::purge( 'all', $reason );
         }
     }
 
