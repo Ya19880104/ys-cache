@@ -510,7 +510,7 @@ final class YSCacheEarlyStore {
                 // 時間在未來：清除之後系統時鐘往回調過，分不出是這次請求之前還是之後清除的。這一次不寫入；標記改成現在的時間，之後的請求
                 // 就能寫入，不必等到時鐘走到那個時間。
                 if ( $info['mtime'] > time() ) {
-                    @touch( $marker );
+                    @touch( $marker, time() );
                 }
                 return true;
             }
@@ -581,6 +581,13 @@ final class YSCacheEarlyStore {
 
     private static function invalidateGroup( string $directory, string $key ): bool {
         return self::locked( $directory, LOCK_EX, static function ( string $directory ) use ( $key ): bool {
+            // 上一次全站清除的時間在未來（清除時系統時鐘走快，之後調回來）：先改成現在。之後留下的標記就不會比它早，下面回收標記時才不會把全站
+            // 清除之後的當成之前的。既有的標記這一次還分不出來，所以這一次不看它。
+            $cleared = self::stat( $directory . '/.epoch' );
+            if ( $cleared !== false && $cleared['mtime'] > time() ) {
+                @touch( $directory . '/.epoch', time() );
+                $cleared = false;
+            }
             $bucket = $directory . '/' . substr( $key, 0, 2 );
             if ( ! self::createBucket( $bucket ) ) {
                 return self::takeAll( $directory, 'folder' );
@@ -591,8 +598,7 @@ final class YSCacheEarlyStore {
                 // 一分鐘以上的（一分鐘留給往回調的時鐘），在它之前寫入的項目世代早就不同。刪掉它不會讓舊副本復活；之後寫入的項目世代
                 // 對不上，最多多一次 MISS。寫入中的回應會在 write() 比對世代時被擋下。少了第二種，一次更新上萬個商品的商店每滿一個桶就
                 // 再清一次全站。
-                $cleared = self::stat( $directory . '/.epoch' );
-                $cutoff = max( time() - self::MAX_TTL - 3600, $cleared !== false && $cleared['mtime'] <= time() ? $cleared['mtime'] - 60 : 0 );
+                $cutoff = max( time() - self::MAX_TTL - 3600, $cleared !== false ? $cleared['mtime'] - 60 : 0 );
                 foreach ( glob( $bucket . '/*.generation' ) ?: [] as $old ) {
                     $info = self::stat( $old );
                     if ( $info !== false && $info['mtime'] < $cutoff && self::safeEntry( $old, 0100000 ) ) {
@@ -618,7 +624,8 @@ final class YSCacheEarlyStore {
 
     /**
      * 刪除過期或世代失效的項目，以及殘留的暫存檔；在時間預算內盡量完成。看不完時，每次從隨機的桶開始，後面的桶才輪得到。
-     * 失效不到 OLD_COPY_SECONDS 秒的留到下一次：有人重做時還要給其他訪客看（whileRebuilding()）。
+     * 失效不到 OLD_COPY_SECONDS 秒的留到下一次：有人重做時還要給其他訪客看（whileRebuilding()）。時間在未來的（系統時鐘往回調過）一樣刪除：
+     * 留著的話，時鐘走到那個時間、擋住它的標記也已經回收時，它又會變成有效的。
      */
     public static function prune( string $directory, float $budgetSeconds = 5.0 ): int {
         $directory = self::directory( $directory );
@@ -645,11 +652,11 @@ final class YSCacheEarlyStore {
                 $head = self::readHead( $file );
                 $data = $head === null ? null : json_decode( $head, true, 8 );
                 $stale = ! is_array( $data ) || ( $data['format'] ?? null ) !== self::FORMAT ||
-                    ! is_int( $data['expires'] ?? null ) || $data['expires'] <= time() ||
+                    ! is_int( $data['expires'] ?? null ) || $data['expires'] <= time() || $data['expires'] > time() + self::MAX_TTL ||
                     ! is_string( $data['path'] ?? null ) || ! self::validRequestPath( $data['path'] ) ||
                     ! is_string( $data['query'] ?? '' ) || ! self::validCacheQuery( $data['query'] ?? '' ) ||
                     $data['generation'] !== self::generations( $directory, $data['path'], $data['query'] ?? '' );
-                if ( $stale && ( self::stat( $file ) ?: [ 'mtime' => 0 ] )['mtime'] < time() - self::OLD_COPY_SECONDS && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
+                if ( $stale && abs( time() - ( self::stat( $file ) ?: [ 'mtime' => 0 ] )['mtime'] ) > self::OLD_COPY_SECONDS && self::safeEntry( $file, 0100000 ) && @unlink( $file ) ) {
                     $removed++;
                 }
             }
@@ -968,7 +975,10 @@ final class YSCacheEarlyStore {
         return is_string( $line ) ? rtrim( $line, "\n" ) : null;
     }
 
-    /** 所有呼叫端都持有同一把排他鎖，因此每個目錄只需一個暫存檔。 */
+    /**
+     * 所有呼叫端都持有同一把排他鎖，因此每個目錄只需一個暫存檔。修改時間是網站自己的時鐘：標記與副本的時間都拿來和 time() 比較，資料夾放在
+     * 檔案伺服器上時，它的時鐘可能比網站快（清除之後一直存不進去）或慢（擋不住清除之前就開始渲染的請求）。
+     */
     private static function replace( string $target, string $value ): bool {
         $stage = dirname( $target ) . '/.pending';
         if ( ( self::stat( $target ) !== false && ! self::safeEntry( $target, 0100000 ) ) ||
@@ -981,6 +991,7 @@ final class YSCacheEarlyStore {
         }
         $written = @chmod( $stage, 0600 ) && @fwrite( $handle, $value ) === strlen( $value ) && @fflush( $handle );
         fclose( $handle );
+        @touch( $stage, time() );
         if ( $written && @rename( $stage, $target ) ) {
             return true;
         }
