@@ -494,7 +494,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     <textarea id="ys-cache-always-purge" name="always_purge" rows="4" data-max-bytes="12000" placeholder="/news/" aria-describedby="ys-cache-always-purge-help"><?php echo esc_textarea( (string) ( $settings['always_purge'] ?? '' ) ); ?></textarea>
                 </label>
             </div>
-            <p class="description" id="ys-cache-always-purge-help"><?php esc_html_e( 'Enter one path on this site per line (or a full URL on this site, which is saved as a path). Wildcards are not supported, and at most 50 lines are allowed. These pages are purged whenever published content changes (inventory-only updates do not purge them).', 'ys-cache' ); ?></p>
+            <p class="description" id="ys-cache-always-purge-help"><?php esc_html_e( 'Enter one path on this site per line (or a full URL on this site, which is saved as a path). Wildcards are not supported, and at most 50 lines are allowed. These pages are purged whenever published content changes (WooCommerce inventory updates do not purge them).', 'ys-cache' ); ?></p>
             <?php if ( ! empty( $lastAutoPurge['time'] ) ) : ?>
                 <?php
                 $purgeState = [

@@ -252,7 +252,7 @@ These changes clear the whole site:
 
 - Menus, widgets, the Customizer, theme changes, plugin activation and updates, and site appearance options, including the site logo and the discussion settings that change comment sections, such as avatars, who may comment, and comment paging, threading and order
 - Category and tag edits, editing a value of a WooCommerce product attribute, such as renaming it, also when the attribute has no archive pages, renaming or deleting a WooCommerce product attribute, Woo Discount Rules rule changes, WooCommerce tax rate changes, and WooCommerce settings saves such as price format, tax display, out-of-stock visibility and permalinks, also when one setting that changes store pages is changed through the REST API or WP-CLI. Tax rates that an automatic tax plugin such as WooCommerce Tax saves while it calculates a customer's cart clear nothing.
-- YS CART products, categories, brands, discounts, coupons, add-on campaigns and member tiers, because product cards, filters and discount tables print them. Importing products, restoring an earlier version of a product and marking a product as featured do the same. When other code, such as a stock sync, changes only the stock of a product, YS CACHE clears that product and the pages that link to it or show its purchase button. While combos are turned on in YS CART, it still clears the whole site, because the page of a combo does not show which products are in it. Turning the temperature zones of YS CART, or of its Multi-Temperature add-on, on or off clears the site too.
+- YS CART products, categories, brands, discounts, coupons, add-on campaigns, member tiers and global product tabs, because many pages print them. Importing products, restoring an earlier version of a product and marking a product as featured do the same. When other code, such as a stock sync, saves only the stock of a product with `YSProduct::update()`, YS CACHE clears that product and the pages that link to it or show its purchase button. YS CART links a product with a Chinese slug as `/shop/?product=`, so for such a product these are all pages that link to the shop page. While combos are turned on in YS CART, this still clears the whole site, because the page of a combo does not show which products are in it. Code that changes the stock of variants, or that writes to the database itself, goes unnoticed: let it call `ys_cache_item_changed` (see [Clear pages from another plugin](#clear-pages-from-another-plugin)). Turning the temperature zones of YS CART, or of its Multi-Temperature add-on, on or off clears the site too.
 - Changing the permalink structure. The early cache is cleared even when automatic purging is off, because a cached page also decides where the address with the other final slash leads.
 - Finishing an import with the WordPress Importer or WooCommerce's tax rate CSV import
 - Drag-and-drop sorting of products, and changing the order of product categories, brands or attribute terms, by drag and drop or through the REST API or WP-CLI
@@ -328,7 +328,7 @@ do_action( 'ys_cache_purge_urls', [ home_url( '/models/' ), '/models/a100/' ] );
 // An item with an address of its own changed: clear its page and the other pages that link to it.
 do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ) );
 
-// A product may also give its number: pages that only show its purchase button (data-product-id="40"), without a link, are cleared too.
+// A product can give its number too: this also clears pages that only show its purchase button (data-product-id="40"), without a link.
 do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ), 40 );
 
 // Something that appears on every page changed: clear the whole site.
@@ -728,7 +728,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 - Polylang 的設定與字串翻譯、新增、修改或刪除 Polylang 的語言、TranslatePress 的設定，以及在 ConveyThis 後台改過的翻譯（它以 WP-Cron 檢查，最多每五分鐘通知一次）。Polylang 與 TranslatePress 的設定和 Polylang 的語言，即使關閉自動清除也會清除提前快取，因為快取頁是依產生當時的語言設定送出的。
 - 開啟或關閉維護模式、即將推出或全站密碼，或儲存它的設定：Elementor、LightStart（WP Maintenance Mode）、SeedProd、Maintenance、Under Construction、Minimal Coming Soon、CMP、WP Maintenance、Password Protected、My Private Site 與 Members。即使關閉自動清除，提前快取也會清除，否則會繼續送出舊頁面。在其他外掛開啟這類模式之後，請按「清除全站快取」。
 - 分類和標籤編輯、編輯 WooCommerce 商品屬性的值（例如改名，屬性沒有彙整頁時也一樣）、重新命名或刪除 WooCommerce 商品屬性、Woo Discount Rules 規則變更、WooCommerce 稅率變更，以及 WooCommerce 設定儲存，例如價格格式、稅金顯示、缺貨商品是否顯示與固定網址；以 REST API 或 WP-CLI 只改其中一個會影響商店頁面的設定時也一樣。自動計稅外掛（例如 WooCommerce Tax）在計算顧客購物車時存下的稅率不清除任何頁面。
-- YS CART 的商品、分類、品牌、折扣、優惠券、加購活動與會員等級，因為商品卡片、篩選與折扣表會印出這些內容。匯入商品、還原商品的舊版本與切換精選時也一樣。其他程式只改商品的庫存時（例如庫存同步），只清除該商品，以及連到它或放了它的購買按鈕的頁面；YS CART 開著組合購時仍清除全站，因為從組合的頁面看不出含有哪些商品。開啟或關閉 YS CART 或其多溫層外掛的溫層分區時也會清除。
+- YS CART 的商品、分類、品牌、折扣、優惠券、加購活動、會員等級與全域頁籤，因為很多頁面會印出這些內容。匯入商品、還原商品的舊版本與切換精選時也一樣。其他程式（例如庫存同步）用 `YSProduct::update()` 只存商品的庫存時，只清除該商品，以及連到它或放了它的購買按鈕的頁面。代稱是中文的商品，YS CART 連到 `/shop/?product=`，所以會清除所有連到商店頁的頁面。YS CART 開著組合購時，這種存檔仍清除全站，因為從組合的頁面看不出含有哪些商品。改規格庫存、或自己寫入資料庫的程式，YS CACHE 不會知道：請它呼叫 `ys_cache_item_changed`（見[從其他外掛清除頁面](#從其他外掛清除頁面)）。開啟或關閉 YS CART 或其多溫層外掛的溫層分區時也會清除。
 - 改變固定網址結構。即使關閉自動清除，提前快取也會清除，因為快取頁也決定另一種結尾斜線的網址要轉到哪裡。
 - 以 WordPress 匯入工具或 WooCommerce 的稅率 CSV 匯入完成時
 - 以拖曳方式排序商品，以及調整商品分類、品牌或屬性詞彙的順序（拖曳，或以 REST API、WP-CLI 修改）

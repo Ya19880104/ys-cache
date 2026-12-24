@@ -344,9 +344,8 @@ function get_post_type_archive_link( string $type ): string|false {
     };
 }
 
-/** 網站的時區是台北。 */
-function wp_date( string $format, int $timestamp ): string {
-    return ( new DateTimeImmutable( '@' . $timestamp ) )->setTimezone( new DateTimeZone( 'Asia/Taipei' ) )->format( $format );
+function wp_timezone(): DateTimeZone {
+    return new DateTimeZone( 'Asia/Taipei' );
 }
 
 function get_option( string $name, $default = false ) {
@@ -654,6 +653,7 @@ function urls( string ...$paths ): array {
 
 require dirname( __DIR__ ) . '/src/YSCacheClears.php';
 require dirname( __DIR__ ) . '/src/YSCacheInvalidation.php';
+require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
 require dirname( __DIR__ ) . '/src/YSCacheTags.php';
 
 $page = new WP_Post( 10, 'page', 'publish', 0, 'about' );
@@ -956,6 +956,8 @@ expect_global( 'ys_ec_product_deleted', 1, 'trash' );
 expect_global( 'ys_ec_category_saved', 1, [], true );
 // 折扣、優惠券、加購活動與會員等級存檔：商品卡片的活動標籤與折扣表印在公開頁面上。
 expect_global( 'ys_ec_active_discounts_cache_invalidate' );
+// 全域頁籤（運送說明之類）印在每個商品頁上。
+expect_global( 'ys_ec_global_tabs_saved' );
 expect_global( 'ys_cache_content_changed' );
 expect_global( 'advanced_woo_discount_rules_after_save_rule', 3, [] );
 expect_global( 'advanced_woo_discount_rules_after_delete_rule', 3 );
@@ -4235,18 +4237,16 @@ $tagCase( 'a restocked product with a Chinese address', [ 'price 32', 'links /sh
 assert_scoped( [ urls( '/shop/', '/shop/%e8%a5%af%e8%a1%ab/' ) ], 'Both addresses of the product are cleared' );
 $tagCase( 'a restocked product without a slug', [ 'price 33', 'links /shop' ], static fn () => fire( 'ys_ec_product_saved', 33, [ 'stock_qty' => 4 ], true ) );
 expect_nothing( 'ys_ec_product_saved', 99, [ 'stock_qty' => 4 ], true );
-// 值沒有變時 YS CART 照樣通知，updated_at 是上次改變的時間（網站時區）；有改變時是這次存檔的時間。同步程式每次都重寫所有商品的庫存。
-$started = $_SERVER['REQUEST_TIME'];
-$_SERVER['REQUEST_TIME'] = 1798113600; // 2026-12-24 12:00:00 UTC，網站時區 20:00:00
+// 值沒有變時 YS CART 照樣通知，updated_at 是上次改變的時間（網站時區）。同步程式常常每次都重寫所有商品：上次改變早於任何一份副本（最久 12 小時，
+// 多算一小時給日光節約）時不清。最近改變過的照樣清：3.0.5.1 的訂單不通知，上一次同步也可能被主機中止，那次的頁面還沒有清過。
+$ago = static fn ( int $seconds ): string => ( new DateTimeImmutable( '@' . ( time() - $seconds ) ) )->setTimezone( wp_timezone() )->format( 'Y-m-d H:i:s' );
 $stock = [ 'stock_reserved' => 5, 'low_stock_threshold' => 4 ];
-expect_nothing( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-12-24 19:59:59' ] + $stock, true );
-foreach ( [ '2026-12-24 20:00:00', '2026-12-24 20:00:09', '', null, 1798113599 ] as $at ) {
-    $tagCase( 'reserved stock, written at ' . json_encode( $at ), [ 'price 31', 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => $at ] + $stock, true ) );
+foreach ( [ 13 * 3600 + 60, 86400, 400 * 86400 ] as $seconds ) {
+    expect_nothing( 'ys_ec_product_saved', 31, [ 'updated_at' => $ago( $seconds ) ] + $stock, true );
 }
-unset( $_SERVER['REQUEST_TIME'] );
-$tagCase( 'reserved stock without the time of the request', [ 'price 31', 'links /shop/linen-shirt' ],
-    static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-12-24 19:59:59' ] + $stock, true ) );
-$_SERVER['REQUEST_TIME'] = $started;
+foreach ( [ $ago( 0 ), $ago( 300 ), $ago( 13 * 3600 - 60 ), $ago( -300 ), '', null, 1700000000, [ '2020-01-01 00:00:00' ], '2020', '0000-00-00 00:00:00' ] as $at ) {
+    $tagCase( 'reserved stock, last changed at ' . json_encode( $at ), [ 'price 31', 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => $at ] + $stock, true ) );
+}
 // 庫存以外的任何欄位都清整站：卡片、組合與嵌入的按鈕都可能印著它。
 foreach ( [ 'title', 'slug', 'status', 'price', 'sale_price', 'sale_price_from', 'sale_price_to', 'image_url', 'backorder_mode', 'preorder_limit', 'category_ids', 'no_tier_discount' ] as $field ) {
     expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4, $field => '1', 'updated_at' => '2026-12-01 08:00:00' ], true );

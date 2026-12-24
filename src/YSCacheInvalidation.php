@@ -401,8 +401,8 @@ final class YSCacheInvalidation {
             'trp_update_other-slug_slug',
             'ys_ec_product_deleted', 'ys_ec_product_auto_published',
             'ys_ec_product_auto_unpublished', 'ys_ec_category_saved', 'ys_ec_category_deleted',
-            // YS CART 的折扣、優惠券、加購活動與會員等級存檔或刪除：商品卡片的活動標籤與折扣表印在公開頁面上。
-            'ys_ec_active_discounts_cache_invalidate',
+            // YS CART 的折扣、優惠券、加購活動與會員等級存檔或刪除：商品卡片的活動標籤與折扣表印在公開頁面上。全域頁籤印在每個商品頁上。
+            'ys_ec_active_discounts_cache_invalidate', 'ys_ec_global_tabs_saved',
             'advanced_woo_discount_rules_after_save_rule', 'advanced_woo_discount_rules_after_delete_rule',
             'advanced_woo_discount_rules_after_delete_rules', 'elementor/core/files/clear_cache',
             // Autoptimize 清掉自己合併出來的 CSS 與 JS（儲存設定、工具列、WP-CLI、更新）：存下的頁面引用的正是那些檔案。
@@ -584,8 +584,8 @@ final class YSCacheInvalidation {
 
     /**
      * do_action( 'ys_cache_item_changed', $urls, $ids )：外掛存在自己的資料表、有自己網址的內容改變了（一個網址或一組）。清除它的頁面，再找出
-     * 連到它的其他頁面（YSCacheTags 記下的連結），與文章改標題時相同。$ids 是商品的編號（一個或一組，可以不給）：另外找出印著它的購買按鈕
-     *（data-product-id）的頁面，這種按鈕不一定有連結。
+     * 連到它的其他頁面（YSCacheTags 記下的連結），與文章改標題時相同。$ids 是商品的編號（一個或一組，可以不給；網址仍要給）：另外找出印著
+     * 它的購買按鈕（data-product-id）的頁面，這種按鈕不一定有連結。
      */
     public function itemsChanged( $urls = [], $ids = [] ): void {
         $urls = $this->givenUrls( $urls );
@@ -2025,9 +2025,10 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * YS CART 的商品存檔。結帳扣庫存、取消訂單補回不經過這裡，YS CART 另外通知（ys_cache_item_changed）；店家的匯入見 YS_CART_CATALOG。
+     * YS CART 的商品存檔。結帳扣庫存、取消訂單補回不經過這裡，YS CART 3.0.6 起另外通知（ys_cache_item_changed）；店家的匯入見 YS_CART_CATALOG。
      * - 只有庫存的欄位（其他外掛或自訂程式同步庫存）：清商品頁，以及連到它或印著它的購買按鈕的頁面，不清整站。值沒有變時 YS CART 照樣通知，
-     *   updated_at 還是上次改變的時間：早於這次請求就不清，同步程式常常每次都重寫所有商品。
+     *   而同步程式常常每次都重寫所有商品：上次改變早於任何一份副本就不清（beforeAnyCopy()）。最近改變過的照樣清，那次不一定清過：
+     *   3.0.5.1 的訂單不通知，同步程式也可能中途被主機中止。
      * - 其他欄位：清整站，商品卡片、組合與嵌入的按鈕都可能印著它。沒有列出欄位時也一樣：匯入檔改了規格的價格、庫存或啟用，
      *   YS CART 補發一次存檔，只說是哪件商品。
      */
@@ -2035,15 +2036,16 @@ final class YSCacheInvalidation {
         $fields = is_array( $changes ) ? array_diff( array_keys( $changes ), [ 'updated_at' ] ) : [];
         if ( ! $update || $fields === [] || array_diff( $fields, [ 'stock_qty', 'stock_reserved', 'low_stock_threshold' ] ) ) {
             $this->mark( (string) (int) $productId );
-        } elseif ( ! $this->dirty && count( $this->items ) <= self::MAX_URLS && ! self::olderThanRequest( $changes['updated_at'] ?? '' ) ) {
+        } elseif ( ! $this->dirty && count( $this->items ) <= self::MAX_URLS && ! self::beforeAnyCopy( $changes['updated_at'] ?? '' ) ) {
             $urls = self::ysCartProductUrls( (int) $productId );
             $urls === null ? $this->mark( (string) (int) $productId ) : $this->itemsChanged( $urls, $productId );
         }
     }
 
-    /** 這個時間（網站時區，current_time( 'mysql' ) 的寫法）早於這次請求開始的時間。看不懂時不算。 */
-    private static function olderThanRequest( $time ): bool {
-        return is_string( $time ) && $time !== '' && strcmp( $time, wp_date( 'Y-m-d H:i:s', (int) ( $_SERVER['REQUEST_TIME'] ?? 0 ) ) ) < 0;
+    /** 這個時間（網站時區，current_time( 'mysql' ) 的寫法）早於任何一份還有效的副本：最久留 MAX_TTL，多算一小時給日光節約。看不懂時不算。 */
+    private static function beforeAnyCopy( $time ): bool {
+        $then = is_string( $time ) ? \DateTimeImmutable::createFromFormat( 'Y-m-d H:i:s', $time, wp_timezone() ) : false;
+        return $then !== false && $then->getTimestamp() > 0 && $then->getTimestamp() < time() - YSCacheEarlyStore::MAX_TTL - 3600;
     }
 
     /**
