@@ -1133,6 +1133,15 @@ final class YSCache {
         $_COOKIE = self::$viewed + $_COOKIE;
     }
 
+    /** 這次請求帶來的 cookie，加上共用渲染拿掉的清單。清單的鍵帶著空格：PHP 收到的 cookie 名稱沒有空格，不會蓋掉彼此。 */
+    private static function requestCookies(): array {
+        $cookies = $_COOKIE;
+        foreach ( array_values( self::$viewedLists ) as $number => $list ) {
+            $cookies[ 'viewed ' . $number ] = $list;
+        }
+        return $cookies;
+    }
+
     /**
      * 頁面還是印出這位訪客看過的商品：外掛在清單拿掉之前就讀走了。一般的比對（printsRequestIdentity()）只認得 12 個字以上的值，兩三件商品
      * 的清單比較短，所以另外比：同樣的編號、同樣或相反的順序，中間隔著幾個字（NEXT_IN_LIST），不管外掛換成哪種寫法。
@@ -1140,10 +1149,11 @@ final class YSCache {
      */
     private static function printsViewed( string $html ): bool {
         foreach ( self::$viewedLists as $list ) {
-            if ( preg_match( '~\A\d+(?:\D\d+)+\z~', $list ) !== 1 ) {
+            if ( preg_match( '~\A\d++(?:\D\d++)++\z~', $list ) !== 1 ) {
                 continue;
             }
-            $ids = (array) preg_split( '~\D~', $list );
+            // WooCommerce 最多記 15 件。更長的清單只比前 16 件：整份印出來時，前 16 件一定也在。
+            $ids = array_slice( (array) preg_split( '~\D~', $list, 17 ), 0, 16 );
             foreach ( $ids as $id ) {
                 if ( ! str_contains( $html, $id ) ) {
                     continue 2;
@@ -1238,7 +1248,7 @@ final class YSCache {
         if ( $html === null || $ttl <= 0 || headers_sent() || ( $status !== false && $status !== 200 ) || self::readVisitorSession() ||
             YSCacheIntegrations::nonceVariant() === null ||
             ! self::fragmentsVaryAllowed( headers_list() ) || self::fragmentsStateCookie( $settings, $content ) ||
-            YSCacheIntegrations::printsRequestIdentity( $content, self::$viewedLists + $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
+            YSCacheIntegrations::printsRequestIdentity( $content, self::requestCookies(), $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
             self::printsViewed( $content ) ||
             ! YSCacheIntegrations::shareableHtml( $html ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
             return;
@@ -2311,7 +2321,7 @@ final class YSCache {
      */
     private function earlyHtmlAllowed( string $html ): bool {
         return self::isCompleteHtml( $html ) && YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::shareableHtml( $html ) && ! self::readVisitorSession() &&
-            ! YSCacheIntegrations::printsRequestIdentity( $html, self::$viewedLists + $_COOKIE, YSCachePreload::isPreloadRequest() ? self::pageServer() : $_SERVER,
+            ! YSCacheIntegrations::printsRequestIdentity( $html, self::requestCookies(), YSCachePreload::isPreloadRequest() ? self::pageServer() : $_SERVER,
                 isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) && ! self::printsViewed( $html ) &&
             // 另外快取的參數值不合格就不必再比對追蹤參數（較便宜的檢查先跑）。
             YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ), $html ) &&

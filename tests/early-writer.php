@@ -1663,9 +1663,16 @@ namespace {
             false => [ "116,15,1500", "16,15,15000", "16,15,150", "16,150,1500", "15,16,1500", "16,&#8211;1,15,1500", "16,&#15;,1500", "16,15", "16-----------------15,1500", "%216,15,1500", "" ] ] as $expected => $pages ) {
             foreach ( $pages as $printedPage ) { foreach ( [ $printedPage, "<p>7 " . $printedPage . " 7</p>" ] as $html ) { if ( $printed->invoke( null, $html ) !== (bool) $expected ) { $wrong[] = [ (bool) $expected, $html ]; } } }
         }
-        echo json_encode( [ $answers, array_values( array_diff( $used[0], $used[1] ) ), array_values( array_diff( $used[1], $used[0] ) ), $wrong ] );' );
+        // WooCommerce 最多記 15 件。更長的清單只比前 16 件：頁面有一長串相同的數字（圖表的資料）、cookie 也是很長一串時，才不會每個位置都比到底。
+        $long = range( 101, 120 ); $lists = new \ReflectionProperty( YSCache::class, "viewedLists" ); $lists->setValue( null, [ implode( "|", $long ) ] );
+        foreach ( [ 20, 16, 15 ] as $count ) { $part = array_slice( $long, 0, $count ); $capped[] = [ $printed->invoke( null, implode( ",", $part ) . " 999 116 117" ), $printed->invoke( null, "101 " . implode( ", ", array_reverse( $part ) ) . " 116" ) ]; }
+        // 拿掉的清單和其他 cookie 一起比對；cookie 的名稱剛好是數字時也不能漏。
+        $lists->setValue( null, [ "16|15|14|13|12", "99|98|97|96|95" ] ); $_COOKIE = [ "0" => "member-7781-anna", "1" => "member-7782-anna" ]; $cookies = ( new \ReflectionMethod( YSCache::class, "requestCookies" ) )->invoke( null );
+        foreach ( [ "member-7781-anna", "member-7782-anna", "16|15|14|13|12", "99|98|97|96|95", "member-7783-anna" ] as $value ) { $named[] = YSCacheIntegrations::printsRequestIdentity( "<p>" . $value . "</p>", $cookies, [], [] ); }
+        echo json_encode( [ $answers, array_values( array_diff( $used[0], $used[1] ) ), array_values( array_diff( $used[1], $used[0] ) ), $wrong, $capped, $named ] );' );
     $patterns = proc_open( [ PHP_BINARY, '-d', 'display_errors=1', '-d', 'error_reporting=-1', $root . '/patterns.php', dirname( __DIR__ ) . '/src/autoload.php' ], [ 1 => [ 'pipe', 'w' ], 2 => [ 'redirect', 1 ] ], $pipes );
-    expect_same( '[[[false,false,false],[false,false,false]],[],[],[]]', stream_get_contents( $pipes[1] ), 'No pattern is made for a single visitor, and a list of numbers is found in any notation' );
+    expect_same( '[[[false,false,false],[false,false,false]],[],[],[],[[true,true],[true,true],[false,false]],[true,true,true,true,false]]', stream_get_contents( $pipes[1] ),
+        'No pattern is made for a single visitor, and a list of numbers is found in any notation' );
     proc_close( $patterns );
 
     $fetch = static function ( string $path, array $extra = [], bool $head = false, ?string $server = null ) use ( $address ): array {
