@@ -2155,6 +2155,14 @@ msgstr "搜尋結果也快取"
 msgid "Off by default. Turn it on when searches are slow: each search gets its own copy for up to one hour, so the next visitor who searches for the same words does not wait. Results that show a changed product or post are cleared. Newly published content can take up to an hour to appear in results that are already cached. Logged-in members always search live. Search results have their own space and never push other pages out of the cache."
 msgstr "預設關閉。搜尋很慢的網站可以開啟：每組字詞各存一份，最多一小時，下一位搜尋相同字詞的訪客不用等。結果裡的商品或文章改變時會清除；新上架的內容最多一小時後才會出現在已經存好的結果裡。登入的會員一律即時搜尋。搜尋結果另外放，不會擠掉其他頁面。"
 
+#: templates/admin/settings.php
+msgid "Serve cached pages to YS CART shoppers with items in the cart"
+msgstr "YS CART 購物車有商品的訪客也送快取頁面"
+
+#: templates/admin/settings.php
+msgid "Off by default. Requires YS CART 3.0.7 or later, which updates the number of items in the browser and loads the cart when it is opened. Pages for which YS CART does not allow this, and the cart, checkout and account pages, are still rendered for every shopper. Pages rendered for these shoppers are never stored."
+msgstr "預設關閉。需要 YS CART 3.0.7 以上：件數由瀏覽器更新，打開購物車時才載入商品。YS CART 不允許的頁面，以及購物車、結帳與帳戶頁，仍然由 WordPress 替每位訪客產生。為這些訪客產生的頁面一律不存。"
+
 #: templates/admin/settings.php:318
 msgid "Use one copy of each page for computers and phones"
 msgstr "電腦與手機共用同一份頁面"

@@ -392,6 +392,32 @@ expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => [ $cartSession ], Re
 expect_same( null, Request::writerPath( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig ), 'A verified session still never writes (YS CART prints the session into its scripts)' );
 expect_same( 'd', Request::writerPath( $request, [ Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig )['variant'] ?? null, 'A leftover marker without a session does not block writing' );
 
+// YS CART 3.0.7 起，購物車有商品的訪客也能看快取頁：件數由頁首的腳本依 ys_ec_cart_mark 印上去。讀取器只看記號的寫法，另外要求那份副本是
+// YS CART 說可以給他們看的（carts）。店家打開設定才有（marked_cart_sessions），預設關閉。
+$markConfig = $cartConfig + [ 'marked_cart_sessions' => [ 'ys_ec_session' ] ];
+$shopper = [ 'ys_ec_session' => $cartSession, 'ys_ec_cart_mark' => 'a1b2c3d4e5f60718.1798076626123.3' ];
+expect_same( [ 'd', true ], [ $hit( $request, $analytics + $shopper, $markConfig )['variant'] ?? null, $hit( $request, $analytics + $shopper, $markConfig )['carts'] ?? null ],
+    'A shopper with a mark may get a copy that is meant for shoppers' );
+expect_same( 'cookie', $hit( $request, $shopper, $cartConfig ), 'Off by default: a shopper goes to WordPress' );
+foreach ( [ 'no mark' => null, 'two parts' => 'a1b2c3d4e5f60718.1798076626123', 'capitals' => 'A1B2C3D4E5F60718.1798076626123.3', 'a short owner' => 'a1b2c3d4e5f6071.1798076626123.3',
+    'a short time' => 'a1b2c3d4e5f60718.179807662612.3', 'no count' => 'a1b2c3d4e5f60718.1798076626123.', 'a long count' => 'a1b2c3d4e5f60718.1798076626123.1234567',
+    'a line break' => "a1b2c3d4e5f60718.1798076626123.3\n", 'more parts' => 'a1b2c3d4e5f60718.1798076626123.3.3', 'a list' => [ 'a1b2c3d4e5f60718.1798076626123.3' ] ] as $case => $mark ) {
+    expect_same( 'cookie', $hit( $request, array_filter( [ 'ys_ec_session' => $cartSession, 'ys_ec_cart_mark' => $mark ], static fn ( $value ): bool => $value !== null ), $markConfig ),
+        'WordPress answers a shopper whose mark cannot be used: ' . $case );
+}
+expect_same( [ 'cookie', 'cookie' ], [ $hit( $request, [ 'ys_ec_session' => [ $cartSession ] ] + $shopper, $markConfig ), $hit( $request, [ 'ys_ec_session' => '' ] + $shopper, $markConfig ) ],
+    'WordPress answers a session cookie that is not a plain value' );
+foreach ( [ 'ys_ec_session_landing_42' => 'x', 'wordpress_logged_in_x' => '1', 'woocommerce_items_in_cart' => '1' ] as $name => $value ) {
+    expect_same( 'cookie', $hit( $request, $shopper + [ $name => $value ], $markConfig ), 'The mark allows only its own cart: ' . $name );
+}
+expect_same( null, $hit( $request, $shopper + [ Request::EMPTY_CART_COOKIE => $cartMarker ], $markConfig )['carts'] ?? null, 'A cart that was verified empty needs no copy for shoppers' );
+expect_same( [ 'd', null ], [ $hit( $request, [ 'ys_ec_cart_mark' => $shopper['ys_ec_cart_mark'] ], $markConfig )['variant'] ?? null, $hit( $request, [ 'ys_ec_cart_mark' => 'x' ], $markConfig )['carts'] ?? null ],
+    'A mark without a session changes nothing' );
+expect_same( [ null, null ], [ Request::writerPath( $request, $shopper, $markConfig ), Request::writerPath( $request, [ 'ys_ec_cart_mark' => $shopper['ys_ec_cart_mark'] ], $markConfig ) ],
+    'A page that was made for a shopper is never stored' );
+expect_same( false, Request::strippable( $request, $shopper, $markConfig, '/' ), 'A shopper never holds the turn to renew a page' );
+expect_same( 'cookie', Request::fragmentsRequest( $fragmentsServer, $shopper, $fragmentsConfig + $markConfig ), 'The WooCommerce mini cart is not for shoppers of YS CART' );
+
 // 方法、主機、路徑與標頭。
 foreach ( [
     'method' => [ 'REQUEST_METHOD' => 'POST' ],

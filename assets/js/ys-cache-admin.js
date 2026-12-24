@@ -295,6 +295,7 @@
                 exclude_paths: field('exclude_paths'),
                 early: field('early'),
                 serve_cart_visitors: field('serve_cart_visitors'),
+                serve_ys_cart_visitors: field('serve_ys_cart_visitors'),
                 share_devices: field('share_devices'),
                 cache_search: field('cache_search'),
                 preload: field('preload'),

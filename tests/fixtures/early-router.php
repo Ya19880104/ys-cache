@@ -51,6 +51,7 @@ $read( ( isset( $_SERVER['HTTP_X_TEST_SERVE_CARTS'] ) ? [ 'deny_cookies' => Yang
     'cache_query'   => array_values( array_filter( explode( ',', (string) getenv( 'YS_TEST_CACHE_QUERY' ) ) ) ),
     'never_store_paths' => array_values( array_filter( explode( ',', (string) getenv( 'YS_TEST_NEVER_STORE' ) ) ) ),
     'woo_fragments' => true,
+    'marked_cart_sessions' => isset( $_SERVER['HTTP_X_TEST_CART_MARKS'] ) ? [ 'ys_ec_session' ] : [],
 ] );
 if ( isset( $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] ) ) {
     foreach ( $hooks['redis_object_cache_error'] ?? [] as $callback ) {

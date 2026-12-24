@@ -534,6 +534,13 @@ namespace {
             expect_same( [], Early::config( array_replace( $settings, [ 'exclude_cookies' => $optOut ] ), true )['empty_cart_sessions'], 'A cookie exclusion for the YS CART session opts out: ' . trim( $optOut ) );
         }
         expect_same( [ 'ys_ec_session' ], Early::config( array_replace( $settings, [ 'exclude_cookies' => "ys_ec_session_landing\n" ] ), true )['empty_cart_sessions'], 'A longer, unrelated exclusion keeps the default cart verified' );
+        // 購物車有商品的 YS CART 訪客（serve_ys_cart_visitors）預設關閉。關著時 drop-in 裡沒有這一項：內容和以前的版本相同，更新外掛才留得住已存的頁面。
+        expect_same( [ [], false ], [ Early::config( $settings, true )['marked_cart_sessions'], str_contains( $code, 'marked_cart_sessions' ) ], 'Shoppers of YS CART go to WordPress by default' );
+        $shoppers = array_replace( $settings, [ 'serve_ys_cart_visitors' => true ] );
+        expect_same( [ [ 'ys_ec_session' ], [] ], [ Early::config( $shoppers, true )['marked_cart_sessions'], Early::config( array_replace( $shoppers, [ 'exclude_cookies' => "ys_ec_session\n" ] ), true )['marked_cart_sessions'] ],
+            'The setting admits marked sessions, unless the session cookie is excluded' );
+        expect_same( [ true, true ], [ Early::sync( $shoppers ), str_contains( (string) file_get_contents( $dropin ), "'marked_cart_sessions'" ) ], 'The drop-in carries the setting' );
+        expect_same( [ true, false ], [ Early::sync( $settings ), str_contains( (string) file_get_contents( $dropin ), 'marked_cart_sessions' ) ], 'and drops it again' );
         Early::config( $settings, true );
         expect_same( 36000, Early::ttl( $settings, $path ), 'Keep the configured 10-hour lifetime' );
         expect_same( 42900, Early::ttl( array_replace( $settings, [ 'ttl_seconds' => 604800 ] ), $path ), 'Cap lifetimes inside the nonce window' );

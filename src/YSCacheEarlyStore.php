@@ -176,9 +176,10 @@ final class YSCacheEarlyStore {
      * @param float|null $startedAt 請求開始時間（REQUEST_TIME_FLOAT）。之後若有清除，WordPress 可能已讀入清除前的設定，不寫入。
      * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組（搜尋結果除外）。
      * @param array      $language  這一頁的語言依訪客的偏好決定時，讀取器送出前要比對的資料（YSCacheIntegrations::languagePreference()）。
+     * @param bool       $carts     購物車有商品的 YS CART 訪客也能看這一份（YSCacheIntegrations::ysCartServesShoppers()）。
      */
-    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [] ): bool {
-        $record = self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language );
+    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [], bool $carts = false ): bool {
+        $record = self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language, $carts );
         if ( $record === null ) {
             return false;
         }
@@ -256,7 +257,7 @@ final class YSCacheEarlyStore {
      *
      * @return array{0:string,1:string,2:string,3:string}|null
      */
-    private static function record( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy, string $query, array $language ): ?array {
+    private static function record( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy, string $query, array $language, bool $carts = false ): ?array {
         // 迷你購物車片段（FRAGMENTS_QUERY）是 JSON，其他一律是完整 HTML：兩種內容只能存在各自的鍵底下。
         $fragments = $query === self::FRAGMENTS_QUERY;
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
@@ -280,14 +281,14 @@ final class YSCacheEarlyStore {
         }
         $host = strtolower( $host );
         $now = time();
-        // 沒有參數、語言與訪客無關、沒有協商的項目不寫 query、language 與 negotiated 欄位。slash 是另一種結尾斜線的網址會不會轉到這一頁，
+        // 沒有參數、語言與訪客無關、沒有協商、不給有商品的訪客看的項目不寫 query、language、negotiated 與 carts 欄位。slash 是另一種結尾斜線的網址會不會轉到這一頁，
         // 寫入時還不知道，留一個位元組給 redirectsHere()。
         $metadata = json_encode( [
             'format' => self::FORMAT,
             'host' => $host,
             'path' => $path,
         ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) +
-            ( $negotiated ? [ 'negotiated' => true ] : [] ) + [
+            ( $negotiated ? [ 'negotiated' => true ] : [] ) + ( $carts ? [ 'carts' => true ] : [] ) + [
             'slash' => 0,
             'variant' => $variant,
             'generation' => $snapshot,
@@ -310,7 +311,7 @@ final class YSCacheEarlyStore {
      * $visitor：替訪客讀取。有效的副本記下「現在還有效」；失效不到 OLD_COPY_SECONDS 秒的副本也回傳（old 是 true），只能交給
      * whileRebuilding() 決定要不要送出。
      *
-     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int,policy:string,language:array,negotiated:bool,old:bool}|null
+     * @return array{headers:array,body:string,encoding:string,etag:string,created:int,expires:int,policy:string,language:array,negotiated:bool,carts:bool,old:bool}|null
      */
     public static function read( string $directory, string $host, string $path, string $variant, string $query = '', bool $visitor = false ): ?array {
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) || ! self::validCacheQuery( $query ) ) {
@@ -502,7 +503,7 @@ final class YSCacheEarlyStore {
             ! is_array( $data['headers'] ?? null ) || self::safeHeaders( $data['headers'], $query === self::FRAGMENTS_QUERY ) !== $data['headers'] ||
             ! in_array( $data['encoding'] ?? null, [ 'gzip' ], true ) ||
             ! is_string( $data['etag'] ?? null ) || ! preg_match( '~\A[a-f0-9]{32}\z~', $data['etag'] ) ||
-            ! is_string( $data['body_hash'] ?? null ) || ! is_array( $data['language'] ?? [] ) || ! is_bool( $data['negotiated'] ?? false ) ||
+            ! is_string( $data['body_hash'] ?? null ) || ! is_array( $data['language'] ?? [] ) || ! is_bool( $data['negotiated'] ?? false ) || ! is_bool( $data['carts'] ?? false ) ||
             ! is_string( $data['policy'] ?? null ) || ! preg_match( '~\A(?:[a-f0-9]{64})?\z~', $data['policy'] ) ) {
             return null;
         }
@@ -528,6 +529,7 @@ final class YSCacheEarlyStore {
             'policy' => $data['policy'],
             'language' => $data['language'] ?? [],
             'negotiated' => ( $data['negotiated'] ?? false ) === true,
+            'carts' => ( $data['carts'] ?? false ) === true,
             'old' => $old,
         ];
     }

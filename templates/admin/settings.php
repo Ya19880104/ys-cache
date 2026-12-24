@@ -313,6 +313,12 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
             </label>
             <p class="description" id="ys-cache-cart-visitors-help"><?php esc_html_e( 'On by default, as in WP Rocket. Shoppers with items in the cart or a WooCommerce session get cached pages too. Cart, checkout and account pages are never cached, and pages rendered for these shoppers are never stored. WooCommerce cart fragments refresh the mini cart after the page loads. Turn this off if the theme shows cart-dependent prices or messages on catalog pages, or shows the WooCommerce login or registration form on every page: on cached pages, the first submission of that form by a shopper with a session does nothing.', 'ys-cache' ); ?></p>
             <label class="ys-cache-switch">
+                <input name="serve_ys_cart_visitors" type="checkbox" role="switch" aria-describedby="ys-cache-ys-cart-visitors-help" <?php checked( ! empty( $settings['serve_ys_cart_visitors'] ) ); ?>>
+                <span class="ys-cache-switch-track" aria-hidden="true"></span>
+                <?php esc_html_e( 'Serve cached pages to YS CART shoppers with items in the cart', 'ys-cache' ); ?>
+            </label>
+            <p class="description" id="ys-cache-ys-cart-visitors-help"><?php esc_html_e( 'Off by default. Requires YS CART 3.0.7 or later, which updates the number of items in the browser and loads the cart when it is opened. Pages for which YS CART does not allow this, and the cart, checkout and account pages, are still rendered for every shopper. Pages rendered for these shoppers are never stored.', 'ys-cache' ); ?></p>
+            <label class="ys-cache-switch">
                 <input name="share_devices" type="checkbox" role="switch" aria-describedby="ys-cache-share-devices-help" <?php checked( ! empty( $settings['share_devices'] ) ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Use one copy of each page for computers and phones', 'ys-cache' ); ?>

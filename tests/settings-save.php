@@ -6,6 +6,7 @@
 //   設定頁、網站健康狀態與 wp ys-cache status 用的是同一份概況。
 // - 電腦與手機共用一份（share_devices）：預設關閉；改變時清除頁面與 CDN。
 // - 搜尋結果也快取（cache_search）：預設關閉；只在提前快取，改變時不清 CDN。
+// - 購物車有商品的 YS CART 訪客（serve_ys_cart_visitors）：預設關閉；也只在提前快取。
 // - 清除全站的紀錄（YSCacheClears，內容見 tests/clears.php）：按鈕、存設定、內容變更各記下自己的原因；只清單頁、只改整理的設定不算。
 //   設定頁列出來。
 // - 「不要快取這個頁面」：不論從哪裡勾選，每個請求都會清掉那些頁面，CDN 只排一筆工作；自動清除關著也一樣（判斷本身見 tests/post-admin.php）。
@@ -329,6 +330,10 @@ namespace {
     expect_same( [ true, true, false ], $change( [ 'cache_search' => true ] ), 'caching searches leaves the CDN alone' );
     expect_same( [ true, true ], [ YSCache::settings( true )['cache_search'], YSCacheEarly::config( YSCache::settings(), true )['cache_search'] ], 'the option reaches the early cache' );
     expect_same( [ true, true, false ], $change( [ 'cache_search' => false ] ), 'and again when it is turned off' );
+    expect_same( [ false, [] ], [ YSCacheSettingsRepo::defaults()['serve_ys_cart_visitors'], YSCacheEarly::config( YSCache::settings(), true )['marked_cart_sessions'] ], 'shoppers of YS CART get no cached pages by default' );
+    expect_same( [ true, true, false ], $change( [ 'serve_ys_cart_visitors' => true ] ), 'serving them leaves the CDN alone' );
+    expect_same( [ true, [ 'ys_ec_session' ] ], [ YSCache::settings( true )['serve_ys_cart_visitors'], YSCacheEarly::config( YSCache::settings(), true )['marked_cart_sessions'] ], 'the option reaches the reader' );
+    expect_same( [ true, true, false ], $change( [ 'serve_ys_cart_visitors' => false ] ), 'and it can be turned off again' );
 
     // 「不要快取這個頁面」：YS MCP、命令列與其他外掛直接改文章欄位，每個請求都要聽得到；只清勾選的頁面。
     $layer = array_replace( $layer, [ 'provider' => 'cloudflare', 'zone_id' => str_repeat( 'a', 32 ), 'scope' => 'all', 'hostname' => '' ] );

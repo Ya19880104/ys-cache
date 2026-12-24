@@ -357,6 +357,16 @@ try {
     $decoded['negotiated'] = true;
     file_put_contents( $file, json_encode( $decoded, JSON_UNESCAPED_SLASHES ) . "\n" . $body );
     expect_same( true, YSCacheEarlyStore::read( $directory, $host, $path, 'd' )['negotiated'] ?? null, 'Read the negotiation flag from the record' );
+    // YS CART 說可以給購物車有商品的訪客看的副本（carts）：寫入時記下，沒有說的不記。旗標一樣只能是布林值。
+    expect_same( [ false, false ], [ YSCacheEarlyStore::read( $directory, $host, $path, 'd' )['carts'] ?? null, str_contains( $metadata, 'carts' ) ], 'A copy is not for shoppers unless the writer says so' );
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/for-shoppers/', YSCacheEarlyStore::snapshot( $directory, '/for-shoppers/' ), $headers, $html, 60, 'd', '', null, '', [], true ), 'Store a copy for shoppers' );
+    expect_same( true, YSCacheEarlyStore::read( $directory, $host, '/for-shoppers/', 'd' )['carts'] ?? null, 'Remember that shoppers may get the copy' );
+    foreach ( [ 'yes', 1, [ true ] ] as $flag ) {
+        $decoded = json_decode( $metadata, true, 8 );
+        $decoded['carts'] = $flag;
+        file_put_contents( $file, json_encode( $decoded, JSON_UNESCAPED_SLASHES ) . "\n" . $body );
+        expect_same( null, YSCacheEarlyStore::read( $directory, $host, $path, 'd' ), 'Do not serve a record whose flag for shoppers is not a boolean: ' . json_encode( $flag ) );
+    }
     file_put_contents( $file, $metadata . "\n" . gzencode( str_replace( 'fixture', 'corruption', $html ) ) );
     expect_same( null, YSCacheEarlyStore::read( $directory, $host, $path, 'd' ), 'Do not serve corrupted HTML' );
     file_put_contents( $file, $record );

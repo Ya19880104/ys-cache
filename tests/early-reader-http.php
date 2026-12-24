@@ -44,6 +44,10 @@ try {
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/offer/', YSCacheEarlyStore::snapshot( $directory, '/offer/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '',
         [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ] ), 'Seed a copy for visitors who prefer the default language' );
 
+    // YS CART 說購物車有商品的訪客也可以看的副本，另外還有一份還沒說可以的（/hello/）。
+    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/for-shoppers/', YSCacheEarlyStore::snapshot( $directory, '/for-shoppers/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '', [], true ),
+        'Seed a copy that shoppers may get' );
+
     // 依請求的類型協商的頁面：ActivityPub 對 JSON 請求回 JSON，回 HTML 時宣告 Vary: Accept。
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/actor/', YSCacheEarlyStore::snapshot( $directory, '/actor/' ), [ ...$headers, 'Vary: Accept' ], $html, 600, 'd', hash_file( 'sha256', $policy ) ),
         'Seed a page that negotiates by the Accept header' );
@@ -125,6 +129,17 @@ try {
     $plain = $fetch( '/hello/' );
     expect_same( null, $header( $plain, 'content-encoding' ), 'Decompress for clients without gzip' );
     expect_same( $html, $plain['body'], 'Plain body is the exact HTML' );
+
+    // 購物車有商品的 YS CART 訪客（帶著有效的記號、店家打開了設定）：只拿得到 YS CART 說可以給他們看的副本，其他的照舊交給 WordPress。
+    $shopper = [ 'Cookie: ys_ec_session=0123456789abcdef0123456789abcdef; ys_ec_cart_mark=a1b2c3d4e5f60718.1798076626123.3' ];
+    $marks = 'X-Test-Cart-Marks: 1';
+    $answer = static fn ( array $response ): array => [ $response['status'], $header( $response, 'x-ys-cache' ), $header( $response, 'x-ys-cache-early' ), $response['body'] === $html ? 'page' : $response['body'] ];
+    expect_same( [ 200, 'HIT', null, 'page' ], $answer( $fetch( '/for-shoppers/', [ ...$shopper, $marks ] ) ), 'A shopper gets a copy that is meant for shoppers' );
+    expect_same( [ 200, 'HIT', null, 'page' ], $answer( $fetch( '/for-shoppers/' ) ), 'Everyone else gets the same copy' );
+    expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $answer( $fetch( '/hello/', [ ...$shopper, $marks ] ) ), 'WordPress answers a shopper when the copy is not meant for shoppers' );
+    expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $answer( $fetch( '/for-shoppers/', $shopper ) ), 'WordPress answers a shopper while the setting is off' );
+    expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $answer( $fetch( '/for-shoppers/', [ 'Cookie: ys_ec_session=0123456789abcdef0123456789abcdef', $marks ] ) ), 'WordPress answers a shopper without a mark' );
+    expect_same( [ 200, null, 'miss', 'WORDPRESS' ], $answer( $fetch( '/not-stored-yet/', [ ...$shopper, $marks ] ) ), 'WordPress answers when there is no copy' );
 
     // 讀取器執行之前，防火牆或 wp-config.php 的程式已經改過狀態碼、加上自己的標頭或開始了工作階段：交給 WordPress，不以快取的 200 蓋掉。
     foreach ( [ 'session data' => 200, 'open session' => 200, 'status' => 403, 'header' => 200 ] as $state => $status ) {

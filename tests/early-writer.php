@@ -133,6 +133,10 @@ namespace {
                 // 主檔載入時就把 sawNonce() 掛在最後（ys-cache.php）。
                 return YangSheep\Cache\YSCacheIntegrations::sawNonce( $GLOBALS['fixture_nonce_lives'][ $args[0] ?? -1 ] ?? $GLOBALS['fixture_nonce_life'] ?? $value, $args[0] ?? -1 );
             }
+            // YS CART 3.0.7 起：這個網站的快取頁也能給購物車有商品的訪客看。throw：它的回呼出錯。
+            if ( $hook === 'ys_ec_page_cache_cart_visitors' && isset( $_SERVER['HTTP_X_FIXTURE_SHOPPERS'] ) ) {
+                return $_SERVER['HTTP_X_FIXTURE_SHOPPERS'] === 'throw' ? throw new Error( 'fixture: YS CART failed' ) : [ 'yes' => true, 'word' => 'yes' ][ $_SERVER['HTTP_X_FIXTURE_SHOPPERS'] ] ?? $value;
+            }
             // 網站開啟 Fluent Forms 的 nonce 驗證。
             if ( $hook === 'fluentform/nonce_verify' ) {
                 return isset( $_SERVER['HTTP_X_FIXTURE_VERIFY_FORMS'] ) ? true : $value;
@@ -422,7 +426,7 @@ namespace {
                 (string) $_GET['path'], (string) ( $_GET['variant'] ?? 'd' ), (string) ( $_GET['query'] ?? '' ) );
             header( 'Content-Type: application/json' );
             echo json_encode( $entry === null ? null : [ 'headers' => $entry['headers'], 'html' => gzdecode( $entry['body'] ), 'language' => $entry['language'] ?? null,
-                'ttl' => $entry['expires'] - $entry['created'] ] );
+                'ttl' => $entry['expires'] - $entry['created'], 'carts' => $entry['carts'] ?? null ] );
             return;
         }
         if ( $path === '/__early-directory/' ) {
@@ -1417,6 +1421,8 @@ namespace {
             echo fixture_page( '<form class="frm-fluent-form"><input type="hidden" name="ga" value="' . htmlspecialchars( (string) ( $_COOKIE['_ga'] ?? '' ) ) . '"></form>' );
         } elseif ( $path === '/fluent-form/' ) {
             echo fixture_page( '<form data-form_id="3" id="fluentform_3" class="frm-fluent-form"><input type="hidden" name="_fluentform_3_fluentformnonce" value="a1b2c3d4e5"></form>' );
+        } elseif ( str_starts_with( $path, '/for-shoppers' ) ) {
+            echo fixture_page( ( str_contains( $path, 'no-script' ) ? '' : '<script>window.ysEcCartPage={"owner":""}</script>' ) . '<p>商品</p>' );
         } elseif ( $path === '/form-ip/' ) {
             echo fixture_page( '<form class="wpforms-form"><input type="hidden" name="ip" value="' . htmlspecialchars( (string) ( $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '' ) ) . '"></form>' );
         } elseif ( $path === '/session-token/' ) {
@@ -2394,6 +2400,14 @@ namespace {
             expect_same( [ 'HIT', [] ], [ $header( $next, 'x-ys-cache' ), $sent( $next ) ], 'The next page of that visitor comes from the cache, without cookies' );
         }
         $bypassed( $fetch( '/ys-cart-session-header/', [ 'Cookie: ' . $marked[0] ] ), 'A session without the marker' );
+
+        // 購物車有商品的訪客能不能看這一份，由 YS CART 決定（ys_ec_page_cache_cart_visitors），頁面上也要有它更新件數的腳本。不論設定開不開都記下來：
+        // 之後打開設定，已經存好的頁面馬上能用。它的回呼出錯時頁面照常存，只是不給他們看。
+        foreach ( [ '/for-shoppers-yes/' => [ 'yes', true ], '/for-shoppers-old/' => [ '', false ], '/for-shoppers-word/' => [ 'word', false ], '/for-shoppers-no-script/' => [ 'yes', false ],
+            '/for-shoppers-throw/' => [ 'throw', false ] ] as $path => [ $says, $expected ] ) {
+            $first = $fetch( $path, $says === '' ? [] : [ 'X-Fixture-Shoppers: ' . $says ] );
+            expect_same( [ 'MISS', $expected ], [ $header( $first, 'x-ys-cache' ), $stored( $path )['carts'] ?? null ], 'Which copies shoppers may get: ' . $path );
+        }
 
         // 請求帶來的訪客身分印在頁面上時不寫入；沒有這些值的渲染（無 cookie 的訪客或預載）照常寫入。
         $bypassed( $fetch( '/form-identity/', [ 'Cookie: _ga=GA1.1.111111111.1700000000' ] ), 'A form that prints the visitor\'s analytics cookie' );

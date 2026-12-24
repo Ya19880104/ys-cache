@@ -471,7 +471,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,cache_search:bool,share_devices:bool,never_store_paths:array,languages:array,language_hosts:array,translation_headers:array,writer_cookies:array,session_name:string,empty_cart_sessions:array}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,cache_search:bool,share_devices:bool,never_store_paths:array,languages:array,language_hosts:array,translation_headers:array,writer_cookies:array,session_name:string,empty_cart_sessions:array,marked_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -541,6 +541,8 @@ final class YSCacheEarly {
             // 只依設定決定，不依這次請求有沒有載入 YS CART：逐頁停用外掛的工具或 YS CART 自己的相容性檢查讓某些請求沒有 YS CART 時，
             // drop-in 內容若跟著改變，每次切換都會重新同步並清除全站快取。沒有 YS CART 時不會有人發出標記。
             'empty_cart_sessions' => $emptyCartSessions,
+            // 購物車有商品、帶著有效記號的 YS CART 工作階段（YSCacheEarlyRequest::markedCarts()）：店家打開設定才有。
+            'marked_cart_sessions' => empty( $settings['serve_ys_cart_visitors'] ) ? [] : $emptyCartSessions,
             // WooCommerce 列在未經篩選的外掛清單：讀取器送出空購物車的迷你購物車片段（與 ysCartActive() 相同，只依已存的清單決定）。
             'woo_fragments'    => self::pluginListed( '~(?:\A|/)woocommerce\.php\z~' ),
             'fragments_homes'  => self::fragmentsHomes(),
@@ -885,7 +887,8 @@ final class YSCacheEarly {
             // 空購物車的迷你購物車片段由讀取器送出（YSCacheEarlyRequest::fragmentsRequest()）。
             'woo_fragments'    => $config['woo_fragments'],
             'fragments_homes'  => $config['fragments_homes'],
-        ];
+            // 設定關著時沒有這一項：drop-in 和以前的版本相同，更新外掛才留得住已存的頁面（keepsPages()）。
+        ] + ( $config['marked_cart_sessions'] === [] ? [] : [ 'marked_cart_sessions' => $config['marked_cart_sessions'] ] );
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $restoreEmpty = is_file( $file ) && ( filesize( $file ) === 0 || str_contains( (string) file_get_contents( $file ), "// Restore empty drop-in\n" ) );
         $version = defined( 'YS_CACHE_VERSION' ) ? (string) YS_CACHE_VERSION : '';

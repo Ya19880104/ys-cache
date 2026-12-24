@@ -174,6 +174,13 @@ return static function ( $config = null ): void {
         $handoff( 'miss' );
         return;
     }
+    // 購物車有商品的 YS CART 訪客（帶著有效的記號）：只送 YS CART 說可以給他們看的副本，件數由頁首的腳本印。其他副本交給 WordPress；
+    // 為他渲染的頁面不寫入，所以不整理網址，也不開輸出緩衝。
+    if ( ! empty( $request['carts'] ) && empty( $entry['carts'] ) ) {
+        $remember();
+        header( 'X-YS-Cache-Early: cookie' );
+        return;
+    }
     // 依請求的類型協商的頁面（Vary: Accept 或 Content-Type，例如 ActivityPub 的作者頁與文章）：JSON、XML 請求由外掛回它自己的格式，
     // 原樣交給 WordPress。寫入端不存這種請求的回應，所以不整理網址，也不開輸出緩衝。
     if ( ! empty( $entry['negotiated'] ) && YSCacheEarlyRequest::dataRequest( $_SERVER ) ) {

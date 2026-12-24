@@ -922,6 +922,18 @@ final class YSCacheIntegrations {
 	}
 
 	/**
+	 * YS CART 說這一頁也能給購物車有商品的訪客看：3.0.7 起件數由頁首的腳本（ysEcCartPage）照 ys_ec_cart_mark 印，抽屜打開才載入商品。佈景用的
+	 * 附加外掛太舊、或網站的網址設定不允許時，YS CART 回答 false。頁面上沒有那段腳本（被別的外掛拿掉）時沒有人更新件數，也不給他們看。
+	 */
+	public static function ysCartServesShoppers( string $html ): bool {
+		try {
+			return str_contains( $html, 'ysEcCartPage' ) && apply_filters( 'ys_ec_page_cache_cart_visitors', false ) === true;
+		} catch ( \Throwable $failure ) {
+			return false;
+		}
+	}
+
+	/**
 	 * Polylang 依訪客的偏好決定這一頁的語言時，提前快取只存預設語言的版本，並記下讀取器判斷所需的資料：只送給 Polylang 也會給預設語言
 	 * 的訪客（YSCacheEarlyRequest::prefersLanguage()），其他訪客照常由 WordPress 產生。
 	 *

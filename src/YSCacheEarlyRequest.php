@@ -111,6 +111,13 @@ final class YSCacheEarlyRequest {
      */
     public const EMPTY_CART_COOKIE = 'ys_cache_empty_cart';
 
+    /**
+     * YS CART 3.0.7 起的購物車記號：<購物車的代號>.<時間，毫秒>.<件數>。頁首的腳本照它印出件數，抽屜打開時才問 YS CART，所以快取頁也能給
+     * 購物車有商品的訪客看。舊版只有兩段，那時件數還是由 PHP 印的。內容只由那支腳本使用，讀取器只看寫法。
+     */
+    public const CART_MARK_COOKIE = 'ys_ec_cart_mark';
+    private const CART_MARK = '~\A[0-9a-f]{16}\.[0-9]{13}\.[0-9]{1,6}\z~';
+
     /** 代理轉送的主機標頭：主題或外掛可能信任它們組出網址。 */
     private const FORWARDED_HOST_HEADERS = [ 'HTTP_X_FORWARDED_HOST', 'HTTP_X_HOST', 'HTTP_X_ORIGINAL_HOST', 'HTTP_X_HTTP_HOST_OVERRIDE' ];
     /** 代理轉送的協定標頭，值必須是 https。 */
@@ -150,14 +157,15 @@ final class YSCacheEarlyRequest {
     /**
      * 判斷能否送出早期快取。
      *
-     * @return array{path:string,variant:string}|string 可送出時回傳路徑與變體；否則回傳略過原因。
+     * @return array{path:string,variant:string}|string 可送出時回傳路徑與變體（carts：只能送 YS CART 說可以給有商品的訪客看的副本）；否則回傳略過原因。
      */
     public static function evaluate( array $server, array $cookies, array $config ): array|string {
         $path = self::common( $server, $config );
         if ( ! is_array( $path ) ) {
             return $path;
         }
-        $cookie = self::cookieReason( $server, $cookies, $config );
+        $shopper = self::markedCarts( $cookies, $config );
+        $cookie = self::cookieReason( $server, $cookies, $config, [], $shopper );
         if ( $cookie !== null ) {
             return $cookie;
         }
@@ -176,15 +184,19 @@ final class YSCacheEarlyRequest {
         }
         // query：另外快取參數的正規化字串（有才帶）；strip：讀取器交回 WordPress 前要拿掉的追蹤參數段落（有才帶）；
         // tidy：查詢字串有空段落，交回 WordPress 前要一起拿掉（有才帶）；alias：另外快取的參數是編碼過的別名寫法（有才帶）。
-        return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true, 'tidy' => true, 'alias' => true ] );
+        return [ 'path' => $path['path'], 'variant' => $variant ] + array_intersect_key( $path, [ 'query' => true, 'strip' => true, 'tidy' => true, 'alias' => true ] )
+            + ( $shopper === [] ? [] : [ 'carts' => true ] );
     }
 
-    /** 帶有排除清單（加上 $extra）裡的 cookie，或 Cookie 標頭解析不出來時回傳 'cookie'。YS CACHE 確認購物車是空的 YS CART 工作階段不算。 */
-    private static function cookieReason( array $server, array $cookies, array $config, array $extra = [] ): ?string {
+    /**
+     * 帶有排除清單（加上 $extra）裡的 cookie，或 Cookie 標頭解析不出來時回傳 'cookie'。YS CACHE 確認購物車是空的 YS CART 工作階段，以及
+     * $allowed 裡的（markedCarts()）不算。
+     */
+    private static function cookieReason( array $server, array $cookies, array $config, array $extra = [], array $allowed = [] ): ?string {
         $deny = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...$extra ];
-        $emptyCarts = self::verifiedEmptyCarts( $cookies, $config );
+        $allowed += self::verifiedEmptyCarts( $cookies, $config );
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( ! is_string( $name ) || ( ! isset( $emptyCarts[ $name ] ) && self::matches( $name, $deny ) ) ) {
+            if ( ! is_string( $name ) || ( ! isset( $allowed[ $name ] ) && self::matches( $name, $deny ) ) ) {
                 return 'cookie';
             }
         }
@@ -763,6 +775,21 @@ final class YSCacheEarlyRequest {
             }
         }
         return $verified;
+    }
+
+    /**
+     * 購物車可能有商品、但帶著有效記號（CART_MARK_COOKIE）的 YS CART 工作階段：店家打開「有商品的訪客也看快取頁」時才有。
+     * 已經確認購物車是空的不在這裡，那位訪客看到的頁面和別人相同，不必另外要求。
+     */
+    private static function markedCarts( array $cookies, array $config ): array {
+        $mark = $cookies[ self::CART_MARK_COOKIE ] ?? null;
+        $marked = [];
+        foreach ( is_string( $mark ) && preg_match( self::CART_MARK, $mark ) ? (array) ( $config['marked_cart_sessions'] ?? [] ) : [] as $name ) {
+            if ( is_string( $name ) && is_string( $cookies[ $name ] ?? null ) && $cookies[ $name ] !== '' ) {
+                $marked[ $name ] = true;
+            }
+        }
+        return $marked === [] ? [] : array_diff_key( $marked, self::verifiedEmptyCarts( $cookies, $config ) );
     }
 
     /** 轉送主機的標頭（X-Forwarded-Host 等，以及 Forwarded 的 host=）指向某個語言網域。 */
