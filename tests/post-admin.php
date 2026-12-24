@@ -29,9 +29,9 @@ namespace YangSheep\Cache {
             return self::$purgeResults;
         }
 
-        public static function purgePage( string $url ): array {
-            self::$purgedUrls[] = $url;
-            return self::$purgeResults;
+        public static function purgePage( string $url, bool $outer = true ): array {
+            self::$purgedUrls[] = $outer ? $url : $url . ' (own copy)';
+            return $outer ? self::$purgeResults : [ self::$purgeResults[0] ];
         }
     }
 }
@@ -355,6 +355,7 @@ namespace {
     YSCache::$autoPurge = false;
     unset( $GLOBALS['translations'] );
     // 自動清除關著，而且只能清除整站：逐頁清除只會得到一個沒有人看到的錯誤，公開的副本會留到到期。改成請求結束時清除整站一次，不論勾了幾頁。
+    // 網站自己的副本照樣當場清掉：一個命令勾了很多頁、跑了很久或中途被停掉時，勾過的頁面也不再公開。
     $end = static function (): void {
         $GLOBALS['wp_current_filter'] = [ 'shutdown' ];
         foreach ( array_unique( $GLOBALS['hooks']['actions']['shutdown'] ?? [], SORT_REGULAR ) as $callback ) { $callback(); }
@@ -367,7 +368,8 @@ namespace {
         $GLOBALS['wp_current_filter'] = [ 'wp_ajax_mark_pages', 'added_post_meta' ];
         update_post_meta( $id, '_ys_cache_never_cache', '1' );
     }
-    expect_same( [ [], [], [] ], [ YSCache::$purgedUrls, YSCache::$purges, $GLOBALS['fired'] ], 'Pages that cannot be purged one by one wait for the end of the request' );
+    expect_same( [ [ 'https://store.example.test/hello-world/ (own copy)', 'https://store.example.test/landing/ (own copy)' ], [], [] ], [ YSCache::$purgedUrls, YSCache::$purges, $GLOBALS['fired'] ],
+        'Pages that cannot be purged one by one wait for the end of the request, except for the copy of the site itself' );
     expect_same( PHP_INT_MAX, $GLOBALS['priority']['shutdown'] ?? null, 'After every other plugin, so that a page marked inside the shutdown action counts too' );
     $end();
     expect_same( [ [ 'all', 'added_post_meta _ys_cache_never_cache 10 in wp_ajax_mark_pages' ] ], YSCache::$purges, 'The site is purged once, with the page that caused it' );
@@ -395,8 +397,11 @@ namespace {
         }
     };
     YSCache::$purgeResults = [ $results[0], [ 'layer' => 'YS CLOUD', 'status' => 'error', 'message' => 'YS CLOUD uses entire-site purges.', 'http' => 0 ] ];
+    $GLOBALS['translations'] = [ 'https://store.example.test/hello-world/' => [ 'https://store.example.test/en/hello-world/' ] ];
     $mark( 10, 11 );
-    expect_same( [ [ 'https://store.example.test/hello-world/' ], [] ], [ YSCache::$purgedUrls, YSCache::$purges ], 'YS CLOUD keeps pages as well: the first page tells' );
+    unset( $GLOBALS['translations'] );
+    expect_same( [ [ 'https://store.example.test/hello-world/', 'https://store.example.test/en/hello-world/ (own copy)', 'https://store.example.test/landing/ (own copy)' ], [] ], [ YSCache::$purgedUrls, YSCache::$purges ],
+        'YS CLOUD keeps pages as well: the first address tells' );
     $end();
     expect_same( [ [ 'all', 'added_post_meta _ys_cache_never_cache 10' ] ], YSCache::$purges, 'and the site is purged once' );
     $mark( 11 );

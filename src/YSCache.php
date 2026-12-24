@@ -337,6 +337,14 @@ final class YSCache {
         return self::delegatesToCloud( $settings ) || YSCacheIntegrations::hasUnmappedTranslations();
     }
 
+    /**
+     * 逐頁清除之前要不要問 YS CLOUD（它只能清除整站）：HTML 交給它保存，或沒有 CDN 保存頁面時。交給 CDN 的頁面都帶 X-Accel-Expires: 0
+     * （holdExternalHtml()），它的伺服器快取開著也不會存，它沒有回答也不影響 CDN。
+     */
+    private static function cloudMayKeepPages( array $settings ): bool {
+        return ! empty( $settings['providers']['enhance']['enabled'] ) && ( self::delegatesToCloud( $settings ) || ! self::hasEdgeHtml( $settings ) );
+    }
+
     public static function usesNginx( array $settings ): bool {
         return ! empty( $settings['providers']['nginx']['enabled'] );
     }
@@ -861,13 +869,11 @@ final class YSCache {
             }
             $results[] = self::pagePurgeResult( 'YS CACHE', 'ok', __( 'Inventory page cache generations updated.', 'ys-cache' ) );
         }
-        if ( ! empty( $providers['enhance']['enabled'] ) ) {
+        if ( self::cloudMayKeepPages( $settings ) ) {
             $delegated = self::delegatesToCloud( $settings );
             $state = $delegated ? true : YSCacheEnhanceIntegration::status( $providers )['enabled'];
             if ( $state === true ) {
                 $results[] = self::pagePurgeResult( 'YS CLOUD', 'skipped', __( 'YS CLOUD supports site-wide clearing only. Inventory changes use page-level clearing.', 'ys-cache' ) );
-                // 沒有把 HTML 交給 YS CLOUD 時，它的伺服器快取開著也沒有 YS CACHE 的頁面：交給 CDN 的頁面都帶 X-Accel-Expires: 0
-                // （holdExternalHtml()）。照常逐頁清除 CDN，否則 CDN 的舊頁面要等到期。
                 if ( $delegated ) {
                     return $results;
                 }
@@ -1401,7 +1407,8 @@ final class YSCache {
         return $results;
     }
 
-    public static function purgePage( string $url ): array {
+    /** @param bool $outer 也清除 YS CLOUD 與 CDN；false 只清網站自己的副本，不連外。 */
+    public static function purgePage( string $url, bool $outer = true ): array {
         $settings = self::settings();
         $providers = $settings['providers'];
         $target = self::pagePurgeTarget( $url, (array) ( $providers['alias_hosts'] ?? [] ) );
@@ -1432,11 +1439,11 @@ final class YSCache {
         $results = [ self::pagePurgeResult( 'YS CACHE', $cleared ? ( $local ? 'ok' : 'skipped' ) : 'error', $cleared
             ? ( $local ? __( 'This page’s HTML cache was cleared.', 'ys-cache' ) : __( 'The local HTML cache is disabled.', 'ys-cache' ) )
             : __( 'The page cache generation could not be updated.', 'ys-cache' ) ) ];
-        if ( ! $cleared || $languageOnly ) {
+        if ( ! $cleared || $languageOnly || ! $outer ) {
             return $results;
         }
 
-        if ( ! empty( $providers['enhance']['enabled'] ) ) {
+        if ( self::cloudMayKeepPages( $settings ) ) {
             $state = self::delegatesToCloud( $settings ) ? true : YSCacheEnhanceIntegration::status( $providers )['enabled'];
             if ( $state !== false ) {
                 $results[] = self::pagePurgeResult( 'YS CLOUD', 'error', $state === true

@@ -452,19 +452,24 @@ namespace {
     expect_same( [ false, false ], [ YSCache::purgesWholeSite( YSCache::settings( true ) ), YSCache::purgesWholeSite( [ 'providers' => [ 'enhance' => [ 'delegate_html' => false ] + $cloud ] ] ) ],
         'other sites can purge single pages' );
 
-    // YS CLOUD 連上了、頁面卻由 CDN（Cloudflare）保存：內容或庫存改變時，背景工作逐頁清除 CDN。YS CLOUD 自己的伺服器快取開著也一樣，那裡沒有
-    // YS CACHE 的頁面（交給 CDN 的頁面都帶 X-Accel-Expires: 0）。它沒有回答時晚點再試。HTML 交給 YS CLOUD 的網站則一處都不問：它只能清除整站。
+    // YS CLOUD 連上了、頁面卻由 CDN（Cloudflare）保存：YS CLOUD 自己的伺服器快取裡沒有這些頁面（交給 CDN 的頁面都帶 X-Accel-Expires: 0），開著、
+    // 關著或沒有回答都不必問它，照常逐頁清除 CDN：背景工作（內容或庫存改變）和「清除這一頁」（按鈕、命令、剛勾選「不要快取這個頁面」）都一樣。
+    // 沒有 CDN 保存頁面時才問，它只能清除整站；HTML 交給它的網站不必問。只清本機（第二個參數是 false）時哪裡都不連。
     $edge = [ 'provider' => 'cloudflare', 'enabled' => true, 'zone_id' => '0123456789abcdef0123456789abcdef', 'token' => str_repeat( 'e', 40 ), 'hostname' => 'store.example.test',
         'scope' => 'all', 'html_cache_verified' => true ];
+    $single = [ [ 'YS CACHE ok', 'Cloudflare (store.example.test) ok' ], [ 'POST cloudflare' ] ];
     foreach ( [
-        'its server cache off' => [ false, false, [ 'YS CACHE ok', 'Cloudflare (store.example.test) ok' ], [ 'GET cloud', 'POST cloudflare' ] ],
-        'its server cache on' => [ false, true, [ 'YS CACHE ok', 'YS CLOUD skipped', 'Cloudflare (store.example.test) ok' ], [ 'GET cloud', 'POST cloudflare' ] ],
-        'no answer from it' => [ false, null, [ 'YS CACHE ok', 'YS CLOUD error, later again' ], [ 'GET cloud' ] ],
-        'the pages kept by it' => [ true, true, [ 'YS CACHE ok', 'YS CLOUD skipped' ], [] ],
-    ] as $label => [ $delegated, $state, $expected, $requests ] ) {
-        expect_same( true, YSCache::save( [ 'providers' => [ 'enhance' => [ 'delegate_html' => $delegated ] + $cloud, 'cdn' => [ $edge ] ] ] ), 'YS CLOUD and a CDN that keeps pages: ' . $label );
+        'a CDN, its server cache off' => [ false, false, [ $edge ], $single, $single ],
+        'a CDN, its server cache on' => [ false, true, [ $edge ], $single, $single ],
+        'a CDN, no answer from it' => [ false, null, [ $edge ], $single, $single ],
+        'a CDN, the pages kept by it' => [ true, true, [ $edge ], [ [ 'YS CACHE ok', 'YS CLOUD skipped' ], [] ], [ [ 'YS CACHE skipped', 'YS CLOUD error' ], [] ] ],
+        'no CDN, its server cache off' => [ false, false, [], [ [ 'YS CACHE ok' ], [ 'GET cloud' ] ], [ [ 'YS CACHE ok' ], [ 'GET cloud' ] ] ],
+        'no CDN, its server cache on' => [ false, true, [], [ [ 'YS CACHE ok', 'YS CLOUD skipped' ], [ 'GET cloud' ] ], [ [ 'YS CACHE ok', 'YS CLOUD error' ], [ 'GET cloud' ] ] ],
+        'no CDN, no answer from it' => [ false, null, [], [ [ 'YS CACHE ok', 'YS CLOUD error, later again' ], [ 'GET cloud' ] ], [ [ 'YS CACHE ok', 'YS CLOUD error' ], [ 'GET cloud' ] ] ],
+    ] as $label => [ $delegated, $state, $layers, $job, $button ] ) {
+        expect_same( true, YSCache::save( [ 'providers' => [ 'enhance' => [ 'delegate_html' => $delegated ] + $cloud, 'cdn' => $layers ] ] ), 'YS CLOUD connected: ' . $label );
         $settings = YSCache::settings( true );
-        expect_same( [ $delegated, true ], [ YSCache::delegatesToCloud( $settings ), YSCache::hasEdgeHtml( $settings ) ], 'the settings are stored: ' . $label );
+        expect_same( [ $delegated, $layers !== [] ], [ YSCache::delegatesToCloud( $settings ), YSCache::hasEdgeHtml( $settings ) ], 'the settings are stored: ' . $label );
         $asked = [];
         $files = [];
         $GLOBALS['cloud_api'] = static function ( string $url, array $args ) use ( &$asked, &$files, $state ): array {
@@ -473,10 +478,16 @@ namespace {
             $files = $cdn ? json_decode( $args['body'], true ) : $files;
             return $cdn ? [ 'code' => 200, 'body' => '{"success":true}' ] : [ 'code' => $state === null ? 503 : 200, 'body' => json_encode( $state ) ];
         };
-        $results = array_map( static fn ( array $result ): string => $result['layer'] . ' ' . $result['status'] . ( empty( $result['retryable'] ) ? '' : ', later again' ),
-            YSCache::purgeStockPages( [ 'https://store.example.test/soap/' ], $settings['providers'] ) );
-        expect_same( [ $expected, $requests ], [ $results, $asked ], 'A changed page, YS CLOUD connected: ' . $label );
-        expect_same( in_array( 'POST cloudflare', $requests, true ) ? [ 'files' => [ 'https://store.example.test/soap/' ] ] : [], $files, 'What the CDN is asked: ' . $label );
+        $told = static function ( array $results ) use ( &$asked, &$files ): array {
+            $told = [ array_map( static fn ( array $result ): string => $result['layer'] . ' ' . $result['status'] . ( empty( $result['retryable'] ) ? '' : ', later again' ), $results ), $asked, $files ];
+            [ $asked, $files ] = [ [], [] ];
+            return $told;
+        };
+        $page = 'https://store.example.test/soap/';
+        $cleared = static fn ( array $expected ): array => [ ...$expected, in_array( 'POST cloudflare', $expected[1], true ) ? [ 'files' => [ $page ] ] : [] ];
+        expect_same( $cleared( $job ), $told( YSCache::purgeStockPages( [ $page ], $settings['providers'] ) ), 'A changed page, YS CLOUD connected: ' . $label );
+        expect_same( $cleared( $button ), $told( YSCache::purgePage( $page ) ), 'Purging one page, YS CLOUD connected: ' . $label );
+        expect_same( [ [ $button[0][0] ], [], [] ], $told( YSCache::purgePage( $page, false ) ), 'Purging only the own copy, YS CLOUD connected: ' . $label );
         unset( $GLOBALS['cloud_api'] );
         $GLOBALS['wpdb']->rows = $before;
     }

@@ -135,19 +135,18 @@ final class YSCachePostAdmin {
             do_action( 'ys_cache_purge_urls', $url );
             return;
         }
-        // 自動清除關著時那條路不動作：這裡直接清除一次，不重試。只能清除整站時留到請求結束（在所有外掛之後），不論勾了幾頁都只清一次。
-        if ( self::$siteReason === null && ! YSCache::purgesWholeSite( $settings ) ) {
-            $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
-            $cloud = false;
-            foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
-                foreach ( YSCache::purgePage( $address ) as $result ) {
-                    $cloud = $cloud || ( $result['layer'] === 'YS CLOUD' && $result['status'] === 'error' );
-                }
+        // 自動清除關著時那條路不動作：這裡直接清除一次，不重試。YS CLOUD 與換算不出網址的翻譯頁只能清除整站：網站自己的副本照樣當場清掉，
+        // 其他的留到請求結束（在所有外掛之後），不論勾了幾頁都只清一次。
+        $whole = self::$siteReason !== null || YSCache::purgesWholeSite( $settings );
+        $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
+        foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
+            foreach ( YSCache::purgePage( $address, ! $whole ) as $result ) {
+                // YS CLOUD 的伺服器快取也開著，或問不到它的狀態。
+                $whole = $whole || ( $result['layer'] === 'YS CLOUD' && $result['status'] === 'error' );
             }
-            if ( ! $cloud ) {
-                return;
-            }
-            // YS CLOUD 的伺服器快取也開著，或問不到它的狀態：purgePage() 只清了本機，YS CLOUD 與 CDN 的副本還在。
+        }
+        if ( ! $whole ) {
+            return;
         }
         self::$siteReason ??= class_exists( YSCacheClears::class ) ? YSCacheClears::hook( self::META_KEY . ' ' . $post->ID ) : '';
         add_action( 'shutdown', [ self::class, 'purgeMarkedSite' ], PHP_INT_MAX, 0 );
