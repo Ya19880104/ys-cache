@@ -149,9 +149,15 @@ final class YSCacheEmptyCart {
     /**
      * 頁面渲染中才建立的工作階段，send_headers 時還沒有。寫入端留住了整頁，這時標頭還沒送出：標記和 YS CART 的 cookie 在同一個回應送出，
      * 訪客的下一頁就由讀取器送出。沒有留住的頁面標頭已經送出，標記由下一個回應補上。
+     *
+     * 會改變購物車的請求也可能一次都沒有確認就結束，例如商品加進去之後 PHP 出錯：訪客帶著標記時在這裡確認。WordPress 還沒載入完就
+     * 出錯的，購物車還沒有人動過。
      */
     public static function maintainCreated(): void {
         if ( self::$checked === null ) {
+            if ( ! self::reading() && isset( $_COOKIE[ YSCacheEarlyRequest::EMPTY_CART_COOKIE ] ) && did_action( 'init' ) > 0 ) {
+                self::maintain();
+            }
             return;
         }
         if ( self::session() !== self::$checked ) {

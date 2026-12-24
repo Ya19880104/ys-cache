@@ -107,6 +107,10 @@ namespace {
         return $GLOBALS['logged_in'] ?? false;
     }
 
+    function did_action( string $hook ): int {
+        return $hook === 'init' && ! isset( $_GET['early'] ) ? 1 : 0;
+    }
+
     function wp_unslash( $value ) {
         return is_array( $value ) ? array_map( 'wp_unslash', $value ) : ( is_string( $value ) ? stripslashes( $value ) : $value );
     }
@@ -123,6 +127,9 @@ namespace {
         YSCartHandler::$items = isset( $_GET['unreadable'] ) ? null : [];
         if ( ( $_GET['kind'] ?? '' ) === 'rest' ) {
             EmptyCart::passThrough( null );
+        } elseif ( ( $_GET['kind'] ?? '' ) === 'ended' ) {
+            // 沒有走到頁面、REST 回應或轉址就結束：PHP 出錯，或自己印出回應的程式（admin-ajax.php）。只剩 shutdown。
+            EmptyCart::maintainCreated();
         } else {
             // 一頁的經過：send_headers、載入樣板、wp_head、shutdown。寫入端沒有留住的頁面，標頭在第一次輸出時就送出（flush 指定在哪一步之後）。
             $_GET['later'] ??= YSCartHandler::$count;
@@ -374,6 +381,11 @@ namespace {
                 'Adding an item' => [ [ 'POST', 'kind=rest&count=1', $marked ], [ 'D', '1 0' ] ],
                 'A page view reported by a script' => [ [ 'POST', 'kind=rest&count=0', $marked ], [ '', '1 0' ] ],
                 'A page view reported with an older marker' => [ [ 'POST', 'kind=rest&count=0', $older ], [ 'D', '1 0' ] ],
+                'Adding an item that ends in an error' => [ [ 'POST', 'kind=ended&count=1', $marked ], [ 'D', '1 0' ] ],
+                'A form handled by admin-ajax.php' => [ [ 'POST', 'kind=ended&count=0', $marked ], [ '', '1 0' ] ],
+                'The same without a marker' => [ [ 'POST', 'kind=ended&count=1', $own ], [ '', '0 0' ] ],
+                'Reading through admin-ajax.php' => [ [ 'GET', 'kind=ended&count=1', $marked ], [ '', '0 0' ] ],
+                'An error before WordPress was loaded' => [ [ 'POST', 'kind=ended&count=1&early=1', $marked ], [ '', '0 0' ] ],
                 'A visitor without a session' => [ [ 'GET', 'count=0', [ '_ga' => 'GA1.1.1.1' ] ], [ '', '0 0' ] ],
                 'A marker without its session' => [ [ 'POST', 'kind=rest&count=0', [ $cookie => $marker ] ], [ 'D', '0 0' ] ],
             ] as $label => [ $request, $expected ] ) {
