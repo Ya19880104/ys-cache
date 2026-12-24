@@ -178,6 +178,11 @@ final class YSCacheInvalidation {
         'trp_settings', 'trp_advanced_settings', 'trp_language_switcher_settings', 'trp_add_ons_settings', 'trp_ald_settings',
     ];
     /**
+     * YS CART 的多溫層分區（ys_ec_cart_partition_capability）與多溫層外掛（ys_mt_policy_enabled）的開關：每一頁的購物車分區屬性與
+     * 商品的溫層標籤都跟著換。兩個選項只在站方切換時寫入；外掛自己記的進度與世代（ys_mt_projection_revision 等）不列入。
+     */
+    private const YS_CART_OPTIONS = [ 'ys_ec_cart_partition_capability', 'ys_mt_policy_enabled' ];
+    /**
      * 其他外掛印在每一頁的設定：Google 代碼管理工具（GTM4WP）、WPCode 的頁首與頁尾、CAPTCHA 4WP、Chaty 的聯絡按鈕、Simple Cloudflare
      * Turnstile。只算後台人員的變更（editing()），這些外掛自己寫下的紀錄、統計、提示與測試不印在頁面上。
      */
@@ -387,6 +392,8 @@ final class YSCacheInvalidation {
             'trp_update_other-slug_slug',
             'ys_ec_product_deleted', 'ys_ec_product_auto_published',
             'ys_ec_product_auto_unpublished', 'ys_ec_category_saved', 'ys_ec_category_deleted',
+            // YS CART 的折扣、優惠券、加購活動與會員等級存檔或刪除：商品卡片的活動標籤與折扣表印在公開頁面上。
+            'ys_ec_active_discounts_cache_invalidate',
             'advanced_woo_discount_rules_after_save_rule', 'advanced_woo_discount_rules_after_delete_rule',
             'advanced_woo_discount_rules_after_delete_rules', 'elementor/core/files/clear_cache',
             // Autoptimize 清掉自己合併出來的 CSS 與 JS（儲存設定、工具列、WP-CLI、更新）：存下的頁面引用的正是那些檔案。
@@ -2244,6 +2251,7 @@ final class YSCacheInvalidation {
         if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$)/', $option ) ||
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
+            || in_array( $option, self::YS_CART_OPTIONS, true )
             || ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 && self::editing() ) ) ) {
             $this->mark( $option );
         }

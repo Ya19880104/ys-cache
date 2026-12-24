@@ -42,7 +42,8 @@ final class YSCacheEarly {
     public static function observeChanges(): void {
         foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
             add_action( $hook, static function ( string $option ): void {
-                if ( in_array( $option, YSCacheInvalidation::CLOSED_SITE_OPTIONS, true ) || preg_match( '/^(?:active_plugins$|template$|stylesheet$|home$|siteurl$|blog_public$|'
+                // permalink_structure：副本記著另一種結尾斜線要轉到哪裡（YSCacheIntegrations::redirectsOtherSlash()）。
+                if ( in_array( $option, YSCacheInvalidation::CLOSED_SITE_OPTIONS, true ) || preg_match( '/^(?:active_plugins$|template$|stylesheet$|home$|siteurl$|blog_public$|permalink_structure$|'
                     . 'pys_(?:core|facebook|ga|google_ads|consent|pbid_secret)$|xoo-el-|cpfence|'
                     . 'woocommerce_(?:coming_soon|store_pages_only|cart_page_id|checkout_page_id|myaccount_page_id|default_customer_address|currency|calc_taxes)$|'
                     // TranslatePress 的各組設定（附加元件頁開關 Multiple Domains、SEO Pack 等，與 YSCacheInvalidation 的清單相同）：

@@ -972,7 +972,9 @@ namespace {
             'elementor_safe_mode' => false, 'wpmm_settings' => true, 'seedprod_settings' => true, 'mtnc-options' => true, 'maintenance_options' => true,
             'ucp_options' => true, 'signals_csmm_options' => true, 'niteoCS_status' => true, 'niteoCS_activation' => true, 'wp_maintenance_active' => true,
             'password_protected_status' => true, 'jr_ps_settings' => true, 'members_settings' => true, 'niteoCS_subscribers_list' => false,
-            'ucp_notices' => false, 'wpmm_settings_redirect' => false ] as $option => $purges ) {
+            'ucp_notices' => false, 'wpmm_settings_redirect' => false,
+            // 固定網址結構：副本記著另一種結尾斜線要轉到哪裡，結構改了就會轉到舊的寫法。分類與標籤的基底不影響它。
+            'permalink_structure' => true, 'category_base' => false ] as $option => $purges ) {
             $beforeOption = Store::snapshot( $directory, $path );
             \YangSheep\Cache\YSCacheClears::$records = [];
             run_hook( 'updated_option', [ $option ] );

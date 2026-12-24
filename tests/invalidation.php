@@ -945,6 +945,8 @@ expect_global( 'wp_delete_nav_menu', 1 );
 expect_global( 'ys_ec_product_saved', 1, [ 'price' => 34, 'stock_qty' => 2 ], true );
 expect_global( 'ys_ec_product_deleted', 1, 'trash' );
 expect_global( 'ys_ec_category_saved', 1, [], true );
+// 折扣、優惠券、加購活動與會員等級存檔：商品卡片的活動標籤與折扣表印在公開頁面上。
+expect_global( 'ys_ec_active_discounts_cache_invalidate' );
 expect_global( 'ys_cache_content_changed' );
 expect_global( 'advanced_woo_discount_rules_after_save_rule', 3, [] );
 expect_global( 'advanced_woo_discount_rules_after_delete_rule', 3 );
@@ -1116,6 +1118,16 @@ foreach ( [
     'ys_trp_settings', 'ys_tp_settings',
 ] as $option ) {
     expect_global( 'updated_option', $option, [], [] );
+}
+
+// YS CART 的多溫層分區與多溫層外掛的開關：每一頁的購物車分區與商品標籤都換了，清除全站。外掛自己記的進度與世代不清除任何頁面。
+foreach ( [ 'ys_ec_cart_partition_capability', 'ys_mt_policy_enabled' ] as $option ) {
+    expect_global( 'updated_option', $option, '0', '1' );
+    expect_global( 'added_option', $option, '1' );
+    expect_nothing( 'updated_option', $option, '1', 1 );
+}
+foreach ( [ 'ys_mt_projection_revision', 'ys_mt_rebuild_cursor', 'ys_mt_discovery_cursor', 'ys_mt_payload_revision', 'ys_ec_mt_projection_progress_v1' ] as $option ) {
+    expect_nothing( 'updated_option', $option, '1', '2' );
 }
 
 // Polylang 的設定（網址結構、是否隱藏預設語言、偵測瀏覽器語言、翻譯哪些內容）與字串翻譯（網站標題、小工具與佈景的文字，存在語言的 term meta）
