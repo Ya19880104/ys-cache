@@ -857,10 +857,15 @@ final class YSCache {
             $results[] = self::pagePurgeResult( 'YS CACHE', 'ok', __( 'Inventory page cache generations updated.', 'ys-cache' ) );
         }
         if ( ! empty( $providers['enhance']['enabled'] ) ) {
-            $state = self::delegatesToCloud( $settings ) ? true : YSCacheEnhanceIntegration::status( $providers )['enabled'];
+            $delegated = self::delegatesToCloud( $settings );
+            $state = $delegated ? true : YSCacheEnhanceIntegration::status( $providers )['enabled'];
             if ( $state === true ) {
                 $results[] = self::pagePurgeResult( 'YS CLOUD', 'skipped', __( 'YS CLOUD supports site-wide clearing only. Inventory changes use page-level clearing.', 'ys-cache' ) );
-                return $results;
+                // 沒有把 HTML 交給 YS CLOUD 時，它的伺服器快取開著也沒有 YS CACHE 的頁面：交給 CDN 的頁面都帶 X-Accel-Expires: 0
+                // （holdExternalHtml()）。照常逐頁清除 CDN，否則 CDN 的舊頁面要等到期。
+                if ( $delegated ) {
+                    return $results;
+                }
             }
             if ( $state === null ) {
                 $results[] = self::pagePurgeResult( 'YS CLOUD', 'error', __( 'Unable to verify the YS CLOUD origin cache status. CDN purge was paused.', 'ys-cache' ) ) + [ 'retryable' => true ];

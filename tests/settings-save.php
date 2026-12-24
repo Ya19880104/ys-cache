@@ -452,6 +452,36 @@ namespace {
     expect_same( [ false, false ], [ YSCache::purgesWholeSite( YSCache::settings( true ) ), YSCache::purgesWholeSite( [ 'providers' => [ 'enhance' => [ 'delegate_html' => false ] + $cloud ] ] ) ],
         'other sites can purge single pages' );
 
+    // YS CLOUD 連上了、頁面卻由 CDN（Cloudflare）保存：內容或庫存改變時，背景工作逐頁清除 CDN。YS CLOUD 自己的伺服器快取開著也一樣，那裡沒有
+    // YS CACHE 的頁面（交給 CDN 的頁面都帶 X-Accel-Expires: 0）。它沒有回答時晚點再試。HTML 交給 YS CLOUD 的網站則一處都不問：它只能清除整站。
+    $edge = [ 'provider' => 'cloudflare', 'enabled' => true, 'zone_id' => '0123456789abcdef0123456789abcdef', 'token' => str_repeat( 'e', 40 ), 'hostname' => 'store.example.test',
+        'scope' => 'all', 'html_cache_verified' => true ];
+    foreach ( [
+        'its server cache off' => [ false, false, [ 'YS CACHE ok', 'Cloudflare (store.example.test) ok' ], [ 'GET cloud', 'POST cloudflare' ] ],
+        'its server cache on' => [ false, true, [ 'YS CACHE ok', 'YS CLOUD skipped', 'Cloudflare (store.example.test) ok' ], [ 'GET cloud', 'POST cloudflare' ] ],
+        'no answer from it' => [ false, null, [ 'YS CACHE ok', 'YS CLOUD error, later again' ], [ 'GET cloud' ] ],
+        'the pages kept by it' => [ true, true, [ 'YS CACHE ok', 'YS CLOUD skipped' ], [] ],
+    ] as $label => [ $delegated, $state, $expected, $requests ] ) {
+        expect_same( true, YSCache::save( [ 'providers' => [ 'enhance' => [ 'delegate_html' => $delegated ] + $cloud, 'cdn' => [ $edge ] ] ] ), 'YS CLOUD and a CDN that keeps pages: ' . $label );
+        $settings = YSCache::settings( true );
+        expect_same( [ $delegated, true ], [ YSCache::delegatesToCloud( $settings ), YSCache::hasEdgeHtml( $settings ) ], 'the settings are stored: ' . $label );
+        $asked = [];
+        $files = [];
+        $GLOBALS['cloud_api'] = static function ( string $url, array $args ) use ( &$asked, &$files, $state ): array {
+            $cdn = str_contains( $url, 'api.cloudflare.com' );
+            $asked[] = $args['method'] . ( $cdn ? ' cloudflare' : ' cloud' );
+            $files = $cdn ? json_decode( $args['body'], true ) : $files;
+            return $cdn ? [ 'code' => 200, 'body' => '{"success":true}' ] : [ 'code' => $state === null ? 503 : 200, 'body' => json_encode( $state ) ];
+        };
+        $results = array_map( static fn ( array $result ): string => $result['layer'] . ' ' . $result['status'] . ( empty( $result['retryable'] ) ? '' : ', later again' ),
+            YSCache::purgeStockPages( [ 'https://store.example.test/soap/' ], $settings['providers'] ) );
+        expect_same( [ $expected, $requests ], [ $results, $asked ], 'A changed page, YS CLOUD connected: ' . $label );
+        expect_same( in_array( 'POST cloudflare', $requests, true ) ? [ 'files' => [ 'https://store.example.test/soap/' ] ] : [], $files, 'What the CDN is asked: ' . $label );
+        unset( $GLOBALS['cloud_api'] );
+        $GLOBALS['wpdb']->rows = $before;
+    }
+    YSCache::settings( true );
+
     // 命令列的 status：命令列有自己的 OPcache，顯示的是網頁上一次檢查記下的用量。
     ( new ReflectionProperty( YSCacheStorage::class, 'sapi' ) )->setValue( null, null );
     $GLOBALS['options'][ YSCacheUpkeep::OPTION ]['opcache']['seen'] = [ 'full' => true, 'names_full' => false, 'used' => 120 * MB, 'total' => 128 * MB, 'files' => 2700, 'rate' => 55.3, 'restarting' => false, 'limits' => '128|10000' ];
