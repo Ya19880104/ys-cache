@@ -2231,8 +2231,8 @@ msgid "YS CACHE settings saved"
 msgstr "儲存了 YS CACHE 的設定"
 
 #: src/YSCacheClears.php:77
-msgid "YS CACHE activated"
-msgstr "啟用了 YS CACHE"
+msgid "the cache was turned on"
+msgstr "開啟了快取"
 
 #: src/YSCacheClears.php:78
 msgid "YS CACHE updated"

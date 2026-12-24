@@ -32,7 +32,23 @@ final class YSCacheClears {
     public static function hook( string $what = '' ): string {
         $hooks = array_values( array_diff( (array) ( $GLOBALS['wp_current_filter'] ?? [] ), self::NOT_REASONS ) );
         $hook = $hooks === [] ? '' : end( $hooks );
-        return trim( $hook . ' ' . $what ) . ( $hooks !== [] && $hooks[0] !== $hook ? ' in ' . $hooks[0] : '' );
+        return trim( $hook . ' ' . $what ) . ( $hooks !== [] && $hooks[0] !== $hook ? ' in ' . self::rest( $hooks[0] ) : '' );
+    }
+
+    /** REST API 的請求都包在 parse_request 裡：換成命名空間，才看得出是哪個外掛。網址的其他部分可能有權杖，不記。 */
+    private static function rest( string $hook ): string {
+        $route = $GLOBALS['wp']->query_vars['rest_route'] ?? null;
+        $server = $GLOBALS['wp_rest_server'] ?? null;
+        if ( $hook !== 'parse_request' || ! is_string( $route ) || ! $server instanceof \WP_REST_Server ) {
+            return $hook;
+        }
+        $found = '';
+        foreach ( $server->get_namespaces() as $namespace ) {
+            if ( strlen( $namespace ) > strlen( $found ) && str_starts_with( $route . '/', '/' . $namespace . '/' ) ) {
+                $found = $namespace;
+            }
+        }
+        return $found === '' ? $hook : 'REST ' . $found;
     }
 
     /** 清除了全站。$reason 是代號或 hook() 的結果，沒有說明時是正在執行的掛鉤。任何失敗都不影響清除。 */
@@ -73,7 +89,7 @@ final class YSCacheClears {
         $reasons = [
             'manual'     => __( 'purge button or command', 'ys-cache' ),
             'settings'   => __( 'YS CACHE settings saved', 'ys-cache' ),
-            'activated'  => __( 'YS CACHE activated', 'ys-cache' ),
+            'activated'  => __( 'the cache was turned on', 'ys-cache' ),
             'updated'    => __( 'YS CACHE updated', 'ys-cache' ),
             'rules'      => __( 'the cache rules or the languages of the site changed', 'ys-cache' ),
             'attached'   => __( 'advanced-cache.php was put back', 'ys-cache' ),

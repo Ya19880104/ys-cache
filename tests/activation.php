@@ -182,12 +182,14 @@ namespace {
 
     expect_same( [ true, true ], $activate(), 'A first install turns the cache on' );
     expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'The table comes first and WP_CACHE follows the new setting' );
+    expect_same( 'activated', $GLOBALS['clear_reason'], 'The first install says why the site was cleared' );
 
     YSCache::disable();
     expect_same( [ false, false ], $state(), 'Deactivation turns the cache off and removes the reader' );
     expect_same( [ true, true ], $activate(), 'Activating the plugin again brings the cache back' );
     // 停用期間的內容變更沒有人清除：恢復之前要清掉舊副本。
     expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'Copies from before the deactivation are cleared' );
+    expect_same( 'activated', $GLOBALS['clear_reason'], 'and nobody saved the settings' );
     // 外掛資料夾被直接刪除時，WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更同樣沒有人清除。
     expect_same( [ true, true ], $activate(), 'Activating it without a deactivation keeps the cache on' );
     expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'Copies from before the plugin folder went away are cleared too' );

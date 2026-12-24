@@ -80,6 +80,15 @@ namespace {
     function __( string $text, string $domain = '' ): string {
         return $text;
     }
+    /** 目前的 REST 伺服器。還沒有的時候去要一個，會提早執行其他外掛的 rest_api_init。 */
+    class WP_REST_Server {
+        public function get_namespaces(): array {
+            return [ 'wp/v2', 'wc/v3/settings-x', 'wc', 'wc/v3', 'plain' ];
+        }
+    }
+    function rest_get_server(): never {
+        throw new LogicException( 'fixture: this starts the REST API' );
+    }
     function add_action( ...$arguments ): void {}
     function add_filter( ...$arguments ): void {}
     function apply_filters( string $hook, $value, ...$arguments ) {
@@ -169,6 +178,33 @@ namespace {
     }
     $GLOBALS['wp_current_filter'] = [ 'nightly_sync', 'updated_option' ];
     expect_same( 'updated_option widget_text in nightly_sync', YSCacheClears::hook( 'widget_text' ), 'What the hook was about' );
+    // REST API 的請求都包在 parse_request 裡：改記命名空間，才看得出是哪個外掛；網址的其他部分可能有權杖，不記。
+    foreach ( [
+        '/wc/v3/settings/general/x' => 'updated_option x in REST wc/v3',
+        '/wc/v3'                    => 'updated_option x in REST wc/v3',
+        '/wc/v3/settings-x/secret'  => 'updated_option x in REST wc/v3/settings-x',
+        '/wc/v31/secret'            => 'updated_option x in REST wc',
+        '/plain/secret'             => 'updated_option x in REST plain',
+        '/plainer/secret'           => 'updated_option x in parse_request',
+        '/'                         => 'updated_option x in parse_request',
+    ] as $route => $expected ) {
+        $GLOBALS['wp'] = (object) [ 'query_vars' => [ 'rest_route' => $route ] ];
+        $GLOBALS['wp_rest_server'] = new WP_REST_Server();
+        $GLOBALS['wp_current_filter'] = [ 'parse_request', 'updated_option' ];
+        expect_same( $expected, YSCacheClears::hook( 'x' ), 'The REST namespace of ' . $route );
+        $GLOBALS['wp_current_filter'] = [ 'nightly_sync', 'parse_request', 'updated_option' ];
+        expect_same( 'updated_option x in nightly_sync', YSCacheClears::hook( 'x' ), 'Only the outermost hook counts' );
+    }
+    foreach ( [ 'a list instead of a route' => [ 'rest_route' => [ '/wc/v3' ] ], 'an ordinary page' => [] ] as $label => $vars ) {
+        $GLOBALS['wp'] = (object) [ 'query_vars' => $vars ];
+        $GLOBALS['wp_current_filter'] = [ 'parse_request', 'updated_option' ];
+        expect_same( 'updated_option x in parse_request', YSCacheClears::hook( 'x' ), $label );
+    }
+    $GLOBALS['wp'] = (object) [ 'query_vars' => [ 'rest_route' => '/wc/v3/settings' ] ];
+    unset( $GLOBALS['wp_rest_server'] );
+    expect_same( 'updated_option x in parse_request', YSCacheClears::hook( 'x' ), 'Before the REST API has started' );
+    unset( $GLOBALS['wp'] );
+    expect_same( 'updated_option x in parse_request', YSCacheClears::hook( 'x' ), 'Without a main query' );
     unset( $GLOBALS['wp_current_filter'] );
     expect_same( 'widget_text', YSCacheClears::hook( 'widget_text' ), 'No hook at all' );
     foreach ( [ 'cron on the command line' => 'cron', 'before init' => 'visitor' ] as $source => $expected ) {
@@ -203,7 +239,7 @@ namespace {
         [ 'many', 'cron', 1037, '2026-12-24 07:44 — more than 300 pages changed at once (WP-Cron), 1,037 times since 2026-12-24 06:44' ],
         [ 'manual', 'cli', 1, '2026-12-24 07:44 — purge button or command (command line)' ],
         [ 'settings', 'user', 2, '2026-12-24 07:44 — YS CACHE settings saved (signed-in user), 2 times since 2026-12-24 06:44' ],
-        [ 'activated', 'user', 1, '2026-12-24 07:44 — YS CACHE activated (signed-in user)' ],
+        [ 'activated', 'user', 1, '2026-12-24 07:44 — the cache was turned on (signed-in user)' ],
         [ 'updated', 'visitor', 1, '2026-12-24 07:44 — YS CACHE updated (request without sign-in)' ],
         [ 'rules', 'visitor', 1, '2026-12-24 07:44 — the cache rules or the languages of the site changed (request without sign-in)' ],
         [ 'attached', 'visitor', 1, '2026-12-24 07:44 — advanced-cache.php was put back (request without sign-in)' ],

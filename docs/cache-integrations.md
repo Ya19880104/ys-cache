@@ -273,7 +273,7 @@ The `ys_cache_post_is_global` filter can mark more posts as site-wide.
 
 Activating, deactivating or updating a plugin clears the site. Apart from the plugins named above, YS CACHE cannot tell when the settings of another plugin change. After you change a plugin that alters every page, such as a consent, image, CDN or translation plugin, or the site-wide settings of Yoast SEO, use **Purge entire site**.
 
-Under **Automatic purge**, the settings page lists the latest purges of the whole site: when, why, and who started them. `wp ys-cache status` shows the same list. The cause is the name of a WordPress hook, followed by the option, post or term that changed. After `in` comes the AJAX action, scheduled job or other hook that was running around it, for example `updated_option widget_text in wp_ajax_save-widget`. When the cache is emptied again and again, the list shows which plugin does it. The same cause within an hour is counted in one line, and the ten latest lines are kept. The list does not say which user it was or what the content is, and it is deleted when YS CACHE is deactivated.
+Under **Automatic purge**, the settings page lists the latest purges of the whole site: when, why, and who started them. `wp ys-cache status` shows the same list. The cause is the name of a WordPress hook, followed by the option, post or term that changed. After `in` comes the AJAX action, scheduled job, REST API namespace or other hook that was running around it, for example `updated_option widget_text in wp_ajax_save-widget`. When the cache is emptied again and again, the list shows which plugin does it. The same cause within an hour is counted in one line, and the ten latest lines are kept. The list does not say which user it was or what the content is, and it is deleted when YS CACHE is deactivated.
 
 ### While a page is rebuilt
 
@@ -742,7 +742,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 啟用、停用或更新外掛會清除全站。除了上面列出的外掛，YS CACHE 無法得知其他外掛的設定何時改變。更改會影響每一頁的外掛（例如 Cookie 同意、圖片、CDN 或翻譯外掛，以及 Yoast SEO 的全站設定）之後，請按「清除全站快取」。
 
-設定頁的「自動清除」底下列出最近幾次清除全站的時間、原因，以及由誰觸發；`wp ys-cache status` 也有同一份清單。原因是 WordPress 掛鉤的名稱，後面是改變的選項、文章或分類；`in` 之後是當時在外層執行的 AJAX 動作、排程工作或其他掛鉤，例如 `updated_option widget_text in wp_ajax_save-widget`。快取一再被清空時，可以從這裡看出是哪個外掛造成的。一小時內同樣的原因算在同一行，保留最近 10 行。清單不記是哪一位使用者，也不記內容；停用 YS CACHE 時會刪除。
+設定頁的「自動清除」底下列出最近幾次清除全站的時間、原因，以及由誰觸發；`wp ys-cache status` 也有同一份清單。原因是 WordPress 掛鉤的名稱，後面是改變的選項、文章或分類；`in` 之後是當時在外層執行的 AJAX 動作、排程工作、REST API 的命名空間或其他掛鉤，例如 `updated_option widget_text in wp_ajax_save-widget`。快取一再被清空時，可以從這裡看出是哪個外掛造成的。一小時內同樣的原因算在同一行，保留最近 10 行。清單不記是哪一位使用者，也不記內容；停用 YS CACHE 時會刪除。
 
 #### 重做頁面期間
 

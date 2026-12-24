@@ -287,7 +287,7 @@ final class YSCache {
             }
             return true;
         }
-        return self::persist( $settings, $before );
+        return self::persist( $settings, $before, 'settings' );
     }
 
     /** 新舊設定只差在不影響頁面的設定（KEEP_CACHE_KEYS）。 */
@@ -296,8 +296,9 @@ final class YSCache {
         return array_diff_key( self::sanitize( [], $settings ), $kept ) === array_diff_key( self::sanitize( [], $before ), $kept );
     }
 
-    private static function persist( array $settings, array $before ): bool {
-        if ( ! YSCacheSettingsRepo::invalidate( 'settings' ) ) {
+    /** 存下設定並清除全站。$reason 是記下的原因（YSCacheClears）：啟用外掛與匯入設定都是「開啟」。 */
+    private static function persist( array $settings, array $before, string $reason = 'activated' ): bool {
+        if ( ! YSCacheSettingsRepo::invalidate( $reason ) ) {
             return false;
         }
         // 早期快取預設開啟；主機無法接上讀取器時（沒有 WP_CACHE、不是 HTTPS、多站台等）仍要能儲存設定，
