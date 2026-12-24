@@ -62,8 +62,11 @@ final class YSCacheClears {
         }
         self::$recorded = $now;
         try {
+            $reason = $reason === '' ? self::hook() : $reason;
+            // 選單名稱是中文的後台頁面，WordPress 給的掛鉤名稱是編碼過的（%e5%95%86…）。
+            $decoded = rawurldecode( $reason );
             // 只留名稱會用到的字元：看不懂的位元組與控制字元存不進資料庫，也不能印到終端機上。
-            $reason = trim( (string) preg_replace( '~[^\p{L}\p{N}_./:-]+~u', ' ', $reason === '' ? self::hook() : $reason ) );
+            $reason = trim( (string) preg_replace( '~[^\p{L}\p{N}_./:-]+~u', ' ', preg_match( '//u', $decoded ) === 1 ? $decoded : $reason ) );
             $clear = [ 'first' => $now, 'last' => $now, 'count' => 1, 'reason' => mb_substr( $reason, 0, self::LENGTH ), 'source' => self::source() ];
             $clears = self::recent();
             foreach ( $clears as $n => $old ) {

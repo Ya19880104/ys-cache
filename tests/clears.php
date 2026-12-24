@@ -171,6 +171,9 @@ namespace {
         [ [ str_repeat( '選', 300 ) ], str_repeat( '選', 120 ) ],
         [ [ "odd\x1b[31m\n\"hook\"" ], 'odd 31m hook' ],
         [ [ "broken \xff" ], '' ],
+        // 選單名稱是中文的後台頁面，WordPress 給的掛鉤名稱是編碼過的。
+        [ [ 'load-%e5%95%86%e5%93%81_page_import', 'updated_option' ], 'updated_option in load-商品_page_import' ],
+        [ [ 'broken_%ff%fe_page' ], 'broken_ ff fe_page' ],
     ] as $n => [ $hooks, $expected ] ) {
         $request( $day + 200000 + $n * 4000, 'visitor', $hooks );
         YSCacheClears::record();
