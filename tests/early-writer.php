@@ -63,6 +63,7 @@ namespace {
         define( 'DAY_IN_SECONDS', 86400 );
         define( 'HOUR_IN_SECONDS', 3600 );
         define( 'MINUTE_IN_SECONDS', 60 );
+        define( 'MONTH_IN_SECONDS', 30 * DAY_IN_SECONDS );
         $_SERVER['DOCUMENT_ROOT'] = ABSPATH;
         // TLS 由前端代理終止。
         $_SERVER['HTTPS'] = 'on';
@@ -171,14 +172,17 @@ namespace {
                 return $hook === 'template_redirect' && $callback === 'redirect_canonical' && ! str_starts_with( $GLOBALS['path'], '/slash-unhooked' ) ? 10 : false;
             }
             function wp_redirect( string $location, int $status = 302 ): bool {
+                $GLOBALS['wp_current_filter'][] = 'wp_redirect';
                 foreach ( array_merge( ...array_values( $GLOBALS['fixture_redirect_filters'] ?? [] ) ) as $callback ) {
                     $location = $callback( $location, $status );
                 }
+                array_pop( $GLOBALS['wp_current_filter'] );
                 header( 'Location: ' . $location, true, $status );
                 return true;
             }
             function redirect_canonical( $requested = null, $redirect = true ) {
-                fixture_log( 'canonical ' . $requested . ' ' . json_encode( $redirect ) );
+                fixture_log( 'canonical ' . $requested . ' ' . json_encode( $redirect ) . ( [ $GLOBALS['wp_query']->page, $GLOBALS['wp_the_query'], $GLOBALS['post'] ] === [ $GLOBALS['path'], $GLOBALS['wp_query'], 'its post' ] ? '' : ' with another query' ) );
+                $GLOBALS['wp_current_filter'][] = 'redirect_canonical';
                 $case = trim( $GLOBALS['path'], '/' );
                 if ( $case === 'slash-cancelled' ) {
                     return null; // 外掛的篩選器取消了轉址（YS CART 的商品頁）。
@@ -187,11 +191,36 @@ namespace {
                     throw new TypeError( 'fixture: a redirect_canonical callback failed' );
                 }
                 if ( $case === 'slash-redirects' ) {
+                    nocache_headers();
                     wp_redirect( home_url( $GLOBALS['path'] ), 301 ); // 外掛在篩選器裡自己轉址就結束。
                     exit;
                 }
+                if ( $case === 'slash-forbids' ) {
+                    nocache_headers(); // 外掛的篩選器照常回答，但是替那個網址送出了標頭。
+                }
+                if ( $case === 'slash-missing' ) {
+                    $GLOBALS['wp_query']->is_404 = true; // $wp_query->set_404(); status_header( 404 );
+                    http_response_code( 404 );
+                }
+                if ( str_starts_with( $case, 'slash-ends' ) ) {
+                    header( 'Location: ' . home_url( $GLOBALS['path'] ), true, 301 ); // 外掛自己送出轉址，不經過 wp_redirect()。
+                    exit;
+                }
+                array_pop( $GLOBALS['wp_current_filter'] );
                 return home_url( $case === 'slash-elsewhere' ? '/somewhere-else/' : $GLOBALS['path'] );
             }
+            function nocache_headers(): void {
+                header( 'Cache-Control: no-cache, must-revalidate, max-age=0, no-store, private' );
+            }
+            function get_transient( string $name ) {
+                return is_file( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/' . $name ) ? 1 : false;
+            }
+            function set_transient( string $name, $value, int $seconds = 0 ): bool {
+                fixture_log( 'remember ' . $name . ' ' . $seconds );
+                return (bool) file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/' . $name, (string) $value );
+            }
+            $GLOBALS['wp_query'] = $GLOBALS['wp_the_query'] = (object) [ 'is_404' => false, 'page' => $GLOBALS['path'], 'post' => 'its post' ];
+            $GLOBALS['post'] = 'its post';
         }
         function wp_is_mobile() { return false; }
         function is_404() { return in_array( $GLOBALS['path'], [ '/missing/', '/viewed-missing/' ], true ); }
@@ -609,10 +638,15 @@ namespace {
 
         // WordPress 在 shutdown 動作（wp_ob_end_flush_all，優先序 1）清空輸出緩衝，早於 PHP 結束時釋放全域物件。
         register_shutdown_function( static function (): void {
+            $GLOBALS['wp_current_filter'] = [ 'shutdown' ];
             foreach ( $GLOBALS['fixture_actions']['shutdown'] ?? [] as [ $callback, $priority ] ) {
                 if ( $priority < 1 ) {
                     $callback();
                 }
+            }
+            if ( isset( $GLOBALS['wp_query'] ) ) {
+                file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/slash.log', implode( ' ', [ $GLOBALS['path'], ...$GLOBALS['wp_current_filter'],
+                    $GLOBALS['wp_query']->page, $GLOBALS['wp_the_query']->page, $GLOBALS['post'], count( $GLOBALS['fixture_redirect_filters'][ PHP_INT_MIN ] ?? [] ) ] ) . "\n", FILE_APPEND );
             }
             for ( $levels = ob_get_level(); $levels > 0; $levels-- ) {
                 ob_end_flush();
@@ -1337,6 +1371,19 @@ namespace {
         } elseif ( $path === '/fixed-nonce/' ) {
             // Facebook 粉絲專頁的嵌入碼：外部腳本帶著固定的 nonce 屬性，網站沒有 CSP。
             echo fixture_page( '<p>原始內容</p><div id="fb-root"></div><script async defer crossorigin="anonymous" src="https://connect.facebook.net/zh_TW/sdk.js#xfbml=1&version=v18.0" nonce="AbCdEf12"></script>' );
+        } elseif ( str_starts_with( $path, '/slash-' ) ) {
+            // 樣板讀取主查詢。/slash-queried/ 改了它又換掉它（query_posts() 而沒有 wp_reset_query()），/slash-flushed/ 先送出標頭。
+            header( 'Link: <https://store.example.test/wp-json/>; rel="https://api.w.org/"', false );
+            header( 'Link: <https://store.example.test/?p=42>; rel=shortlink', false );
+            echo fixture_page( '<p>原始內容 ' . ( $GLOBALS['wp_query']->is_404 ? 'not found' : 'found' ) . '</p>' );
+            if ( $path === '/slash-queried/' ) {
+                $GLOBALS['wp_query']->page = 'changed';
+                $GLOBALS['wp_query'] = (object) [ 'is_404' => false, 'page' => 'other' ];
+                $GLOBALS['post'] = 'another post';
+            }
+            if ( $path === '/slash-flushed/' ) {
+                flush();
+            }
         } elseif ( $path === '/inline-nonce/' ) {
             // 網頁伺服器送出 nonce 型 CSP（WordPress 看不到），PHP 只把這次的 nonce 印進內嵌腳本。
             echo fixture_page( '<p>原始內容</p><script nonce="AbCdEf12">fixtureInline();</script>' );
@@ -1719,13 +1766,45 @@ namespace {
         expect_same( "canonical https://" . FIXTURE_HOST . "/slash-page false\ncanonical https://" . FIXTURE_HOST . "/slash-none/ false\ncanonical https://" . FIXTURE_HOST . "/slash-%e8%82%a5%e7%9a%82 false\n",
             (string) file_get_contents( $root . '/events.log' ), 'Ask WordPress once per stored page, without redirecting' );
         // 其他情況不標記，那個網址照舊由 WordPress 回答；頁面本身照常產生、照常存下來。
+        // 外掛的回呼是替真的要轉址的請求寫的，問的時候可能送出標頭、改狀態碼、改主查詢：都不能留在這一頁上。
+        // Cache-Control 裡的 ys-cache-hold 每次不同。
+        $caching = static fn ( array $response ): string => (string) preg_replace( '~ys-cache-hold="[0-9a-f]+"~', 'held', $header( $response, 'cache-control' ) );
+        $ordinary = $caching( $fetch( '/slash-ordinary/' ) );
+        expect_same( 'private, no-cache, must-revalidate, held', $ordinary, 'What a page that is stored normally says' );
+        file_put_contents( $root . '/slash.log', '' );
         foreach ( [ 'cancelled' => 'a plugin cancels the redirect', 'elsewhere' => 'WordPress redirects elsewhere', 'unhooked' => 'the site turned the redirect off',
-            'fails' => 'a plugin callback fails', 'redirects' => 'a plugin redirects by itself while it is only asked' ] as $case => $label ) {
+            'fails' => 'a plugin callback fails', 'redirects' => 'a plugin redirects by itself while it is only asked', 'forbids' => 'a plugin callback sends headers',
+            'missing' => 'a plugin callback turns the request into a 404' ] as $case => $label ) {
             $rendered = $fetch( '/slash-' . $case . '/' );
-            expect_same( [ 200, 'MISS', '', true ], [ $rendered['status'], $header( $rendered, 'x-ys-cache' ), $header( $rendered, 'location' ), is_array( $stored( '/slash-' . $case . '/' ) ) ], 'Store the page as usual when ' . $label );
+            expect_same( [ 200, 'MISS', '', $ordinary, 2, true, true ], [ $rendered['status'], $header( $rendered, 'x-ys-cache' ), $header( $rendered, 'location' ), $caching( $rendered ), count( $rendered['headers']['link'] ?? [] ),
+                str_contains( $rendered['body'], '原始內容 found' ), is_array( $stored( '/slash-' . $case . '/' ) ) ], 'Store the page as usual when ' . $label );
+            expect_same( 'HIT', $header( $fetch( '/slash-' . $case . '/' ), 'x-ys-cache' ), 'The next visitor gets the copy when ' . $label );
             $asked = $fetch( '/slash-' . $case );
             expect_same( 'miss', $header( $asked, 'x-ys-cache-early' ), 'Leave the other slash to WordPress when ' . $label );
         }
+        // 問完之後，掛鉤的堆疊和主查詢恢復原狀：後面的 shutdown 工作還要用。
+        expect_same( [], array_values( array_filter( explode( "\n", (string) file_get_contents( $root . '/slash.log' ) ),
+            static fn ( string $line ): bool => $line !== '' && preg_match( '~\A(/slash-[a-z]+/?) shutdown \1 \1 its post 0\z~', $line ) !== 1 ) ), 'Nothing of the question is left behind for the rest of the shutdown' );
+        // 樣板換掉主查詢（query_posts()）或已經送出標頭，也問得到這一頁自己的答案。
+        file_put_contents( $root . '/events.log', '' );
+        file_put_contents( $root . '/slash.log', '' );
+        foreach ( [ 'queried' => 'replaces the main query', 'flushed' => 'sends the headers early' ] as $case => $label ) {
+            expect_same( 'MISS', $header( $fetch( '/slash-' . $case . '/' ), 'x-ys-cache' ), 'Store the page of a template that ' . $label );
+            expect_same( 301, $fetch( '/slash-' . $case )['status'], 'The reader redirects to the page of a template that ' . $label );
+        }
+        expect_same( [ 'canonical https://' . FIXTURE_HOST . "/slash-queried false\ncanonical https://" . FIXTURE_HOST . "/slash-flushed false\n", "/slash-queried/ shutdown other changed another post 0\n/slash-flushed/ shutdown /slash-flushed/ /slash-flushed/ its post 0\n" ],
+            [ (string) file_get_contents( $root . '/events.log' ), (string) file_get_contents( $root . '/slash.log' ) ], 'WordPress is asked about the query of the page, and the query of the template is put back' );
+        // 回呼自己送出轉址、直接結束請求：這一頁照樣完整送出，沒有那個轉址；之後的頁面不再問（一個月），shutdown 後面的工作才不會每次都少做。
+        $ended = $fetch( '/slash-ends/' );
+        expect_same( [ 200, '', $ordinary, 2, true, true ], [ $ended['status'], $header( $ended, 'location' ), $caching( $ended ), count( $ended['headers']['link'] ?? [] ), str_contains( $ended['body'], '原始內容 found' ), str_ends_with( rtrim( $ended['body'] ), '</html>' ) ],
+            'A callback that ends the request does not touch the page' );
+        file_put_contents( $root . '/slash.log', '' );
+        expect_same( [ 'MISS', 'HIT', 'miss' ], [ $header( $fetch( '/slash-ends-again/' ), 'x-ys-cache' ), $header( $fetch( '/slash-ends-again/' ), 'x-ys-cache' ), $header( $fetch( '/slash-ends-again' ), 'x-ys-cache-early' ) ],
+            'The next page is stored as usual' );
+        expect_same( [ 'canonical https://' . FIXTURE_HOST . "/slash-queried false\ncanonical https://" . FIXTURE_HOST . "/slash-flushed false\ncanonical https://" . FIXTURE_HOST . "/slash-ends false\nremember ys_cache_slash_off 2592000\n", true ],
+            [ (string) file_get_contents( $root . '/events.log' ), str_starts_with( (string) file_get_contents( $root . '/slash.log' ), '/slash-ends-again/ shutdown /slash-ends-again/' ) ], 'It is not asked again, so the rest of the shutdown runs' );
+        unlink( $root . '/ys_cache_slash_off' );
+
         // 問過之後，網站自己的轉址照常送出。
         $late = $fetch( '/slash-late-redirect/' );
         expect_same( [ 302, 'https://' . FIXTURE_HOST . '/somewhere-else/' ], [ $late['status'], $header( $late, 'location' ) ], 'A template that redirects still can' );

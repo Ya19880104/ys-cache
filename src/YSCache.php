@@ -2210,8 +2210,14 @@ final class YSCache {
         $_SERVER['HTTP_ACCEPT'] = 'text/html,application/xhtml+xml';
         $path = (string) ( $this->earlyRequest['path'] ?? '/' );
         // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheIntegrations。
-        $this->earlySlash = $path !== '/' && ( $this->earlyRequest['query'] ?? '' ) === '' && is_callable( [ YSCacheIntegrations::class, 'redirectsOtherSlash' ] )
-            && YSCacheIntegrations::redirectsOtherSlash( 'https://' . YSCacheEarly::host() . $path );
+        if ( $path !== '/' && ( $this->earlyRequest['query'] ?? '' ) === '' && is_object( $GLOBALS['wp_query'] ?? null )
+            && is_callable( [ YSCacheIntegrations::class, 'redirectsOtherSlash' ] ) ) {
+            // 頁面做完、還沒送出時才問（finishEarly() 之前）：其他外掛的回呼做了什麼，都影響不到這一頁的內容。樣板可能換掉主查詢，先留一份。
+            $query = clone $GLOBALS['wp_query'];
+            add_action( 'shutdown', function () use ( $path, $query ): void {
+                $this->earlySlash = YSCacheIntegrations::redirectsOtherSlash( 'https://' . YSCacheEarly::host() . $path, $query );
+            }, PHP_INT_MIN, 0 );
+        }
         $baseline = $this->htmlResponseHeaders();
         ob_start( function ( string $html, int $phase ) use ( $settings ): string {
             if ( ! ( $phase & PHP_OUTPUT_HANDLER_FINAL ) || ( $phase & PHP_OUTPUT_HANDLER_CLEAN ) ) {

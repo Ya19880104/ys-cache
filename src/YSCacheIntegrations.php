@@ -14,6 +14,8 @@ final class YSCacheIntegrations {
 	private static ?object $legacySlugs = null;
 	/** 這次請求在 wp 階段比對過的 ?v= 值 => 是否就是 WooCommerce 算出的所在地雜湊（geolocationHashAccepted()）。 */
 	private static array $geolocationHashes = [];
+	/** 這個網站有回呼在被問的時候結束了請求：這個暫存在時不問（redirectsOtherSlash()）。 */
+	private const SLASH_OFF = 'ys_cache_slash_off';
 	/** Polylang 依訪客的偏好決定這一頁的語言（languageAsked()、polylangHome()）。 */
 	private static bool $languageAsked = false;
 	/** Fluent Forms 的 nonce：表單的隱藏欄位（網站開啟驗證才檢查），以及開啟「權杖式防垃圾」時向伺服器要權杖用的（一定檢查）。 */
@@ -966,28 +968,65 @@ final class YSCacheIntegrations {
 	 * 只差結尾斜線的那個網址（/product/soap 對 /product/soap/），WordPress 會不會 301 轉到這一頁。會的話，讀取器之後直接回這個轉址，
 	 * 不必每次為了它載入 WordPress（YSCacheEarlyStore::otherSlash()）。用 WordPress 自己檢查「轉過去之後還會不會再轉」的問法：
 	 * redirect_canonical( 網址, false ) 只回答、不轉址，外掛的 redirect_canonical 篩選器照樣參與（例如 YS CART 的商品頁不讓它轉）。
-	 * 在主查詢之後、樣板輸出之前呼叫：它看的是這次請求找到的內容。
 	 *
-	 * @param string $url 這一頁的網址（標準路徑，沒有查詢字串）。
+	 * 那些篩選器是替真的要轉址的請求寫的：可能送出標頭、改狀態碼、改主查詢，甚至自己轉址就結束請求。所以等頁面做完、還沒送出時才問
+	 * （shutdown 最前面），問完全部放回原狀；動過標頭或狀態碼的，那個網址留給 WordPress 回答。
+	 *
+	 * @param string $url   這一頁的網址（標準路徑，沒有查詢字串）。
+	 * @param object $query 這一頁的主查詢，樣板開始之前的樣子。
 	 */
-	public static function redirectsOtherSlash( string $url ): bool {
-		$bare = rtrim( $url, '/' );
-		if ( ! function_exists( 'redirect_canonical' ) || has_action( 'template_redirect', 'redirect_canonical' ) === false ) {
+	public static function redirectsOtherSlash( string $url, object $query ): bool {
+		if ( ! function_exists( 'redirect_canonical' ) || has_action( 'template_redirect', 'redirect_canonical' ) === false || get_transient( self::SLASH_OFF ) ) {
 			return false;
 		}
-		// 外掛在那個篩選器裡自己轉址就結束的話，會把這一頁轉到它自己：不讓它送出，當作不會轉。
+		$asking = new class( self::SLASH_OFF, headers_list(), http_response_code() ) {
+			public bool $answered = false;
+
+			public function __construct( private string $off, private array $headers, private int|bool $status ) {}
+
+			/** 標頭與狀態碼放回問之前的樣子。回傳有沒有被動過。 */
+			public function restore(): bool {
+				if ( headers_sent() || ( headers_list() === $this->headers && http_response_code() === $this->status ) ) {
+					return false;
+				}
+				header_remove();
+				foreach ( $this->headers as $line ) {
+					header( $line, false );
+				}
+				http_response_code( (int) $this->status );
+				return true;
+			}
+
+			/** 回呼結束了請求：只剩這裡還會執行。這一頁照常送出，但 shutdown 後面的工作不會做了，所以一個月內不再問。 */
+			public function __destruct() {
+				if ( ! $this->answered ) {
+					$this->restore();
+					set_transient( $this->off, 1, MONTH_IN_SECONDS );
+				}
+			}
+		};
+		// 外掛以 wp_redirect() 轉址時停在這裡，不讓它送出。
 		$refuse = static function (): void {
 			throw new \RuntimeException( 'Only asking' );
 		};
+		$globals = [ 'wp_query' => $query, 'wp_the_query' => $query, 'post' => $query->post ?? null, 'wp_current_filter' => $GLOBALS['wp_current_filter'] ?? [] ];
+		foreach ( $globals as $name => $value ) {
+			$globals[ $name ] = $GLOBALS[ $name ] ?? null;
+			$GLOBALS[ $name ] = $value;
+		}
 		add_filter( 'wp_redirect', $refuse, PHP_INT_MIN );
+		$bare = rtrim( $url, '/' );
 		try {
 			$target = redirect_canonical( $bare === $url ? $url . '/' : $bare, false );
-			return is_string( $target ) && YSCacheEarlyStore::canonicalPath( $target ) === $url;
 		} catch ( \Throwable $failure ) {
-			return false;
-		} finally {
-			remove_filter( 'wp_redirect', $refuse, PHP_INT_MIN );
+			$target = null;
 		}
+		$asking->answered = true;
+		remove_filter( 'wp_redirect', $refuse, PHP_INT_MIN );
+		foreach ( $globals as $name => $value ) {
+			$GLOBALS[ $name ] = $value;
+		}
+		return ! $asking->restore() && is_string( $target ) && YSCacheEarlyStore::canonicalPath( $target ) === $url;
 	}
 
 	private static function usesTranslatePressAutomaticDetection(): bool {
