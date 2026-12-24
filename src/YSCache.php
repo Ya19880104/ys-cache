@@ -103,6 +103,10 @@ final class YSCache {
         // 讀取器拿掉了追蹤參數（YS_CACHE_STRIPPED_QUERY）：WordPress 轉址到本站時補回，廣告歸因不會在轉址時遺失。
         if ( defined( 'YS_CACHE_STRIPPED_QUERY' ) ) {
             add_filter( 'wp_redirect', [ self::class, 'restoreStrippedQuery' ], PHP_INT_MAX );
+            // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheIntegrations。
+            if ( is_callable( [ YSCacheIntegrations::class, 'wrapYsCartSource' ] ) ) {
+                add_action( 'init', [ YSCacheIntegrations::class, 'wrapYsCartSource' ], 0, 0 );
+            }
         }
         self::expectSharedRender();
         add_action( 'init', [ $this, 'holdExternalHtml' ], 0, 0 );

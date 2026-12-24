@@ -1026,6 +1026,33 @@ namespace {
                 header( 'Set-Cookie: ' . $remembered . '=' . rawurlencode( $value ) . '; path=/', false );
             }
         }
+        // YS CART 在 init（20）記下訪客從哪裡來，寫進 cookie；X-Fixture-Source 回報它看到的參數。只執行與它有關的 init 回呼。
+        if ( str_starts_with( $path, '/ad-landing-source' ) ) {
+            final class FixtureYsSource {
+                public static function maybe_capture_visit(): void {
+                    header( 'X-Fixture-Source: ' . rawurlencode( http_build_query( $_GET ) ) );
+                    header( 'Set-Cookie: ys_ec_src_attr=' . rawurlencode( (string) json_encode( $_GET ) ) . '; path=/; HttpOnly', false );
+                }
+            }
+            class_alias( FixtureYsSource::class, 'YangSheep\\Ecommerce\\Analytics\\YSOrderAttribution' );
+            function wp_slash( array $values ): array { return array_map( 'addslashes', $values ); }
+            function has_action( string $hook, $callback ) {
+                foreach ( $GLOBALS['fixture_actions'][ $hook ] ?? [] as [ $one, $priority ] ) {
+                    if ( $one === $callback ) {
+                        return $priority;
+                    }
+                }
+                return false;
+            }
+            add_action( 'init', [ 'YangSheep\\Ecommerce\\Analytics\\YSOrderAttribution', 'maybe_capture_visit' ], 20 );
+            foreach ( range( 0, 20 ) as $at ) {
+                foreach ( $GLOBALS['fixture_actions']['init'] as [ $callback, $priority ] ) {
+                    if ( $priority === $at && is_array( $callback ) && in_array( $callback[0], [ 'YangSheep\\Cache\\YSCacheIntegrations', 'YangSheep\\Ecommerce\\Analytics\\YSOrderAttribution' ], true ) ) {
+                        $callback();
+                    }
+                }
+            }
+        }
         // 外掛在 init 就讀走訪客看過的商品，之後才印出來（標頭可以指定印出的內容）。
         $GLOBALS['fixture_viewed'] = $path === '/viewed-remembered/' ? (string) ( $_SERVER['HTTP_X_FIXTURE_PRINTED_LIST'] ?? $_COOKIE['se-recently-viewed-products'] ?? '' ) : null;
         $cache->captureGeneration();
@@ -1789,6 +1816,12 @@ namespace {
         expect_same( true, is_array( $landingEntry ) && str_contains( $landingEntry['html'], '/ad-landing/ []' ) && ! str_contains( $landingEntry['html'], 'IwAR0' ), 'Store the clean render under the clean URL' );
         expect_same( 'HIT', $header( $fetch( '/ad-landing/' ), 'x-ys-cache' ), 'The clean URL hits the entry written from ad traffic' );
         expect_same( 'HIT', $header( $fetch( '/ad-landing/?gclid=Cj0KCQiA' ), 'x-ys-cache' ), 'Other ad traffic hits the same entry' );
+        // YS CART 記訂單來源：產生快取頁的訪客從廣告來時，它看得到拿掉的參數；頁面看不到，照樣存成乾淨網址的副本。
+        $source = $fetch( '/ad-landing-source/?utm_source=fb&gclid=Test-Click_123' );
+        expect_same( [ 'MISS', 'utm_source=fb&gclid=Test-Click_123', true ],
+            [ $header( $source, 'x-ys-cache' ), rawurldecode( $header( $source, 'x-fixture-source' ) ), str_contains( $source['body'], '/ad-landing-source/ []' ) ], 'YS CART sees the campaign that the page does not' );
+        expect_same( true, is_array( $stored( '/ad-landing-source/' ) ), 'The page is stored although YS CART noted the source in a cookie' );
+        expect_same( [ 'MISS', '' ], [ $header( $plain = $fetch( '/ad-landing-source-plain/' ), 'x-ys-cache' ), rawurldecode( $header( $plain, 'x-fixture-source' ) ) ], 'Without a campaign YS CART sees the plain request' );
         // 不會寫入的請求不拿掉追蹤參數：排除路徑、公開表單路徑、帶寫入端不接受的 cookie（表單照常讀到 utm）。
         $excludedLanding = $fetch( '/private-page/?utm_source=newsletter' );
         expect_same( [ 'BYPASS', true ], [ $header( $excludedLanding, 'x-ys-cache' ), str_contains( $excludedLanding['body'], 'utm_source' ) ], 'An excluded path keeps its tracking parameters' );

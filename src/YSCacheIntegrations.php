@@ -7,6 +7,8 @@ defined( 'ABSPATH' ) || exit;
 
 final class YSCacheIntegrations {
 
+	/** YS CART 記下訪客從哪裡來的回呼（init 20）。 */
+	private const YS_CART_SOURCE = [ 'YangSheep\Ecommerce\Analytics\YSOrderAttribution', 'maybe_capture_visit' ];
 	public const YS_CART_PAGES = [ 'cart', 'checkout', 'thankyou', 'dashboard', 'login', 'register', 'order_lookup', 'coupon_center' ];
 	/** urlForLanguage() 轉換期間掛上的篩選器（自己的閉包，移除時不會拿掉 TranslatePress 或其他外掛掛上的同名篩選器）。 */
 	private static ?\Closure $frontEndHomeUrls = null;
@@ -1443,6 +1445,30 @@ final class YSCacheIntegrations {
 			&& preg_match( '~\Ahttps?://([^/?#@\s]+)(/[^?#\s]*)?\z~i', $address, $parts ) === 1
 			&& strcasecmp( $parts[1], $server['HTTP_HOST'] ) === 0
 			&& $path( $parts[2] ?? '' ) === $path( explode( '?', $server['REQUEST_URI'], 2 )[0] );
+	}
+
+	/**
+	 * 讀取器拿掉了廣告參數（YS_CACHE_STRIPPED_QUERY）時，只讓 YS CART 的來源記錄看到。它在 init 記下訪客從哪裡來，結帳時寫進訂單；看不到參數
+	 * 就只剩 Referer，從廣告來的會記成「從 Google 搜尋來」，還會蓋過瀏覽器記下的正確來源（YS CART 3.0.6 取較新的一筆，同一秒取 PHP 的）。
+	 * 把它的回呼換成 recordYsCartSource()，優先序不變；其他外掛與頁面內容看不到這些參數。
+	 */
+	public static function wrapYsCartSource(): void {
+		$priority = has_action( 'init', self::YS_CART_SOURCE );
+		if ( is_int( $priority ) && remove_action( 'init', self::YS_CART_SOURCE, $priority ) ) {
+			add_action( 'init', [ self::class, 'recordYsCartSource' ], $priority, 0 );
+		}
+	}
+
+	/** 放回廣告參數（與 wp_magic_quotes() 一樣加上反斜線），讓 YS CART 記錄，再收回。頁面自己的參數不變。 */
+	public static function recordYsCartSource(): void {
+		$get = $_GET;
+		parse_str( (string) YS_CACHE_STRIPPED_QUERY, $campaign );
+		$_GET += wp_slash( $campaign );
+		try {
+			call_user_func( self::YS_CART_SOURCE );
+		} finally {
+			$_GET = $get;
+		}
 	}
 
 	/**
