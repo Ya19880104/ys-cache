@@ -505,7 +505,7 @@ final class YSCacheInvalidation {
             $everywhere = $tags !== [] && ( $this->tagged )( $tags, $this->embeddedTags() ) === true;
             // 到這裡才算處理完：頁面清了，連到它的頁面也排入了。同步程式再寫入同樣的庫存時不必再清（ysCartProductSaved()）。
             if ( ! $everywhere && $this->buttons && is_callable( [ YSCacheSettingsRepo::class, 'noteItems' ] ) ) {
-                YSCacheSettingsRepo::noteItems( array_keys( $this->buttons ), $start );
+                YSCacheSettingsRepo::noteItems( array_filter( array_keys( $this->buttons ), [ $this, 'clearsProduct' ] ), $start );
             }
         } catch ( \Throwable $failure ) {
             // 這些頁面等自己的快取到期。
@@ -2064,7 +2064,7 @@ final class YSCacheInvalidation {
     private static function dealtWith( $changed, int $productId = 0 ): bool {
         $then = is_string( $changed ) ? \DateTimeImmutable::createFromFormat( 'Y-m-d H:i:s', $changed, wp_timezone() ) : false;
         $time = $then === false ? 0 : $then->getTimestamp();
-        // 日光節約結束的那一小時，同一個當地時間出現兩次：算後面那一次，最多多清一次。
+        // 日光節約結束的那一小時，同一個當地時間出現兩次：算後面那一次。前面那一次的改變在時鐘走過之前，每次同步都再清一次，不會漏掉。
         if ( $time > 0 && $then->setTimestamp( $time + 3600 )->format( 'Y-m-d H:i:s' ) === $changed ) {
             $time += 3600;
         }
@@ -2077,6 +2077,15 @@ final class YSCacheInvalidation {
             $done = class_exists( YSCacheClears::class ) ? YSCacheClears::recent()[0]['last'] ?? 0 : 0;
         }
         return $done > $time && $done <= time();
+    }
+
+    /**
+     * 這次清除的網址包含這件商品自己的每一個網址。編號也可能是其他外掛給的（itemsChanged()），它給的網址可以是自己的頁面，或只是兩個網址之中的一個：
+     * 那時商品頁沒有清，不能記成處理完了。
+     */
+    private function clearsProduct( int $id ): bool {
+        $own = $this->givenUrls( self::ysCartProductUrls( $id ) );
+        return $own !== [] && array_diff( $own, array_keys( $this->items ) ) === [];
     }
 
     /**

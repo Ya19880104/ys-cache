@@ -4345,6 +4345,33 @@ $tagCase( 'another plugin gives the number', $shirt, static fn () => fire( 'ys_c
 if ( abs( $noted() - time() ) > 5 ) {
     throw new RuntimeException( 'A change that another plugin reports with the number of the product is dealt with too' );
 }
+// 對方給的網址不是商品自己的頁面、只是兩個網址之中的一個，或沒有這件商品：商品頁沒有清，不能記。
+foreach ( [ [ '/models/a100/', 31 ], [ '/shop/', 32 ], [ '/models/a100/', 99 ] ] as [ $url, $id ] ) {
+    $tagSite();
+    request();
+    fire( 'ys_cache_item_changed', $url, $id );
+    fire( 'shutdown' );
+    if ( $noted( $id ) !== 0 ) {
+        throw new RuntimeException( 'The page of the product was not cleared: ' . $url . ' ' . $id );
+    }
+}
+$tagSite();
+request();
+fire( 'ys_cache_item_changed', [ '/shop/', '/shop/襯衫/' ], 32 );
+fire( 'shutdown' );
+if ( abs( $noted( 32 ) - time() ) > 5 ) {
+    throw new RuntimeException( 'Every address of the product was given' );
+}
+// 一次同步很多件：每一件都記，時間是清除開始的那一刻，不是請求開始的時候。
+$tagSite();
+request();
+$_SERVER['REQUEST_TIME'] = time() - 600;
+fire( ...$sync( 31, 5 ) );
+fire( ...$sync( 32, 5 ) );
+fire( 'shutdown' );
+if ( abs( $noted( 31 ) - time() ) > 5 || abs( $noted( 32 ) - time() ) > 5 ) {
+    throw new RuntimeException( 'Every product of the sync is dealt with up to the start of the purge' );
+}
 // 沒有做完的不記：查標籤時出錯、沒有逐頁清除（關閉自動清除）、改為清除整站，或只要求清除那一頁。
 foreach ( [
     'the tags fail'               => [ $shirt, 0, static function () use ( $sync ): void { $GLOBALS['tags_fail'] = true; fire( ...$sync( 31, 5 ) ); } ],
@@ -4390,6 +4417,11 @@ foreach ( [ 600 => false, 3 => true ] as $before => $done ) {
     $prepare();
     expect_nothing( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-11-01 01:30:00' ] + $stock, true );
 }
+$tagCase( 'changed in the hour that happens twice, after the site was cleared', $shirt,
+    static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-11-01 01:30:00' ] + $stock, true ),
+    static function () use ( $twice ): void {
+        $GLOBALS['options']['ys_cache_clears'] = [ [ 'first' => $twice - 600, 'last' => $twice - 600, 'count' => 1, 'reason' => 'many', 'source' => 'cron' ] ];
+    } );
 unset( $GLOBALS['timezone'], $GLOBALS['clock'] );
 $tagSite();
 // 庫存以外的任何欄位都清整站：卡片、組合與嵌入的按鈕都可能印著它。
@@ -4413,6 +4445,10 @@ if ( ! class_exists( 'YangSheep\\Ecommerce\\Services\\Combo\\YSComboFeature' ) )
 }
 $GLOBALS['ys_combos'] = true;
 expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
+$tagCase( 'another plugin gives the number while combos are on', $shirt, static fn () => fire( 'ys_cache_item_changed', '/shop/linen-shirt/', 31 ) );
+if ( $noted() !== 0 ) {
+    throw new RuntimeException( 'The pages of the combos were not cleared' );
+}
 $handled( null, [ 31 => 100 ] );
 expect_global( ...$sync( 31, 300 ) );
 $handled( 100 );
