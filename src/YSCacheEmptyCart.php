@@ -17,8 +17,8 @@ defined( 'ABSPATH' ) || exit;
  * - 早期快取未作用，或 YS CART 在執行卻沒有唯讀查詢：移除標記（見 plan()）。
  *
  * 同一位訪客的幾個回應可能重疊（移除最後一件，馬上又加另一件；頁面還在產生時加了商品），標記留錯了，有商品的訪客會看到空的購物車。
- * 所以只有讀取頁面或資料的請求發出標記，會改變購物車的請求（POST、DELETE 等）只移除；購物車不是空的時一律移除，不管這次請求有沒有帶標記；
- * 頁面送出前再確認一次。回應在路上遺失時（按下加入購物車後馬上離開）來不及移除，由 LIFETIME 限制。
+ * 所以只有讀取頁面或資料的請求發出標記，會改變購物車的請求（POST、DELETE 等）只移除，YS CART 的購物車路由在執行之前就移除（beforeChange()）；
+ * 購物車不是空的時一律移除，不管這次請求有沒有帶標記；頁面送出前再確認一次。回應在路上遺失時（按下加入購物車後馬上離開）來不及移除，由 LIFETIME 限制。
  *
  * 標記不含工作階段本身；偽造標記只會讓偽造者自己看到公開頁面，不會影響其他訪客。
  */
@@ -27,6 +27,8 @@ final class YSCacheEmptyCart {
     private const HANDLER = 'YangSheep\Ecommerce\Handlers\YSCartHandler';
     /** 標記一小時後到期，由 WordPress 重新確認：帶著購物車工作階段的訪客最多每小時多產生一頁，留錯的標記也不會久過一小時。 */
     private const LIFETIME = 3600;
+    /** YS CART 購物車的 REST 路由：加入、改數量、移除、立即購買、加購、贈品、優惠券。 */
+    private const CART_ROUTES = '~\A/ys-ecommerce-headless/v\d+/cart(?:/|\z)~';
     /** 這次請求最近確認過的工作階段（maintain()）；null 是還沒有確認過。 */
     private static ?string $checked = null;
 
@@ -38,10 +40,23 @@ final class YSCacheEmptyCart {
         // WordPress 在 shutdown 優先序 1 才送出緩衝裡的頁面。
         add_action( 'shutdown', [ self::class, 'maintainCreated' ], PHP_INT_MIN, 0 );
         // REST 請求在 parse_request 就送出回應，不會經過 send_headers；購物車的增減都走 REST。
+        add_filter( 'rest_request_before_callbacks', [ self::class, 'beforeChange' ], PHP_INT_MIN, 3 );
         // rest_pre_serve_request 每個 HTTP 請求只套用一次（批次請求在全部子請求之後），嵌入連結的內部請求不會重複查詢購物車。
         add_filter( 'rest_pre_serve_request', [ self::class, 'passThrough' ], PHP_INT_MAX, 1 );
         // 在 template_redirect 改了購物車再轉址的流程（例如還原購物車連結），轉址前再確認一次。
         add_filter( 'wp_redirect', [ self::class, 'passThrough' ], PHP_INT_MAX, 1 );
+    }
+
+    /**
+     * YS CART 執行改購物車的 REST 請求之前，先移除標記，並原樣傳回篩選器的值。之後不管怎麼結束都已經移除：商品加進去之後記憶體用盡（PHP
+     * 丟掉緩衝，標頭在 shutdown 之前就送出），或讀不到購物車而把它數成 0。回應送出時也不必再查購物車（maintain()）。
+     */
+    public static function beforeChange( $response, $handler = null, $request = null ) {
+        if ( $request instanceof \WP_REST_Request && ! in_array( $request->get_method(), [ 'GET', 'HEAD' ], true ) &&
+            preg_match( self::CART_ROUTES, $request->get_route() ) === 1 && ! headers_sent() && self::session() !== '' && self::scope() === 'default' ) {
+            self::send( '' );
+        }
+        return $response;
     }
 
     /** 確認標記後原樣傳回篩選器的值（REST 回應或轉址網址）。 */
@@ -150,8 +165,8 @@ final class YSCacheEmptyCart {
      * 頁面渲染中才建立的工作階段，send_headers 時還沒有。寫入端留住了整頁，這時標頭還沒送出：標記和 YS CART 的 cookie 在同一個回應送出，
      * 訪客的下一頁就由讀取器送出。沒有留住的頁面標頭已經送出，標記由下一個回應補上。
      *
-     * 會改變購物車的請求也可能一次都沒有確認就結束，例如商品加進去之後 PHP 出錯：訪客帶著標記時在這裡確認。WordPress 還沒載入完就
-     * 出錯的，購物車還沒有人動過。
+     * 不走 YS CART 路由而改變購物車的請求（例如別的外掛在 admin-ajax.php 加入商品）可能一次都沒有確認就結束：訪客帶著標記時在這裡確認。
+     * WordPress 還沒載入完就出錯的，購物車還沒有人動過。
      */
     public static function maintainCreated(): void {
         if ( self::$checked === null ) {
@@ -220,6 +235,9 @@ final class YSCacheEmptyCart {
             return;
         }
         $reading = self::reading();
+        if ( ! $reading && self::sent() === '' ) {
+            return; // 已經移除（beforeChange()），這種請求也不會發出標記。
+        }
         // 標記已經相符（發出時確認過），或這次不會發出標記：查件數就夠了，不必再確認 0 是不是真的空的。
         $prove = $reading && self::decide( $cookies, 0, $reading ) !== null;
         $value = self::decide( $cookies, self::$checked !== '' ? self::cartCount( $prove ) : null, $reading );

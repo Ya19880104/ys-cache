@@ -115,6 +115,13 @@ namespace {
         return is_array( $value ) ? array_map( 'wp_unslash', $value ) : ( is_string( $value ) ? stripslashes( $value ) : $value );
     }
 
+    /** WordPress 的 REST 請求：方法已經算進 _method 參數與 X-HTTP-Method-Override 標頭。 */
+    final class WP_REST_Request {
+        public function __construct( private string $method, private string $route ) {}
+        public function get_method(): string { return $this->method; }
+        public function get_route(): string { return $this->route; }
+    }
+
     define( 'ABSPATH', sys_get_temp_dir() . '/ys-cache-empty-cart-test/' );
     require dirname( __DIR__ ) . '/src/YSCacheEarlyStore.php';
     require dirname( __DIR__ ) . '/src/YSCacheEarlyRequest.php';
@@ -125,7 +132,24 @@ namespace {
         ob_start();
         YSCartHandler::$count = (int) ( $_GET['count'] ?? 0 );
         YSCartHandler::$items = isset( $_GET['unreadable'] ) ? null : [];
-        if ( ( $_GET['kind'] ?? '' ) === 'rest' ) {
+        $GLOBALS['scope'] = $_GET['scope'] ?? null;
+        if ( isset( $_GET['route'] ) ) {
+            // 一次 REST 請求的經過：執行之前、YS CART 執行（count 是執行之後的件數）、送出回應。
+            $method = $_SERVER['HTTP_X_HTTP_METHOD_OVERRIDE'] ?? $_SERVER['REQUEST_METHOD'];
+            if ( isset( $_GET['sent'] ) ) {
+                ob_end_flush();
+                echo 'The page began. ';
+                flush();
+            }
+            expect_same( 'as before', EmptyCart::beforeChange( 'as before', [], new WP_REST_Request( $method, $_GET['route'] ) ), 'Filters keep their value' );
+            if ( isset( $_GET['exhausted'] ) ) {
+                // 商品加進去之後記憶體用盡：PHP 丟掉所有緩衝，標頭在 shutdown 之前就送出。
+                ini_set( 'display_errors', '0' );
+                ini_set( 'memory_limit', '8M' );
+                str_repeat( 'x', 64 * 1024 * 1024 );
+            }
+            EmptyCart::passThrough( null );
+        } elseif ( ( $_GET['kind'] ?? '' ) === 'rest' ) {
             EmptyCart::passThrough( null );
         } elseif ( ( $_GET['kind'] ?? '' ) === 'ended' ) {
             // 沒有走到頁面、REST 回應或轉址就結束：PHP 出錯，或自己印出回應的程式（admin-ajax.php）。只剩 shutdown。
@@ -229,9 +253,9 @@ namespace {
     EmptyCart::register();
     $priorities = array_column( $GLOBALS['hooks'], 3, 1 );
     $hooks = array_map( static fn ( array $hook ): string => $hook[0] . ':' . $hook[1], $GLOBALS['hooks'] );
-    expect_same( [ 'action:send_headers', 'filter:template_include', 'action:wp_head', 'action:shutdown', 'filter:rest_pre_serve_request', 'filter:wp_redirect' ], $hooks,
-        'Check the cart on page responses, once per REST request, and before redirects' );
-    expect_same( [ PHP_INT_MAX, PHP_INT_MAX, PHP_INT_MIN, PHP_INT_MIN ], [ $priorities['send_headers'], $priorities['template_include'], $priorities['wp_head'], $priorities['shutdown'] ],
+    expect_same( [ 'action:send_headers', 'filter:template_include', 'action:wp_head', 'action:shutdown', 'filter:rest_request_before_callbacks', 'filter:rest_pre_serve_request', 'filter:wp_redirect' ], $hooks,
+        'Check the cart on page responses, before and after REST requests, and before redirects' );
+    expect_same( [ PHP_INT_MAX, PHP_INT_MAX, PHP_INT_MIN, PHP_INT_MIN, PHP_INT_MIN ], [ $priorities['send_headers'], $priorities['template_include'], $priorities['wp_head'], $priorities['shutdown'], $priorities['rest_request_before_callbacks'] ],
         'Check after other code changed the cart, and before the page or its first part is sent' );
 
     // 沒有經過 send_headers 的請求（後台、admin-ajax.php）結束時不查購物車。
@@ -382,6 +406,18 @@ namespace {
                 'A page view reported by a script' => [ [ 'POST', 'kind=rest&count=0', $marked ], [ '', '1 0' ] ],
                 'A page view reported with an older marker' => [ [ 'POST', 'kind=rest&count=0', $older ], [ 'D', '1 0' ] ],
                 'Adding an item that ends in an error' => [ [ 'POST', 'kind=ended&count=1', $marked ], [ 'D', '1 0' ] ],
+                // 改購物車的 REST 請求在執行之前就移除標記，之後不管怎麼結束都有效，也不必再查購物車。
+                'Adding an item through YS CART' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/cart/items&count=1', $marked ], [ 'D', '0 0' ] ],
+                'The same without a marker in the request' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/cart/items&count=1', $own ], [ 'D', '0 0' ] ],
+                'Adding an item through an overridden GET' => [ [ 'GET', 'route=/ys-ecommerce-headless/v1/cart/items&count=1', $marked, [ 'X-HTTP-Method-Override: POST' ] ], [ 'D', '0 0' ] ],
+                'Adding an item that uses up the memory' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/cart/items&count=1&exhausted=1', $marked ], [ 'D', '' ] ],
+                'Adding an item to a cart that cannot be read afterwards' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/cart/buy-now&count=0', $marked ], [ 'D', '0 0' ] ],
+                'Adding an item to the cart of a campaign page' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/cart/items&count=1&scope=landing_42', $marked ], [ '', '0 0' ] ],
+                'Adding an item from within a page that is already on its way' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/cart/items&count=1&sent=1', $marked ], [ '', 'The page began. 0 0' ] ],
+                'Reading the cart' => [ [ 'GET', 'route=/ys-ecommerce-headless/v1/cart&count=0', $own ], [ 'M', '1 1' ] ],
+                'Another request to YS CART' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/account/coupons/claim&count=0', $marked ], [ '', '1 0' ] ],
+                'Another plugin with a cart of its own' => [ [ 'POST', 'route=/wc/store/v1/cart/add-item&count=0', $marked ], [ '', '1 0' ] ],
+                'A first item, before there is a session' => [ [ 'POST', 'route=/ys-ecommerce-headless/v1/cart/items&count=0', [] ], [ '', '0 0' ] ],
                 'A form handled by admin-ajax.php' => [ [ 'POST', 'kind=ended&count=0', $marked ], [ '', '1 0' ] ],
                 'The same without a marker' => [ [ 'POST', 'kind=ended&count=1', $own ], [ '', '0 0' ] ],
                 'Reading through admin-ajax.php' => [ [ 'GET', 'kind=ended&count=1', $marked ], [ '', '0 0' ] ],
