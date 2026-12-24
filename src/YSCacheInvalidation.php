@@ -2008,12 +2008,44 @@ final class YSCacheInvalidation {
         return self::unique( $urls );
     }
 
+    /**
+     * YS CART 的商品存檔。結帳扣庫存、取消訂單補回不經過這裡，YS CART 另外通知（ys_cache_item_changed）。
+     * - 只有庫存的欄位（匯入檔「僅更新庫存」、其他外掛同步庫存）：清商品頁與連到它的頁面。不清整站，經常同步庫存的商店才留得住快取。
+     * - 其他欄位：清整站，商品卡片、組合與嵌入的按鈕都可能印著它。沒有列出欄位時也一樣：匯入檔改了規格的價格、庫存或啟用，
+     *   YS CART 補發一次存檔，只說是哪件商品。
+     */
     public function ysCartProductSaved( $productId, $changes, $update ): void {
-        // Checkout stock writes use YS CART's stock service. Stock-only catalog
-        // imports can also emit this generic product event.
-        if ( ! $update || ! is_array( $changes )
-            || array_diff( array_keys( $changes ), [ 'stock_qty', 'stock_reserved', 'low_stock_threshold', 'updated_at' ] ) ) {
+        $fields = is_array( $changes ) ? array_diff( array_keys( $changes ), [ 'updated_at' ] ) : [];
+        if ( ! $update || $fields === [] || array_diff( $fields, [ 'stock_qty', 'stock_reserved', 'low_stock_threshold' ] ) ) {
             $this->mark( (string) (int) $productId );
+        } elseif ( ! $this->dirty && count( $this->items ) <= self::MAX_URLS ) {
+            $urls = self::ysCartProductUrls( (int) $productId );
+            $urls === null ? $this->mark( (string) (int) $productId ) : $this->itemsChanged( $urls );
+        }
+    }
+
+    /**
+     * YS CART 商品的網址。代稱是中文，或關閉友善連結時，YS CART 連到 /shop/?product=；/shop/<代稱>/ 一樣打得開（搬家前的舊連結），兩種都有副本。
+     *
+     * @return string[]|null 沒有這件商品時是空的；YS CART 的介面不同或出錯、問不到網址時是 null。
+     */
+    private static function ysCartProductUrls( int $id ): ?array {
+        $model = 'YangSheep\Ecommerce\Models\YSProduct';
+        $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
+        $routing = 'YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
+        if ( ! is_callable( [ $model, 'find' ] ) || ! is_callable( [ $resolver, 'product_preview_url' ] ) || ! is_callable( [ $routing, 'route_base' ] ) ) {
+            return null;
+        }
+        try {
+            $product = $model::find( $id );
+            if ( ! is_object( $product ) ) {
+                return [];
+            }
+            $slug = (string) ( $product->slug ?? '' );
+            $urls = [ (string) $resolver::product_preview_url( $slug, $id ) ];
+            return $slug === '' ? $urls : [ ...$urls, home_url( '/' . (string) $routing::route_base() . '/' . $slug . '/' ) ];
+        } catch ( \Throwable $failure ) {
+            return null;
         }
     }
 

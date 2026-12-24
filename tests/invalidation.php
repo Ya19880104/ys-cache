@@ -730,6 +730,10 @@ foreach ( [
     'deleted_option theme_mods_blocksy' => [ 'theme_mods_blocksy' ],
     'update_option_trp_taxonomy_slug_translation' => [ [ 'before' ], false, 'trp_taxonomy_slug_translation' ],
     'ys_ec_product_saved 21' => [ 21, [ 'price' => 34 ], true ],
+    // 匯入檔改了規格的價格、庫存或啟用：YS CART 補發一次商品存檔，沒有列出欄位。
+    'ys_ec_product_saved 22' => [ 22, [], true ],
+    'ys_ec_product_saved 23' => [ 23, [ 'updated_at' => '2026-12-24 11:45:14' ], true ],
+    'ys_ec_product_saved 24' => [ 24, [ 'stock_qty' => 2 ], false ],
     'woocommerce_system_status_tool_executed delete_taxes' => [ [ 'id' => 'delete_taxes', 'success' => true ] ],
     'wp_update_nav_menu_item' => [ 1, 2, [] ],
 ] as $why => $arguments ) {
@@ -2076,8 +2080,6 @@ fire( 'added_term_relationship', $productDraft->ID, 9, 'product_cat' );
 fire( 'updated_term_meta', 3, 9, 'product_count_product_cat' );
 fire( 'updated_option', 'cron' );
 fire( 'ys_ec_cart_updated', 9 );
-fire( 'ys_ec_product_saved', 1, [ 'stock_qty' => 2, 'updated_at' => '2026-11-23 00:00:00' ], true );
-fire( 'ys_ec_product_saved', 1, [ 'stock_reserved' => 5, 'low_stock_threshold' => 4 ], true );
 fire( 'woocommerce_updated_product_stock', $productDraft->ID );
 fire( 'woocommerce_product_set_stock', new WC_Product( $productDraft->ID ) );
 fire( 'woocommerce_variation_set_stock', new WC_Product( $privateVariation->ID ) );
@@ -2092,7 +2094,7 @@ fire( 'updated_option', 'trp_machine_translated_characters', 10, 20 );
 fire( 'updated_option', 'trp_db_stored_data', [], [ 'count' => 1 ] );
 fire( 'shutdown' );
 assert_count( 0, 'unpublished, administrative, view and cart writes' );
-assert_scoped( [], 'unpublished stock and YS CART inventory-only writes' );
+assert_scoped( [], 'unpublished stock' );
 
 // 上一篇／下一篇（選項 A）。替身 get_adjacent_post() 只從 adjacent_pool 找候選；前面的測試沒有設定，等於沒有鄰居。
 // 前後文章的網址在本身的網址之後另送一批（第二次呼叫逐頁清除的回呼）。
@@ -4182,6 +4184,70 @@ $tagCase( 'an item together with a post', [ 'shows 12', 'links /blog/news', 'lin
     fire( 'ys_cache_item_changed', '/models/a100/' );
 } );
 expect_nothing( 'ys_cache_item_changed', [ null, 7, '' ] );
+
+// YS CART 的商品只有庫存改變（匯入檔「僅更新庫存」、其他外掛同步庫存）：清商品頁與連到它的頁面，不清整站。
+// 代稱是中文，或關閉友善連結時，YS CART 連到 /shop/?product=；舊連結 /shop/<代稱>/ 一樣打得開，兩種都清。
+// 問不到網址（YS CART 換了介面）：不知道是哪幾頁，清整站。
+expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
+assert_why( 'ys_ec_product_saved 31' );
+if ( ! class_exists( 'YangSheep\\Ecommerce\\Models\\YSProduct' ) ) {
+    final class FixtureYsStockProduct {
+        public static int $lookups = 0;
+
+        public static function find( int $id ): ?object {
+            self::$lookups++;
+            if ( $id === 34 ) {
+                throw new RuntimeException( 'YS CART failed' );
+            }
+            $slug = [ 31 => 'linen-shirt', 32 => '%e8%a5%af%e8%a1%ab', 33 => '' ][ $id ] ?? ( $id >= 1000 ? 'item-' . $id : null );
+            return $slug === null ? null : (object) [ 'id' => $id, 'slug' => $slug, 'status' => 'publish' ];
+        }
+    }
+    final class FixtureYsStockResolver {
+        public static function product_preview_url( string $slug, int $id ): string {
+            return home_url( preg_match( '~\A[a-z0-9][a-z0-9_-]*\z~', $slug ) === 1 ? '/shop/' . $slug . '/' : '/shop/?product=' . $id );
+        }
+    }
+    final class FixtureYsStockRouting {
+        public static function route_base(): string {
+            return 'shop';
+        }
+    }
+    class_alias( FixtureYsStockProduct::class, 'YangSheep\\Ecommerce\\Models\\YSProduct' );
+    class_alias( FixtureYsStockResolver::class, 'YangSheep\\Ecommerce\\Services\\Setup\\YSPageResolver' );
+    class_alias( FixtureYsStockRouting::class, 'YangSheep\\Ecommerce\\Bootstrap\\YSShopRoutingBootstrap' );
+}
+$tagCase( 'a restocked YS CART product', [ 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true ) );
+assert_scoped( [ urls( '/shop/linen-shirt/' ) ], 'The product page is cleared at once' );
+$tagCase( 'reserved stock', [ 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'stock_reserved' => 5, 'low_stock_threshold' => 4, 'updated_at' => '2026-12-24 11:45:14' ], true ) );
+assert_scoped( [ urls( '/shop/linen-shirt/' ) ], 'The product page is cleared at once' );
+$tagCase( 'a restocked product with a Chinese address', [ 'links /shop', 'links /shop/%e8%a5%af%e8%a1%ab' ], static fn () => fire( 'ys_ec_product_saved', 32, [ 'stock_qty' => 4 ], true ) );
+assert_scoped( [ urls( '/shop/', '/shop/%e8%a5%af%e8%a1%ab/' ) ], 'Both addresses of the product are cleared' );
+$tagCase( 'a restocked product without a slug', [ 'links /shop' ], static fn () => fire( 'ys_ec_product_saved', 33, [ 'stock_qty' => 4 ], true ) );
+expect_nothing( 'ys_ec_product_saved', 99, [ 'stock_qty' => 4 ], true );
+// YS CART 自己出錯：匯入照常做完，清整站。
+expect_global( 'ys_ec_product_saved', 34, [ 'stock_qty' => 4 ], true );
+// 大量匯入：超過 300 件改為清整站，之後的商品不再查。
+request();
+FixtureYsStockProduct::$lookups = 0;
+foreach ( range( 1000, 1999 ) as $id ) {
+    fire( 'ys_ec_product_saved', $id, [ 'stock_qty' => 4 ], true );
+}
+fire( 'shutdown' );
+assert_count( 1, 'Stock of a thousand products clears the whole site once' );
+assert_scoped( [], 'Stock of a thousand products clears the whole site once' );
+if ( FixtureYsStockProduct::$lookups !== 301 ) {
+    throw new RuntimeException( 'A large stock import looks up 301 products, not ' . FixtureYsStockProduct::$lookups );
+}
+request();
+fire( 'ys_ec_product_saved', 31, [ 'price' => 34 ], true );
+FixtureYsStockProduct::$lookups = 0;
+fire( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
+fire( 'shutdown' );
+assert_count( 1, 'A price and a stock change clear the whole site' );
+if ( FixtureYsStockProduct::$lookups !== 0 ) {
+    throw new RuntimeException( 'No product is looked up when the whole site is cleared anyway' );
+}
 
 // T8 TranslatePress：各語言的網址也算連到它的頁面。替身在最後才宣告，前面的測試等於沒有 TranslatePress。
 if ( ! class_exists( 'TRP_Translate_Press' ) ) {
