@@ -1,6 +1,11 @@
 <?php
 
 namespace YangSheep\Cache {
+    /** 測試替身：wp-content 不能寫入（$GLOBALS['locked']）。 */
+    function is_writable( string $path ): bool {
+        return empty( $GLOBALS['locked'] ) && \is_writable( $path );
+    }
+
     final class YSCache {
         public static function usesLocalHtml( array $settings ): bool {
             return $settings['enabled'];
@@ -725,6 +730,11 @@ namespace {
         update_option( Early::REATTACH_OPTION, time() - 301, true );
         Early::maybeUpgrade( $settings );
         expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Retry once the wait is over' );
+        // 記下之後系統時鐘調回來過，時間在未來：分不出等了多久，當作等夠了，不會停到時鐘走到那個時間。
+        Early::remove();
+        update_option( Early::REATTACH_OPTION, time() + 7200, true );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'A record from the future does not hold the reader back' );
         // 卸下 drop-in 的命令列用不到網頁的物件快取（Redis）：接回紀錄只寫進了資料庫，網頁讀的整批選項裡沒有。drop-in 該在卻不在時向資料庫確認，
         // 才不會一直停在沒有提前快取的狀態。沒有物件快取時整批選項就是從資料庫讀的，不必多查。
         $GLOBALS['wpdb'] = new class {
@@ -758,7 +768,7 @@ namespace {
         expect_same( [ false, 2 ], [ Early::owned(), $GLOBALS['wpdb']->asked ], 'Without a record anywhere a missing drop-in is left alone' );
         // 這個請求本來就接不上時不問資料庫：這種網站（例如另一個外掛的 advanced-cache.php 在運作、網站位址沒有 HTTPS）每個請求都會走到這裡。
         $GLOBALS['options'][ Early::REATTACH_OPTION ] = time() - 301;
-        foreach ( [ 'another page cache runs' => [ 'blocking', 'other-cache' ], 'the address has no HTTPS' => [ 'home_url_scheme', 'http' ], 'the site is a network' => [ 'multisite', true ] ] as $label => [ $name, $value ] ) {
+        foreach ( [ 'another page cache runs' => [ 'blocking', 'other-cache' ], 'the address has no HTTPS' => [ 'home_url_scheme', 'http' ], 'the site is a network' => [ 'multisite', true ], 'wp-content cannot be written' => [ 'locked', true ] ] as $label => [ $name, $value ] ) {
             $GLOBALS[ $name ] = $value;
             Early::maybeUpgrade( $settings );
             unset( $GLOBALS[ $name ] );
@@ -781,6 +791,16 @@ namespace {
         update_option( Early::REATTACH_OPTION, 0, true );
         Early::maybeUpgrade( array_replace( $settings, [ 'early' => false ] ) );
         expect_same( [ false, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'Forget the record when the early cache is no longer wanted' );
+        // wp-content 不能寫入時接不上：不每 5 分鐘試一次、改一次資料庫；能寫入之後下一個請求就接上。
+        $waited = time() - 301;
+        update_option( Early::REATTACH_OPTION, $waited, true );
+        $GLOBALS['locked'] = true;
+        Early::maybeUpgrade( $settings );
+        unset( $GLOBALS['locked'] );
+        expect_same( [ false, $waited ], [ Early::owned(), $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ?? null ], 'Nothing is tried while wp-content cannot be written' );
+        Early::maybeUpgrade( $settings );
+        expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'and the reader is attached as soon as it can' );
+        expect_same( true, Early::remove(), 'Detach for the following checks' );
         Early::maybeUpgrade( $settings );
         expect_same( false, Early::owned(), 'Without the record a missing drop-in is left alone' );
         expect_same( true, Early::sync( $settings ), 'Reattach for the following checks' );

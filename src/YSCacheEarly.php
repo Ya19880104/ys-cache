@@ -1061,7 +1061,8 @@ final class YSCacheEarly {
      * 5 分鐘內不嘗試，命令列工作一再清除時等它停下來才接回。這個網頁請求本來就接不上時不嘗試，也不佔用這次機會：用不了儲存區、
      * 這個請求的 WP_CACHE 仍是 false（wp-config.php 剛開啟 WP_CACHE 之前就開始的請求、OPcache 還在用舊的編譯結果），
      * 或沒有 HTTPS（網站位址是 http、由代理提供 https 時的 http 請求）。另一個頁面快取仍在運作時也不嘗試（不改寫紀錄，阻擋期間
-     * 不會每 5 分鐘寫一次資料庫）。先看自動載入的選項清單，平常的請求不會多一次查詢（例外見 storedNote()）。
+     * 不會每 5 分鐘寫一次資料庫）。紀錄的時間在未來（系統時鐘往回調過）時不再等。先看自動載入的選項清單，平常的請求不會多一次查詢
+     * （例外見 storedNote()）。
      */
     private static function maybeReattach( array $settings ): void {
         $options = self::commandLine() || ! function_exists( 'wp_load_alloptions' ) ? null : wp_load_alloptions();
@@ -1073,7 +1074,7 @@ final class YSCacheEarly {
             delete_option( self::REATTACH_OPTION );
             return;
         }
-        if ( (int) $noted > time() - self::REATTACH_RETRY || ! self::attachable( $settings ) ) {
+        if ( abs( time() - (int) $noted ) < self::REATTACH_RETRY || ! self::attachable( $settings ) ) {
             return;
         }
         update_option( self::REATTACH_OPTION, time(), true );
@@ -1082,9 +1083,9 @@ final class YSCacheEarly {
         }
     }
 
-    /** 這個請求接得上 drop-in：WP_CACHE 已經開啟、不是多站台、有 HTTPS、用得了儲存區，也沒有另一個頁面快取在運作。 */
+    /** 這個請求接得上 drop-in：WP_CACHE 已經開啟、不是多站台、有 HTTPS、用得了儲存區、寫得進 wp-content，也沒有另一個頁面快取在運作。 */
     private static function attachable( array $settings ): bool {
-        return defined( 'WP_CACHE' ) && WP_CACHE && ! is_multisite() && self::host() !== '' && self::directory() !== '' && YSCache::blockingCache( $settings ) === '';
+        return defined( 'WP_CACHE' ) && WP_CACHE && ! is_multisite() && self::host() !== '' && self::directory() !== '' && is_writable( WP_CONTENT_DIR ) && YSCache::blockingCache( $settings ) === '';
     }
 
     /**
@@ -1250,7 +1251,7 @@ final class YSCacheEarly {
      * 不能寫入時也不記錄（反正接不上，不必每 5 分鐘重試一次）。回傳是否記下了。
      */
     public static function attachIfDetached( array $settings ): bool {
-        if ( ! self::wanted( $settings ) || self::owned() || ! self::attachable( $settings ) || ! is_writable( WP_CONTENT_DIR ) ) {
+        if ( ! self::wanted( $settings ) || self::owned() || ! self::attachable( $settings ) ) {
             return false;
         }
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
