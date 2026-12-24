@@ -2219,9 +2219,14 @@ namespace {
         $bypassed( $fetch( '/viewed-remembered/', $history ), 'A page that still prints the list of the visitor' );
         expect_same( null, $stored( '/viewed-remembered/' ), 'A page that still prints the list of the visitor is not stored' );
         // 兩三件商品的清單很短，一般的比對（12 個字以上）認不出來：整串另外比。外掛把目前的商品寫進 $_COOKIE 之後，送來的與加過的清單都算。
-        // 別的數字裡剛好有這一段、或只看過一件（單獨的商品編號，頁面上到處都有）時照常存。
+        // 外掛換一種寫法印出來也算：倒過來、陣列、加引號、放在網址裡。
+        // 別的數字裡剛好有這一段、或只看過一件（單獨的商品編號，頁面上到處都有）時照常存；編號隔得很遠（印成商品）的認不出來。
         foreach ( [ [ '16,15', '16,15', false, 'the short list' ], [ '16,99', '99,16', false, 'the short list with this product moved to the front' ], [ '16,15', '116,15', true, 'another list that ends alike' ],
-            [ '16,15', '16,150', true, 'another list that starts alike' ], [ '16', '16', true, 'one product' ] ] as [ $sent, $printed, $expected, $label ] ) {
+            [ '16,15', '[15, 16]', false, 'the short list the other way round' ], [ '16,15,14', '["16","15","14"]', false, 'the list with every number in quotes' ],
+            [ '16,15', '/?ids=16%7C15', false, 'the short list in an address' ], [ '16,15', '16</li><li class="product">15', true, 'the numbers far apart' ],
+            [ '16,15,14', '16,14,15', true, 'the same products in another order' ], [ '16,15', '15,160', true, 'another list that starts alike the other way round' ],
+            [ '16,15', '16,150', true, 'another list that starts alike' ], [ '16', '16', true, 'one product' ],
+            [ '16', '99,16', false, 'the list of one product with this product added' ] ] as [ $sent, $printed, $expected, $label ] ) {
             $short = $fetch( '/viewed-remembered/', [ 'Cookie: se-recently-viewed-products=' . rawurlencode( $sent ), 'X-Fixture-Printed-List: ' . $printed ] );
             expect_same( [ $expected ? 'MISS' : 'BYPASS', $expected ], [ $header( $short, 'x-ys-cache' ), is_array( $stored( '/viewed-remembered/' ) ) ], 'A page that prints ' . $label );
             expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/viewed-remembered/' ] ) )['body'], 'Clear it again' );

@@ -1123,12 +1123,19 @@ final class YSCache {
 
     /**
      * 頁面還是印出這位訪客看過的商品：外掛在清單拿掉之前就讀走了。一般的比對（printsRequestIdentity()）只認得 12 個字以上的值，兩三件商品
-     * 的清單比較短，所以整串另外比。只看過一件時是單獨的商品編號，頁面上到處都有，比不出是誰的。
+     * 的清單比較短，所以另外比：同樣的編號、同樣或相反的順序，中間隔著幾個字（逗號、引號、網址裡的 %2C），不管外掛換成哪種寫法。
+     * 只看過一件時是單獨的商品編號，頁面上到處都有，比不出是誰的；印成一張張商品的清單，編號隔得太遠，也認不出來。
      */
     private static function printsViewed( string $html ): bool {
         foreach ( self::$viewedLists as $list ) {
-            if ( preg_match( '~\A\d+(?:[^\d]\d+)+\z~', $list ) === 1 && preg_match( '~(?<!\d)' . preg_quote( $list, '~' ) . '(?!\d)~', $html ) === 1 ) {
-                return true;
+            if ( preg_match( '~\A\d+(?:\D\d+)+\z~', $list ) !== 1 ) {
+                continue;
+            }
+            $ids = (array) preg_split( '~\D~', $list );
+            foreach ( [ $ids, array_reverse( $ids ) ] as $order ) {
+                if ( preg_match( '~(?<!\d)' . implode( '(?:%[\dA-F]{2}|\D){1,16}', $order ) . '(?!\d)~i', $html ) === 1 ) {
+                    return true;
+                }
             }
         }
         return false;
