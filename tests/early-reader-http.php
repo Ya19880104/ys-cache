@@ -48,13 +48,12 @@ try {
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/actor/', YSCacheEarlyStore::snapshot( $directory, '/actor/' ), [ ...$headers, 'Vary: Accept' ], $html, 600, 'd', hash_file( 'sha256', $policy ) ),
         'Seed a page that negotiates by the Accept header' );
 
-    // 結尾斜線不同的網址，WordPress 會轉到這一頁（寫入時問過 WordPress，write() 的最後一個參數）。
-    foreach ( [ '/product/soap/', '/product/%e8%82%a5%e7%9a%82/', '/no-slash-site' ] as $path ) {
-        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, YSCacheEarlyStore::snapshot( $directory, $path ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '', [], true ),
-            'Seed a page that WordPress redirects the other slash to: ' . $path );
+    // 結尾斜線不同的網址，WordPress 會轉到這一頁（存好之後問過 WordPress，redirectsHere()）。
+    foreach ( [ '/product/soap/' => [], '/product/%e8%82%a5%e7%9a%82/' => [], '/no-slash-site' => [], '/preferred/' => [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ] ] as $path => $language ) {
+        $snapshot = YSCacheEarlyStore::snapshot( $directory, $path );
+        expect_same( [ true, true ], [ YSCacheEarlyStore::write( $directory, $host, $path, $snapshot, $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '', $language ),
+            YSCacheEarlyStore::redirectsHere( $directory, $host, $path, 'd', $snapshot ) ], 'Seed a page that WordPress redirects the other slash to: ' . $path );
     }
-    expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/preferred/', YSCacheEarlyStore::snapshot( $directory, '/preferred/' ), $headers, $html, 600, 'd', hash_file( 'sha256', $policy ), null, '',
-        [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ], true ), 'Seed one whose language depends on the visitor' );
 
     $fragments = (string) json_encode( [ 'fragments' => [ 'div.widget_shopping_cart_content' => '<div class="widget_shopping_cart_content">' . str_repeat( 'No products in the cart. ', 40 ) . '</div>' ], 'cart_hash' => '' ] );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/', YSCacheEarlyStore::snapshot( $directory, '/' ), [ 'Content-Type: application/json; charset=UTF-8' ], $fragments, 600, 'd', hash_file( 'sha256', $policy ), null,

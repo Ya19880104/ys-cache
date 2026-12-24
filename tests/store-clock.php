@@ -93,6 +93,8 @@ namespace {
             foreach ( [ 'site' => [ '.epoch', static fn () => Store::invalidateAll( $directory ) ], 'page' => [ null, static fn () => Store::invalidatePath( $directory, '/soap/' ) ] ] as $what => [ $name, $purge ] ) {
                 $about = "the $what, with a file server whose clock is $label ours";
                 expect_same( true, $write( '/soap/', 'price 100' ), 'Store the page before a purge of ' . $about );
+                // 頁面送出後補記的那個位元組（redirectsHere()）是直接寫進檔案的。
+                expect_same( true, Store::redirectsHere( $directory, HOST, '/soap/', 'd', Store::snapshot( $directory, '/soap/' ) ), 'Note on the copy that the other slash redirects here, before a purge of ' . $about );
                 $GLOBALS['now'] += 5;
                 expect_same( [ 'price 100', $GLOBALS['now'] - 5 ], [ $read( '/soap/' ), modified( $file( '/soap/' ) ) ], 'The copy carries our time before a purge of ' . $about );
                 $GLOBALS['now'] += 10;

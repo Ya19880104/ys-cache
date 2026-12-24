@@ -11,7 +11,7 @@ defined( 'ABSPATH' ) || exit;
  * - 每個 (主機, 路徑, 變體, 另外快取的參數) 一份 gzip 壓縮的完整 HTML，連同允許重播的安全標頭與完整性雜湊。
  * - 全站世代（.epoch）與「群組」世代標記：群組是去掉結尾 /page/N/ 的路徑，清除分類時連同分頁一起失效。
  * - 搜尋結果（網址有 s=，見 searches()）放在自己的桶，字詞再多也擠不掉一般頁面；不屬於路徑的群組，首頁清除時留著。
- * - 讀取不加鎖（所有寫入都以 rename 原子替換）；寫入與清除使用排他鎖，寫入前重新比對渲染前的世代快照。
+ * - 讀取不加鎖（所有寫入都以 rename 原子替換，只有 redirectsHere() 直接改一個位元組）；寫入與清除使用排他鎖，寫入前重新比對渲染前的世代快照。
  * - 頁面失效後只讓一個請求重做，其他人這段時間先看舊頁（whileRebuilding()）。副本檔案的修改時間是最後一次確定有效的時間，舊頁以它為限。
  */
 final class YSCacheEarlyStore {
@@ -176,10 +176,9 @@ final class YSCacheEarlyStore {
      * @param float|null $startedAt 請求開始時間（REQUEST_TIME_FLOAT）。之後若有清除，WordPress 可能已讀入清除前的設定，不寫入。
      * @param string     $query     另外快取參數的正規化查詢字串（validCacheQuery()）；同一路徑的每組參數值各存一份，世代仍以路徑分組（搜尋結果除外）。
      * @param array      $language  這一頁的語言依訪客的偏好決定時，讀取器送出前要比對的資料（YSCacheIntegrations::languagePreference()）。
-     * @param bool       $slash     只差結尾斜線的那個網址，WordPress 會轉到這一頁（YSCacheIntegrations::redirectsOtherSlash()）。
      */
-    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [], bool $slash = false ): bool {
-        $record = self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language, $slash );
+    public static function write( string $directory, string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', ?float $startedAt = null, string $query = '', array $language = [] ): bool {
+        $record = self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language );
         if ( $record === null ) {
             return false;
         }
@@ -257,7 +256,7 @@ final class YSCacheEarlyStore {
      *
      * @return array{0:string,1:string,2:string,3:string}|null
      */
-    private static function record( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy, string $query, array $language, bool $slash = false ): ?array {
+    private static function record( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy, string $query, array $language ): ?array {
         // 迷你購物車片段（FRAGMENTS_QUERY）是 JSON，其他一律是完整 HTML：兩種內容只能存在各自的鍵底下。
         $fragments = $query === self::FRAGMENTS_QUERY;
         if ( ! self::validAuthority( $host ) || ! self::validRequestPath( $path ) || ! self::validVariant( $variant ) ||
@@ -281,14 +280,15 @@ final class YSCacheEarlyStore {
         }
         $host = strtolower( $host );
         $now = time();
-        // 沒有參數、語言與訪客無關、沒有協商、WordPress 不轉結尾斜線的項目不寫 query、language、negotiated 與 slash 欄位，與舊版寫入的
-        // 項目格式相同。
+        // 沒有參數、語言與訪客無關、沒有協商的項目不寫 query、language 與 negotiated 欄位。slash 是另一種結尾斜線的網址會不會轉到這一頁，
+        // 寫入時還不知道，留一個位元組給 redirectsHere()。
         $metadata = json_encode( [
             'format' => self::FORMAT,
             'host' => $host,
             'path' => $path,
         ] + ( $query === '' ? [] : [ 'query' => $query ] ) + ( $language === [] ? [] : [ 'language' => $language ] ) +
-            ( $negotiated ? [ 'negotiated' => true ] : [] ) + ( $slash ? [ 'slash' => true ] : [] ) + [
+            ( $negotiated ? [ 'negotiated' => true ] : [] ) + [
+            'slash' => 0,
             'variant' => $variant,
             'generation' => $snapshot,
             'created' => $now,
@@ -417,15 +417,46 @@ final class YSCacheEarlyStore {
     }
 
     /**
-     * 沒有存這個網址，但只差結尾斜線的那一頁存著、還有效，而且寫入時 WordPress 說會從這個網址轉過去：回傳那一頁的路徑。語言依訪客的偏好
-     * 決定的頁面除外：WordPress 可能轉到另一個語言。
+     * 剛存下的頁面，WordPress 說只差結尾斜線的那個網址會轉到這裡（YSCacheIntegrations::redirectsOtherSlash()，頁面送出之後才問）：記在副本上。
+     * 只把中繼資料裡的 0 改成 1：同時讀取的人看到的不是 0 就是 1，剛好被換掉時改到的是舊檔案。$snapshot 是這一頁渲染前的世代；
+     * 之後清除過、或已經換成別次的副本時不記。
+     */
+    public static function redirectsHere( string $directory, string $host, string $path, string $variant, array $snapshot ): bool {
+        $now = time();
+        $directory = self::directory( $directory );
+        if ( $directory === null || ! self::validRequestPath( $path ) || self::generations( $directory, $path, '' ) !== $snapshot ) {
+            return false;
+        }
+        $key = self::entryKey( strtolower( $host ), self::canonicalPath( $path ), $variant, '' );
+        $file = self::bucket( $directory, $key, '' ) . '/' . $key . '.page';
+        $handle = self::safeEntry( $file, 0100000 ) ? @fopen( $file, 'r+b' ) : false;
+        if ( $handle === false ) {
+            return false;
+        }
+        $line = (string) fgets( $handle, self::MAX_METADATA + 2 );
+        $data = json_decode( $line, true, 8 );
+        // 字串裡的引號在 JSON 裡一定有反斜線，所以這幾個字只會是欄位本身。
+        $field = strpos( $line, '"slash":0,' );
+        $noted = $field !== false && ( $data['generation'] ?? null ) === $snapshot &&
+            fseek( $handle, $field + strlen( '"slash":' ) ) === 0 && fwrite( $handle, '1' ) === 1;
+        fclose( $handle );
+        if ( $noted ) {
+            // 寫入把修改時間變成檔案系統的時鐘，改回網站的（replace()）。取自比對世代之前：這之後才清除的，不會算成清除之後還有效。
+            @touch( $file, $now );
+        }
+        return $noted;
+    }
+
+    /**
+     * 沒有存這個網址，但只差結尾斜線的那一頁存著、還有效，而且 WordPress 說會從這個網址轉過去（redirectsHere()）：回傳那一頁的路徑。
+     * 語言依訪客的偏好決定的頁面除外：WordPress 可能轉到另一個語言。
      */
     public static function otherSlash( string $directory, string $host, string $path, string $variant ): ?string {
         // 首頁沒有另一種寫法：拿掉斜線就不是路徑了，current() 不會有它。
         $bare = rtrim( $path, '/' );
         $other = $bare === $path ? $path . '/' : $bare;
         $data = self::current( $directory, $host, $other, $variant );
-        return ( $data['slash'] ?? false ) === true && ( $data['language'] ?? [] ) === [] ? $other : null;
+        return ( $data['slash'] ?? 0 ) === 1 && ( $data['language'] ?? [] ) === [] ? $other : null;
     }
 
     /** 目前有效的項目的中繼資料（見 cached()）；沒有、過期或已被清除時回傳 null。 */

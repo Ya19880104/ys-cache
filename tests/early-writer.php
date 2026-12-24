@@ -195,14 +195,31 @@ namespace {
                     wp_redirect( home_url( $GLOBALS['path'] ), 301 ); // 外掛在篩選器裡自己轉址就結束。
                     exit;
                 }
+                if ( $case === 'slash-reads' && $_SERVER['REQUEST_URI'] === '/slash-reads' ) {
+                    return null; // 外掛的篩選器不看參數，自己讀網址決定不轉。
+                }
                 if ( $case === 'slash-forbids' ) {
                     nocache_headers(); // 外掛的篩選器照常回答，但是替那個網址送出了標頭。
                 }
+                if ( $case === 'slash-prints' ) {
+                    echo '<!-- fixture: asked -->'; // 外掛的篩選器照常回答，但是印出了文字。
+                }
+                if ( $case === 'slash-keeps' ) {
+                    ob_start( null, 0, 0 ); // 外掛的篩選器照常回答，但是開了一個關不掉的緩衝。
+                }
                 if ( $case === 'slash-missing' ) {
                     $GLOBALS['wp_query']->is_404 = true; // $wp_query->set_404(); status_header( 404 );
-                    http_response_code( 404 );
+                    header( 'HTTP/1.1 404 Not Found', true, 404 );
+                    return null;
                 }
-                if ( str_starts_with( $case, 'slash-ends' ) ) {
+                if ( $case === 'slash-dies' ) {
+                    header( 'HTTP/1.1 500 Internal Server Error', true, 500 ); // wp_die()
+                    die( 'fixture: died' );
+                }
+                if ( in_array( $case, [ 'slash-ends', 'slash-empties' ], true ) ) {
+                    while ( $case === 'slash-empties' && ob_get_level() > 0 ) {
+                        ob_end_clean();
+                    }
                     header( 'Location: ' . home_url( $GLOBALS['path'] ), true, 301 ); // 外掛自己送出轉址，不經過 wp_redirect()。
                     exit;
                 }
@@ -211,13 +228,6 @@ namespace {
             }
             function nocache_headers(): void {
                 header( 'Cache-Control: no-cache, must-revalidate, max-age=0, no-store, private' );
-            }
-            function get_transient( string $name ) {
-                return is_file( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/' . $name ) ? 1 : false;
-            }
-            function set_transient( string $name, $value, int $seconds = 0 ): bool {
-                fixture_log( 'remember ' . $name . ' ' . $seconds );
-                return (bool) file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/' . $name, (string) $value );
             }
             $GLOBALS['wp_query'] = $GLOBALS['wp_the_query'] = (object) [ 'is_404' => false, 'page' => $GLOBALS['path'], 'post' => 'its post' ];
             $GLOBALS['post'] = 'its post';
@@ -644,12 +654,19 @@ namespace {
                     $callback();
                 }
             }
-            if ( isset( $GLOBALS['wp_query'] ) ) {
-                file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/slash.log', implode( ' ', [ $GLOBALS['path'], ...$GLOBALS['wp_current_filter'],
-                    $GLOBALS['wp_query']->page, $GLOBALS['wp_the_query']->page, $GLOBALS['post'], count( $GLOBALS['fixture_redirect_filters'][ PHP_INT_MIN ] ?? [] ) ] ) . "\n", FILE_APPEND );
-            }
             for ( $levels = ob_get_level(); $levels > 0; $levels-- ) {
                 ob_end_flush();
+            }
+            // 結尾斜線：shutdown 的工作全部做完才問；問完之後，還沒執行的工作看到的一切和問之前相同。
+            if ( isset( $GLOBALS['wp_query'] ) ) {
+                $GLOBALS['wp_current_filter'] = [];
+                fixture_log( 'done ' . $GLOBALS['path'] );
+                $state = static fn (): string => json_encode( [ $GLOBALS['wp_current_filter'], $GLOBALS['wp_query']->page, $GLOBALS['wp_the_query']->page, $GLOBALS['post'],
+                    count( $GLOBALS['fixture_redirect_filters'][ PHP_INT_MIN ] ?? [] ), $_SERVER['REQUEST_URI'], ob_get_level(), set_error_handler( null ) ] );
+                $before = $state();
+                register_shutdown_function( static function () use ( $state, $before ): void {
+                    file_put_contents( (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/slash.log', $GLOBALS['path'] . ' ' . ( $state() === $before ? 'as before' : $before . ' => ' . $state() ) . "\n", FILE_APPEND );
+                } );
             }
             // 清空緩衝之後的 shutdown 工作，例如 WooCommerce 在優先序 20 儲存工作階段。
             if ( isset( $_SERVER['HTTP_X_FIXTURE_THROW_HTML'] ) ) {
@@ -1789,8 +1806,8 @@ namespace {
         }
         expect_same( "marked 42\nmarked 42\n", (string) file_get_contents( $root . '/events.log' ), 'Only the current class acts on the flag, and only on the flag' );
 
-        // 只差結尾斜線的網址（/slash-page 而不是 /slash-page/）：寫入時問 WordPress 會不會從那裡轉到這一頁，會的話讀取器之後直接回 301。
-        // 兩種固定網址（有或沒有結尾斜線）都一樣；WordPress 回傳的百分比編碼大小寫不影響。
+        // 只差結尾斜線的網址（/slash-page 而不是 /slash-page/）：頁面存好之後問 WordPress 會不會從那裡轉到這一頁，會的話讀取器之後直接回 301。
+        // 兩種固定網址（有或沒有結尾斜線）都一樣；WordPress 回傳的百分比編碼大小寫不影響。整個請求的工作都做完（done）才問。
         file_put_contents( $root . '/events.log', '' );
         foreach ( [ '/slash-page/' => '/slash-page', '/slash-none' => '/slash-none/', '/slash-%E8%82%A5%E7%9A%82/' => '/slash-%E8%82%A5%E7%9A%82' ] as $page => $typed ) {
             expect_same( 'MISS', $header( $fetch( $page ), 'x-ys-cache' ), 'Render ' . $page );
@@ -1798,28 +1815,31 @@ namespace {
             expect_same( [ 301, 'https://' . FIXTURE_HOST . $page . '?utm_source=fb', 'HIT' ], [ $moved['status'], $header( $moved, 'location' ), $header( $moved, 'x-ys-cache' ) ],
                 'The reader redirects the other slash: ' . $typed );
         }
-        expect_same( "canonical https://" . FIXTURE_HOST . "/slash-page false\ncanonical https://" . FIXTURE_HOST . "/slash-none/ false\ncanonical https://" . FIXTURE_HOST . "/slash-%e8%82%a5%e7%9a%82 false\n",
-            (string) file_get_contents( $root . '/events.log' ), 'Ask WordPress once per stored page, without redirecting' );
-        // 其他情況不標記，那個網址照舊由 WordPress 回答；頁面本身照常產生、照常存下來。
-        // 外掛的回呼是替真的要轉址的請求寫的，問的時候可能送出標頭、改狀態碼、改主查詢：都不能留在這一頁上。
+        expect_same( "done /slash-page/\ncanonical https://" . FIXTURE_HOST . "/slash-page false\ndone /slash-none\ncanonical https://" . FIXTURE_HOST . "/slash-none/ false\ndone /slash-%E8%82%A5%E7%9A%82/\ncanonical https://" . FIXTURE_HOST . "/slash-%e8%82%a5%e7%9a%82 false\n",
+            (string) file_get_contents( $root . '/events.log' ), 'Ask WordPress once per stored page, without redirecting, when everything else is done' );
+        // 外掛的回呼是替真的要轉址的請求寫的，問的時候可能送出標頭、改狀態碼、改主查詢、印出文字、清空緩衝，甚至結束請求：都不能留在這
+        // 一頁上，頁面照常產生、照常存下來。沒有回答會轉到這一頁的，那個網址照舊由 WordPress 回答。
         // Cache-Control 裡的 ys-cache-hold 每次不同。
         $caching = static fn ( array $response ): string => (string) preg_replace( '~ys-cache-hold="[0-9a-f]+"~', 'held', $header( $response, 'cache-control' ) );
         $ordinary = $caching( $fetch( '/slash-ordinary/' ) );
         expect_same( 'private, no-cache, must-revalidate, held', $ordinary, 'What a page that is stored normally says' );
         file_put_contents( $root . '/slash.log', '' );
-        foreach ( [ 'cancelled' => 'a plugin cancels the redirect', 'elsewhere' => 'WordPress redirects elsewhere', 'unhooked' => 'the site turned the redirect off',
-            'fails' => 'a plugin callback fails', 'redirects' => 'a plugin redirects by itself while it is only asked', 'forbids' => 'a plugin callback sends headers',
-            'missing' => 'a plugin callback turns the request into a 404' ] as $case => $label ) {
+        $answer = [ 'forbids' => 301, 'prints' => 301, 'keeps' => 301 ];
+        foreach ( [ 'cancelled' => 'cancels the redirect', 'elsewhere' => 'redirects elsewhere', 'unhooked' => 'turned the redirect off', 'fails' => 'fails', 'reads' => 'reads the address of the request',
+            'redirects' => 'redirects by itself while it is only asked', 'forbids' => 'sends headers', 'prints' => 'prints a text', 'keeps' => 'leaves a buffer that cannot be closed', 'missing' => 'turns the request into a 404', 'dies' => 'shows an error page',
+            'ends' => 'sends a redirect and ends the request', 'empties' => 'empties the output buffers first' ] as $case => $label ) {
             $rendered = $fetch( '/slash-' . $case . '/' );
-            expect_same( [ 200, 'MISS', '', $ordinary, 2, true, true ], [ $rendered['status'], $header( $rendered, 'x-ys-cache' ), $header( $rendered, 'location' ), $caching( $rendered ), count( $rendered['headers']['link'] ?? [] ),
-                str_contains( $rendered['body'], '原始內容 found' ), is_array( $stored( '/slash-' . $case . '/' ) ) ], 'Store the page as usual when ' . $label );
-            expect_same( 'HIT', $header( $fetch( '/slash-' . $case . '/' ), 'x-ys-cache' ), 'The next visitor gets the copy when ' . $label );
+            expect_same( [ 200, 'MISS', '', $ordinary, 2, fixture_page( '<p>原始內容 found</p>' ) ], [ $rendered['status'], $header( $rendered, 'x-ys-cache' ), $header( $rendered, 'location' ), $caching( $rendered ),
+                count( $rendered['headers']['link'] ?? [] ), $rendered['body'] ], 'Send the page as usual when a plugin ' . $label );
+            $copy = $fetch( '/slash-' . $case . '/' );
+            expect_same( [ 200, 'HIT', $rendered['body'] ], [ $copy['status'], $header( $copy, 'x-ys-cache' ), $copy['body'] ], 'The next visitor gets the same page when a plugin ' . $label );
             $asked = $fetch( '/slash-' . $case );
-            expect_same( 'miss', $header( $asked, 'x-ys-cache-early' ), 'Leave the other slash to WordPress when ' . $label );
+            expect_same( isset( $answer[ $case ] ) ? [ 301, 'HIT' ] : [ 200, 'MISS' ], [ $asked['status'], $header( $asked, 'x-ys-cache' ) ], 'The other slash when a plugin ' . $label );
         }
-        // 問完之後，掛鉤的堆疊和主查詢恢復原狀：後面的 shutdown 工作還要用。
-        expect_same( [], array_values( array_filter( explode( "\n", (string) file_get_contents( $root . '/slash.log' ) ),
-            static fn ( string $line ): bool => $line !== '' && preg_match( '~\A(/slash-[a-z]+/?) shutdown \1 \1 its post 0\z~', $line ) !== 1 ) ), 'Nothing of the question is left behind for the rest of the shutdown' );
+        // 問完之後，掛鉤的堆疊、主查詢、網址與錯誤處理都恢復原狀：排在更後面的工作還要用。例外：直接結束請求的回呼讓它們執行不到，
+        // 關不掉的緩衝會留著。
+        expect_same( [ '/slash-cancelled/', '/slash-elsewhere/', '/slash-unhooked/', '/slash-fails/', '/slash-reads/', '/slash-redirects/', '/slash-forbids/', '/slash-prints/', '/slash-missing/' ],
+            array_values( array_filter( explode( "\n", str_replace( ' as before', '', (string) file_get_contents( $root . '/slash.log' ) ) ), static fn ( string $line ): bool => str_ends_with( $line, '/' ) ) ), 'Nothing of the question is left behind for what runs later' );
         // 樣板換掉主查詢（query_posts()）或已經送出標頭，也問得到這一頁自己的答案。
         file_put_contents( $root . '/events.log', '' );
         file_put_contents( $root . '/slash.log', '' );
@@ -1827,28 +1847,19 @@ namespace {
             expect_same( 'MISS', $header( $fetch( '/slash-' . $case . '/' ), 'x-ys-cache' ), 'Store the page of a template that ' . $label );
             expect_same( 301, $fetch( '/slash-' . $case )['status'], 'The reader redirects to the page of a template that ' . $label );
         }
-        expect_same( [ 'canonical https://' . FIXTURE_HOST . "/slash-queried false\ncanonical https://" . FIXTURE_HOST . "/slash-flushed false\n", "/slash-queried/ shutdown other changed another post 0\n/slash-flushed/ shutdown /slash-flushed/ /slash-flushed/ its post 0\n" ],
+        expect_same( [ "done /slash-queried/\ncanonical https://" . FIXTURE_HOST . "/slash-queried false\ndone /slash-flushed/\ncanonical https://" . FIXTURE_HOST . "/slash-flushed false\n", "/slash-queried/ as before\n/slash-flushed/ as before\n" ],
             [ (string) file_get_contents( $root . '/events.log' ), (string) file_get_contents( $root . '/slash.log' ) ], 'WordPress is asked about the query of the page, and the query of the template is put back' );
-        // 回呼自己送出轉址、直接結束請求：這一頁照樣完整送出，沒有那個轉址；之後的頁面不再問（一個月），shutdown 後面的工作才不會每次都少做。
-        $ended = $fetch( '/slash-ends/' );
-        expect_same( [ 200, '', $ordinary, 2, true, true ], [ $ended['status'], $header( $ended, 'location' ), $caching( $ended ), count( $ended['headers']['link'] ?? [] ), str_contains( $ended['body'], '原始內容 found' ), str_ends_with( rtrim( $ended['body'] ), '</html>' ) ],
-            'A callback that ends the request does not touch the page' );
-        file_put_contents( $root . '/slash.log', '' );
-        expect_same( [ 'MISS', 'HIT', 'miss' ], [ $header( $fetch( '/slash-ends-again/' ), 'x-ys-cache' ), $header( $fetch( '/slash-ends-again/' ), 'x-ys-cache' ), $header( $fetch( '/slash-ends-again' ), 'x-ys-cache-early' ) ],
-            'The next page is stored as usual' );
-        expect_same( [ 'canonical https://' . FIXTURE_HOST . "/slash-queried false\ncanonical https://" . FIXTURE_HOST . "/slash-flushed false\ncanonical https://" . FIXTURE_HOST . "/slash-ends false\nremember ys_cache_slash_off 2592000\n", true ],
-            [ (string) file_get_contents( $root . '/events.log' ), str_starts_with( (string) file_get_contents( $root . '/slash.log' ), '/slash-ends-again/ shutdown /slash-ends-again/' ) ], 'It is not asked again, so the rest of the shutdown runs' );
-        unlink( $root . '/ys_cache_slash_off' );
 
         // 問過之後，網站自己的轉址照常送出。
         $late = $fetch( '/slash-late-redirect/' );
         expect_same( [ 302, 'https://' . FIXTURE_HOST . '/somewhere-else/' ], [ $late['status'], $header( $late, 'location' ) ], 'A template that redirects still can' );
         // 另外快取的參數、首頁：不問。
         file_put_contents( $root . '/events.log', '' );
-        expect_same( [ 'MISS', 'miss', '' ], [ $header( $fetch( '/slash-query/?color=red' ), 'x-ys-cache' ), $header( $fetch( '/slash-query?color=red' ), 'x-ys-cache-early' ), (string) file_get_contents( $root . '/events.log' ) ],
+        expect_same( [ 'MISS', 'miss', "done /slash-query/\ndone /slash-query\n" ], [ $header( $fetch( '/slash-query/?color=red' ), 'x-ys-cache' ), $header( $fetch( '/slash-query?color=red' ), 'x-ys-cache-early' ), (string) file_get_contents( $root . '/events.log' ) ],
             'Do not ask for a page with a content parameter' );
-        expect_same( [ 'MISS', '' ], [ $header( $fetch( '/', [ 'X-YS-Cache-Preload: fixture' ] ), 'x-ys-cache' ), (string) file_get_contents( $root . '/events.log' ) ], 'The home page has no other form' );
-        expect_same( false, str_contains( (string) file_get_contents( $root . '/server.log' ), 'fixture: a redirect_canonical callback failed' ), 'A failing callback is not an error of the page' );
+        expect_same( [ 'MISS', "done /slash-query/\ndone /slash-query\ndone /\n" ], [ $header( $fetch( '/', [ 'X-YS-Cache-Preload: fixture' ] ), 'x-ys-cache' ), (string) file_get_contents( $root . '/events.log' ) ], 'The home page has no other form' );
+        expect_same( [ 0, 0 ], [ substr_count( (string) file_get_contents( $root . '/server.log' ), 'fixture: a redirect_canonical callback failed' ), preg_match_all( '~headers already sent.*early-writer\.php~', (string) file_get_contents( $root . '/server.log' ) ) ],
+            'What a callback does wrong while it is asked is not an error of the page' );
 
         // YS CART 的 ?product=、?ys_ec_cat=、?ys_ec_page= 與設定的參數：依參數值各存一份。
         foreach ( [

@@ -263,25 +263,39 @@ try {
     expect_same( [ true, false, '' ], [ YSCacheEarlyStore::cached( $directory, $host, $other, 'd', '' ), YSCacheEarlyStore::cached( $directory, $host, $other, 'd', $otherPolicy ),
         YSCacheEarlyStore::read( $directory, $host, $other, 'd' )['policy'] ], 'Treat copies written under another security policy as missing' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $other, 'd' ) ), 'Preserve unrelated paths on a scoped purge' );
-    // 只差結尾斜線的那一頁：寫入時標記過、還有效，才回傳它的路徑（讀取器據此直接轉址）。兩種固定網址（有或沒有結尾斜線）都一樣。
+    // 只差結尾斜線的那一頁：WordPress 說會轉過去（寫入之後才補記）、還有效，才回傳它的路徑（讀取器據此直接轉址）。兩種固定網址（有或
+    // 沒有結尾斜線）都一樣。
     $moves = static fn ( string $from, string $device = 'd', ?string $of = null ): ?string => YSCacheEarlyStore::otherSlash( $directory, $of ?? $host, $from, $device );
     foreach ( [ '/slash/soap/' => '/slash/soap', '/slash/oil' => '/slash/oil/', '/slash/%e7%9a%82/' => '/slash/%E7%9A%82' ] as $route => $typed ) {
-        expect_same( [ true, $route ], [ YSCacheEarlyStore::write( $directory, $host, $route, YSCacheEarlyStore::snapshot( $directory, $route ), $headers, $html, 600, 'd', '', null, '', [], true ),
-            YSCacheEarlyStore::canonicalPath( (string) $moves( $typed ) ) ], 'Find the page whose address differs by the final slash: ' . $typed );
+        $asked = YSCacheEarlyStore::snapshot( $directory, $route );
+        expect_same( [ true, null, true, $route ], [ YSCacheEarlyStore::write( $directory, $host, $route, $asked, $headers, $html, 600, 'd' ), $moves( $typed ),
+            YSCacheEarlyStore::redirectsHere( $directory, strtoupper( $host ), str_replace( '%e7%9a%82', '%E7%9A%82', $route ), 'd', $asked ), YSCacheEarlyStore::canonicalPath( (string) $moves( $typed ) ) ], 'Find the page whose address differs by the final slash: ' . $typed );
     }
     expect_same( [ null, null, null, null, null ], [ $moves( '/slash/soap', 'm' ), $moves( '/slash/soap', 'd', 'other.example.test' ), $moves( '/slash/none' ), $moves( rtrim( $other, '/' ) ), $moves( '/' ) ],
         'Only the same device and host, a stored page that WordPress redirects to, and never the home page' );
     $slashKey = hash( 'sha256', $host . "\n/slash/soap/\nd" );
     $slashFile = $directory . '/' . substr( $slashKey, 0, 2 ) . '/' . $slashKey . '.page';
     $slashRecord = (string) file_get_contents( $slashFile );
-    expect_same( [ 1, false ], [ substr_count( $slashRecord, '"slash":true' ), str_contains( (string) file_get_contents( $directory . '/' . substr( hash( 'sha256', $host . "\n" . $other . "\nd" ), 0, 2 ) . '/' . hash( 'sha256', $host . "\n" . $other . "\nd" ) . '.page' ), '"slash"' ) ],
-        'Mark only the pages that WordPress redirects to' );
-    foreach ( [ 'expired' => [ '~"expires":\d+~', '"expires":' . ( time() - 1 ) ], 'another mark' => [ '~"slash":true~', '"slash":1' ], 'a language of its own' => [ '~"slash":true~', '"slash":true,"language":' . json_encode( $preference ) ] ] as $label => [ $from, $to ] ) {
+    // 只改那一個位元組：內容、大小都不變，檔案照樣讀得出來。
+    expect_same( [ 1, 0, $html ], [ substr_count( $slashRecord, '"slash":1,' ), substr_count( $slashRecord, '"slash":0,' ), stored_html( YSCacheEarlyStore::read( $directory, $host, '/slash/soap/', 'd' ) ) ], 'The answer is noted in the stored copy' );
+    foreach ( [ 'expired' => [ '~"expires":\d+~', '"expires":' . ( time() - 1 ) ], 'no answer' => [ '~"slash":1~', '"slash":0' ], 'an answer of another version' => [ '~"slash":1~', '"slash":true' ],
+        'a language of its own' => [ '~"slash":1~', '"slash":1,"language":' . json_encode( $preference ) ] ] as $label => [ $from, $to ] ) {
         file_put_contents( $slashFile, (string) preg_replace( $from, $to, $slashRecord, 1 ) );
         expect_same( null, $moves( '/slash/soap' ), 'Do not redirect to a page with ' . $label );
     }
     file_put_contents( $slashFile, $slashRecord );
+    // 答案屬於問的時候那一份：在它之後換上的副本、已經清除的頁面、別的變體與不存在的頁面都不補記，也不會動到檔案。
+    $before = YSCacheEarlyStore::snapshot( $directory, '/slash/soap/' );
     expect_same( [ '/slash/soap/', true, null ], [ $moves( '/slash/soap' ), YSCacheEarlyStore::invalidatePath( $directory, '/slash/soap/' ), $moves( '/slash/soap' ) ], 'A purged page may have moved' );
+    expect_same( [ false, $slashRecord ], [ YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'd', $before ), (string) file_get_contents( $slashFile ) ], 'No answer for a page that was purged meanwhile' );
+    $after = YSCacheEarlyStore::snapshot( $directory, '/slash/soap/' );
+    expect_same( [ true, false, false, false, false, null ], [ YSCacheEarlyStore::write( $directory, $host, '/slash/soap/', $after, $headers, $html, 600, 'd' ), YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'd', $before ),
+        YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'm', $after ), YSCacheEarlyStore::redirectsHere( $directory, 'other.example.test', '/slash/soap/', 'd', $after ),
+        YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/nothing/', 'd', YSCacheEarlyStore::snapshot( $directory, '/slash/nothing/' ) ), $moves( '/slash/soap' ) ], 'An answer about an earlier copy does not count for the new one' );
+    // 標頭的值裡就算有同樣的字，改的也是欄位本身。
+    $quoted = [ ...$headers, 'Referrer-Policy: "slash":0,' ];
+    expect_same( [ true, true, '/slash/soap/', $quoted ], [ YSCacheEarlyStore::write( $directory, $host, '/slash/soap/', $after, $quoted, $html, 600, 'd' ), YSCacheEarlyStore::redirectsHere( $directory, $host, '/slash/soap/', 'd', $after ),
+        $moves( '/slash/soap' ), YSCacheEarlyStore::read( $directory, $host, '/slash/soap/', 'd' )['headers'] ?? null ], 'Only the field itself changes' );
     expect_same( $html, stored_html( YSCacheEarlyStore::read( $directory, $host, $path, 'm' ) ), 'Preserve other cached pages on a scoped purge' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, $category, YSCacheEarlyStore::snapshot( $directory, $category ), $headers, $html, 600, 'd' ), 'Refill after a scoped purge' );
 

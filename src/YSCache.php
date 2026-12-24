@@ -65,8 +65,8 @@ final class YSCache {
     private string $earlyPolicy = '';
     /** 這次渲染由最外層的輸出緩衝寫入提前快取（captureEarly()）。 */
     private bool $earlyCapture = false;
-    /** 只差結尾斜線的那個網址，WordPress 會轉到這一頁（YSCacheIntegrations::redirectsOtherSlash()）。 */
-    private bool $earlySlash = false;
+    /** 這一頁的主查詢，樣板開始之前的樣子（askOtherSlash()）。 */
+    private ?object $earlyQuery = null;
     /** 這次渲染寫入 WordPress 內的快取，或交給伺服器、CDN 的快取（captureHtml()）。 */
     private bool $htmlCapture = false;
     /** wp 階段已檢查過別名與 YS CART 參數形狀（reviewSharedRender()）。 */
@@ -2273,14 +2273,9 @@ final class YSCache {
         // Accept 也與預載相同：依瀏覽器支援的格式改寫圖片網址的外掛（例如 WebP Express）輸出所有瀏覽器都能顯示的原圖。
         $_SERVER['HTTP_ACCEPT'] = 'text/html,application/xhtml+xml';
         $path = (string) ( $this->earlyRequest['path'] ?? '/' );
-        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheIntegrations。
-        if ( $path !== '/' && ( $this->earlyRequest['query'] ?? '' ) === '' && is_object( $GLOBALS['wp_query'] ?? null )
-            && is_callable( [ YSCacheIntegrations::class, 'redirectsOtherSlash' ] ) ) {
-            // 頁面做完、還沒送出時才問（finishEarly() 之前）：其他外掛的回呼做了什麼，都影響不到這一頁的內容。樣板可能換掉主查詢，先留一份。
-            $query = clone $GLOBALS['wp_query'];
-            add_action( 'shutdown', function () use ( $path, $query ): void {
-                $this->earlySlash = YSCacheIntegrations::redirectsOtherSlash( 'https://' . YSCacheEarly::host() . $path, $query );
-            }, PHP_INT_MIN, 0 );
+        // 首頁沒有另一種結尾斜線。樣板可能換掉主查詢，先留一份。
+        if ( $path !== '/' && ( $this->earlyRequest['query'] ?? '' ) === '' && is_object( $GLOBALS['wp_query'] ?? null ) ) {
+            $this->earlyQuery = clone $GLOBALS['wp_query'];
         }
         $baseline = $this->htmlResponseHeaders();
         ob_start( function ( string $html, int $phase ) use ( $settings ): string {
@@ -2456,7 +2451,7 @@ final class YSCache {
             $variant = $this->earlyRequest['variant'];
             $query = (string) ( $this->earlyRequest['query'] ?? '' );
             $written = YSCacheEarlyStore::write( YSCacheEarly::directory(), $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy,
-                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, $query, $language, $this->earlySlash );
+                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, $query, $language );
             // 回應本身讓它永遠不能存（例如內嵌腳本帶 nonce、同一個標頭有兩個不同的值、壓縮後仍太大）：標成 BYPASS 並恢復 no-store，
             // 不要一直顯示 MISS。鎖被占住、渲染期間被清除是暫時的，維持 MISS，下一次請求再寫入。
             if ( $written ) {
@@ -2465,9 +2460,28 @@ final class YSCache {
                 if ( ! $search ) {
                     YSCachePreload::seen( $path, $query );
                 }
+                if ( $language === [] ) {
+                    $this->askOtherSlash( $host, $path, $variant );
+                }
             } elseif ( ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language ) ) {
                 $this->abandonEarly();
             }
+        }
+    }
+
+    /**
+     * 頁面存好了：問 WordPress，只差結尾斜線的那個網址會不會轉到這一頁，會的話記在副本上。排到整個請求的最後：其他外掛的回呼做了什麼，
+     * 都碰不到已經送出的頁面，也不會讓別的工作少做（YSCacheIntegrations::redirectsOtherSlash()）。
+     */
+    private function askOtherSlash( string $host, string $path, string $variant ): void {
+        [ $query, $snapshot ] = [ $this->earlyQuery, $this->earlySnapshot ];
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別。
+        if ( $query !== null && $snapshot !== null && is_callable( [ YSCacheIntegrations::class, 'redirectsOtherSlash' ] ) && is_callable( [ YSCacheEarlyStore::class, 'redirectsHere' ] ) ) {
+            register_shutdown_function( static function () use ( $query, $snapshot, $host, $path, $variant ): void {
+                if ( YSCacheIntegrations::redirectsOtherSlash( 'https://' . $host . $path, $query ) ) {
+                    YSCacheEarlyStore::redirectsHere( YSCacheEarly::directory(), $host, $path, $variant, $snapshot );
+                }
+            } );
         }
     }
 
