@@ -344,6 +344,11 @@ function get_post_type_archive_link( string $type ): string|false {
     };
 }
 
+/** 網站的時區是台北。 */
+function wp_date( string $format, int $timestamp ): string {
+    return ( new DateTimeImmutable( '@' . $timestamp ) )->setTimezone( new DateTimeZone( 'Asia/Taipei' ) )->format( $format );
+}
+
 function get_option( string $name, $default = false ) {
     return $GLOBALS['options'][ $name ] ?? $default;
 }
@@ -3709,7 +3714,9 @@ $assertTags = static function ( array $expected, string $label ): void {
         return true;
     };
     $tagged = YangSheep\Cache\YSCacheTags::class;
-    foreach ( array_keys( ( new ReflectionProperty( YSCacheInvalidation::class, 'changes' ) )->getValue( $GLOBALS['invalidation'] ) ) as $id ) {
+    $changed = array_keys( ( new ReflectionProperty( YSCacheInvalidation::class, 'changes' ) )->getValue( $GLOBALS['invalidation'] ) );
+    $items = array_map( 'intval', (array) preg_replace( '/\Aprice /', '', (array) preg_grep( '~\Aprice \d+\z~', $expected ) ) );
+    foreach ( array_unique( [ ...$changed, ...$items ] ) as $id ) {
         if ( ! $take( 'shows ' . $id, $tagged::shownTags( $id ) ) ) {
             $take( 'content ' . $id, $tagged::shownTags( $id, 'c' ) );
             $take( 'price ' . $id, $tagged::shownTags( $id, 'p' ) );
@@ -4184,8 +4191,12 @@ $tagCase( 'an item together with a post', [ 'shows 12', 'links /blog/news', 'lin
     fire( 'ys_cache_item_changed', '/models/a100/' );
 } );
 expect_nothing( 'ys_cache_item_changed', [ null, 7, '' ] );
+// 商品的編號（可以不給）：只印著購買按鈕、沒有連結的頁面也找得到。
+$tagCase( 'an item with its number', [ 'price 40', 'links /models/a100' ], static fn () => fire( 'ys_cache_item_changed', '/models/a100/', 40 ) );
+$tagCase( 'items with their numbers', [ 'price 40', 'price 41', 'links /models/a100', 'links /models/a200' ],
+    static fn () => fire( 'ys_cache_item_changed', [ '/models/a100/', '/models/a200/' ], [ 40, '41', 0, -3, 'x', null, [ 5 ] ] ) );
 
-// YS CART 的商品只有庫存改變（匯入檔「僅更新庫存」、其他外掛同步庫存）：清商品頁與連到它的頁面，不清整站。
+// YS CART 的商品只有庫存改變（其他外掛同步庫存）：清商品頁，以及連到它或印著它的購買按鈕的頁面，不清整站。
 // 代稱是中文，或關閉友善連結時，YS CART 連到 /shop/?product=；舊連結 /shop/<代稱>/ 一樣打得開，兩種都清。
 // 問不到網址（YS CART 換了介面）：不知道是哪幾頁，清整站。
 expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
@@ -4217,20 +4228,50 @@ if ( ! class_exists( 'YangSheep\\Ecommerce\\Models\\YSProduct' ) ) {
     class_alias( FixtureYsStockResolver::class, 'YangSheep\\Ecommerce\\Services\\Setup\\YSPageResolver' );
     class_alias( FixtureYsStockRouting::class, 'YangSheep\\Ecommerce\\Bootstrap\\YSShopRoutingBootstrap' );
 }
-$tagCase( 'a restocked YS CART product', [ 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true ) );
+$tagCase( 'a restocked YS CART product', [ 'price 31', 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true ) );
 assert_scoped( [ urls( '/shop/linen-shirt/' ) ], 'The product page is cleared at once' );
-$tagCase( 'reserved stock', [ 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'stock_reserved' => 5, 'low_stock_threshold' => 4, 'updated_at' => '2026-12-24 11:45:14' ], true ) );
-assert_scoped( [ urls( '/shop/linen-shirt/' ) ], 'The product page is cleared at once' );
-$tagCase( 'a restocked product with a Chinese address', [ 'links /shop', 'links /shop/%e8%a5%af%e8%a1%ab' ], static fn () => fire( 'ys_ec_product_saved', 32, [ 'stock_qty' => 4 ], true ) );
+assert_content( [ true ], 'Stock of YS CART counts as a content change, like its own notices' );
+$tagCase( 'a restocked product with a Chinese address', [ 'price 32', 'links /shop', 'links /shop/%e8%a5%af%e8%a1%ab' ], static fn () => fire( 'ys_ec_product_saved', 32, [ 'stock_qty' => 4 ], true ) );
 assert_scoped( [ urls( '/shop/', '/shop/%e8%a5%af%e8%a1%ab/' ) ], 'Both addresses of the product are cleared' );
-$tagCase( 'a restocked product without a slug', [ 'links /shop' ], static fn () => fire( 'ys_ec_product_saved', 33, [ 'stock_qty' => 4 ], true ) );
+$tagCase( 'a restocked product without a slug', [ 'price 33', 'links /shop' ], static fn () => fire( 'ys_ec_product_saved', 33, [ 'stock_qty' => 4 ], true ) );
 expect_nothing( 'ys_ec_product_saved', 99, [ 'stock_qty' => 4 ], true );
+// 值沒有變時 YS CART 照樣通知，updated_at 是上次改變的時間（網站時區）；有改變時是這次存檔的時間。同步程式每次都重寫所有商品的庫存。
+$started = $_SERVER['REQUEST_TIME'];
+$_SERVER['REQUEST_TIME'] = 1798113600; // 2026-12-24 12:00:00 UTC，網站時區 20:00:00
+$stock = [ 'stock_reserved' => 5, 'low_stock_threshold' => 4 ];
+expect_nothing( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-12-24 19:59:59' ] + $stock, true );
+foreach ( [ '2026-12-24 20:00:00', '2026-12-24 20:00:09', '', null, 1798113599 ] as $at ) {
+    $tagCase( 'reserved stock, written at ' . json_encode( $at ), [ 'price 31', 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => $at ] + $stock, true ) );
+}
+unset( $_SERVER['REQUEST_TIME'] );
+$tagCase( 'reserved stock without the time of the request', [ 'price 31', 'links /shop/linen-shirt' ],
+    static fn () => fire( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-12-24 19:59:59' ] + $stock, true ) );
+$_SERVER['REQUEST_TIME'] = $started;
+// 庫存以外的任何欄位都清整站：卡片、組合與嵌入的按鈕都可能印著它。
+foreach ( [ 'title', 'slug', 'status', 'price', 'sale_price', 'sale_price_from', 'sale_price_to', 'image_url', 'backorder_mode', 'preorder_limit', 'category_ids', 'no_tier_discount' ] as $field ) {
+    expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4, $field => '1', 'updated_at' => '2026-12-01 08:00:00' ], true );
+}
 // 沒有列出欄位（匯入檔改了規格）：查得到商品也清整站，卡片與組合都可能印著規格的價格。
 expect_global( 'ys_ec_product_saved', 31, [], true );
 expect_global( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-12-24 11:45:14' ], true );
 expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], false );
 // YS CART 自己出錯：匯入照常做完，清整站。
 expect_global( 'ys_ec_product_saved', 34, [ 'stock_qty' => 4 ], true );
+// 組合購（3.0.6）打開時清整站：組合的頁面與卡片看成員的庫存，頁面上卻看不出含有哪些成員。關著時照舊。
+if ( ! class_exists( 'YangSheep\\Ecommerce\\Services\\Combo\\YSComboFeature' ) ) {
+    final class FixtureYsComboFeature {
+        public static function enabled(): bool {
+            return $GLOBALS['ys_combos'] ?? throw new RuntimeException( 'YS CART failed' );
+        }
+    }
+    class_alias( FixtureYsComboFeature::class, 'YangSheep\\Ecommerce\\Services\\Combo\\YSComboFeature' );
+}
+$GLOBALS['ys_combos'] = true;
+expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
+$GLOBALS['ys_combos'] = null;
+expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true );
+$GLOBALS['ys_combos'] = false;
+$tagCase( 'a restocked product while combos are off', [ 'price 31', 'links /shop/linen-shirt' ], static fn () => fire( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], true ) );
 // 大量匯入：超過 300 件改為清整站，之後的商品不再查。
 request();
 FixtureYsStockProduct::$lookups = 0;

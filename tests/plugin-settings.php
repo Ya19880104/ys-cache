@@ -161,7 +161,8 @@ namespace {
      * 回傳 [ 全站清除幾次, 逐頁清除的網址 ]。
      */
     function changed( callable $changes, string $who = 'editor' ): array {
-        $GLOBALS['hooks'] = $_POST = $_REQUEST = [];
+        $GLOBALS['hooks'] = $_GET = $_POST = $_REQUEST = [];
+        $GLOBALS['wp'] = (object) [ 'query_vars' => [] ];
         $GLOBALS['posts'] = [ 5 => new WP_Post( 5, 'pys_event' ), 6 => new WP_Post( 6, 'pys_event', 'draft' ) ];
         $GLOBALS['wpdb'] = (object) [ 'prefix' => 'wp7_' ];
         $GLOBALS['initialized'] = false;
@@ -243,6 +244,34 @@ namespace {
         expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, 'a', 'b' ) ), 'Not shown on pages: ' . $option );
     }
 
+    // YS CART 每次改到商品都換掉 ys_ec_product_sitemap_generation。以貨號比對的匯入、還原商品的舊版本與切換精選不發商品事件，只有它知道；訂單
+    // 扣回庫存也換它，所以只算店家在匯入頁或商品 API 改的。
+    $in = static fn ( string $page, string $route, string $hook = 'updated_option' ): callable => static function () use ( $page, $route, $hook ): void {
+        $_GET = $page === '' ? [] : [ 'page' => $page ];
+        $GLOBALS['wp']->query_vars = $route === '' ? [] : [ 'rest_route' => $route ];
+        fire( $hook, 'ys_ec_product_sitemap_generation', ...( $hook === 'updated_option' ? [ '5b0c', '7d1e' ] : [ '7d1e' ] ) );
+    };
+    foreach ( [
+        'an import' => [ 'ys-ec-import-export', '' ],
+        'a restored version of a product' => [ '', '/ys-ecommerce-headless/v1/admin/products/31/revisions/7/restore-deep' ],
+        'a featured product' => [ '', '/ys-ecommerce-headless/v1/admin/products/31/toggle-featured' ],
+    ] as $what => [ $page, $route ] ) {
+        expect_same( $site, changed( $in( $page, $route ) ), 'YS CART changes the catalogue: ' . $what );
+        expect_same( $site, changed( $in( $page, $route, 'added_option' ) ), 'YS CART changes the catalogue for the first time: ' . $what );
+        expect_same( $nothing, changed( $in( $page, $route ), 'visitor' ), 'A visitor sends the same request: ' . $what );
+    }
+    foreach ( [
+        'an order in the admin' => [ 'ys-ec-orders', '' ], 'an order through the API' => [ '', '/ys-ecommerce-headless/v1/admin/orders/5/cancel' ],
+        'a checkout' => [ '', '/ys-ecommerce-headless/v1/checkout' ], 'another request' => [ '', '' ],
+    ] as $what => [ $page, $route ] ) {
+        expect_same( $nothing, changed( $in( $page, $route ) ), 'Stock given back does not clear the site: ' . $what );
+    }
+    expect_same( $nothing, changed( static function (): void {
+        $_GET['page'] = [ 'ys-ec-import-export' ];
+        $GLOBALS['wp'] = null;
+        fire( 'updated_option', 'ys_ec_product_sitemap_generation', 'a', 'b' );
+    } ), 'Requests that make no sense' );
+
     // 四、JetEngine 的選項頁（公司資料、頁首頁尾的文字）：前台表單也能寫入，只算後台人員。
     $page = (object) [ 'slug' => 'company-profile' ];
     expect_same( $site, changed( static fn () => fire( 'jet-engine/options-pages/updated', $page ) ), 'A JetEngine options page' );
@@ -258,6 +287,7 @@ namespace {
         'DELETE FROM `wp7_hfcm_scripts` WHERE `script_id` = 3', "\n  insert into wp7_xyz_ips_short_code (title) values ('x')", 'delete from wp7_xyz_ips_short_code where id=3',
         'REPLACE INTO `wp7_ys_chat_widgets_settings` (`a`) VALUES (1)', 'INSERT IGNORE INTO wp7_ys_chat_widgets_settings (a) VALUES (1)',
         "UPDATE `wp7_jet_cct_annual_reports` SET `year` = '2026' WHERE `_ID` = 4", "INSERT INTO `wp7_jet_cct_shareholders` (`name`) VALUES ('x')",
+        "UPDATE `wp7_ys_ec_brands` SET `name` = 'Soap House' WHERE `id` = 2",
     ] as $query ) {
         expect_same( $site, changed( $write( $query ) ), 'Written by an editor: ' . $query );
         expect_same( $nothing, changed( $write( $query ), 'visitor' ), 'Written by a visitor: ' . $query );
@@ -266,6 +296,7 @@ namespace {
         'SELECT * FROM `wp7_hfcm_scripts`', "UPDATE `wp7_posts` SET post_title = 'hfcm_scripts'", "INSERT INTO `wp7_postmeta` (`a`) VALUES ('UPDATE wp7_hfcm_scripts SET a = 1')",
         "SELECT 'UPDATE wp7_hfcm_scripts SET a = 1'", "UPDATE `wp8_hfcm_scripts` SET `status` = 'active'", "UPDATE `hfcm_scripts` SET `status` = 'active'",
         'UPDATE `wp7_hfcm_scripts_log` SET a = 1', 'UPDATE `wp7_old_hfcm_scripts` SET a = 1', 'UPDATE `wp7_jet_cct_` SET a = 1', 'SHOW TABLES LIKE "wp7_hfcm_scripts"', '',
+        "UPDATE `wp7_ys_ec_orders` SET `status` = 'paid'", 'INSERT INTO `wp7_ys_ec_product_brands` (`product_id`) VALUES (31)',
     ] as $query ) {
         expect_same( $nothing, changed( $write( $query ) ), 'Not a change: ' . $query );
     }

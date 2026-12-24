@@ -76,7 +76,7 @@ namespace {
     $visit = static function ( ?int $capture, array $get ): array {
         $GLOBALS['hooks'] = [];
         YSOrderAttribution::$seen = [];
-        $_GET = $get;
+        $_GET = $_REQUEST = $get;
         $others = [];
         add_action( 'init', [ YSCacheIntegrations::class, 'wrapYsCartSource' ], 0, 0 );
         if ( $capture !== null ) {
@@ -99,7 +99,7 @@ namespace {
     check( array_intersect_key( YSOrderAttribution::$seen[0], $campaign ) === $campaign, 'YS CART sees the campaign, slashed as WordPress does' );
     check( YSOrderAttribution::$seen[0]['product'] === 'soap', 'Parameters of the page itself keep their value' );
     check( $others === [ $page, $page, $page ], 'Other plugins never see the campaign' );
-    check( $_GET === $page, 'The page is rendered without the campaign' );
+    check( $_GET === $page && $_REQUEST === $page, 'The page is rendered without the campaign' );
     $visit( 5, $page );
     check( count( YSOrderAttribution::$seen ) === 1 && isset( YSOrderAttribution::$seen[0]['gclid'] ), 'Any priority of the recorder works' );
     check( has_action( 'init', [ YSCacheIntegrations::class, 'recordYsCartSource' ] ) === 5, 'The recorder keeps its priority' );

@@ -185,6 +185,11 @@ final class YSCacheInvalidation {
      */
     private const YS_CART_OPTIONS = [ 'ys_ec_cart_partition_capability', 'ys_mt_policy_enabled' ];
     /**
+     * YS CART 每次改到商品或分類都換掉這個選項（網站地圖與商品清單的世代）。以貨號比對的匯入（3.0.5.1 是所有更新既有商品的匯入）、還原商品的
+     * 舊版本與切換精選都不發商品事件，只有它知道。訂單扣回庫存也換它，所以還要看是哪一個請求（ysCartCatalogRequest()）。
+     */
+    private const YS_CART_CATALOG = 'ys_ec_product_sitemap_generation';
+    /**
      * 其他外掛印在每一頁的設定：Google 代碼管理工具（GTM4WP）、WPCode 的頁首與頁尾、CAPTCHA 4WP、Chaty 的聯絡按鈕、Simple Cloudflare
      * Turnstile。只算後台人員的變更（editing()），這些外掛自己寫下的紀錄、統計、提示與測試不印在頁面上。
      */
@@ -192,10 +197,10 @@ final class YSCacheInvalidation {
         . '|chaty_(?!(?:views|intro_popup|contact_us_setting|show_signup_modal|update_message|next_signup_date|db_version)\z|(?:show|hide)_(?:review|upgrade)_box)'
         . '|cfturnstile_(?!(?:log|analytics|invalid_secret_notice|soft_tested|do_activation_redirect|uninstall_remove)\z))/';
     /**
-     * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine 的自訂內容類型與
-     * YS Chat Widgets。它們直接寫入，只能從 SQL 知道（tableWriting()）。
+     * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine 的自訂內容類型、
+     * YS Chat Widgets 與 YS CART 的品牌。它們直接寫入，只能從 SQL 知道（tableWriting()）。
      */
-    private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_cct_\w+|ys_chat_widgets_settings)\z/';
+    private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_cct_\w+|ys_chat_widgets_settings|ys_ec_brands)\z/';
     /** TranslatePress 進階設定「Load legacy SEO Pack」改載的舊版把分類法與文章類型的基底 slug 翻譯存在這裡（baseSlugsSaved()）。 */
     private const TRANSLATEPRESS_BASE_SLUGS = [ 'trp_taxonomy_slug_translation', 'trp_post_type_base_slug_translation' ];
     /** Polylang 的設定：網址的寫法、預設語言、偵測瀏覽器語言、翻譯哪些內容。新增、編輯或刪除語言是分類變更（termChanged()）。 */
@@ -240,6 +245,8 @@ final class YSCacheInvalidation {
     private array $urls = [];
     /** 其他外掛回報改變、有自己網址的內容（itemsChanged()）：網址 => true。它們也在 $urls 裡，這裡另外記下要找連到它們的頁面。 */
     private array $items = [];
+    /** itemsChanged() 收到的商品編號 => true：其他頁面可能只印著它的購買按鈕，沒有連結。 */
+    private array $buttons = [];
     /** 沒有自己頁面的內容：文章類型 => 改變的編號 => true（0 是分組等不屬於某一篇的改變）。 */
     private array $embedded = [];
     /** shutdown 時再計算網址的文章 ID（取得最終的網址與分類）。 */
@@ -424,7 +431,7 @@ final class YSCacheInvalidation {
         }
         // 給其他外掛用：清除指定的頁面，以及它們自己資料表裡、有自己網址的內容改變。整站的改變用上面的 ys_cache_content_changed。
         add_action( 'ys_cache_purge_urls', [ $this, 'urlsGiven' ] );
-        add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ] );
+        add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ], 10, 2 );
         // 轉址規則：Rank Math 與 Redirection。
         add_action( 'rank_math/redirection/saved', [ $this, 'rankMathRedirectSaved' ], 10, 2 );
         add_action( 'redirection_redirect_updated', [ $this, 'redirectionSaved' ], 10, 2 );
@@ -576,13 +583,19 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * do_action( 'ys_cache_item_changed', $urls )：外掛存在自己的資料表、有自己網址的內容改變了（一個網址或一組）。清除它的頁面，再找出
-     * 連到它的其他頁面（YSCacheTags 記下的連結），與文章改標題時相同。
+     * do_action( 'ys_cache_item_changed', $urls, $ids )：外掛存在自己的資料表、有自己網址的內容改變了（一個網址或一組）。清除它的頁面，再找出
+     * 連到它的其他頁面（YSCacheTags 記下的連結），與文章改標題時相同。$ids 是商品的編號（一個或一組，可以不給）：另外找出印著它的購買按鈕
+     *（data-product-id）的頁面，這種按鈕不一定有連結。
      */
-    public function itemsChanged( $urls = [] ): void {
+    public function itemsChanged( $urls = [], $ids = [] ): void {
         $urls = $this->givenUrls( $urls );
         $this->addUrls( $urls );
         $this->items += array_fill_keys( $urls, true );
+        foreach ( is_array( $ids ) ? $ids : [ $ids ] as $id ) {
+            if ( is_numeric( $id ) && (int) $id > 0 ) {
+                $this->buttons[ (int) $id ] = true;
+            }
+        }
     }
 
     /**
@@ -754,6 +767,9 @@ final class YSCacheInvalidation {
         $translated = $items !== [] && class_exists( YSCacheIntegrations::class ) ? YSCacheIntegrations::translatedUrls( $items ) : [];
         foreach ( [ ...$items, ...array_merge( ...array_values( $translated ) ) ] as $url ) {
             array_push( $tags, ...YSCacheTags::linkTags( $url ) );
+        }
+        foreach ( array_keys( $this->buttons ) as $id ) {
+            array_push( $tags, ...YSCacheTags::shownTags( $id, 'p' ) );
         }
         return array_values( array_unique( [ ...$tags, ...$this->embeddedTags() ] ) );
     }
@@ -2009,8 +2025,9 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * YS CART 的商品存檔。結帳扣庫存、取消訂單補回不經過這裡，YS CART 另外通知（ys_cache_item_changed）。
-     * - 只有庫存的欄位（匯入檔「僅更新庫存」、其他外掛同步庫存）：清商品頁與連到它的頁面。不清整站，經常同步庫存的商店才留得住快取。
+     * YS CART 的商品存檔。結帳扣庫存、取消訂單補回不經過這裡，YS CART 另外通知（ys_cache_item_changed）；店家的匯入見 YS_CART_CATALOG。
+     * - 只有庫存的欄位（其他外掛或自訂程式同步庫存）：清商品頁，以及連到它或印著它的購買按鈕的頁面，不清整站。值沒有變時 YS CART 照樣通知，
+     *   updated_at 還是上次改變的時間：早於這次請求就不清，同步程式常常每次都重寫所有商品。
      * - 其他欄位：清整站，商品卡片、組合與嵌入的按鈕都可能印著它。沒有列出欄位時也一樣：匯入檔改了規格的價格、庫存或啟用，
      *   YS CART 補發一次存檔，只說是哪件商品。
      */
@@ -2018,22 +2035,33 @@ final class YSCacheInvalidation {
         $fields = is_array( $changes ) ? array_diff( array_keys( $changes ), [ 'updated_at' ] ) : [];
         if ( ! $update || $fields === [] || array_diff( $fields, [ 'stock_qty', 'stock_reserved', 'low_stock_threshold' ] ) ) {
             $this->mark( (string) (int) $productId );
-        } elseif ( ! $this->dirty && count( $this->items ) <= self::MAX_URLS ) {
+        } elseif ( ! $this->dirty && count( $this->items ) <= self::MAX_URLS && ! self::olderThanRequest( $changes['updated_at'] ?? '' ) ) {
             $urls = self::ysCartProductUrls( (int) $productId );
-            $urls === null ? $this->mark( (string) (int) $productId ) : $this->itemsChanged( $urls );
+            $urls === null ? $this->mark( (string) (int) $productId ) : $this->itemsChanged( $urls, $productId );
         }
+    }
+
+    /** 這個時間（網站時區，current_time( 'mysql' ) 的寫法）早於這次請求開始的時間。看不懂時不算。 */
+    private static function olderThanRequest( $time ): bool {
+        return is_string( $time ) && $time !== '' && strcmp( $time, wp_date( 'Y-m-d H:i:s', (int) ( $_SERVER['REQUEST_TIME'] ?? 0 ) ) ) < 0;
     }
 
     /**
      * YS CART 商品的網址。代稱是中文，或關閉友善連結時，YS CART 連到 /shop/?product=；/shop/<代稱>/ 一樣打得開（搬家前的舊連結），兩種都有副本。
+     * 前一種去掉查詢字串就是商店頁：連到商店頁的頁面都會清，等於大半個網站。
      *
-     * @return string[]|null 沒有這件商品時是空的；YS CART 的介面不同或出錯、問不到網址時是 null。
+     * @return string[]|null 沒有這件商品時是空的。不知道是哪些頁面時是 null：YS CART 的介面不同或出錯，或組合購開著（3.0.6 起，預設關閉；
+     *                       組合的頁面與卡片看成員的庫存決定能不能買，頁面上卻看不出含有哪些成員）。
      */
     private static function ysCartProductUrls( int $id ): ?array {
         $model = 'YangSheep\Ecommerce\Models\YSProduct';
         $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
         $routing = 'YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
+        $combos = 'YangSheep\Ecommerce\Services\Combo\YSComboFeature';
         try {
+            if ( is_callable( [ $combos, 'enabled' ] ) && $combos::enabled() ) {
+                return null;
+            }
             $product = $model::find( $id );
             if ( ! is_object( $product ) ) {
                 return [];
@@ -2282,10 +2310,18 @@ final class YSCacheInvalidation {
         if ( is_string( $option ) && ( preg_match( '/^(?:theme_mods_|widget_|ys_trp_|ys_tp_|ys_ec_page_|woocommerce_(?:cart|checkout|myaccount|shop)_page_id$)/', $option ) ||
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
-            || in_array( $option, self::YS_CART_OPTIONS, true )
+            || in_array( $option, self::YS_CART_OPTIONS, true ) || ( $option === self::YS_CART_CATALOG && self::ysCartCatalogRequest() )
             || ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 && self::editing() ) ) ) {
             $this->mark( $option );
         }
+    }
+
+    /** 店家在 YS CART 的匯入頁或商品 API 改商品。 */
+    private static function ysCartCatalogRequest(): bool {
+        $route = $GLOBALS['wp']->query_vars['rest_route'] ?? null;
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- 只看是哪一個後台頁面，YS CART 自己驗證 nonce。
+        return ( ( $_GET['page'] ?? '' ) === 'ys-ec-import-export'
+            || ( is_string( $route ) && str_starts_with( $route, '/ys-ecommerce-headless/v1/admin/products/' ) ) ) && self::editing();
     }
 
     /** 寫入沒有掛鉤的外掛的資料表（PLUGIN_TABLES），只算後台人員的變更：JetEngine 的自訂內容類型也收訪客送出的表單。 */

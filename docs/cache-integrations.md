@@ -223,7 +223,7 @@ Saving a product or post clears these pages:
 - The TranslatePress versions of these URLs. With Polylang, the front page, the shop or blog page and the archives are those in the language of the content, or in every language when the content has none. The other published translations of the post are cleared too. Moving a post to another Polylang language also clears its pages in the old language.
 - The grouped products that contain the product, because a grouped product's page lists the name, price and stock of each product in it, and its price range comes from them
 
-Weglot and ConveyThis keep the translated addresses of a page in their own service, where WordPress cannot look them up. With either plugin, a content change therefore clears the whole site. Inventory changes still clear only the pages below, so translated copies show the old stock until they expire.
+Weglot and ConveyThis keep the translated addresses of a page in their own service, where WordPress cannot look them up. With either plugin, a content change therefore clears the whole site. WooCommerce inventory changes still clear only the pages below, so translated copies show the old stock until they expire.
 
 Other pages that show or link to the content, for example related posts or products and a list of recent posts in a sidebar, are cleared a little later: see [Other pages that show the content](#other-pages-that-show-the-content). That includes previous and next links that already point to the item. A page whose previous or next link should start to point to the item, for example once it is published, is cleared only as described above. Neighbours that a theme or plugin chooses another way show the new link when they expire, for example:
 
@@ -252,7 +252,7 @@ These changes clear the whole site:
 
 - Menus, widgets, the Customizer, theme changes, plugin activation and updates, and site appearance options, including the site logo and the discussion settings that change comment sections, such as avatars, who may comment, and comment paging, threading and order
 - Category and tag edits, editing a value of a WooCommerce product attribute, such as renaming it, also when the attribute has no archive pages, renaming or deleting a WooCommerce product attribute, Woo Discount Rules rule changes, WooCommerce tax rate changes, and WooCommerce settings saves such as price format, tax display, out-of-stock visibility and permalinks, also when one setting that changes store pages is changed through the REST API or WP-CLI. Tax rates that an automatic tax plugin such as WooCommerce Tax saves while it calculates a customer's cart clear nothing.
-- YS CART products, categories, discounts, coupons, add-on campaigns and member tiers, because product cards and discount tables print the campaigns. When only a product's stock changes, for example by an import that updates nothing else, YS CACHE clears only that product and the pages that link to it. Turning the temperature zones of YS CART, or of its Multi-Temperature add-on, on or off clears the site too.
+- YS CART products, categories, brands, discounts, coupons, add-on campaigns and member tiers, because product cards, filters and discount tables print them. Importing products, restoring an earlier version of a product and marking a product as featured do the same. When other code, such as a stock sync, changes only the stock of a product, YS CACHE clears that product and the pages that link to it or show its purchase button. While combos are turned on in YS CART, it still clears the whole site, because the page of a combo does not show which products are in it. Turning the temperature zones of YS CART, or of its Multi-Temperature add-on, on or off clears the site too.
 - Changing the permalink structure. The early cache is cleared even when automatic purging is off, because a cached page also decides where the address with the other final slash leads.
 - Finishing an import with the WordPress Importer or WooCommerce's tax rate CSV import
 - Drag-and-drop sorting of products, and changing the order of product categories, brands or attribute terms, by drag and drop or through the REST API or WP-CLI
@@ -271,7 +271,7 @@ These changes clear the whole site:
 
 The `ys_cache_post_is_global` filter can mark more posts as site-wide.
 
-**Always purge these pages** under **Automatic purge** takes up to 50 paths or addresses of this site, one per line and without wildcards, like **Always purge URL(s)** in WP Rocket. These pages are cleared with every content change that purges pages automatically, but not with inventory-only updates. Paths can be typed as they appear, for example in Chinese, or percent-encoded; both spellings are the same page. Each path can be up to 2,048 bytes once percent-encoded, about 220 Chinese characters. Saving only this list keeps the cached pages. The import from WP Rocket copies its list.
+**Always purge these pages** under **Automatic purge** takes up to 50 paths or addresses of this site, one per line and without wildcards, like **Always purge URL(s)** in WP Rocket. These pages are cleared with every content change that purges pages automatically, but not when WooCommerce only updates the inventory. Paths can be typed as they appear, for example in Chinese, or percent-encoded; both spellings are the same page. Each path can be up to 2,048 bytes once percent-encoded, about 220 Chinese characters. Saving only this list keeps the cached pages. The import from WP Rocket copies its list.
 
 Activating, deactivating or updating a plugin clears the site. Apart from the plugins named above, YS CACHE cannot tell when the settings of another plugin change. After you change a plugin that alters every page, such as a consent, image, CDN or translation plugin, or the site-wide settings of Yoast SEO, use **Purge entire site**.
 
@@ -327,6 +327,9 @@ do_action( 'ys_cache_purge_urls', [ home_url( '/models/' ), '/models/a100/' ] );
 
 // An item with an address of its own changed: clear its page and the other pages that link to it.
 do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ) );
+
+// A product may also give its number: pages that only show its purchase button (data-product-id="40"), without a link, are cleared too.
+do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ), 40 );
 
 // Something that appears on every page changed: clear the whole site.
 do_action( 'ys_cache_content_changed' );
@@ -694,7 +697,7 @@ YS CACHE 將每份快取限制在 `nonce_life` 的一半減五分鐘，預設為
 - 上述網址的 TranslatePress 各語系版本。使用 Polylang 時，首頁、商店頁或文章列表頁與彙整頁是內容所屬語言的那一份；內容沒有語言時，每種語言都清除。這篇內容其他已發布的翻譯也一起清除。把內容改成另一種 Polylang 語言時，舊語言的頁面也一起清除。
 - 包含這個商品的組合商品：組合商品頁列出每個子商品的名稱、價格與庫存，價格區間也由它們算出
 
-Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPress 查不到。使用這兩個外掛時，內容變更會清除全站。庫存變更仍只清除下述頁面，所以翻譯頁會顯示舊庫存，直到快取到期。
+Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPress 查不到。使用這兩個外掛時，內容變更會清除全站。WooCommerce 的庫存變更仍只清除下述頁面，所以翻譯頁會顯示舊庫存，直到快取到期。
 
 其他顯示或連到這篇內容的頁面，例如相關文章或相關商品，以及側欄的最新文章清單，稍後才清除，見[顯示這些內容的其他頁面](#顯示這些內容的其他頁面)。「上一篇／下一篇」已經連到這篇內容的頁面也包括在內。「上一篇／下一篇」現在才應該連到這篇內容的頁面（例如這篇內容剛發布），只依上面的方式清除。佈景主題或外掛用其他方式選出的前後篇，要等快取到期才會出現新的連結，例如：
 
@@ -725,7 +728,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 - Polylang 的設定與字串翻譯、新增、修改或刪除 Polylang 的語言、TranslatePress 的設定，以及在 ConveyThis 後台改過的翻譯（它以 WP-Cron 檢查，最多每五分鐘通知一次）。Polylang 與 TranslatePress 的設定和 Polylang 的語言，即使關閉自動清除也會清除提前快取，因為快取頁是依產生當時的語言設定送出的。
 - 開啟或關閉維護模式、即將推出或全站密碼，或儲存它的設定：Elementor、LightStart（WP Maintenance Mode）、SeedProd、Maintenance、Under Construction、Minimal Coming Soon、CMP、WP Maintenance、Password Protected、My Private Site 與 Members。即使關閉自動清除，提前快取也會清除，否則會繼續送出舊頁面。在其他外掛開啟這類模式之後，請按「清除全站快取」。
 - 分類和標籤編輯、編輯 WooCommerce 商品屬性的值（例如改名，屬性沒有彙整頁時也一樣）、重新命名或刪除 WooCommerce 商品屬性、Woo Discount Rules 規則變更、WooCommerce 稅率變更，以及 WooCommerce 設定儲存，例如價格格式、稅金顯示、缺貨商品是否顯示與固定網址；以 REST API 或 WP-CLI 只改其中一個會影響商店頁面的設定時也一樣。自動計稅外掛（例如 WooCommerce Tax）在計算顧客購物車時存下的稅率不清除任何頁面。
-- YS CART 的商品、分類、折扣、優惠券、加購活動與會員等級，因為商品卡片與折扣表會印出活動內容。只改商品的庫存時（例如只更新庫存的匯入），只清除該商品與連到它的頁面。開啟或關閉 YS CART 或其多溫層外掛的溫層分區時也會清除。
+- YS CART 的商品、分類、品牌、折扣、優惠券、加購活動與會員等級，因為商品卡片、篩選與折扣表會印出這些內容。匯入商品、還原商品的舊版本與切換精選時也一樣。其他程式只改商品的庫存時（例如庫存同步），只清除該商品，以及連到它或放了它的購買按鈕的頁面；YS CART 開著組合購時仍清除全站，因為從組合的頁面看不出含有哪些商品。開啟或關閉 YS CART 或其多溫層外掛的溫層分區時也會清除。
 - 改變固定網址結構。即使關閉自動清除，提前快取也會清除，因為快取頁也決定另一種結尾斜線的網址要轉到哪裡。
 - 以 WordPress 匯入工具或 WooCommerce 的稅率 CSV 匯入完成時
 - 以拖曳方式排序商品，以及調整商品分類、品牌或屬性詞彙的順序（拖曳，或以 REST API、WP-CLI 修改）
@@ -742,7 +745,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 可以用 `ys_cache_post_is_global` 篩選器把更多文章標示為全站引用。
 
-「自動清除」底下的「永遠清除這些頁面」可以填入最多 50 個本站的路徑或網址，一行一個，不支援萬用字元，與 WP Rocket 的「Always purge URL(s)」相同。任何會自動清除頁面的內容變更都會一起清除這些頁面，只有庫存更新不會。路徑可以直接輸入中文，也可以用百分比編碼，兩種寫法都是同一頁；每個路徑編碼後最多 2048 位元組，中文約 220 字。只改這份清單時，已快取的頁面會保留。從 WP Rocket 匯入時會一併帶入它的清單。
+「自動清除」底下的「永遠清除這些頁面」可以填入最多 50 個本站的路徑或網址，一行一個，不支援萬用字元，與 WP Rocket 的「Always purge URL(s)」相同。任何會自動清除頁面的內容變更都會一起清除這些頁面，只有 WooCommerce 的庫存更新不會。路徑可以直接輸入中文，也可以用百分比編碼，兩種寫法都是同一頁；每個路徑編碼後最多 2048 位元組，中文約 220 字。只改這份清單時，已快取的頁面會保留。從 WP Rocket 匯入時會一併帶入它的清單。
 
 啟用、停用或更新外掛會清除全站。除了上面列出的外掛，YS CACHE 無法得知其他外掛的設定何時改變。更改會影響每一頁的外掛（例如 Cookie 同意、圖片、CDN 或翻譯外掛，以及 Yoast SEO 的全站設定）之後，請按「清除全站快取」。
 
@@ -798,6 +801,9 @@ do_action( 'ys_cache_purge_urls', [ home_url( '/models/' ), '/models/a100/' ] );
 
 // 有自己網址的項目改變了：清除它的頁面，以及其他連到它的頁面。
 do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ) );
+
+// 商品可以多給編號：只放了它的購買按鈕（data-product-id="40"）、沒有連結的頁面也會清除。
+do_action( 'ys_cache_item_changed', home_url( '/models/a100/' ), 40 );
 
 // 每一頁都有的東西改變了：清除全站。
 do_action( 'ys_cache_content_changed' );
