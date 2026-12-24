@@ -71,8 +71,10 @@ final class YSCache {
     private bool $htmlCapture = false;
     /** wp 階段已檢查過別名與 YS CART 參數形狀（reviewSharedRender()）。 */
     private bool $sharedRenderReviewed = false;
-    /** 共用渲染期間從 $_COOKIE 拿掉的「最近看過的商品」（hideViewed()），值與訪客送來時相同。 */
+    /** 共用渲染期間從 $_COOKIE 拿掉的「最近看過的商品」（hideViewed()）：名稱 => 最後的值。 */
     private static array $viewed = [];
+    /** 同一次渲染出現過的每一份清單：訪客送來的，與外掛加上目前的商品之後的。 */
+    private static array $viewedLists = [];
 
     public static function instance(): self {
         return self::$instance ??= new self();
@@ -1061,8 +1063,9 @@ final class YSCache {
 
     /**
      * 這次渲染會給所有訪客共用：不讓 PixelYourSite 開 session；電腦與手機共用一份（share_devices）時一律當成電腦，存下的內容才不會隨
-     * 第一個訪客的裝置而變；訪客最近看過的商品不讓外掛看到，頁面才不會印出來。WooCommerce 與外掛在 template_redirect 把目前的商品加進
-     * 訪客的清單再送回去，所以頁面（$page）的那一段放回原本的清單，不然他的清單會只剩這一件；迷你購物車片段就在那時產生，不放回去。
+     * 第一個訪客的裝置而變；訪客最近看過的商品不讓外掛看到，頁面才不會印出來。WooCommerce 與外掛在商品頁的 template_redirect 把目前的
+     * 商品加進訪客的清單再送回去，所以頁面（$page）的那一段放回原本的清單（showViewedOnProduct()），不然他的清單會只剩這一件；迷你購物車
+     * 片段就在那時產生，不放回去。
      */
     private static function startSharedRender( array $settings, bool $page = true ): void {
         add_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
@@ -1071,7 +1074,7 @@ final class YSCache {
         }
         self::hideViewed();
         if ( $page ) {
-            add_action( 'template_redirect', [ self::class, 'showViewed' ], PHP_INT_MIN, 0 );
+            add_action( 'template_redirect', [ self::class, 'showViewedOnProduct' ], PHP_INT_MIN, 0 );
             add_action( 'template_redirect', [ self::class, 'hideViewed' ], PHP_INT_MAX, 0 );
         }
     }
@@ -1080,10 +1083,10 @@ final class YSCache {
     public static function endSharedRender(): void {
         remove_filter( 'pys_skip_session', [ self::class, 'skipPixelSession' ], PHP_INT_MAX );
         remove_filter( 'wp_is_mobile', [ YSCacheEarlyRequest::class, 'sharedDevice' ], PHP_INT_MAX );
-        remove_action( 'template_redirect', [ self::class, 'showViewed' ], PHP_INT_MIN );
+        remove_action( 'template_redirect', [ self::class, 'showViewedOnProduct' ], PHP_INT_MIN );
         remove_action( 'template_redirect', [ self::class, 'hideViewed' ], PHP_INT_MAX );
         self::showViewed();
-        self::$viewed = [];
+        self::$viewed = self::$viewedLists = [];
     }
 
     /** 共用渲染期間拿掉的 cookie 名稱。更新外掛後的兩秒內，OPcache 可能還留著舊版的 YSCacheEarlyRequest，它沒有這份清單，也不接受這些訪客。 */
@@ -1091,16 +1094,37 @@ final class YSCache {
         return defined( YSCacheEarlyRequest::class . '::VIEWED_COOKIES' ) ? YSCacheEarlyRequest::VIEWED_COOKIES : [];
     }
 
-    /** 從 $_COOKIE 拿掉訪客最近看過的商品。記下訪客送來的值：showViewed() 放回去，寫入前也確認頁面沒有從別的地方印出它（外掛更早就讀走）。 */
+    /** 從 $_COOKIE 拿掉訪客最近看過的商品，並記下來：showViewed() 放回去，寫入前也確認頁面沒有從別的地方印出它（printsViewed()）。 */
     public static function hideViewed(): void {
         $names = array_flip( self::viewedCookies() );
-        self::$viewed += array_intersect_key( $_COOKIE, $names );
+        self::$viewed = array_intersect_key( $_COOKIE, $names ) + self::$viewed;
+        self::$viewedLists = array_unique( array_filter( [ ...self::$viewedLists, ...array_values( self::$viewed ) ], 'is_string' ) );
         $_COOKIE = array_diff_key( $_COOKIE, $names );
+    }
+
+    /** template_redirect 開始：只有商品頁的外掛要讀清單，其他頁面從頭到尾都不放回去。 */
+    public static function showViewedOnProduct(): void {
+        if ( is_singular( 'product' ) ) {
+            self::showViewed();
+        }
     }
 
     /** 放回 hideViewed() 拿掉的 cookie。 */
     public static function showViewed(): void {
         $_COOKIE = self::$viewed + $_COOKIE;
+    }
+
+    /**
+     * 頁面還是印出這位訪客看過的商品：外掛在清單拿掉之前就讀走了。一般的比對（printsRequestIdentity()）只認得 12 個字以上的值，兩三件商品
+     * 的清單比較短，所以整串另外比。只看過一件時是單獨的商品編號，頁面上到處都有，比不出是誰的。
+     */
+    private static function printsViewed( string $html ): bool {
+        foreach ( self::$viewedLists as $list ) {
+            if ( preg_match( '~\A\d+(?:[^\d]\d+)+\z~', $list ) === 1 && preg_match( '~(?<!\d)' . preg_quote( $list, '~' ) . '(?!\d)~', $html ) === 1 ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** pys_skip_session 篩選器：共用渲染不讓 PixelYourSite 建立 PHP session。 */
@@ -1162,6 +1186,7 @@ final class YSCache {
             YSCacheIntegrations::nonceVariant() === null ||
             ! self::fragmentsVaryAllowed( headers_list() ) || self::fragmentsStateCookie( $settings, $content ) ||
             YSCacheIntegrations::printsRequestIdentity( $content, self::$viewed + $_COOKIE, $_SERVER, isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) ||
+            self::printsViewed( $content ) ||
             ! YSCacheIntegrations::shareableHtml( $html ) || ! apply_filters( 'ys_cache_allow_html', true, $html ) ) {
             return;
         }
@@ -2227,7 +2252,7 @@ final class YSCache {
     private function earlyHtmlAllowed( string $html ): bool {
         return self::isCompleteHtml( $html ) && YSCacheIntegrations::nonceVariant() !== null && YSCacheIntegrations::shareableHtml( $html ) && ! self::readVisitorSession() &&
             ! YSCacheIntegrations::printsRequestIdentity( $html, self::$viewed + $_COOKIE, YSCachePreload::isPreloadRequest() ? self::pageServer() : $_SERVER,
-                isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) &&
+                isset( $_SESSION ) && is_array( $_SESSION ) ? $_SESSION : [] ) && ! self::printsViewed( $html ) &&
             // 另外快取的參數值不合格就不必再比對追蹤參數（較便宜的檢查先跑）。
             YSCacheIntegrations::queryVariantAllowed( (string) ( $this->earlyRequest['query'] ?? '' ), $html ) &&
             // 讀取器拿掉的追蹤參數仍出現在頁面上（例如 wp-config.php 先存下了原始網址）：這是這位訪客的值，不寫入。

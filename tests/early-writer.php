@@ -205,7 +205,7 @@ namespace {
         function is_trackback() { return false; }
         function is_embed() { return false; }
         function is_customize_preview() { return false; }
-        function is_singular() { return false; }
+        function is_singular( $types = '' ) { return $types === 'product' && str_starts_with( $GLOBALS['path'], '/viewed-' ) && ! str_starts_with( $GLOBALS['path'], '/viewed-category' ); }
         function is_front_page() { return false; }
         function post_password_required() { return false; }
         function get_option( string $name, $default = false ) { return $GLOBALS['fixture_options'][ $name ] ?? ( $name === 'home' ? 'https://' . FIXTURE_HOST : $default ); }
@@ -941,8 +941,8 @@ namespace {
                 header( 'Set-Cookie: ' . $remembered . '=' . rawurlencode( $value ) . '; path=/', false );
             }
         }
-        // 外掛在 init 就讀走訪客看過的商品，之後才印出來。
-        $GLOBALS['fixture_viewed'] = $path === '/viewed-remembered/' ? (string) ( $_COOKIE['se-recently-viewed-products'] ?? '' ) : null;
+        // 外掛在 init 就讀走訪客看過的商品，之後才印出來（標頭可以指定印出的內容）。
+        $GLOBALS['fixture_viewed'] = $path === '/viewed-remembered/' ? (string) ( $_SERVER['HTTP_X_FIXTURE_PRINTED_LIST'] ?? $_COOKIE['se-recently-viewed-products'] ?? '' ) : null;
         $cache->captureGeneration();
         // 主查詢：依看過的商品排序的搜尋外掛在這時讀清單。
         header( 'X-Fixture-Viewed-In-Query: ' . ( $_COOKIE['se-recently-viewed-products'] ?? '-' ) );
@@ -1122,15 +1122,17 @@ namespace {
         }
         if ( str_starts_with( $path, '/viewed-' ) ) {
             // template_redirect：Smart Search for WooCommerce（優先序 10）與 WooCommerce（優先序 20）讀出訪客看過的商品，加上目前的商品（99），
-            // 再把清單送回去，也寫進 $_COOKIE 給這次請求使用。寫入端自己的靜態回呼照優先序一起執行。
+            // 再把清單送回去，也寫進 $_COOKIE 給這次請求使用；兩支都只在商品頁做。寫入端自己的靜態回呼照優先序一起執行。
             $track = static function ( string $name, string $separator, bool $first ): void {
-                $seen = array_filter( explode( $separator, (string) wp_unslash( $_COOKIE[ $name ] ?? '' ) ) );
+                $seen = array_diff( array_filter( explode( $separator, (string) wp_unslash( $_COOKIE[ $name ] ?? '' ) ) ), [ '99' ] );
                 $_COOKIE[ $name ] = implode( $separator, $first ? [ '99', ...$seen ] : [ ...$seen, '99' ] );
                 header( 'Set-Cookie: ' . $name . '=' . rawurlencode( $_COOKIE[ $name ] ) . '; path=/', false );
             };
             $steps = array_filter( $GLOBALS['fixture_actions']['template_redirect'], static fn ( array $step ): bool => is_array( $step[0] ) && $step[0][0] === 'YangSheep\Cache\YSCache' );
-            $steps[] = [ static fn () => $track( 'se-recently-viewed-products', ',', true ), 10 ];
-            $steps[] = [ static fn () => $track( 'woocommerce_recently_viewed', '|', false ), 20 ];
+            if ( is_singular( 'product' ) ) {
+                $steps[] = [ static fn () => $track( 'se-recently-viewed-products', ',', true ), 10 ];
+                $steps[] = [ static fn () => $track( 'woocommerce_recently_viewed', '|', false ), 20 ];
+            }
             // 掛在最前面與最後面的外掛看到的清單。
             foreach ( [ 'First' => -1000, 'Last' => 1000 ] as $when => $priority ) {
                 $steps[] = [ static fn () => header( 'X-Fixture-Viewed-' . $when . ': ' . ( $_COOKIE['se-recently-viewed-products'] ?? '-' ) ), $priority ];
@@ -1937,6 +1939,7 @@ namespace {
         // 看過商品的訪客也補上片段，裡面沒有他的清單；清單從別的地方印出來時不存。不會存的片段（購物車有商品）照舊有他自己的清單。
         $history = [ 'Cookie: _ga=GA1.1.1; woocommerce_recently_viewed=12%7C13%7C14%7C15%7C16; se-recently-viewed-products=16%2C15%2C14%2C13%2C12' ];
         foreach ( [ [ [ ...$history, 'X-Fixture-Printed-History: 1', 'X-Fixture-History: 1' ], 'none', false, 'printed from the header' ],
+            [ [ 'Cookie: se-recently-viewed-products=16%2C15', 'X-Fixture-Printed-History: 1', 'X-Fixture-History: 1' ], 'none', false, 'a short list printed from the header' ],
             [ [ 'Cookie: se-recently-viewed-products=16', 'X-Fixture-History: 1', 'X-Fixture-Cart-Items: 1' ], '16', false, 'with products in the cart' ],
             [ [ 'Cookie: se-recently-viewed-products=16', 'X-Fixture-History: 1' ], 'none', true, 'with one product viewed' ] ] as [ $extra, $list, $expected, $label ] ) {
             $historyFragments = $post( $fragmentsUrl, $extra );
@@ -2080,29 +2083,43 @@ namespace {
         $returned = $fetch( '/viewed-product/', $history );
         expect_same( [ 'MISS', '-', '-', $newcomer['body'] ], [ $header( $returned, 'x-ys-cache' ), $header( $returned, 'x-fixture-viewed-in-query' ), $header( $returned, 'x-fixture-viewed-in-template' ), $returned['body'] ],
             'A visitor who viewed products renders the page a new visitor would get' );
-        expect_same( [ '16,15,14,13,12', '99,16,15,14,13,12' ], [ $header( $returned, 'x-fixture-viewed-first' ), $header( $returned, 'x-fixture-viewed-last' ) ], 'Every plugin sees the own list during template_redirect' );
+        expect_same( [ '16,15,14,13,12', '99,16,15,14,13,12' ], [ $header( $returned, 'x-fixture-viewed-first' ), $header( $returned, 'x-fixture-viewed-last' ) ], 'Every plugin sees the own list during template_redirect of a product page' );
         expect_same( 'se-recently-viewed-products=99%2C16%2C15%2C14%2C13%2C12; path=/, woocommerce_recently_viewed=12%7C13%7C14%7C15%7C16%7C99; path=/', $header( $returned, 'set-cookie' ), 'The visitor keeps the own lists, with this product added' );
         $shared = $fetch( '/viewed-product/' );
         expect_same( [ 'HIT', $newcomer['body'], '' ], [ $header( $shared, 'x-ys-cache' ), $shared['body'], $header( $shared, 'set-cookie' ) ], 'Everybody gets that page, without a list' );
         // 只帶著看過的商品、清單只有一件（短到比對不出是誰的值）的訪客也一樣。
         $single = $fetch( '/viewed-single/', [ 'Cookie: se-recently-viewed-products=16' ] );
         expect_same( [ 'MISS', $newcomer['body'], $newcomer['body'] ], [ $header( $single, 'x-ys-cache' ), $single['body'], $stored( '/viewed-single/' )['html'] ?? null ], 'A visitor with nothing but one viewed product' );
-        // 不會存的頁面照舊印出訪客自己的清單：帶著寫入端不接受的 cookie 的，與在 wp 階段就知道不存的（404），連外掛剛加進去的這件商品也在；
-        // 在 template_redirect 才知道的，是他送來的清單。
-        $ownLists = [ 'sent' => '"recentlyViewedProducts":"16,15,14,13,12"};</script><ul class="viewed">12|13|14|15|16</ul>',
-            'updated' => '"recentlyViewedProducts":"99,16,15,14,13,12"};</script><ul class="viewed">12|13|14|15|16|99</ul>' ];
-        foreach ( [ '/viewed-unknown/' => [ 'A render with an unknown cookie', [ $history[0] . '; fixture_state=1' ], 'updated', '99,16,15,14,13,12' ],
-            '/viewed-missing/' => [ 'A page that was not found', $history, 'updated', '99,16,15,14,13,12' ],
-            '/viewed-late-exclusion/' => [ 'A page that a plugin excludes in template_redirect', $history, 'sent', '-' ] ] as $path => [ $label, $extra, $list, $template ] ) {
+        // 只有商品頁的外掛要讀清單（加上目前的商品）：其他頁面從頭到尾都看不到，訪客的清單也沒有被改掉。
+        $category = $fetch( '/viewed-category/', $history );
+        expect_same( [ 'MISS', '-', '-', '', $newcomer['body'], $newcomer['body'] ], [ $header( $category, 'x-ys-cache' ), $header( $category, 'x-fixture-viewed-first' ), $header( $category, 'x-fixture-viewed-last' ),
+            $header( $category, 'set-cookie' ), $category['body'], $stored( '/viewed-category/' )['html'] ?? null ], 'No plugin sees the list on other pages' );
+        $array = $fetch( '/viewed-category-array/', [ 'Cookie: se-recently-viewed-products[0]=16' ] );
+        expect_same( [ 'MISS', 200, $newcomer['body'] ], [ $header( $array, 'x-ys-cache' ), $array['status'], $array['body'] ], 'A list that is not a string' );
+        // 不會存的頁面照舊印出訪客自己的清單，連外掛剛加進去的這件商品也在：帶著寫入端不接受的 cookie 的、在 wp 階段就知道不存的（404），
+        // 與在 template_redirect 才知道的。
+        $ownLists = '"recentlyViewedProducts":"99,16,15,14,13,12"};</script><ul class="viewed">12|13|14|15|16|99</ul>';
+        foreach ( [ '/viewed-unknown/' => [ 'A render with an unknown cookie', [ $history[0] . '; fixture_state=1' ], '99,16,15,14,13,12' ],
+            '/viewed-missing/' => [ 'A page that was not found', $history, '99,16,15,14,13,12' ],
+            '/viewed-late-exclusion/' => [ 'A page that a plugin excludes in template_redirect', $history, '-' ] ] as $path => [ $label, $extra, $template ] ) {
             $own = $fetch( $path, $extra );
             $bypassed( $own, $label );
             expect_same( $template, $header( $own, 'x-fixture-viewed-in-template' ), $label . ' hides the lists only as long as it may be stored' );
-            expect_same( [ true, null ], [ str_contains( $own['body'], $ownLists[ $list ] ), $stored( $path ) ], $label . ' shows the visitor\'s own lists and is not stored' );
+            expect_same( [ true, null ], [ str_contains( $own['body'], $ownLists ), $stored( $path ) ], $label . ' shows the visitor\'s own lists and is not stored' );
             expect_same( 'se-recently-viewed-products=99%2C16%2C15%2C14%2C13%2C12; path=/, woocommerce_recently_viewed=12%7C13%7C14%7C15%7C16%7C99; path=/', $header( $own, 'set-cookie' ), $label . ' also adds this product to the lists' );
         }
         // 外掛更早就讀走清單、之後才印出來：頁面印著這位訪客的值，不寫入。
         $bypassed( $fetch( '/viewed-remembered/', $history ), 'A page that still prints the list of the visitor' );
         expect_same( null, $stored( '/viewed-remembered/' ), 'A page that still prints the list of the visitor is not stored' );
+        // 兩三件商品的清單很短，一般的比對（12 個字以上）認不出來：整串另外比。外掛把目前的商品寫進 $_COOKIE 之後，送來的與加過的清單都算。
+        // 別的數字裡剛好有這一段、或只看過一件（單獨的商品編號，頁面上到處都有）時照常存。
+        foreach ( [ [ '16,15', '16,15', false, 'the short list' ], [ '16,99', '99,16', false, 'the short list with this product moved to the front' ], [ '16,15', '116,15', true, 'another list that ends alike' ],
+            [ '16,15', '16,150', true, 'another list that starts alike' ], [ '16', '16', true, 'one product' ] ] as [ $sent, $printed, $expected, $label ] ) {
+            $short = $fetch( '/viewed-remembered/', [ 'Cookie: se-recently-viewed-products=' . rawurlencode( $sent ), 'X-Fixture-Printed-List: ' . $printed ] );
+            expect_same( [ $expected ? 'MISS' : 'BYPASS', $expected ], [ $header( $short, 'x-ys-cache' ), is_array( $stored( '/viewed-remembered/' ) ) ], 'A page that prints ' . $label );
+            expect_same( 'ok', $fetch( '/__purge-page/?' . http_build_query( [ 'path' => '/viewed-remembered/' ] ) )['body'], 'Clear it again' );
+            $nextSecond();
+        }
         foreach ( [ '/pys-cleanup/' => 'A PixelYourSite list cookie deletion', '/consent-cookie/' => 'A filter-approved cookie' ] as $path => $label ) {
             expect_same( 'MISS', $header( $fetch( $path ), 'x-ys-cache' ), $label . ' renders as a candidate' );
             expect_same( true, is_array( $stored( $path ) ), $label . ' does not block the write' );
