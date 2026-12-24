@@ -4225,6 +4225,10 @@ $tagCase( 'a restocked product with a Chinese address', [ 'links /shop', 'links 
 assert_scoped( [ urls( '/shop/', '/shop/%e8%a5%af%e8%a1%ab/' ) ], 'Both addresses of the product are cleared' );
 $tagCase( 'a restocked product without a slug', [ 'links /shop' ], static fn () => fire( 'ys_ec_product_saved', 33, [ 'stock_qty' => 4 ], true ) );
 expect_nothing( 'ys_ec_product_saved', 99, [ 'stock_qty' => 4 ], true );
+// 沒有列出欄位（匯入檔改了規格）：查得到商品也清整站，卡片與組合都可能印著規格的價格。
+expect_global( 'ys_ec_product_saved', 31, [], true );
+expect_global( 'ys_ec_product_saved', 31, [ 'updated_at' => '2026-12-24 11:45:14' ], true );
+expect_global( 'ys_ec_product_saved', 31, [ 'stock_qty' => 4 ], false );
 // YS CART 自己出錯：匯入照常做完，清整站。
 expect_global( 'ys_ec_product_saved', 34, [ 'stock_qty' => 4 ], true );
 // 大量匯入：超過 300 件改為清整站，之後的商品不再查。

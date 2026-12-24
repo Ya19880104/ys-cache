@@ -2033,9 +2033,6 @@ final class YSCacheInvalidation {
         $model = 'YangSheep\Ecommerce\Models\YSProduct';
         $resolver = 'YangSheep\Ecommerce\Services\Setup\YSPageResolver';
         $routing = 'YangSheep\Ecommerce\Bootstrap\YSShopRoutingBootstrap';
-        if ( ! is_callable( [ $model, 'find' ] ) || ! is_callable( [ $resolver, 'product_preview_url' ] ) || ! is_callable( [ $routing, 'route_base' ] ) ) {
-            return null;
-        }
         try {
             $product = $model::find( $id );
             if ( ! is_object( $product ) ) {

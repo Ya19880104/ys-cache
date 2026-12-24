@@ -102,6 +102,7 @@ namespace {
     check( $_GET === $page, 'The page is rendered without the campaign' );
     $visit( 5, $page );
     check( count( YSOrderAttribution::$seen ) === 1 && isset( YSOrderAttribution::$seen[0]['gclid'] ), 'Any priority of the recorder works' );
+    check( has_action( 'init', [ YSCacheIntegrations::class, 'recordYsCartSource' ] ) === 5, 'The recorder keeps its priority' );
     check( $visit( null, $page ) === [ $page, $page, $page ] && YSOrderAttribution::$seen === [], 'Without YS CART nothing is recorded' );
 
     // YS CART 出錯：參數照樣收回。
