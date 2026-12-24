@@ -288,7 +288,7 @@ expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc'
 expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ], $config + [ 'deny_cookies' => Request::DENY_COOKIES ] ),
     'Do not store a render for a WooCommerce session when cart visitors are served' );
 foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc', 'comment_author_abc', 'comment_author_email_abc',
-    'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session', 'ys_ec_tks_x',
+    'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session',
     'blc_products_wish_list', 'blc_products_compare_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'trp_language', 'woo-share',
     // Weglot 的未公開語言：開過私人連結的訪客看得到它，頁面與一般訪客不同。
     'weglot_allow_private',
@@ -375,6 +375,14 @@ expect_same( false, str_contains( $cartMarker, $cartSession ), 'The marker never
 expect_same( 'd', $hit( $request, $analytics + [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig )['variant'] ?? null, 'Serve a YS CART session verified empty' );
 expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession ], $cartConfig ), 'A YS CART session that was never verified still bypasses' );
 expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => Request::emptyCartMarker( 'another-session-value' ) ], $cartConfig ), 'A marker for another session does not count' );
+// 下單之後，YS CART 給瀏覽器一把訂單的鑰匙（ys_ec_tks_<訂單編號>，瀏覽器關閉就消失），只有感謝頁、結帳頁、帳戶頁與對應的 REST 會讀，那些頁面都不存。
+// 其他頁面不看它：剛下單的訪客照常看快取頁，為他渲染的頁面照舊不寫入，購物車又有商品時照舊交給 WordPress。
+$order = [ 'ys_ec_tks_1024' => str_repeat( 'a1b2', 8 ) ];
+expect_same( [ 'd', 'd' ], [ $hit( $request, $analytics + $order, $cartConfig )['variant'] ?? null, $hit( $request, $order + [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig )['variant'] ?? null ],
+    'Serve a visitor who has just placed an order' );
+expect_same( 'cookie', $hit( $request, $order + [ 'ys_ec_session' => $cartSession ], $cartConfig ), 'A cart that may hold products again goes to WordPress' );
+expect_same( [ null, null ], [ Request::writerPath( $request, $order, $cartConfig ), Request::writerPath( $request, $order + [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $cartConfig ) ],
+    'Do not store a page that was made for the visitor with the key of an order' );
 expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => strtoupper( $cartMarker ) ], $cartConfig ), 'A malformed marker does not count' );
 expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ], $config ), 'Without the YS CART integration the session still bypasses' );
 expect_same( 'cookie', $hit( $request, [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker, 'ys_ec_session_landing_42' => 'x' ], $cartConfig ), 'Other YS CART cart scopes still bypass' );

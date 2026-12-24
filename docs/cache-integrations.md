@@ -104,14 +104,14 @@ Cookies are checked against a deny-list. A request goes to WordPress when it car
 | --- | --- |
 | WordPress | `wordpress_logged_in_`, `wordpress_sec_`, `wp-postpass_`, `comment_author_`, `wordpressuser_`, `wordpresspass_`, and the site's actual login cookie names |
 | WooCommerce cart | `woocommerce_items_in_cart`, `woocommerce_cart_hash` and `wp_woocommerce_session_`, unless the cart option is on. The first two disappear when the browser closes, but the session cookie lasts about two days, so a shopper who restarts the browser can have items in the cart and only the session cookie |
-| YS CART | `ys_ec_session` (unless YS CACHE verified the cart is empty, see below), `ys_ec_session_<scope>`, `ys_ec_tks_`, `__Host-ys_ec_coupon_handoff` |
+| YS CART | `ys_ec_session` (unless YS CACHE verified the cart is empty, see below), `ys_ec_session_<scope>`, `__Host-ys_ec_coupon_handoff` |
 | Wishlists and comparisons | `blc_products_wish_list` and `blc_products_compare_list` (Blocksy), `yith_wcwl_session_`, `tinv_wishlistkey` |
 | Currency and language | `woocommerce_current_currency`, `wmc_current_currency`, `woocs_current_currency`, `aelia_cs_selected_currency`, `wcml_client_currency`, `trp_language`, `weglot_allow_private` |
 | Private store link | `woo-share` (WooCommerce coming soon) |
 | Paid content | `wp-jp-premium-content-session` (Jetpack newsletter subscribers who can read past the paywall) |
 | Your rules | Each prefix under **Exclusions → Cookie** |
 
-Other cookies do not affect serving. Visitors with analytics cookies such as `_ga`, `_fbp` and `pysTrafficSource`, or with a PHP session cookie such as `PHPSESSID`, receive the cached page. Storing is stricter, as described below. User-Agent rules under **Exclusions** also send matching requests to WordPress.
+Other cookies do not affect serving. Visitors with analytics cookies such as `_ga`, `_fbp` and `pysTrafficSource`, or with a PHP session cookie such as `PHPSESSID`, receive the cached page. So does a visitor who has just placed an order with YS CART: the key to that order, `ys_ec_tks_<order>`, stays in the browser until it closes, but only the thank-you, checkout and account pages read it, and these are never stored. Storing is stricter, as described below. User-Agent rules under **Exclusions** also send matching requests to WordPress.
 
 After a visitor leaves a comment, WordPress keeps their name and email in `comment_author_` cookies for a year, so every page would go to WordPress for them. While the cache of YS CACHE is in use and no other page cache is active, these cookies last 3 minutes instead, as with WP Rocket: the visitor still sees their comment awaiting moderation and then gets cached pages again. Change the lifetime in seconds with the `ys_cache_comment_cookie_lifetime` filter.
 
@@ -575,14 +575,14 @@ Cookie 採排除清單。請求帶有名稱以下列前綴開頭的 Cookie 時�
 | --- | --- |
 | WordPress | `wordpress_logged_in_`、`wordpress_sec_`、`wp-postpass_`、`comment_author_`、`wordpressuser_`、`wordpresspass_`，以及網站實際使用的登入 Cookie 名稱 |
 | WooCommerce 購物車 | `woocommerce_items_in_cart`、`woocommerce_cart_hash` 與 `wp_woocommerce_session_`，開啟購物車選項時不排除。前兩個在瀏覽器關閉時消失，工作階段 Cookie 則保留約兩天，所以重開瀏覽器的顧客可能只剩工作階段 Cookie，購物車卻仍有商品 |
-| YS CART | `ys_ec_session`（YS CACHE 確認購物車是空的時除外，見下文）、`ys_ec_session_<scope>`、`ys_ec_tks_`、`__Host-ys_ec_coupon_handoff` |
+| YS CART | `ys_ec_session`（YS CACHE 確認購物車是空的時除外，見下文）、`ys_ec_session_<scope>`、`__Host-ys_ec_coupon_handoff` |
 | 願望清單與商品比較 | `blc_products_wish_list`、`blc_products_compare_list`（Blocksy）、`yith_wcwl_session_`、`tinv_wishlistkey` |
 | 幣別與語言 | `woocommerce_current_currency`、`wmc_current_currency`、`woocs_current_currency`、`aelia_cs_selected_currency`、`wcml_client_currency`、`trp_language`、`weglot_allow_private` |
 | 私人商店連結 | `woo-share`（WooCommerce 即將推出） |
 | 付費內容 | `wp-jp-premium-content-session`（看得到付費牆後面內容的 Jetpack 電子報訂閱者） |
 | 自訂規則 | 「排除 → Cookie」中的每個前綴 |
 
-其他 Cookie 不影響送出。帶有 `_ga`、`_fbp`、`pysTrafficSource` 等分析 Cookie，或帶有 `PHPSESSID` 等 PHP session Cookie 的訪客，仍會收到快取頁面。寫入條件較嚴格，詳見下文。「排除」中的 User-Agent 規則也會讓符合的請求交給 WordPress。
+其他 Cookie 不影響送出。帶有 `_ga`、`_fbp`、`pysTrafficSource` 等分析 Cookie，或帶有 `PHPSESSID` 等 PHP session Cookie 的訪客，仍會收到快取頁面。剛在 YS CART 下單的訪客也一樣：訂單的鑰匙 `ys_ec_tks_<訂單編號>` 會留到瀏覽器關閉，但只有感謝頁、結帳頁與帳戶頁會讀它，那些頁面都不存。寫入條件較嚴格，詳見下文。「排除」中的 User-Agent 規則也會讓符合的請求交給 WordPress。
 
 訪客留言後，WordPress 會把姓名與電子郵件存在 `comment_author_` Cookie 裡一年，這段期間每個頁面都會交給 WordPress。使用 YS CACHE 的快取、而且沒有其他頁面快取在運作時，這些 Cookie 改為 3 分鐘，與 WP Rocket 相同：訪客仍看得到自己待審核的留言，之後又會收到快取頁面。可用 `ys_cache_comment_cookie_lifetime` 篩選器改成其他秒數。
 

@@ -44,10 +44,14 @@ final class YSCacheEarlyRequest {
     /** 一個請求最多拿掉的追蹤參數段落數；超過時不快取這個請求。 */
     public const MAX_STRIPPED = 32;
 
-    /** 會改變頁面內容或代表私有狀態的 cookie 名稱前綴：帶有就不送快取。 */
+    /**
+     * 會改變頁面內容或代表私有狀態的 cookie 名稱前綴：帶有就不送快取。
+     * YS CART 的 ys_ec_tks_<訂單編號>（下單後給的訂單鑰匙，瀏覽器關閉就消失）不在這裡：只有感謝頁、結帳頁與帳戶頁會讀它，那些頁面都不存，
+     * 剛下單的訪客在其他頁面看到的和別人相同。寫入端仍不接受它。
+     */
     public const DENY_COOKIES = [
         'wordpress_logged_in_', 'wordpress_sec_', 'wp-postpass_', 'comment_author_', 'wordpressuser_', 'wordpresspass_',
-        'ys_ec_session', 'ys_ec_tks_', '__Host-ys_ec_coupon_handoff',
+        'ys_ec_session', '__Host-ys_ec_coupon_handoff',
         'blc_products_wish_list', 'blc_products_compare_list', 'yith_wcwl_session_', 'tinv_wishlistkey',
         'woocommerce_current_currency', 'wmc_current_currency', 'woocs_current_currency', 'aelia_cs_selected_currency',
         'wcml_client_currency', 'trp_language', 'woo-share',
