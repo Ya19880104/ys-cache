@@ -216,7 +216,7 @@ try {
         echo "Rebuild store checks passed; the reader checks are skipped (curl or proc_open unavailable).\n";
         exit( 0 );
     }
-    // 讀取器。兩個內建伺服器共用一個儲存區：一個還在重做（X-Test-Render 毫秒）時，另一個接其他訪客。
+    // 讀取器。兩個內建伺服器共用一個儲存區：一個還在重做時，另一個接其他訪客。
     $policy = $root . '/policy.php';
     file_put_contents( $policy, "<?php // security policy fixture\n" );
     $digest = (string) hash_file( 'sha256', $policy );
@@ -265,14 +265,17 @@ try {
         $curl = $request( $quick, $uri, $extra, $head );
         return $answer( $curl, (string) curl_exec( $curl ) );
     };
-    /** 開始一個很慢的渲染，$meanwhile 執行時它還沒結束；回傳它自己的回應。 */
-    $during = static function ( string $uri, int|string $status, callable $meanwhile, array $extra = [], bool $head = false, int $milliseconds = 1500 ) use ( $request, $answer, $slow, $root ): array {
-        $curl = $request( $slow, $uri, [ 'X-Test-Render: ' . $milliseconds, 'X-Test-Status: ' . $status, ...$extra ], $head );
+    /**
+     * 開始一次渲染，它等到 $meanwhile 執行完才做完；回傳它自己的回應。$meanwhile 裡的訪客要是得等它，就等到 15 秒的上限，最後那一項檢查會失敗：
+     * 不看每個請求花了幾秒，電腦忙的時候也準。
+     */
+    $during = static function ( string $uri, int|string $status, callable $meanwhile, array $extra = [], bool $head = false ) use ( $request, $answer, $slow, $root ): array {
+        $curl = $request( $slow, $uri, [ 'X-Test-Render: 15000', 'X-Test-Status: ' . $status, ...$extra ], $head );
         $multi = curl_multi_init();
         curl_multi_add_handle( $multi, $curl );
         $running = 1;
         $started = false;
-        for ( $i = 0; $i < 400 && ! $started; $i++ ) {
+        for ( $i = 0; $i < 2000 && ! $started; $i++ ) {
             curl_multi_exec( $multi, $running );
             usleep( 5000 );
             clearstatcache();
@@ -283,10 +286,12 @@ try {
         $meanwhile();
         curl_multi_exec( $multi, $running );
         expect_same( 1, $running, 'The slow rendering was still going on' );
+        touch( $root . '/finish' );
         while ( $running ) {
             curl_multi_exec( $multi, $running );
             usleep( 5000 );
         }
+        expect_same( true, unlink( $root . '/finish' ), 'Ready for the next rendering' );
         $result = $answer( $curl, (string) curl_multi_getcontent( $curl ) );
         curl_multi_remove_handle( $multi, $curl );
         return $result;
@@ -309,9 +314,7 @@ try {
     $etag = '"' . substr( hash( 'sha256', $page( 'Old' ) ), 0, 32 ) . '"';
     $first = $during( '/hot/', 200, static function () use ( $fetch, $page, $etag ): void {
         for ( $i = 0; $i < 10; $i++ ) {
-            $start = microtime( true );
             expect_same( [ 200, 'STALE', null, $page( 'Old' ) ], $fetch( '/hot/' . ( $i % 2 ? '?utm_source=fb' : '' ) ), 'Visitor ' . $i . ' gets the old page' );
-            expect_same( true, microtime( true ) - $start < 1.0, 'Visitor ' . $i . ' does not wait' );
         }
         // 渲染不會存下來的訪客（同意聲明的 cookie）也不必各自渲染一次；HEAD 與重新驗證照常。
         expect_same( [ 200, 'STALE', null, $page( 'Old' ) ], $fetch( '/hot/', [ 'Cookie: cookieyes-consent=consent:yes' ] ), 'A visitor whose rendering would not be stored' );
@@ -339,7 +342,7 @@ try {
         'an encoded alias' => [ '/shop/?%70roduct=soap', [], false ] ] as $label => [ $uri, $extra, $head ] ) {
         $seed( '/calm/', 'Old' );
         $seed( '/shop/', 'Old product', [], 'product=soap' );
-        $during( $uri, 500, static fn () => expect_same( [ [], 'miss' ], [ $markers(), $fetch( str_replace( '%70', 'p', $uri ) )[2] ], 'Not stored, so it does not take the turn: ' . $label ), $extra, $head, 500 );
+        $during( $uri, 500, static fn () => expect_same( [ [], 'miss' ], [ $markers(), $fetch( str_replace( '%70', 'p', $uri ) )[2] ], 'Not stored, so it does not take the turn: ' . $label ), $extra, $head );
     }
 
     // 重做失敗：同時來的人看舊頁，下一個人接手。

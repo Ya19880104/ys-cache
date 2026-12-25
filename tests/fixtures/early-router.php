@@ -69,14 +69,17 @@ if ( isset( $_SERVER['HTTP_X_TEST_OBJECT_CACHE'] ) ) {
     ] );
     exit;
 }
-// WordPress 渲染一頁：花 X-Test-Render 毫秒，以 X-Test-Status 的狀態碼回應，200 才存下來；fatal 是送出一部分之後才發生致命錯誤，狀態碼仍是 200
-// （tests/rebuild.php）。
+// WordPress 渲染一頁：等測試放好 finish 才做完（最多 X-Test-Render 毫秒），以 X-Test-Status 的狀態碼回應，200 才存下來；fatal 是送出一部分之後
+// 才發生致命錯誤，狀態碼仍是 200（tests/rebuild.php）。
 if ( isset( $_SERVER['HTTP_X_TEST_RENDER'] ) ) {
     $path = explode( '?', (string) $_SERVER['REQUEST_URI'] )[0];
     $store = 'YangSheep\Cache\YSCacheEarlyStore';
     $snapshot = (array) $store::snapshot( (string) getenv( 'YS_TEST_DIRECTORY' ), $path );
-    touch( dirname( (string) getenv( 'YS_TEST_DIRECTORY' ) ) . '/rendering' );
-    usleep( 1000 * (int) $_SERVER['HTTP_X_TEST_RENDER'] );
+    $root = dirname( (string) getenv( 'YS_TEST_DIRECTORY' ) );
+    touch( $root . '/rendering' );
+    for ( $end = microtime( true ) + (int) $_SERVER['HTTP_X_TEST_RENDER'] / 1000; microtime( true ) < $end && ! file_exists( $root . '/finish' ); ) {
+        usleep( 5000 );
+    }
     header( 'Content-Type: text/html; charset=UTF-8' );
     if ( ( $_SERVER['HTTP_X_TEST_STATUS'] ?? '' ) === 'fatal' ) {
         while ( ob_get_level() > 0 ) {
