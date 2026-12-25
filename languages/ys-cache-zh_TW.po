@@ -695,6 +695,15 @@ msgstr "無法編碼清除快取請求。"
 msgid "Unable to read the existing YS CLOUD cache exclusions."
 msgstr "無法讀取現有的 YS CLOUD 快取排除規則。"
 
+#: src/Admin/YSCacheAdmin.php
+#: src/Migration/YSCacheImport.php
+msgid "The YS CACHE settings could not be read from the database, so nothing was changed. Try again in a moment."
+msgstr "資料庫讀不到 YS CACHE 的設定，所以沒有做任何變更。請稍後再試。"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "The settings could not be read from the database. The form is not shown, because saving it now would replace your settings with the defaults. Reload this page. If this message stays, deactivate YS CACHE and activate it again."
+msgstr "資料庫讀不到設定。這裡不顯示表單，因為現在存檔會把您的設定換成預設值。請重新整理這個頁面；如果一直出現這段訊息，請停用 YS CACHE 再重新啟用。"
+
 #: src/Admin/YSCacheAdmin.php:114
 msgid "Unable to save settings. Check database table and cache directory permissions."
 msgstr "儲存失敗，請確認資料表與快取目錄權限。"

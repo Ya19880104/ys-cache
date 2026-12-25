@@ -52,6 +52,10 @@ $wpdb = new class {
     public function get_var( $query ) {
         return str_contains( (string) $query, "setting_name = 'settings'" ) ? ( $this->store['settings'] ?? null ) : null;
     }
+    /** 找到幾列：還沒有存過設定時才會問，所以是 0（真的 wpdb 失敗時是 false）。 */
+    public function query( $query ) {
+        return 0;
+    }
     public function replace( $table, $row ) {
         $this->store[ $row['setting_name'] ] = $row['setting_value'];
         return 1;

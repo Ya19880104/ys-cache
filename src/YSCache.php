@@ -97,9 +97,13 @@ final class YSCache {
         YSCachePreload::register();
         YSCacheEmptyCart::register();
         YSCacheEarly::observeChanges();
-        // 外掛更新後，舊版 drop-in 仍以舊格式呼叫讀取器；maybeUpgrade() 只在 drop-in 屬於 YS CACHE 時重新同步。
+        // 外掛更新後，舊版 drop-in 仍以舊格式呼叫讀取器；maybeUpgrade() 只在 drop-in 屬於 YS CACHE 時重新同步。讀不到設定時什麼都不做：
+        // 預設值是關閉，照它做就把整站的提前快取卸下了。
         add_action( 'init', static function (): void {
-            YSCacheEarly::maybeUpgrade( self::settings() );
+            $settings = self::knownSettings();
+            if ( $settings !== null ) {
+                YSCacheEarly::maybeUpgrade( $settings );
+            }
         }, 1, 0 );
 
         // 讀取器拿掉了追蹤參數（YS_CACHE_STRIPPED_QUERY）：WordPress 轉址到本站時補回，廣告歸因不會在轉址時遺失。
@@ -170,6 +174,16 @@ final class YSCache {
     }
 
     /**
+     * 要改寫設定，或依設定卸下提前快取時用的設定；這次請求讀不到（資料庫忙、連線斷掉）時是 null。settings() 這時給的是預設值：存回去，
+     * CDN 的金鑰、排除規則這些沒送的設定就不見了。
+     */
+    public static function knownSettings(): ?array {
+        $settings = self::settings();
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheSettingsRepo，它分不出讀不到和沒有存過。
+        return is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ? null : $settings;
+    }
+
+    /**
      * 早期快取運作時，把 WordPress 推測載入的預設（auto）改為滑鼠停留約 0.2 秒就預先抓取（prefetch、moderate）。
      * 快取頁面幾十毫秒就能送出，點擊時頁面已在瀏覽器裡；登入者由 WordPress 本身排除（設定為 null）。
      * 其他外掛或程式碼明確選定的模式（prefetch、prerender）與積極程度（conservative、moderate、eager）優先，只補上仍是預設的值，
@@ -210,7 +224,10 @@ final class YSCache {
     }
 
     public static function enable( ?array $settings = null, ?string $rocketMigrationId = null ): bool {
-        $before = self::settings();
+        $before = self::knownSettings();
+        if ( $before === null ) {
+            return false;
+        }
         $settings = self::sanitize( $settings ?? $before, $before );
         $settings['enabled'] = true;
         if ( $rocketMigrationId !== null ) {
@@ -248,7 +265,10 @@ final class YSCache {
      * 清到的是它自己看到的儲存區，網頁會繼續送出停用前的舊頁面。
      */
     private static function enableLater(): void {
-        $before = self::settings();
+        $before = self::knownSettings();
+        if ( $before === null ) {
+            return;
+        }
         $settings = self::sanitize( $before, $before );
         $settings['enabled'] = true;
         if ( self::blockingCache( $settings ) === '' && self::persist( $settings, $before ) ) {
@@ -256,9 +276,16 @@ final class YSCache {
         }
     }
 
-    /** 停用外掛：關閉快取，並記下原本是開著的。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號就不在了。 */
+    /**
+     * 停用外掛：關閉快取，並記下原本是開著的。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號就不在了。
+     * 讀不到設定時只卸下讀取器，設定原樣留著。
+     */
     public static function disable(): bool {
-        $settings = self::settings();
+        $settings = self::knownSettings();
+        if ( $settings === null ) {
+            YSCacheEarly::remove();
+            return false;
+        }
         $settings['resume'] = ! empty( $settings['enabled'] ) || ! empty( $settings['resume'] );
         $settings['enabled'] = false;
         return YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
@@ -275,7 +302,10 @@ final class YSCache {
                 return false;
             }
         }
-        $before = self::settings();
+        $before = self::knownSettings();
+        if ( $before === null ) {
+            return false;
+        }
         $settings = self::sanitize( $input, $before );
         if ( self::usesLocalHtml( $settings ) && ! self::usesLocalHtml( $before ) &&
             ( self::blockingCache( $settings ) !== '' || YSCacheStorage::directory() === '' ) ) {

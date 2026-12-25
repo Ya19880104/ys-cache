@@ -11,6 +11,8 @@ final class YSCacheSettingsRepo {
     private const PAGE_PREFIX = 'page:';
     private const MAX_HTML_AGE = 604800 + 86400;
     private static array $settings = [];
+    /** 這次請求讀不到設定的資料表（readable()）。 */
+    private static array $unread = [];
     /** 這次請求已經刪過過期頁面世代的資料表。 */
     private static array $expiredDeleted = [];
 
@@ -31,11 +33,12 @@ final class YSCacheSettingsRepo {
         ) {$collation};" );
     }
 
-    /** 資料表裡有存過的設定（第一次安裝時沒有；停用時 YSCache::disable() 會存一次）。查詢失敗也當成沒有。 */
+    /**
+     * 資料表裡有存過的設定（第一次安裝時沒有；停用時 YSCache::disable() 會存一次）。讀不到時當成有：啟用外掛時不會把它當成第一次安裝，
+     * 打開網站管理員關掉的快取。
+     */
     public static function stored(): bool {
-        global $wpdb;
-        $table = self::table();
-        return $wpdb->get_var( "SELECT setting_name FROM {$table} WHERE setting_name = 'settings'" ) !== null;
+        return self::read( self::table() ) !== null;
     }
 
     public static function defaults(): array {
@@ -90,11 +93,19 @@ final class YSCacheSettingsRepo {
         ];
     }
 
+    /**
+     * 存著的設定，沒有的欄位以預設值補上。資料庫讀不到時是這次請求先前讀到的；從來沒有讀到過就是預設值，這時不能據此改寫任何東西
+     * （readable()）。
+     */
     public static function get( bool $fresh = false ): array {
-        global $wpdb;
         $table = self::table();
-        if ( $fresh || ! isset( self::$settings[ $table ] ) ) {
-            $value = $wpdb->get_var( "SELECT setting_value FROM {$table} WHERE setting_name = 'settings'" );
+        if ( $fresh || ! ( isset( self::$settings[ $table ] ) || isset( self::$unread[ $table ] ) ) ) {
+            $value = self::read( $table );
+            if ( $value === false ) {
+                self::$unread[ $table ] = true;
+                return self::$settings[ $table ] ?? self::defaults();
+            }
+            unset( self::$unread[ $table ] );
             $stored = is_string( $value ) ? json_decode( $value, true ) : null;
             $stored = is_array( $stored ) ? $stored : [];
             if ( ! isset( $stored['ttl_seconds'] ) && isset( $stored['ttl'] ) ) {
@@ -103,7 +114,28 @@ final class YSCacheSettingsRepo {
             unset( $stored['ttl'] );
             self::$settings[ $table ] = array_replace( self::defaults(), $stored );
         }
-        return self::$settings[ $table ];
+        return self::$settings[ $table ] ?? self::defaults();
+    }
+
+    /** get() 給的是網站的設定（還沒有存過時是預設值）。false：這次請求讀不到，給的只是預設值，存回去或照它關掉提前快取都不對。 */
+    public static function readable(): bool {
+        self::get();
+        return isset( self::$settings[ self::table() ] );
+    }
+
+    /**
+     * 資料表裡的設定；還沒有存過是 null，讀不到是 false。get_var() 分不出這兩種，沒有值時用 query() 再問一次：它在查詢失敗時回傳 false。
+     * 連線剛好斷掉時 wpdb 在下一次查詢會重新連線，這一次多半就讀到了。
+     */
+    private static function read( string $table ): string|false|null {
+        global $wpdb;
+        $query = "SELECT setting_value FROM {$table} WHERE setting_name = 'settings'";
+        $value = $wpdb->get_var( $query );
+        if ( $value !== null ) {
+            return (string) $value;
+        }
+        $found = $wpdb->query( $query );
+        return $found === false ? false : ( $found ? $wpdb->get_var() : null );
     }
 
     public static function legacyTtlToSeconds( $minutes ): int {

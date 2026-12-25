@@ -109,18 +109,31 @@ namespace {
         }
     }
 
-    /** 測試替身：設定資料表（$GLOBALS['rows']：名稱 => 內容）。設定類別是真的。 */
+    /** 測試替身：設定資料表（$GLOBALS['rows']：名稱 => 內容），接下來 $GLOBALS['failing'] 次查詢失敗。設定類別是真的。 */
     $GLOBALS['wpdb'] = new class() {
         public string $prefix = 'wp_';
+        private ?string $found = null;
 
         public function get_charset_collate(): string {
             return '';
         }
 
-        public function get_var( string $query ): ?string {
-            preg_match( "~SELECT (\\w+) FROM wp_ys_cache_settings WHERE setting_name = '(\\w+)'~", $query, $part );
-            $value = $GLOBALS['rows'][ $part[2] ] ?? null;
-            return $value === null || $part[1] === 'setting_value' ? $value : $part[2];
+        public function get_var( ?string $query = null ): ?string {
+            if ( $query !== null ) {
+                $this->query( $query );
+            }
+            return $this->found;
+        }
+
+        public function query( string $query ): int|false {
+            $this->found = null;
+            if ( ( $GLOBALS['failing'] ?? 0 ) > 0 ) {
+                $GLOBALS['failing']--;
+                return false;
+            }
+            preg_match( "~SELECT setting_value FROM wp_ys_cache_settings WHERE setting_name = '(\\w+)'~", $query, $part );
+            $this->found = $GLOBALS['rows'][ $part[1] ] ?? null;
+            return $this->found === null ? 0 : 1;
         }
 
         public function replace( string $table, array $row ): int {
@@ -267,6 +280,18 @@ namespace {
     $GLOBALS['others'] = [];
     YSCache::disable();
     expect_same( [ false, false ], $activate(), 'Saving the settings with the cache off counts' );
+
+    // 資料庫讀不到設定時啟用：不是第一次安裝。照第一次安裝處理的話，網站管理員關掉的快取會打開，設定也換成預設值。
+    foreach ( [ 'only at first' => 2, 'the whole time' => 99 ] as $label => $failing ) {
+        $rows = $GLOBALS['rows'];
+        foreach ( [ 'settings', 'unread' ] as $name ) {
+            ( new ReflectionProperty( YangSheep\Cache\Database\YSCacheSettingsRepo::class, $name ) )->setValue( null, [] );
+        }
+        $GLOBALS['failing'] = $failing;
+        expect_same( [ false, false ], $activate(), 'Settings that cannot be read are not a first install: ' . $label );
+        $GLOBALS['failing'] = 0;
+        expect_same( $rows, $GLOBALS['rows'], 'and they are kept: ' . $label );
+    }
 
     echo "Activation tests passed.\n";
 }

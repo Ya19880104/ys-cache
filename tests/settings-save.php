@@ -9,6 +9,7 @@
 // - 購物車有商品的 YS CART 訪客（serve_ys_cart_visitors）：預設關閉；也只在提前快取。
 // - 清除全站的紀錄（YSCacheClears，內容見 tests/clears.php）：按鈕、存設定、內容變更各記下自己的原因；只清單頁、只改整理的設定不算。
 //   設定頁列出來。
+// - 讀不到設定時不改寫：存檔、開啟、停用都不會用預設值蓋掉存著的設定，每個請求的檢查也不會把提前快取卸下。
 // - 「不要快取這個頁面」：不論從哪裡勾選，每個請求都會清掉那些頁面，CDN 只排一筆工作；自動清除關著也一樣（判斷本身見 tests/post-admin.php）。
 
 namespace YangSheep\Cache {
@@ -179,17 +180,33 @@ namespace {
         public string $prefix = 'wp_';
         public string $options = 'wp_options';
         public array $rows = [];
+        /** 接下來這麼多次讀取設定會失敗（資料庫忙、連線斷掉）；-1 是一直失敗。 */
+        public int $failing = 0;
+        private ?string $found = null;
 
-        public function get_var( $query ) {
-            return preg_match( "/setting_name = '(\w+)'/", (string) $query, $match ) === 1 ? ( $this->rows[ $match[1] ] ?? null ) : null;
+        /** 與 WordPress 相同：沒有這一列和查詢失敗都是 null；不給查詢時，回傳上一次 query() 找到的值。 */
+        public function get_var( $query = null ) {
+            if ( $query !== null ) {
+                $this->query( $query );
+            }
+            return $this->found;
         }
         public function replace( $table, $row ) {
             $this->rows[ $row['setting_name'] ] = $row['setting_value'];
             return 1;
         }
         public function prepare( $query, ...$args ) { return vsprintf( str_replace( '%s', "'%s'", $query ), $args ); }
-        // 只用來排入清除 CDN 的工作（YSCacheSettingsRepo::changePurgeRecord()）；其他寫入當成沒有改到資料。
+        // 讀取：找到幾列，失敗是 false。寫入只用來排入清除 CDN 的工作（YSCacheSettingsRepo::changePurgeRecord()）；其他寫入當成沒有改到資料。
         public function query( $query ) {
+            if ( preg_match( "/\ASELECT .*setting_name = '(\w+)'/s", (string) $query, $match ) === 1 ) {
+                $this->found = null;
+                if ( $match[1] === 'settings' && $this->failing !== 0 ) {
+                    $this->failing--;
+                    return false;
+                }
+                $this->found = $this->rows[ $match[1] ] ?? null;
+                return $this->found === null ? 0 : 1;
+            }
             if ( preg_match( "/\AINSERT IGNORE INTO wp_ys_cache_settings .*? VALUES \('(\w+)', '(.*)'\)\z/s", $query, $match ) !== 1 || isset( $this->rows[ $match[1] ] ) ) {
                 return 0;
             }
@@ -502,6 +519,73 @@ namespace {
         $GLOBALS['wpdb']->rows = $before;
     }
     YSCache::settings( true );
+
+    // 讀不到設定（資料庫忙、連線剛好斷掉）不是「還沒有設定」，這時手上的是預設值：照它存檔，沒送的設定（CDN 金鑰、排除規則）就不見了；
+    // 照它檢查 drop-in，這一個請求就把整站的提前快取關掉。
+    expect_same( [ true, true ], [ YSCache::save( [ 'enabled' => true, 'exclude_paths' => '/private/', 'providers' => [ 'cdn' => [ $layer ] ] ] ), YSCacheEarly::owned() ], 'settings that must not get lost' );
+    $stored = $wpdb->rows['settings'];
+    $pages = epoch();
+    // 一個新的請求：還沒有讀過設定，接下來 $failing 次讀取失敗（問「有沒有存過設定」的查詢也算）。
+    $request = static function ( int $failing ) use ( $wpdb ): void {
+        foreach ( [ 'settings', 'unread' ] as $name ) {
+            ( new ReflectionProperty( YSCacheSettingsRepo::class, $name ) )->setValue( null, [] );
+        }
+        $wpdb->failing = $failing;
+    };
+    // init：每個請求都檢查 drop-in。
+    $attached = static function (): bool {
+        foreach ( $GLOBALS['actions']['init'][1] as $callback ) {
+            $callback();
+        }
+        return YSCacheEarly::owned();
+    };
+    $request( 1 );
+    expect_same( [ '/private/', 1, true ], [ YSCache::settings()['exclude_paths'], count( YSCache::settings()['providers']['cdn'] ?? [] ), $attached() ], 'a read that fails once is tried again' );
+    $request( -1 );
+    expect_same( [ true, $pages ], [ $attached(), epoch() ], 'a request that cannot read the settings leaves the early cache alone' );
+    $request( -1 );
+    expect_same( [ false, true ], [ YSCacheSettingsRepo::readable(), YSCacheSettingsRepo::stored() ], 'asked first: they cannot be read, and that is not a new site' );
+    $request( 0 );
+    expect_same( [ true, true ], [ YSCacheSettingsRepo::readable(), YSCacheSettingsRepo::stored() ], 'asked first: they can be read' );
+    foreach ( [
+        'one setting' => static fn (): bool => YSCache::save( [ 'upkeep_hour' => 4 ] ),
+        'turning the cache on' => static fn (): bool => YSCache::enable(),
+        'the settings page' => static function (): bool {
+            $response = endpoint( [ YSCacheAdmin::class, 'save' ], [ 'settings' => addslashes( json_encode( [ 'upkeep_hour' => 4 ] ) ) ] );
+            expect_same( true, $response->ok || str_contains( $response->data['message'], 'could not be read' ), 'the settings page says why: ' . json_encode( $response->data ) );
+            return $response->ok;
+        },
+    ] as $label => $act ) {
+        $request( -1 );
+        expect_same( [ false, $stored, $pages ], [ $act(), $wpdb->rows['settings'], epoch() ], 'settings that cannot be read are not written over: ' . $label );
+        $request( 0 );
+        expect_same( [ true, '/private/', 1 ], [ $act(), YSCache::settings( true )['exclude_paths'], count( YSCache::settings()['providers']['cdn'] ?? [] ) ], 'and the next request keeps the others: ' . $label );
+        $wpdb->rows['settings'] = $stored;
+        $pages = epoch();
+    }
+    // 同一個請求先讀到了、重新讀取時才失敗：用先前讀到的。
+    $request( 0 );
+    YSCache::settings();
+    $wpdb->failing = -1;
+    expect_same( [ '/private/', true ], [ YSCache::settings( true )['exclude_paths'], YSCache::knownSettings() !== null ], 'an earlier read of this request is used when reading again fails' );
+    // 設定頁把畫面上的每一項都存回去：讀不到時不顯示表單。
+    $request( -1 );
+    ob_start();
+    YSCacheAdmin::render();
+    $page = (string) ob_get_clean();
+    expect_same( [ false, true ], [ str_contains( $page, '<form' ), str_contains( $page, 'could not be read' ) ], 'the settings page shows no form with defaults that could be saved' );
+    // 停用外掛：讀取器照樣卸下，設定留著。
+    $request( -1 );
+    expect_same( [ false, $stored, false ], [ YSCache::disable(), $wpdb->rows['settings'], YSCacheEarly::owned() ], 'switching the plugin off removes the reader and keeps the settings' );
+    // 還沒有存過設定和讀不到是兩回事。設定真的寫著關閉時，照樣卸下留著的 drop-in。
+    $request( 0 );
+    expect_same( [ true, true ], [ YSCache::save( [] ), YSCacheEarly::owned() ], 'attached again' );
+    $wpdb->rows['settings'] = json_encode( [ 'enabled' => false ] + json_decode( $stored, true ) );
+    $request( 0 );
+    expect_same( false, $attached(), 'settings that say off remove the reader' );
+    unset( $wpdb->rows['settings'] );
+    $request( 0 );
+    expect_same( [ false, false, true ], [ YSCacheSettingsRepo::stored(), YSCache::knownSettings()['enabled'] ?? null, YSCache::enable() ], 'a site without stored settings can turn the cache on' );
 
     // 命令列的 status：命令列有自己的 OPcache，顯示的是網頁上一次檢查記下的用量。
     ( new ReflectionProperty( YSCacheStorage::class, 'sapi' ) )->setValue( null, null );

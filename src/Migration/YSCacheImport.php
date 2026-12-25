@@ -312,10 +312,16 @@ final class YSCacheImport
         if (!is_array($source) || !$source) {
             return new WP_Error('settings', __('No compatible cache settings were found to import.', 'ys-cache'));
         }
+        $current = YSCache::settings(true);
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。
+        if (is_callable([YSCache::class, 'knownSettings']) && YSCache::knownSettings() === null) {
+            // 照預設值合併的話，存著的排除規則與 CDN 就不見了。
+            return new WP_Error('unreadable', __('The YS CACHE settings could not be read from the database, so nothing was changed. Try again in a moment.', 'ys-cache'));
+        }
         if ($kind === 'flyingpress') {
             // FlyingPress 還在運作，它的篩選器現在讀得到：flying_press_cache_include_cookies 由它自己的多幣別整合或網站程式填入；
             // flying_press_is_cacheable 一定有 FlyingPress 自己的整合，只看其他程式。
-            $migration = YSCacheImportSettings::convertFlyingPress($source, YSCache::settings(true), [
+            $migration = YSCacheImportSettings::convertFlyingPress($source, $current, [
                 'bunny' => self::bunnyCredentials(),
                 'verify_bunny' => [self::class, 'verifyBunny'],
                 'include_cookies' => has_filter('flying_press_cache_include_cookies') ? (array) apply_filters('flying_press_cache_include_cookies', []) : [],
@@ -325,7 +331,7 @@ final class YSCacheImport
                 return self::flyingPressRefusal($migration);
             }
         } else {
-            $migration = YSCacheImportSettings::convert($source, YSCache::settings(true));
+            $migration = YSCacheImportSettings::convert($source, $current);
         }
         if ($migration['unsupported'] || $migration['oversized']) {
             $names = self::ruleFields();

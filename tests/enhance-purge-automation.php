@@ -17,8 +17,15 @@ namespace YangSheep\Cache {
     }
 
     final class YSCache {
+        /** 測試替身：$GLOBALS['unreadable'] 是這次請求讀不到設定，與 YS CACHE 相同，settings() 給的是預設值。 */
         public static function settings( bool $fresh = false ): array {
-            return [ 'providers' => $GLOBALS['provider_settings'], 'auto_purge' => $GLOBALS['master_auto_purge'], 'enabled' => $GLOBALS['local_cache'] ];
+            $GLOBALS['fresh_reads'] += (int) $fresh;
+            return $GLOBALS['unreadable'] ? [ 'providers' => [], 'auto_purge' => true, 'enabled' => false ] :
+                [ 'providers' => $GLOBALS['provider_settings'], 'auto_purge' => $GLOBALS['master_auto_purge'], 'enabled' => $GLOBALS['local_cache'] ];
+        }
+
+        public static function knownSettings(): ?array {
+            return $GLOBALS['unreadable'] ? null : self::settings();
         }
 
         public static function purgeStockPages( array $urls, array $providers ): array {
@@ -192,7 +199,8 @@ namespace {
         $GLOBALS['now'] = 1700000000;
         $GLOBALS['uuid'] = 0;
         $GLOBALS['on_dispatch'] = null;
-        $GLOBALS['running_worker'] = false;
+        $GLOBALS['running_worker'] = $GLOBALS['unreadable'] = false;
+        $GLOBALS['fresh_reads'] = 0;
         $GLOBALS['master_auto_purge'] = true;
         $GLOBALS['local_cache'] = false;
         $GLOBALS['stock_batch_limit'] = 100;
@@ -304,6 +312,20 @@ namespace {
     $master_auto_purge = false;
     run_worker();
     verify( $dispatched === [ 'mutation-1' ] && ! pending(), 'disabling automatic purges cancels a pending retry' );
+
+    // 讀不到設定（資料庫忙）：預設值裡沒有 CDN，照它判斷會把工作刪掉，CDN 就一直送出舊頁面。工作留著，一分鐘內再試。
+    $settings = prepare_fixture();
+    $responses = [ [ 'status' => 'ok', 'http' => 204 ] ];
+    content_change( $settings );
+    $queued = pending();
+    $unreadable = true;
+    $fresh_reads = 0;
+    run_worker();
+    verify( $fresh_reads > 0, 'the worker reads the settings again, others may have changed them' );
+    verify( $dispatched === [] && pending() === $queued && min( array_column( $scheduled, 'when' ) ) - $now <= 60, 'settings that cannot be read keep the purge for a run soon after' );
+    $unreadable = false;
+    run_worker();
+    verify( $dispatched === [ 'mutation-1' ] && ! pending(), 'the kept purge runs once the settings can be read' );
 
     $settings = prepare_fixture();
     $responses = [ [ 'status' => 'error', 'http' => 403 ] ];

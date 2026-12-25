@@ -3,9 +3,15 @@
 namespace YangSheep\Cache {
     final class YSCache
     {
+        /** 測試替身：$GLOBALS['unreadable'] 是資料庫讀不到設定，與 YS CACHE 相同，settings() 給的是預設值。 */
         public static function settings(bool $fresh = false): array
         {
-            return $GLOBALS['cache_settings'];
+            return empty($GLOBALS['unreadable']) ? $GLOBALS['cache_settings'] : ['enabled' => false];
+        }
+
+        public static function knownSettings(): ?array
+        {
+            return empty($GLOBALS['unreadable']) ? self::settings() : null;
         }
 
         public static function enable(array $settings, ?string $migrationId = null): bool
@@ -791,6 +797,19 @@ namespace {
     do_action(RECOVERY_EVENT);
     verify(is_plugin_active(FP_FILE) && !YSCacheImport::pending() && YSCacheImport::lastResult()['state'] === 'restored' && !$cache_settings['enabled'],
         'the rollback turns FlyingPress back on');
+
+    // 讀不到 YS CACHE 存著的設定（資料庫忙）：不開始匯入。照預設值合併的話，存著的排除規則與 CDN 就不見了。
+    foreach (['fixture' => SOURCE_PLUGIN_FILE, 'fp_fixture' => FP_FILE] as $prepare => $source) {
+        $prepare();
+        $cache_settings['exclude_paths'] = '/existing/';
+        $GLOBALS['unreadable'] = true;
+        $result = YSCacheImport::migrate();
+        $GLOBALS['unreadable'] = false;
+        verify(is_wp_error($result) && $result->code === 'unreadable' && str_contains($result->message, 'could not be read') && !$events && !YSCacheImport::pending()
+            && is_plugin_active($source) && $cache_settings === ['enabled' => false, 'exclude_paths' => '/existing/'], 'settings that cannot be read stop the import before anything changes: ' . $source);
+        $result = YSCacheImport::migrate();
+        verify(!is_wp_error($result) && str_starts_with($cache_settings['exclude_paths'], "/existing/\n"), 'trying again keeps the stored rules: ' . $source);
+    }
 
     // 第一次安裝與重新啟用（YSCache::activate()，見 tests/activation.php）：沒有啟用中的 WP Rocket 或 FlyingPress 時才直接開啟快取；有的話交給自動移轉。
     // 停用中的 FlyingPress 不算（不會自動移轉，也不擋開啟）。
