@@ -13,12 +13,15 @@ defined( 'ABSPATH' ) || exit;
 final class YSCacheEarlyRequest {
     public const PRELOAD_HEADER = 'HTTP_X_YS_CACHE_PRELOAD';
 
-    /** 不影響頁面內容的追蹤參數（取自 WP Rocket 3.24 dynamic-lists，再補上常見廣告平台）。 */
+    /**
+     * 不影響頁面內容的追蹤參數（取自 WP Rocket 3.24 dynamic-lists，再補上常見廣告平台），都是小寫。openExternalBrowser、openInAppBrowser 由 LINE 的 App
+     * 讀，決定用哪個瀏覽器打開連結；_ly_ 開頭的是 Yahoo! JAPAN 搜尋廣告自動加上的點擊編號。
+     */
     public const IGNORED_PARAMS = [
-        '_bta_c', '_bta_tid', '_ga', '_gl', '_hsenc', '_hsmi', '_ke', '_kx', '_sc', '_se', 'adgroupid', 'adid',
+        '_bta_c', '_bta_tid', '_ga', '_gl', '_hsenc', '_hsmi', '_ke', '_kx', '_ly_c', '_ly_r', '_ly_rt', '_ly_src', '_sc', '_se', 'adgroupid', 'adid',
         'campaignid', 'dclid', 'dm_i', 'ef_id', 'epik', 'fb_action_ids', 'fb_action_types', 'fb_source', 'fbadid', 'fbclid',
         'gad', 'gad_campaignid', 'gad_source', 'gadid', 'gbraid', 'gclid', 'gclsrc', 'gdffi', 'gdfms', 'gdftrk', 'igshid',
-        'irclickid', 'li_fat_id', 'mc_cid', 'mc_eid', 'mibextid', 'mkwid', 'msclkid', 'pcrid', 'rdt_cid', 'redirect_log_mongo_id',
+        'irclickid', 'li_fat_id', 'mc_cid', 'mc_eid', 'mibextid', 'mkwid', 'msclkid', 'openexternalbrowser', 'openinappbrowser', 'pcrid', 'rdt_cid', 'redirect_log_mongo_id',
         'redirect_mongo_id', 's_kwcid', 'sb_referer_host', 'sccid', 'srsltid', 'sscid', 'ssp_iaba', 'ssp_iabi', 'ttclid',
         'twclid', 'usqp', 'vgo_ee', 'wbraid', 'wickedid', 'yclid',
     ];

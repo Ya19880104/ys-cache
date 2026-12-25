@@ -470,6 +470,10 @@ function check( $actual, $expected, $label ) {
 function request( string $address, string $path, array $headers = [], string $method = 'GET' ): array {
     $context = stream_context_create( [ 'http' => [ 'method' => $method, 'header' => $headers, 'timeout' => 5 ] ] );
     $body = @file_get_contents( 'http://' . $address . $path, false, $context );
+    // 中斷的頁面沒有標頭，看起來和「照規則沒有送」一樣。
+    if ( str_contains( (string) $body, 'Fatal error' ) ) {
+        throw new RuntimeException( $path . ":\n" . strip_tags( (string) $body ) );
+    }
     $received = [];
     $lines = function_exists( 'http_get_last_response_headers' ) ? http_get_last_response_headers() : ( $http_response_header ?? [] );
     foreach ( $lines ?? [] as $line ) {

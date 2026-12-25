@@ -63,6 +63,10 @@ foreach ( [
     '?ttclid=1&_gl=1*abc' => [ 'ttclid=1', '_gl=1*abc' ],
     '?&utm_source=a+b&' => [ 'utm_source=a+b' ],
     '?utm%5Fsource=x' => [ 'utm%5Fsource=x' ],
+    // LINE 的 App 自己讀的參數：用外部瀏覽器打開連結。Yahoo! JAPAN 搜尋廣告自動加在網址後面的點擊編號。
+    '?openExternalBrowser=1' => [ 'openExternalBrowser=1' ],
+    '?openInAppBrowser=0&utm_source=line' => [ 'openInAppBrowser=0', 'utm_source=line' ],
+    '?_ly_c=TPi1&_ly_r=a&_ly_rt=b&_ly_src=c' => [ '_ly_c=TPi1', '_ly_r=a', '_ly_rt=b', '_ly_src=c' ],
 ] as $query => $strip ) {
     $tracked = $hit( array_replace( $request, [ 'REQUEST_URI' => '/product/starset/' . $query ] ) );
     // 前後的空段落一起標記，讀取器交回 WordPress 前連同追蹤參數一起拿掉。

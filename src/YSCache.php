@@ -1943,15 +1943,27 @@ final class YSCache {
 
     /**
      * 不帶查詢字串、沒有訪客 cookie、不在排除清單裡的 GET 或 HEAD：回傳訪客的網址，否則是 null。只看請求本身與設定，外掛一載入就能判斷
-     * （expectSharedRender()）。
+     * （expectSharedRender()）。$tracked：改看查詢字串只有追蹤參數（或是空的）的請求，回傳拿掉它們的網址。
      */
-    private static function plainRequest( array $settings ): ?string {
+    private static function plainRequest( array $settings, bool $tracked = false ): ?string {
         // 排除路徑、公開表單路徑與本機快取鍵都以訪客請求的網址解讀（與早期讀取器、earlyEligible() 一致）。
         $uri = self::visitorUri();
+        if ( $tracked ) {
+            [ $uri, $query ] = array_pad( explode( '?', $uri, 2 ), 2, null );
+            $parts = $query === null ? null : YSCacheEarlyRequest::queryParts( $query, [ 'ignore_params' => YSCacheEarly::config( $settings )['ignore_params'] ] );
+            if ( $parts === null || $parts['query'] !== '' ) {
+                return null;
+            }
+            // 伺服器的轉寫規則或外掛另外放進 $_GET 的參數，網址上看不到。
+            parse_str( $query, $sent );
+            if ( array_diff_key( $_GET, $sent ) !== [] ) {
+                return null;
+            }
+        }
         $method = $_SERVER['REQUEST_METHOD'] ?? '';
         if ( ! in_array( $method, [ 'GET', 'HEAD' ], true ) || empty( $uri ) || strlen( $uri ) > 2048 ||
             strpos( $uri, '/' ) !== 0 || strpos( $uri, '//' ) !== false || strpbrk( $uri, "?#\\\r\n" ) !== false ||
-            ! empty( $_GET ) || ! empty( $_SERVER['QUERY_STRING'] ) || ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) ||
+            ( ! $tracked && ( ! empty( $_GET ) || ! empty( $_SERVER['QUERY_STRING'] ) ) ) || ! empty( $_SERVER['HTTP_AUTHORIZATION'] ) ||
             ! empty( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) || isset( $_SERVER['PHP_AUTH_USER'] ) ||
             ! empty( $_SERVER['HTTP_RANGE'] ) || ! empty( $_SERVER['HTTP_ORIGIN'] ) ||
             ! empty( $_SERVER['HTTP_X_REQUESTED_WITH'] ) || ! empty( $_SERVER['HTTP_X_WP_NONCE'] ) ||
@@ -1984,8 +1996,8 @@ final class YSCache {
         return empty( $_COOKIE ) && ! empty( $_SERVER['HTTP_COOKIE'] ) ? null : $uri;
     }
 
-    private static function cachePath( array $settings, bool &$localContactForm ): ?string {
-        $uri = self::plainRequest( $settings );
+    private static function cachePath( array $settings, bool &$localContactForm, bool $tracked = false ): ?string {
+        $uri = self::plainRequest( $settings, $tracked );
         if ( $uri === null || self::isNeverCachePost() ) {
             return null;
         }
@@ -2134,6 +2146,11 @@ final class YSCache {
 
         $localContactForm = false;
         $path = self::cachePath( $settings, $localContactForm );
+        // 只帶追蹤參數：有乾淨網址的副本就送出，沒有時不寫入（這一頁是帶著參數產生的）。公開表單頁除外：表單可能讀取這些參數。
+        $tracked = $path === null && self::usesLocalHtml( $settings ) && ! self::publicFormPath( $settings );
+        if ( $tracked ) {
+            $path = self::cachePath( $settings, $localContactForm, true );
+        }
         if ( $path === null || $this->privateResponse || is_user_logged_in() || is_404() || is_search() ||
             ( is_singular() && post_password_required() ) ) {
             $this->excludeLiteSpeedResponse();
@@ -2154,6 +2171,8 @@ final class YSCache {
             $this->excludeLiteSpeedResponse();
             self::sendPrivateNoStore();
         }
+        // CDN 以整個網址分頁，清除時清不到帶參數的網址。
+        $this->edgeHtml = $this->edgeHtml && ! $tracked;
         $delegated = self::delegatesHtml( $settings );
         $local = self::usesLocalHtml( $settings );
         // 語言網域（TranslatePress Multiple Domains）的網址清除時只清本機的路徑群組，不送 Nginx、YS CLOUD、LiteSpeed 或 CDN：
@@ -2241,6 +2260,10 @@ final class YSCache {
             return YS_CACHE_DIR . 'templates/cached-page.php';
         }
 
+        if ( $tracked ) {
+            $this->captureAssets( $settings['providers'] );
+            return $template;
+        }
         if ( $_SERVER['REQUEST_METHOD'] === 'HEAD' ) {
             return $template;
         }

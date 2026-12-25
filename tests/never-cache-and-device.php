@@ -42,7 +42,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         public function __construct( public int $ID, public string $post_type = 'post', public string $post_content = '' ) {}
     }
 
-    function is_admin() { return isset( $_SERVER['HTTP_X_FIXTURE_ADMIN'] ); }
+    function is_admin() { return $GLOBALS['fixture_admin'] ?? false; }
     function wp_doing_cron() { return false; }
     function is_multisite() { return false; }
     function is_ssl() { return ( $_SERVER['HTTPS'] ?? '' ) === 'on'; }
@@ -182,6 +182,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         'early' => $mode === 'early',
         'share_devices' => isset( $_SERVER['HTTP_X_FIXTURE_SHARE'] ),
         'exclude_paths' => '/excluded/*',
+        'ignore_params' => 'my_ref',
         'public_cf7_paths' => "/public-form/\n/public-form-proxy/",
         'providers' => [
             'nginx' => [ 'enabled' => $mode === 'nginx', 'rules_verified' => true ],
@@ -240,6 +241,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
             ob_end_flush();
         }
     } );
+    // 伺服器規則或外掛放進 $_GET、網址上沒有的參數。
+    if ( isset( $_SERVER['HTTP_X_FIXTURE_EXTRA_GET'] ) ) {
+        $_GET['lang'] = 'en';
+    }
     // 佈景的 functions.php、init、主查詢（pre_get_posts）與 wp 階段的程式問到的裝置。
     $seen = [ wp_is_mobile() ? 'P' : 'D' ];
     // 別的外掛載入時就決定這次請求不要快取。
@@ -274,7 +279,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     $cache->captureGeneration();
     $seen[] = wp_is_mobile() ? 'P' : 'D';
     $cache->reviewSharedRender();
+    // 後台的文章列表也會觸發 wp。只有這一段算後台：這支測試沒有準備後台畫面要用的函式。
+    $GLOBALS['fixture_admin'] = isset( $_SERVER['HTTP_X_FIXTURE_ADMIN'] );
     $cache->protectCartHeaders();
+    $GLOBALS['fixture_admin'] = false;
     $seen[] = wp_is_mobile() ? 'P' : 'D';
     // 別的外掛在 template_redirect 才決定這一頁不要快取。
     if ( isset( $_SERVER['HTTP_X_FIXTURE_LATE_NOCACHE'] ) ) {
@@ -357,6 +365,10 @@ function http_get( string $address, string $path, array $headers = [] ): array {
     $headerText = implode( "\r\n", array_merge( [ 'Host: store.example.test', 'Connection: close' ], $headers ) ) . "\r\n";
     $ctx = stream_context_create( [ 'http' => [ 'method' => 'GET', 'header' => $headerText, 'ignore_errors' => true, 'timeout' => 5 ] ] );
     $body = (string) file_get_contents( 'http://' . $address . $path, false, $ctx );
+    // 中斷的頁面沒有標頭，看起來和「照規則沒有送」一樣。
+    if ( str_contains( $body, 'Fatal error' ) ) {
+        throw new RuntimeException( $path . ' (' . implode( ', ', $headers ) . "):\n" . strip_tags( $body ) );
+    }
     $parsed = [];
     foreach ( $http_response_header ?? [] as $line ) {
         if ( str_contains( $line, ':' ) ) {
@@ -500,6 +512,32 @@ expect_same( [ 'HIT', true ], [ $hm2['x-ys-cache'] ?? '', str_contains( $m2, 'PP
 
 [ $d3, $hd3 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
 expect_same( [ 'HIT', true ], [ $hd3['x-ys-cache'] ?? '', str_contains( $d3, 'DDDD DESKTOP-VIEW:/local-device/' ) ], 'Desktop cache remains separate from phone cache' );
+
+// ===== 追蹤參數：WordPress 內的快取 =====
+// 只帶追蹤參數的訪客收到乾淨網址的副本。他先來時不寫入：那一頁是帶著他的參數產生的。
+$visit = static function ( string $path, array $headers = [], int $post = 99 ) use ( $address ): string {
+    [ $body, $h ] = http_get( $address, $path, [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: ' . $post, ...$headers ] );
+    expect_same( true, str_contains( $body, '</main>' ), $path . ' is a whole page' );
+    return $h['x-ys-cache'] ?? '';
+};
+expect_same( [ 'BYPASS', 'BYPASS', 'MISS', 'HIT' ], [ $visit( '/tracked/?utm_source=line' ), $visit( '/tracked/?utm_source=line' ), $visit( '/tracked/' ), $visit( '/tracked/' ) ], 'A tracked visit is not stored' );
+foreach ( [ '?utm_source=line&utm_campaign=x', '?fbclid=IwAR0abc', '?openExternalBrowser=1', '?', '?&gclid=1', '?my_ref=7' ] as $query ) {
+    expect_same( 'HIT', $visit( '/tracked/' . $query ), 'A tracked visit gets the stored page: ' . $query );
+}
+// 其他參數、別人的標頭與 cookie、手機、排除的路徑照舊。
+foreach ( [ 'another parameter' => [ '/tracked/?color=red', [] ], 'a tracked address with another parameter' => [ '/tracked/?utm_source=line&page=2', [] ], 'a cart' => [ '/tracked/?fbclid=1', [ 'Cookie: woocommerce_items_in_cart=1' ] ],
+    'a phone without a copy' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Phone: 1' ] ], 'an excluded path' => [ '/excluded/page/?fbclid=1', [] ], 'a page that is never cached' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Never-Cache: 1' ], 42 ],
+    'a parameter that only PHP sees' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Extra-Get: 1' ] ], 'the same at the clean address' => [ '/tracked/', [ 'X-Fixture-Extra-Get: 1' ] ] ] as $what => $request ) {
+    expect_same( false, $visit( ...$request ) === 'HIT', 'Not for ' . $what );
+}
+expect_same( 'HIT', $visit( '/tracked/' ), 'The stored page is still there' );
+$visit( '/public-form/' );
+expect_same( [ 'HIT', 'BYPASS' ], [ $visit( '/public-form/' ), $visit( '/public-form/?utm_source=line' ) ], 'A form may read the parameters' );
+// CDN 與伺服器快取以整個網址分頁，清除時清不到帶參數的網址：不把這種回應交給它們。
+[ , $h ] = http_get( $address, '/tracked-edge/', [ 'X-Fixture-Mode: edge', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
+expect_same( true, str_contains( $h['cache-control'] ?? '', 's-maxage=' ), 'The clean address goes to the CDN' );
+[ , $h ] = http_get( $address, '/tracked-edge/?fbclid=1', [ 'X-Fixture-Mode: edge', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );
+expect_same( [ 'HIT', false ], [ $h['x-ys-cache'] ?? '', str_contains( $h['cache-control'] ?? '', 's-maxage=' ) ], 'The tracked address does not' );
 
 // ===== 電腦與手機共用一份（share_devices）=====
 // 共用的那一份是電腦版：手機訪客先來時，佈景與外掛問 wp_is_mobile() 也得到「不是手機」，存下的內容才不會隨第一個訪客而變。
