@@ -1,6 +1,6 @@
 <?php
 /**
- * Restore the shared parent label even when an older normalizer loaded first.
+ * 與 ys-cart-blocksy 1.2.5／1.2.6 內附 Hub client 2.0.8 同名的相容類別。
  *
  * @package YangSheep\PluginHubClient\Admin
  */
@@ -11,35 +11,26 @@ if ( ! defined( 'ABSPATH' ) ) {
     exit;
 }
 
+/**
+ * blocksy 內附的 2.0.8 在載入檔守門前做這件事：類別不存在才 require 自己的這支，然後呼叫 register()；
+ * 它那一版會在 admin_menu 最後把頂層改成「YS Plugin」。
+ *
+ * 本版的載入檔先宣告同名類別，blocksy 那一份就不會載入；它呼叫的 register() 轉給 YSToolboxLabelPass，
+ * 名稱照「YS 工具箱」。blocksy 先載入時這支不會被用到，由 YSToolboxLabelPass 在它之後改回來。
+ */
 final class YSToolboxBrandingCompatibility {
 
-    private static bool $registered = false;
-
+    /**
+     * blocksy 2.0.8 載入檔呼叫的入口：只註冊名稱校正（重複呼叫不會多註冊）。
+     */
     public static function register(): void {
-        if ( self::$registered ) {
-            return;
-        }
-
-        self::$registered = true;
-        // The entry registers the existing normalizer first. WordPress runs
-        // callbacks at the same priority in registration order.
-        add_action( 'admin_menu', array( self::class, 'normalize_label' ), PHP_INT_MAX );
+        YSToolboxLabelPass::register();
     }
 
+    /**
+     * 與 blocksy 2.0.8 同名的公開方法，行為改成名稱校正。
+     */
     public static function normalize_label(): void {
-        global $menu;
-
-        if ( ! is_array( $menu ) ) {
-            return;
-        }
-
-        foreach ( $menu as &$item ) {
-            if ( is_array( $item ) && 'ys-toolbox' === ( $item[2] ?? '' ) ) {
-                $item[0] = esc_html__( 'YS Plugin', 'ys-plugin-hub-client' );
-                $item[3] = esc_html__( 'YS Plugin', 'ys-plugin-hub-client' );
-                break;
-            }
-        }
-        unset( $item );
+        YSToolboxLabelPass::apply();
     }
 }
