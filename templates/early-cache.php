@@ -125,7 +125,13 @@ return static function ( $config = null ): void {
     // 拿掉的段落記在 YS_CACHE_STRIPPED_QUERY：轉址時補回，寫入前也確認頁面沒有從其他來源印出這些值。
     // 查詢字串的空段落（/foo/?、?&&）一起拿掉，存進去的頁面不會印出這些多餘的符號。
     // 不會寫入的請求（排除路徑、公開表單路徑、帶寫入端不接受的 cookie、另外快取的參數是編碼過的別名寫法）原樣交給 WordPress。
+    // 購物車有商品的 YS CART 訪客（carts）也是：為他們產生的頁面一律不存，所以不整理網址，也不開輸出緩衝。
     $handoff = static function ( string $reason ) use ( $quietSession, $remember, $request, $config ): void {
+        if ( ! empty( $request['carts'] ) ) {
+            $remember();
+            header( 'X-YS-Cache-Early: ' . $reason );
+            return;
+        }
         $quietSession();
         $stripped = ( ! empty( $request['strip'] ) || ! empty( $request['tidy'] ) ) && empty( $request['alias'] )
             && YSCacheEarlyRequest::strippable( $_SERVER, $_COOKIE, $config, (string) $request['path'] )
@@ -174,11 +180,9 @@ return static function ( $config = null ): void {
         $handoff( 'miss' );
         return;
     }
-    // 購物車有商品的 YS CART 訪客（帶著有效的記號）：只送 YS CART 說可以給他們看的副本，件數由頁首的腳本印。其他副本交給 WordPress；
-    // 為他渲染的頁面不寫入，所以不整理網址，也不開輸出緩衝。
+    // 購物車有商品的 YS CART 訪客（帶著有效的記號）：只送 YS CART 說可以給他們看的副本，件數由頁首的腳本印。其他副本交給 WordPress。
     if ( ! empty( $request['carts'] ) && empty( $entry['carts'] ) ) {
-        $remember();
-        header( 'X-YS-Cache-Early: cookie' );
+        $handoff( 'cart' );
         return;
     }
     // 依請求的類型協商的頁面（Vary: Accept 或 Content-Type，例如 ActivityPub 的作者頁與文章）：JSON、XML 請求由外掛回它自己的格式，

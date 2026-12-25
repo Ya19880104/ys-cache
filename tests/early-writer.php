@@ -137,6 +137,10 @@ namespace {
             if ( $hook === 'ys_ec_page_cache_cart_visitors' && isset( $_SERVER['HTTP_X_FIXTURE_SHOPPERS'] ) ) {
                 return $_SERVER['HTTP_X_FIXTURE_SHOPPERS'] === 'throw' ? throw new Error( 'fixture: YS CART failed' ) : [ 'yes' => true, 'word' => 'yes' ][ $_SERVER['HTTP_X_FIXTURE_SHOPPERS'] ] ?? $value;
             }
+            // 網站放寬寫入端接受的 cookie。
+            if ( $hook === 'ys_cache_writer_cookie_prefixes' && isset( $_SERVER['HTTP_X_FIXTURE_WRITER_PREFIX'] ) ) {
+                return [ ...$value, $_SERVER['HTTP_X_FIXTURE_WRITER_PREFIX'] ];
+            }
             // 網站開啟 Fluent Forms 的 nonce 驗證。
             if ( $hook === 'fluentform/nonce_verify' ) {
                 return isset( $_SERVER['HTTP_X_FIXTURE_VERIFY_FORMS'] ) ? true : $value;
@@ -1422,7 +1426,8 @@ namespace {
         } elseif ( $path === '/fluent-form/' ) {
             echo fixture_page( '<form data-form_id="3" id="fluentform_3" class="frm-fluent-form"><input type="hidden" name="_fluentform_3_fluentformnonce" value="a1b2c3d4e5"></form>' );
         } elseif ( str_starts_with( $path, '/for-shoppers' ) ) {
-            echo fixture_page( ( str_contains( $path, 'no-script' ) ? '' : '<script>window.ysEcCartPage={"owner":""}</script>' ) . '<p>商品</p>' );
+            // 有工作階段的訪客，PHP 印出他的件數。
+            echo fixture_page( ( str_contains( $path, 'no-script' ) ? '' : '<script>window.ysEcCartPage={"owner":""}</script>' ) . '<p>商品</p><p>' . ( isset( $_COOKIE['ys_ec_session'] ) ? 2 : 0 ) . ' 件</p>' );
         } elseif ( $path === '/form-ip/' ) {
             echo fixture_page( '<form class="wpforms-form"><input type="hidden" name="ip" value="' . htmlspecialchars( (string) ( $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '' ) ) . '"></form>' );
         } elseif ( $path === '/session-token/' ) {
@@ -1678,7 +1683,7 @@ namespace {
     mkdir( $root . '/public/wp-content', 0700, true );
     mkdir( $root . '/storage', 0700 );
     file_put_contents( $root . '/db.json', json_encode( [ 'generation' => '1', 'settings' => json_encode( [
-        'enabled' => true, 'early' => true, 'auto_detect' => false, 'auto_purge' => true, 'ttl_seconds' => 36000,
+        'enabled' => true, 'early' => true, 'auto_detect' => false, 'auto_purge' => true, 'ttl_seconds' => 36000, 'serve_ys_cart_visitors' => true,
         'exclude_paths' => "/private-page/\n/全部商品/*", 'public_cf7_paths' => '/contact/', 'providers' => [], 'assets' => [], 'cache_query_params' => "color\nBad Name\nv\nrev",
         'ttl_paths' => "/清潔用品/* 60",
     ] ) ] ) );
@@ -2406,13 +2411,22 @@ namespace {
         }
         $bypassed( $fetch( '/ys-cart-session-header/', [ 'Cookie: ' . $marked[0] ] ), 'A session without the marker' );
 
-        // 購物車有商品的訪客能不能看這一份，由 YS CART 決定（ys_ec_page_cache_cart_visitors），頁面上也要有它更新件數的腳本。不論設定開不開都記下來：
-        // 之後打開設定，已經存好的頁面馬上能用。它的回呼出錯時頁面照常存，只是不給他們看。
+        // 購物車有商品的訪客能不能看這一份，由 YS CART 決定（ys_ec_page_cache_cart_visitors），頁面上也要有它更新件數的腳本。記的是這一頁本身的事，
+        // 與設定開不開無關。它的回呼出錯時頁面照常存，只是不給他們看。
         foreach ( [ '/for-shoppers-yes/' => [ 'yes', true ], '/for-shoppers-old/' => [ '', false ], '/for-shoppers-word/' => [ 'word', false ], '/for-shoppers-no-script/' => [ 'yes', false ],
             '/for-shoppers-throw/' => [ 'throw', false ] ] as $path => [ $says, $expected ] ) {
             $first = $fetch( $path, $says === '' ? [] : [ 'X-Fixture-Shoppers: ' . $says ] );
             expect_same( [ 'MISS', $expected ], [ $header( $first, 'x-ys-cache' ), $stored( $path )['carts'] ?? null ], 'Which copies shoppers may get: ' . $path );
         }
+        // 從讀取到寫入走一遍（這裡的設定是開著的）：為有商品的訪客產生的頁面印著他的件數，一律不存，網站用篩選器加了 ys_ec_ 也一樣。別人存好之後，
+        // 他拿到的是同一份。
+        $shopper = [ 'Cookie: _ga=GA1.1.1.1; ys_ec_session=0f0e0d0c0b0a09080706050403020100; ys_ec_cart_mark=a1b2c3d4e5f60718.1798076626123.2', 'X-Fixture-Shoppers: yes' ];
+        $count = static fn ( array $response ): array => [ $header( $response, 'x-ys-cache' ), $header( $response, 'x-ys-cache-early' ), preg_match( '~<p>(\d) 件</p>~', $response['body'], $items ) ? $items[1] : null ];
+        foreach ( [ 'as usual' => [], 'also when the site allows its cookies' => [ 'X-Fixture-Writer-Prefix: ys_ec_' ] ] as $case => $site ) {
+            expect_same( [ [ 'BYPASS', 'miss', '2' ], null ], [ $count( $fetch( '/for-shoppers-flow/', [ ...$shopper, ...$site ] ) ), $stored( '/for-shoppers-flow/' ) ], 'A page that was made for a shopper is not stored: ' . $case );
+        }
+        expect_same( [ 'MISS', 'miss', '0' ], $count( $fetch( '/for-shoppers-flow/', [ 'X-Fixture-Shoppers: yes' ] ) ), 'Another visitor fills the cache' );
+        expect_same( [ [ 'HIT', '', '0' ], [ 'HIT', '', '0' ] ], [ $count( $fetch( '/for-shoppers-flow/', $shopper ) ), $count( $fetch( '/for-shoppers-flow/' ) ) ], 'The shopper gets the same copy as everyone else' );
 
         // 請求帶來的訪客身分印在頁面上時不寫入；沒有這些值的渲染（無 cookie 的訪客或預載）照常寫入。
         $bypassed( $fetch( '/form-identity/', [ 'Cookie: _ga=GA1.1.111111111.1700000000' ] ), 'A form that prints the visitor\'s analytics cookie' );

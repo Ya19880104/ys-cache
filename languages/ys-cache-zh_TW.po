@@ -1221,8 +1221,8 @@ msgid "Serve cached pages before WordPress loads"
 msgstr "在 WordPress 載入前送出快取頁面"
 
 #, php-format
-msgid "Covers all public pages. Logged-in users and visitors with a YS CART cart, wishlist, currency selection, or saved comment details still go to WordPress. WooCommerce shoppers with items in the cart follow the option below. Tracking parameters such as %s are ignored. Desktop and phone versions are cached separately."
-msgstr "適用所有公開頁面。已登入的使用者，以及有 YS CART 購物車、願望清單、幣別選擇或已儲存留言者資料的訪客，仍由 WordPress 處理；WooCommerce 購物車內有商品的顧客依下方選項。會忽略 %s 等追蹤參數。桌機與手機版本分開快取。"
+msgid "Covers all public pages. Logged-in users and visitors with a wishlist, currency selection, or saved comment details still go to WordPress. Shoppers with items in the cart follow the options below. Tracking parameters such as %s are ignored. Desktop and phone versions are cached separately."
+msgstr "適用所有公開頁面。已登入的使用者，以及有願望清單、幣別選擇或已儲存留言者資料的訪客，仍由 WordPress 處理；購物車內有商品的訪客依下方選項。會忽略 %s 等追蹤參數。桌機與手機版本分開快取。"
 
 msgid "The early cache is not running. It requires HTTPS, WP_CACHE enabled in wp-config.php, a single-site installation, and an advanced-cache.php file that YS CACHE can manage. It also stays off while a CDN layer caches HTML or TranslatePress automatic language detection is active."
 msgstr "提前快取目前未運作。需使用 HTTPS、在 wp-config.php 啟用 WP_CACHE、單站 WordPress，以及可由 YS CACHE 管理的 advanced-cache.php。CDN 層快取 HTML 或啟用 TranslatePress 自動語言偵測時，也會維持停用。"
@@ -2157,11 +2157,11 @@ msgstr "預設關閉。搜尋很慢的網站可以開啟：每組字詞各存一
 
 #: templates/admin/settings.php
 msgid "Serve cached pages to YS CART shoppers with items in the cart"
-msgstr "YS CART 購物車有商品的訪客也送快取頁面"
+msgstr "對 YS CART 購物車內有商品的訪客也送出快取頁面"
 
 #: templates/admin/settings.php
-msgid "Off by default. Requires YS CART 3.0.7 or later, which updates the number of items in the browser and loads the cart when it is opened. Pages for which YS CART does not allow this, and the cart, checkout and account pages, are still rendered for every shopper. Pages rendered for these shoppers are never stored."
-msgstr "預設關閉。需要 YS CART 3.0.7 以上：件數由瀏覽器更新，打開購物車時才載入商品。YS CART 不允許的頁面，以及購物車、結帳與帳戶頁，仍然由 WordPress 替每位訪客產生。為這些訪客產生的頁面一律不存。"
+msgid "Off by default. Requires YS CART 3.0.7 or later, which updates the number of items in the browser and loads the cart when it is opened. While YS CART does not allow it, for example because YS CART or its theme add-on is too old, the option has no effect. Cart, checkout and account pages are never cached, and pages rendered for these shoppers are never stored. Leave it off if the theme or another plugin shows cart-dependent prices or messages on other pages."
+msgstr "預設關閉。需要 YS CART 3.0.7 以上：件數由瀏覽器更新，打開購物車時才載入商品。YS CART 不允許時（例如 YS CART 或佈景主題的附加外掛太舊），這個選項沒有作用。購物車、結帳與帳戶頁一律不快取，也不會存下為這些訪客產生的頁面。佈景主題或其他外掛會在一般頁面顯示隨購物車變動的價格或訊息時，請保持關閉。"
 
 #: templates/admin/settings.php:318
 msgid "Use one copy of each page for computers and phones"

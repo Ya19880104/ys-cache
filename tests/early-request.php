@@ -415,6 +415,12 @@ expect_same( [ 'd', null ], [ $hit( $request, [ 'ys_ec_cart_mark' => $shopper['y
     'A mark without a session changes nothing' );
 expect_same( [ null, null ], [ Request::writerPath( $request, $shopper, $markConfig ), Request::writerPath( $request, [ 'ys_ec_cart_mark' => $shopper['ys_ec_cart_mark'] ], $markConfig ) ],
     'A page that was made for a shopper is never stored' );
+// 讀取的兩個例外（帶有效記號的、確認過是空的工作階段）只能讀。網站用 ys_cache_writer_cookie_prefixes 加了 ys_ec_ 也一樣：YS CART 把工作階段與
+// 件數印在頁面裡，存下來就送給每一位訪客。
+foreach ( [ 'a shopper' => $shopper, 'a cart that was verified empty' => [ 'ys_ec_session' => $cartSession, Request::EMPTY_CART_COOKIE => $cartMarker ] ] as $case => $cookies ) {
+    expect_same( [ true, null ], [ is_array( $hit( $request, $cookies, $markConfig ) ), Request::writerPath( $request, $cookies, $markConfig + [ 'writer_cookies' => [ 'ys_ec_' ] ] ) ],
+        'A site cannot allow pages that show the cart of one visitor: ' . $case );
+}
 expect_same( false, Request::strippable( $request, $shopper, $markConfig, '/' ), 'A shopper never holds the turn to renew a page' );
 expect_same( 'cookie', Request::fragmentsRequest( $fragmentsServer, $shopper, $fragmentsConfig + $markConfig ), 'The WooCommerce mini cart is not for shoppers of YS CART' );
 

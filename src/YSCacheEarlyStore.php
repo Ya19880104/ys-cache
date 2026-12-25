@@ -248,8 +248,8 @@ final class YSCacheEarlyStore {
      * write() 會不會因為回應本身（內容、標頭、大小或鍵的格式）拒絕：false 表示這份回應永遠不會寫入，寫入端標成 BYPASS。
      * 不看儲存區，所以渲染期間被清除、鎖被占住這種下一次請求就會成功的拒絕仍是 true（維持 MISS）。參數與 write() 相同。
      */
-    public static function storable( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', string $query = '', array $language = [] ): bool {
-        return self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language ) !== null;
+    public static function storable( string $host, string $path, array $snapshot, array $headers, string $html, int $ttl, string $variant, string $policy = '', string $query = '', array $language = [], bool $carts = false ): bool {
+        return self::record( $host, $path, $snapshot, $headers, $html, $ttl, $variant, $policy, $query, $language, $carts ) !== null;
     }
 
     /**

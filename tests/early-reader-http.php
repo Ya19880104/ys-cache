@@ -136,10 +136,58 @@ try {
     $answer = static fn ( array $response ): array => [ $response['status'], $header( $response, 'x-ys-cache' ), $header( $response, 'x-ys-cache-early' ), $response['body'] === $html ? 'page' : $response['body'] ];
     expect_same( [ 200, 'HIT', null, 'page' ], $answer( $fetch( '/for-shoppers/', [ ...$shopper, $marks ] ) ), 'A shopper gets a copy that is meant for shoppers' );
     expect_same( [ 200, 'HIT', null, 'page' ], $answer( $fetch( '/for-shoppers/' ) ), 'Everyone else gets the same copy' );
-    expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $answer( $fetch( '/hello/', [ ...$shopper, $marks ] ) ), 'WordPress answers a shopper when the copy is not meant for shoppers' );
+    expect_same( [ 200, null, 'cart', 'WORDPRESS' ], $answer( $fetch( '/hello/', [ ...$shopper, $marks ] ) ), 'WordPress answers a shopper when the copy is not meant for shoppers' );
     expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $answer( $fetch( '/for-shoppers/', $shopper ) ), 'WordPress answers a shopper while the setting is off' );
     expect_same( [ 200, null, 'cookie', 'WORDPRESS' ], $answer( $fetch( '/for-shoppers/', [ 'Cookie: ys_ec_session=0123456789abcdef0123456789abcdef', $marks ] ) ), 'WordPress answers a shopper without a mark' );
     expect_same( [ 200, null, 'miss', 'WORDPRESS' ], $answer( $fetch( '/not-stored-yet/', [ ...$shopper, $marks ] ) ), 'WordPress answers when there is no copy' );
+    // 其他情況也一樣。為他們產生的頁面不會存，所以網址原樣交給 WordPress、不開輸出緩衝（X-Test-Buffers），頁面照平常一段一段送出。
+    $digest = (string) hash_file( 'sha256', $policy );
+    $preference = [ 'cookie' => 'pll_language', 'default' => 'zh', 'browser' => [ 'zh' => 'zh-TW', 'en' => 'en-US' ] ];
+    foreach ( [ '/older-policy' => [ [], hash( 'sha256', 'older' ), [] ], '/in-chinese' => [ [], $digest, $preference ], '/in-two-formats' => [ [ 'Vary: Accept' ], $digest, [] ] ] as $path => [ $more, $rules, $language ] ) {
+        foreach ( [ '-yes/' => true, '-no/' => false ] as $end => $carts ) {
+            expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path . $end, YSCacheEarlyStore::snapshot( $directory, $path . $end ), [ ...$headers, ...$more ], $html, 600, 'd', $rules, null, '', $language, $carts ),
+                'Seed a copy for the shoppers: ' . $path . $end );
+        }
+    }
+    $own = 'If-None-Match: ' . $header( $fetch( '/for-shoppers/' ), 'etag' );
+    $later = 'If-Modified-Since: ' . gmdate( 'D, d M Y H:i:s', time() + 60 ) . ' GMT';
+    $json = 'Accept: application/activity+json, text/html;q=0.1';
+    foreach ( [
+        'no copy'                                         => [ '/not-stored-yet/?utm_source=fb', [], [ 200, null, 'miss', '0' ] ],
+        'a copy under an older security policy'           => [ '/older-policy-yes/?utm_source=fb', [], [ 200, null, 'policy', '0' ] ],
+        'the same, not for shoppers'                      => [ '/older-policy-no/?utm_source=fb', [], [ 200, null, 'cart', '0' ] ],
+        'a copy in another language'                      => [ '/in-chinese-yes/?utm_source=fb', [ 'Accept-Language: en-US,en;q=0.9' ], [ 200, null, 'language', '0' ] ],
+        'a copy in the language of the shopper'           => [ '/in-chinese-yes/?utm_source=fb', [ 'Accept-Language: zh-TW,zh;q=0.9' ], [ 200, 'HIT', null, null ] ],
+        'JSON for a page that negotiates'                 => [ '/in-two-formats-yes/?utm_source=fb', [ $json ], [ 200, null, 'header', '0' ] ],
+        'HTML for a page that negotiates'                 => [ '/in-two-formats-yes/?utm_source=fb', [], [ 200, 'HIT', null, null ] ],
+        'an ETag of a copy for shoppers'                  => [ '/for-shoppers/', [ $own ], [ 304, 'HIT', null, null ] ],
+        'an ETag of a copy that is not'                   => [ '/hello/', [ $own ], [ 200, null, 'cart', '0' ] ],
+        'any ETag'                                        => [ '/hello/', [ 'If-None-Match: *' ], [ 200, null, 'cart', '0' ] ],
+        'a date'                                          => [ '/hello/', [ $later ], [ 200, null, 'cart', '0' ] ],
+        'the other slash, whatever the copy is'           => [ '/no-slash-site/', [], [ 301, 'HIT', null, null ] ],
+    ] as $case => [ $uri, $sent, $expected ] ) {
+        foreach ( [ 'GET' => false, 'HEAD' => true ] as $method => $onlyHead ) {
+            $response = $fetch( $uri, [ ...$shopper, $marks, ...$sent ], $onlyHead );
+            $wordpress = $expected[3] === null ? null : $uri;
+            expect_same( [ ...$expected, $wordpress, $wordpress ], [ $response['status'], $header( $response, 'x-ys-cache' ), $header( $response, 'x-ys-cache-early' ), $header( $response, 'x-test-buffers' ),
+                ...array_map( static fn ( string $name ): ?string => isset( $response['headers'][ $name ] ) ? rawurldecode( (string) $header( $response, $name ) ) : null, [ 'x-test-uri', 'x-test-visitor-uri' ] ) ],
+                'A shopper and ' . $case . ': ' . $method );
+        }
+    }
+    // 剛清掉、別人正在重做的頁面：可以給他們看的副本照樣先送舊頁。他們自己不佔用重做的資格（.rebuild）。
+    foreach ( [ '/renewed-yes/' => [ true, [ 200, 'STALE', null, 'page' ] ], '/renewed-no/' => [ false, [ 200, null, 'cart', 'WORDPRESS' ] ] ] as $path => [ $carts, $expected ] ) {
+        expect_same( true, YSCacheEarlyStore::write( $directory, $host, $path, YSCacheEarlyStore::snapshot( $directory, $path ), $headers, $html, 600, 'd', $digest, null, '', [], $carts ), 'Seed ' . $path );
+        expect_same( true, YSCacheEarlyStore::invalidatePath( $directory, $path ), 'Purge ' . $path );
+        $key = hash( 'sha256', $host . "\n" . $path . "\nd" );
+        $turn = $directory . '/' . substr( $key, 0, 2 ) . '/' . $key . '.rebuild';
+        expect_same( [ [ 200, null, 'miss', 'WORDPRESS' ], false ], [ $answer( $fetch( $path, [ ...$shopper, $marks ] ) ), is_file( $turn ) ], 'A shopper does not take the turn to renew ' . $path );
+        $mask = umask( 0077 );
+        $renewing = fopen( $turn, 'c+b' );
+        umask( $mask );
+        expect_same( true, flock( $renewing, LOCK_EX | LOCK_NB ), 'Another visitor renews ' . $path );
+        expect_same( [ $expected, [ 200, 'STALE', null, 'page' ] ], [ $answer( $fetch( $path, [ ...$shopper, $marks ] ) ), $answer( $fetch( $path ) ) ], 'A shopper while another visitor renews ' . $path );
+        fclose( $renewing );
+    }
 
     // 讀取器執行之前，防火牆或 wp-config.php 的程式已經改過狀態碼、加上自己的標頭或開始了工作階段：交給 WordPress，不以快取的 200 蓋掉。
     foreach ( [ 'session data' => 200, 'open session' => 200, 'status' => 403, 'header' => 200 ] as $state => $status ) {

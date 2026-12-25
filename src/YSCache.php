@@ -2463,9 +2463,9 @@ final class YSCache {
             $host = YSCacheEarly::host();
             $variant = $this->earlyRequest['variant'];
             $query = (string) ( $this->earlyRequest['query'] ?? '' );
+            $carts = is_callable( [ YSCacheIntegrations::class, 'ysCartServesShoppers' ] ) && YSCacheIntegrations::ysCartServesShoppers( $html );
             $written = YSCacheEarlyStore::write( YSCacheEarly::directory(), $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy,
-                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, $query, $language,
-                is_callable( [ YSCacheIntegrations::class, 'ysCartServesShoppers' ] ) && YSCacheIntegrations::ysCartServesShoppers( $html ) );
+                isset( $_SERVER['REQUEST_TIME_FLOAT'] ) ? (float) $_SERVER['REQUEST_TIME_FLOAT'] : null, $query, $language, $carts );
             // 回應本身讓它永遠不能存（例如內嵌腳本帶 nonce、同一個標頭有兩個不同的值、壓縮後仍太大）：標成 BYPASS 並恢復 no-store，
             // 不要一直顯示 MISS。鎖被占住、渲染期間被清除是暫時的，維持 MISS，下一次請求再寫入。
             if ( $written ) {
@@ -2477,7 +2477,7 @@ final class YSCache {
                 if ( $language === [] ) {
                     $this->askOtherSlash( $host, $path, $variant );
                 }
-            } elseif ( ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language ) ) {
+            } elseif ( ! YSCacheEarlyStore::storable( $host, $path, $this->earlySnapshot, $headers, $html, $ttl, $variant, $this->earlyPolicy, $query, $language, $carts ) ) {
                 $this->abandonEarly();
             }
         }

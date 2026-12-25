@@ -51,7 +51,7 @@ final class YSCacheSettingsRepo {
             // 購物車有商品的顧客也送快取頁面（與 WP Rocket 相同）：迷你購物車由 WooCommerce 購物車片段更新，購物車、結帳與帳戶頁
             // 一律不快取，也不會從這些顧客的渲染寫入。已存過設定的網站保留原本的選擇。
             'serve_cart_visitors' => true,
-            // YS CART 購物車有商品的訪客也送快取頁面，件數由 YS CART 的腳本更新。需要 YS CART 3.0.7；YS CART 說不行的頁面照舊由 WordPress 產生。
+            // YS CART 購物車有商品的訪客也送快取頁面，件數由 YS CART 的腳本更新。需要 YS CART 3.0.7；YS CART 不允許時沒有作用。
             'serve_ys_cart_visitors' => false,
             // 電腦與手機共用同一份頁面（內容不因裝置而異的網站）：每頁只產生、只存一次。
             'share_devices'   => false,

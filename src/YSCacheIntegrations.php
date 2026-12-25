@@ -922,8 +922,9 @@ final class YSCacheIntegrations {
 	}
 
 	/**
-	 * YS CART 說這一頁也能給購物車有商品的訪客看：3.0.7 起件數由頁首的腳本（ysEcCartPage）照 ys_ec_cart_mark 印，抽屜打開才載入商品。佈景用的
-	 * 附加外掛太舊、或網站的網址設定不允許時，YS CART 回答 false。頁面上沒有那段腳本（被別的外掛拿掉）時沒有人更新件數，也不給他們看。
+	 * 這一頁也能給購物車有商品的訪客看：YS CART 3.0.7 起件數由頁首的腳本（ysEcCartPage）照 ys_ec_cart_mark 印，抽屜打開才載入商品。能不能是
+	 * YS CART 回答的，整個網站一樣：佈景用的附加外掛太舊、或網站的網址設定不允許時是 false。頁面上沒有那段腳本（被別的外掛拿掉、合併到別的
+	 * 檔案）時沒有人更新件數，也不給他們看。
 	 */
 	public static function ysCartServesShoppers( string $html ): bool {
 		try {

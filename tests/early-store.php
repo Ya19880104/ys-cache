@@ -361,6 +361,17 @@ try {
     expect_same( [ false, false ], [ YSCacheEarlyStore::read( $directory, $host, $path, 'd' )['carts'] ?? null, str_contains( $metadata, 'carts' ) ], 'A copy is not for shoppers unless the writer says so' );
     expect_same( true, YSCacheEarlyStore::write( $directory, $host, '/for-shoppers/', YSCacheEarlyStore::snapshot( $directory, '/for-shoppers/' ), $headers, $html, 60, 'd', '', null, '', [], true ), 'Store a copy for shoppers' );
     expect_same( true, YSCacheEarlyStore::read( $directory, $host, '/for-shoppers/', 'd' )['carts'] ?? null, 'Remember that shoppers may get the copy' );
+    // 標頭長到剛好放得下的副本，多記這一項就放不下了：write() 拒絕，storable() 也要說永遠不行（回應才會標成 BYPASS）。
+    $forShoppers = YSCacheEarlyStore::snapshot( $directory, '/for-shoppers/' );
+    $long = static fn ( int $length ): array => [ ...$headers, 'Content-Security-Policy: ' . str_repeat( 'a', 8100 ), 'Permissions-Policy: ' . str_repeat( 'a', $length ) ];
+    [ $fits, $refused ] = [ 1, 8190 ];
+    while ( $refused - $fits > 1 ) {
+        $middle = intdiv( $fits + $refused, 2 );
+        YSCacheEarlyStore::storable( $host, '/for-shoppers/', $forShoppers, $long( $middle ), $html, 60, 'd' ) ? $fits = $middle : $refused = $middle;
+    }
+    expect_same( [ true, false, false ], [ YSCacheEarlyStore::write( $directory, $host, '/for-shoppers/', $forShoppers, $long( $fits ), $html, 60, 'd' ),
+        YSCacheEarlyStore::write( $directory, $host, '/for-shoppers/', $forShoppers, $long( $fits ), $html, 60, 'd', '', null, '', [], true ),
+        YSCacheEarlyStore::storable( $host, '/for-shoppers/', $forShoppers, $long( $fits ), $html, 60, 'd', '', '', [], true ) ], 'Both agree on a copy for shoppers with very long headers' );
     foreach ( [ 'yes', 1, [ true ] ] as $flag ) {
         $decoded = json_decode( $metadata, true, 8 );
         $decoded['carts'] = $flag;

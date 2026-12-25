@@ -558,12 +558,16 @@ final class YSCacheEarlyRequest {
             ! ( ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' );
     }
 
-    /** 訪客帶來的 cookie 都不妨礙寫入：PHP session、BROWSER_COOKIES 與 $hidden（名稱完全相同），流量分析與空購物車標記（前綴）。 */
+    /**
+     * 訪客帶來的 cookie 都不妨礙寫入：PHP session、BROWSER_COOKIES 與 $hidden（名稱完全相同），流量分析與空購物車標記（前綴）。
+     * 排除清單裡的一律不行，網站用 ys_cache_writer_cookie_prefixes 加了也一樣：evaluate() 放行的兩種 YS CART 工作階段（確認過是空的、
+     * 帶有效記號的）只能讀，YS CART 把工作階段與件數印在頁面裡。
+     */
     private static function writable( array $cookies, array $config, array $hidden ): bool {
         $names = [ (string) ( $config['session_name'] ?? 'PHPSESSID' ), ...self::BROWSER_COOKIES, ...$hidden ];
         $prefixes = [ ...(array) ( $config['writer_cookies'] ?? self::ANALYTICS_COOKIES ), self::EMPTY_CART_COOKIE ];
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( ! in_array( (string) $name, $names, true ) && ! self::matches( (string) $name, $prefixes ) ) {
+            if ( self::matches( (string) $name, self::DENY_COOKIES ) || ( ! in_array( (string) $name, $names, true ) && ! self::matches( (string) $name, $prefixes ) ) ) {
                 return false;
             }
         }
