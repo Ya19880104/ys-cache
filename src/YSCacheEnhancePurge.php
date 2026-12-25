@@ -23,11 +23,11 @@ final class YSCacheEnhancePurge {
     private const WRITE_ATTEMPTS = 8;
     /** 這個請求停用了外掛的站（deactivate()；多站網路可以在一個請求裡逐站停用）=> 已經當場清過了沒有。 */
     private static array $off = [];
-    /** 正在執行欠著的那一次清除（run()）。 */
-    private static bool $late = false;
+    /** 正在執行欠著的那一次清除（run()）：再試到什麼時候為止，第一次還沒有期限時是 0；其他時候是 null。 */
+    private static ?int $until = null;
 
     public static function register(): void {
-        add_action( self::HOOK, [ self::class, 'run' ], 10, 1 );
+        add_action( self::HOOK, [ self::class, 'run' ], 10, 2 );
         add_action( 'admin_init', [ self::class, 'recoverSchedule' ] );
         add_filter( 'cron_schedules', [ self::class, 'cronSchedules' ] );
     }
@@ -39,12 +39,26 @@ final class YSCacheEnhancePurge {
     /**
      * 內容改變了，現在卻清不了：讀不到設定（YSCache::invalidateUnread()），不知道要清哪些服務；自己的頁面沒有清成；或是佇列寫不進去。排一個工作，
      * 之後再清一次整站。記在 WP-Cron，不記在 PENDING：那一筆要有服務的身分，而且和設定在同一張資料表，多半也寫不進去。
+     *
+     * 做的時候又沒有做成（還是讀不到設定、清不掉、寫不進去）就隔五分鐘再試，至少一天，最多兩天：每一次都清掉自己的整站，一直壞著的網站不能
+     * 沒完沒了。期限跟著工作走，對齊到整天：同一天裡每次改變的期限相同，只排一個。
+     *
+     * @param int $wait 幾秒之後做第一次。
      */
-    public static function owe(): void {
-        if ( isset( self::$off[ get_current_blog_id() ] ) || ! self::missing( [ self::OWED ] ) ) {
+    public static function owe( int $wait = self::STOCK_COALESCE_SECONDS ): void {
+        if ( isset( self::$off[ get_current_blog_id() ] ) ) {
             return;
         }
-        wp_schedule_single_event( time() + ( self::$late ? self::RECOVERY_SECONDS : self::STOCK_COALESCE_SECONDS ), self::HOOK, [ self::OWED ] );
+        $args = [ self::OWED ];
+        if ( self::$until !== null ) {
+            $args[] = self::$until ?: ( intdiv( time(), self::RETRY_WINDOW ) + 2 ) * self::RETRY_WINDOW;
+            if ( time() >= $args[1] ) {
+                return;
+            }
+        }
+        if ( self::missing( $args ) ) {
+            wp_schedule_single_event( time() + ( self::$until === null ? $wait : self::RECOVERY_SECONDS ), self::HOOK, $args );
+        }
     }
 
     public static function onStockChange( array $settings, array $urls ): void {
@@ -224,12 +238,19 @@ final class YSCacheEnhancePurge {
         return is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings( true ) : YSCache::settings( true );
     }
 
-    /** @param mixed $job WP-Cron 給的參數：OWED，或這個工作的時間、RECOVERY（這兩種不必分）。 */
-    public static function run( $job = null ): void {
+    /**
+     * @param mixed $job   WP-Cron 給的參數：OWED，或這個工作的時間、RECOVERY（這兩種不必分）。
+     * @param mixed $until OWED 再試到什麼時候為止（owe()）；第一次沒有。
+     */
+    public static function run( $job = null, $until = 0 ): void {
         global $wpdb;
         if ( $job === self::OWED ) {
-            // 這一次又沒有做成（還是讀不到設定、清不掉、寫不進去）時隔五分鐘再來：一直壞著的網站，不會每分鐘清一次整站。
-            self::$late = true;
+            $until = (int) $until;
+            if ( $until > 0 && wp_next_scheduled( self::HOOK, [ self::OWED, $until + self::RETRY_WINDOW ] ) ) {
+                // 隔天又有改變沒有清成，它的期限比較晚：由那一個接著試。
+                return;
+            }
+            self::$until = $until;
             try {
                 if ( self::current() === null ) {
                     self::owe();
@@ -237,7 +258,7 @@ final class YSCacheEnhancePurge {
                     YSCache::instance()->invalidateOnChange( 'owed' );
                 }
             } finally {
-                self::$late = false;
+                self::$until = null;
             }
             return;
         }

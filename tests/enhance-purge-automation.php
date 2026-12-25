@@ -285,9 +285,10 @@ namespace {
         YSCacheEnhancePurge::onStockChange( \YangSheep\Cache\YSCache::settings(), $urls );
     }
 
-    /** 欠著的整站清除（owe()）排在什麼時候；沒有欠是 null。 */
+    /** 欠著的整站清除（owe()）最早排在什麼時候，包括沒有做成、再試的；沒有欠是 null。 */
     function owed(): ?int {
-        return $GLOBALS['scheduled'][ event_key( 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ) ]['when'] ?? null;
+        $jobs = array_filter( $GLOBALS['scheduled'], static fn ( string $key ): bool => str_contains( $key, 'ys_cache_purge_owed' ), ARRAY_FILTER_USE_KEY );
+        return $jobs === [] ? null : min( array_column( $jobs, 'when' ) );
     }
 
     function run_worker( ?int $at = null ): void {
@@ -409,6 +410,15 @@ namespace {
     $now += 30;
     YSCacheEnhancePurge::owe();
     verify( array_column( $scheduled, 'when' ) === [ $due ], 'several changes owe one purge, within a minute' );
+    YSCacheEnhancePurge::cancel();
+    YSCacheEnhancePurge::owe( 240 );
+    $now += 5;
+    YSCacheEnhancePurge::owe( 235 );
+    verify( array_column( $scheduled, 'when' ) === [ $now + 235 ], 'a purge that can wait is owed for later, once' );
+    YSCacheEnhancePurge::cancel();
+    $now -= 5;
+    $due = $now + 60;
+    YSCacheEnhancePurge::owe();
     $unreadable = true;
     run_event();
     verify( $now === $due && $site_purges === [] && array_column( $scheduled, 'when' ) === [ $due + 300 ], 'the settings still cannot be read: the purge waits five minutes' );
@@ -438,6 +448,52 @@ namespace {
     YSCacheEnhancePurge::owe();
     verify( owed() === $now + 60 && array_pop( $site_purges ) === 'owed', 'an error in between does not delay later purges' );
     YSCacheEnhancePurge::cancel();
+    // 一直做不成（設定的資料表壞了，只能讀）：每 5 分鐘一次，至少試一天，最多兩天，然後停止。每一次都清掉自己的整站，不能沒完沒了。
+    foreach ( [ 'the settings can be read, the purge fails' => false, 'the settings cannot be read' => true ] as $what => $unread ) {
+        prepare_fixture();
+        $changed = $now;
+        $unreadable = $unread;
+        $site_purge_fails = true;
+        YSCacheEnhancePurge::owe();
+        for ( $runs = 0; $scheduled !== [] && $runs < 2000; $runs++ ) {
+            run_event();
+        }
+        verify( $scheduled === [] && $now - $changed >= 86400 && $now - $changed <= 2 * 86400, 'a purge that never works is given up after one or two days: ' . $what );
+        verify( count( $site_purges ) === ( $unread ? 0 : $runs ) && $runs <= 2 * 288, 'it is tried every five minutes until then: ' . $what );
+        // 之後的改變照樣欠著，重新算起。
+        $changed = $now;
+        YSCacheEnhancePurge::owe();
+        verify( owed() === $now + 60, 'a change after that is owed again: ' . $what );
+        for ( $runs = 0; $scheduled !== [] && $runs < 2000; $runs++ ) {
+            run_event();
+        }
+        verify( $now - $changed >= 86400, 'for a day at least: ' . $what );
+    }
+    // 壞掉的期間一直有人改內容：每一次改變都還有一天的時間，但始終只有一串在重試，不會越清越多。
+    prepare_fixture();
+    $site_purge_fails = true;
+    $changed = $now;
+    $times = [];
+    foreach ( range( 1, 5 * 24 ) as $hour ) {
+        $changed = $now;
+        YSCacheEnhancePurge::owe();
+        $until = $changed + 3600;
+        while ( $scheduled !== [] && min( array_column( $scheduled, 'when' ) ) < $until ) {
+            $before = count( $site_purges );
+            run_event();
+            $times[] = [ $now, count( $site_purges ) - $before ];
+        }
+        $now = $until;
+    }
+    $late = count( array_filter( $scheduled, static fn ( array $event ): bool => $event['recurs'] === 0 ) );
+    verify( $late <= 2 && array_sum( array_column( $times, 1 ) ) <= 5 * 24 * 14, 'changes that keep coming do not add up to more and more purges: ' . array_sum( array_column( $times, 1 ) ) );
+    while ( $scheduled !== [] && $now - $changed < 5 * 86400 ) {
+        run_event();
+    }
+    verify( $scheduled === [] && $now - $changed >= 86400, 'the last change is tried for a day as well' );
+    $site_purge_fails = false;
+    prepare_fixture();
+    $wpdb->rejectWrites = true;
     // 其他工作的參數是它的時間：照常處理佇列，不清整站。
     $responses = [ [ 'status' => 'ok', 'http' => 204 ] ];
     $wpdb->rejectWrites = false;
@@ -445,7 +501,7 @@ namespace {
     $running_worker = true;
     run_event();
     $running_worker = false;
-    verify( $dispatched !== [] && $site_purges === [ 'owed', 'owed' ], 'the other jobs work as before' );
+    verify( $dispatched !== [] && $site_purges === [], 'the other jobs work as before' );
 
     $settings = prepare_fixture();
     $responses = [ [ 'status' => 'error', 'http' => 403 ] ];
