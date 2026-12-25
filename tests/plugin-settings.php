@@ -562,7 +562,7 @@ namespace {
     } ), 'Written in Chinese, nothing was changed; the rows of another table do not count' );
     // 查詢分析工具在 SQL 後面加上註解：實際執行的文字與外掛送出的不同，照樣認得出來。
     expect_same( $nothing, changed( static function () use ( $run ): void {
-        add_filter( 'query', static fn ( string $query ): string => $query . ' /* tagged */', 20 );
+        add_filter( 'query', static fn ( string $query ): string => $query . ' /* tagged */', PHP_INT_MAX - 1 );
         $run( 'UPDATE `wp7_wlr_rewards` SET active = 1', 0 );
         $run( 'UPDATE `wp7_options` SET option_value = 1' );
     } ), 'A query that another plugin adds a comment to' );
