@@ -322,7 +322,7 @@ namespace {
     foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
         expect_same( $nothing, changed( $rebuild, $who ), 'Blocksy rebuilds its CSS: ' . $who );
     }
-    // Blocksy 內容區塊清單上的開關與選單項目的彈出設定只寫欄位，不儲存文章。同一個欄位在一般頁面上，訪客瀏覽時也會補寫：不清除。
+    // Blocksy 內容區塊清單上的開關與選單項目的彈出設定只寫欄位，不儲存文章。訪客瀏覽時 Blocksy 也會補寫同一個欄位：不清除。
     $options = static fn ( string $type, string $status = 'publish' ): callable => static function () use ( $type, $status ): void {
         $GLOBALS['posts'][7] = new WP_Post( 7, $type, $status );
         fire( 'updated_post_meta', 1, 7, 'blocksy_post_meta_options', [ 'is_hook_enabled' => 'no' ] );
@@ -333,9 +333,6 @@ namespace {
         foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
             expect_same( $nothing, changed( $options( $type ), $who ), 'Blocksy settings of ' . $type . ': ' . $who );
         }
-    }
-    foreach ( [ 'editor', 'visitor', 'browsing' ] as $who ) {
-        expect_same( $nothing, changed( $options( 'page' ), $who ), 'Blocksy settings of a page: ' . $who );
     }
     // Bricks 重建 CSS 檔：先全部刪掉，再一個一個產生（後台的按鈕每個檔案一個請求，其餘在 WP-Cron 裡一次做完）。途中產生的頁面沒有還沒做好的樣式。
     foreach ( [ 'wp_ajax_bricks_regenerate_css_file', 'wp_ajax_bricks_regenerate_bricks_css_files' ] as $hook ) {
@@ -374,6 +371,47 @@ namespace {
         $GLOBALS['wp'] = null;
         fire( 'updated_option', 'ys_ec_product_sitemap_generation', 'a', 'b' );
     } ), 'Requests that make no sense' );
+
+    // 其他外掛與佈景的設定頁送到 wp-admin/options.php：不在清單上的設定，後台人員存檔而且值真的改變時也清除。同一個請求順便寫下的暫存、排程與
+    // 紀錄不屬於那一組設定，不算。外掛也能把設定放進 WordPress 自己的設定頁；那幾頁內建的設定與「所有設定」頁照固定的清單。
+    $saves = static fn ( $group, string $option, string $hook = 'updated_option', array $request = [] ): callable => static function () use ( $group, $option, $hook, $request ): void {
+        $GLOBALS['pagenow'] = $request['page'] ?? 'options.php';
+        $GLOBALS['new_allowed_options'] = $request['allowed'] ?? [ 'cookie_bar_group' => [ 'cookie_bar', 'cookie_bar_colors' ], 'media' => [ 'default_picture' ] ];
+        $GLOBALS['allowed_options'] = [ 'cookie_bar_group' => [ 'cookie_bar', 'cookie_bar_colors' ], 'media' => [ 'large_size_w', 'default_picture' ], 'options' => [] ];
+        $_POST = [ 'action' => $request['action'] ?? 'update', 'option_page' => $group ];
+        fire( $hook, $option, ...( $hook === 'deleted_option' ? [] : ( $hook === 'added_option' ? [ [ 1 ] ] : [ [ 1 ], [ 2 ] ] ) ) );
+    };
+    foreach ( [ 'cookie_bar' => 'cookie_bar_group', 'cookie_bar_colors' => 'cookie_bar_group', 'default_picture' => 'media' ] as $option => $group ) {
+        foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
+            expect_same( $site, changed( $saves( $group, $option, $hook ) ), 'A settings page: ' . $hook . ' ' . $option );
+        }
+        foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
+            expect_same( $nothing, changed( $saves( $group, $option ), $who ), 'A settings page: ' . $who . ' writes ' . $option );
+        }
+    }
+    expect_same( $nothing, changed( static function () use ( $saves ): void {
+        $saves( 'cookie_bar_group', 'cookie_bar_seen' )();
+        fire( 'updated_option', 'cookie_bar', '1', 1 );
+    } ), 'A settings page: nothing of the group changes' );
+    foreach ( [
+        'a transient' => [ 'cookie_bar_group', '_transient_settings_errors' ], 'the schedule' => [ 'cookie_bar_group', 'cron' ],
+        'the log of the plugin' => [ 'cookie_bar_group', 'cookie_bar_log' ], 'an option of another group' => [ 'cookie_bar_group', 'default_picture' ],
+        'a setting of WordPress on the same page' => [ 'media', 'large_size_w' ], 'all settings' => [ 'options', 'cookie_bar' ],
+        'an unknown group' => [ 'other', 'cookie_bar' ], 'a group that makes no sense' => [ [ 'cookie_bar_group' ], 'cookie_bar' ], 'no group' => [ null, 'cookie_bar' ],
+        'another page' => [ 'cookie_bar_group', 'cookie_bar', 'updated_option', [ 'page' => 'admin.php' ] ],
+        'another action' => [ 'cookie_bar_group', 'cookie_bar', 'updated_option', [ 'action' => 'reset' ] ],
+        'an action that makes no sense' => [ 'cookie_bar_group', 'cookie_bar', 'updated_option', [ 'action' => [ 'update' ] ] ],
+        'groups that make no sense' => [ 'cookie_bar_group', 'cookie_bar', 'updated_option', [ 'allowed' => 'cookie_bar_group' ] ],
+        'a group without a list' => [ 'cookie_bar_group', 'cookie_bar', 'updated_option', [ 'allowed' => [ 'cookie_bar_group' => 'cookie_bar' ] ] ],
+    ] as $what => $case ) {
+        expect_same( $nothing, changed( $saves( ...$case ) ), 'A settings page: ' . $what );
+    }
+    unset( $GLOBALS['pagenow'], $GLOBALS['allowed_options'], $GLOBALS['new_allowed_options'] );
+    expect_same( $nothing, changed( static fn () => fire( 'updated_option', 'cookie_bar', 'a', 'b' ) ), 'A request that is not a page of WordPress' );
+    // WordPress 自己的設定：不讓搜尋引擎索引（每一頁的 robots）與隱私權政策頁（頁尾的連結）。
+    foreach ( [ 'blog_public', 'wp_page_for_privacy_policy' ] as $option ) {
+        expect_same( $site, changed( static fn () => fire( 'updated_option', $option, '1', '0' ) ), 'A setting of WordPress: ' . $option );
+    }
 
     // 四、JetEngine 的選項頁（公司資料、頁首頁尾的文字）：前台表單也能寫入，只算後台人員。
     $page = (object) [ 'slug' => 'company-profile' ];

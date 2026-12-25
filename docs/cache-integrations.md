@@ -252,7 +252,7 @@ Unpublishing a page, making it private, changing its password or deleting it alw
 
 These changes clear the whole site:
 
-- Menus, widgets, the Customizer, theme changes, plugin activation and updates, and site appearance options, including the site logo and the discussion settings that change comment sections, such as avatars, who may comment, and comment paging, threading and order
+- Menus, widgets, the Customizer, theme changes, plugin activation and updates, and site appearance options, including the site logo and the discussion settings that change comment sections, such as avatars, who may comment, and comment paging, threading and order, the search engine visibility setting, and the choice of the privacy policy page
 - Category and tag edits, editing a value of a WooCommerce product attribute, such as renaming it, also when the attribute has no archive pages, renaming or deleting a WooCommerce product attribute, Woo Discount Rules rule changes, WooCommerce tax rate changes, and WooCommerce settings saves such as price format, tax display, out-of-stock visibility and permalinks, also when one setting that changes store pages is changed through the REST API or WP-CLI. Tax rates that an automatic tax plugin such as WooCommerce Tax saves while it calculates a customer's cart clear nothing.
 - YS CART products, categories, brands, discounts, coupons, add-on campaigns, member tiers and global product tabs, because many pages print them. Importing products, restoring an earlier version of a product and marking a product as featured do the same. A change of the stock alone clears less, see [Stock of YS CART products](#stock-of-ys-cart-products). Turning the temperature zones of YS CART, or of its Multi-Temperature add-on, on or off clears the site too.
 - Changing the permalink structure. The early cache is cleared even when automatic purging is off, because a cached page also decides where the address with the other final slash leads.
@@ -276,7 +276,7 @@ The `ys_cache_post_is_global` filter can mark more posts as site-wide.
 
 **Always purge these pages** under **Automatic purge** takes up to 50 paths or addresses of this site, one per line and without wildcards, like **Always purge URL(s)** in WP Rocket. These pages are cleared with every content change that purges pages automatically, but not when WooCommerce only updates the inventory. Paths can be typed as they appear, for example in Chinese, or percent-encoded; both spellings are the same page. Each path can be up to 2,048 bytes once percent-encoded, about 220 Chinese characters. Saving only this list keeps the cached pages. The import from WP Rocket copies its list.
 
-Activating, deactivating or updating a plugin clears the site. Apart from the plugins named above, YS CACHE cannot tell when the settings of another plugin change. After you change a plugin that alters every page, such as a consent, image, CDN or translation plugin, or the site-wide settings of Yoast SEO, use **Purge entire site**.
+Activating, deactivating or updating a plugin clears the site. So does saving the settings page of any plugin or theme that uses the WordPress settings form (`wp-admin/options.php`), such as Yoast SEO, when a setting really changes. Other plugins save their settings in their own way, and apart from the plugins named above, YS CACHE cannot tell when that happens. After you change such a plugin and it alters every page, use **Purge entire site**.
 
 Under **Automatic purge**, the settings page lists the latest purges of the whole site: when, why, and who started them. `wp ys-cache status` shows the same list. The cause is the name of a WordPress hook, followed by the option, post or term that changed. After `in` comes the AJAX action, scheduled job, REST API namespace or other hook that was running around it, for example `updated_option widget_text in wp_ajax_save-widget`. When the cache is emptied again and again, the list shows which plugin does it. The same cause within an hour is counted in one line, and the ten latest lines are kept. The list does not say which user it was or what the content is, and it is deleted when YS CACHE is deactivated.
 
@@ -743,7 +743,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 下列變更會清除全站：
 
-- 選單、小工具、自訂器、佈景主題變更、外掛啟用與更新，以及網站外觀選項，包括網站標誌，以及「設定 › 討論」裡會改變留言區的設定（例如大頭貼、誰可以留言、留言分頁、巢狀留言與排列順序）
+- 選單、小工具、自訂器、佈景主題變更、外掛啟用與更新，以及網站外觀選項，包括網站標誌，以及「設定 › 討論」裡會改變留言區的設定（例如大頭貼、誰可以留言、留言分頁、巢狀留言與排列順序）、是否讓搜尋引擎索引，以及隱私權政策是哪一頁
 - Polylang 的設定與字串翻譯、新增、修改或刪除 Polylang 的語言、TranslatePress 的設定，以及在 ConveyThis 後台改過的翻譯（它以 WP-Cron 檢查，最多每五分鐘通知一次）。Polylang 與 TranslatePress 的設定和 Polylang 的語言，即使關閉自動清除也會清除提前快取，因為快取頁是依產生當時的語言設定送出的。
 - 開啟或關閉維護模式、即將推出或全站密碼，或儲存它的設定：Elementor、LightStart（WP Maintenance Mode）、SeedProd、Maintenance、Under Construction、Minimal Coming Soon、CMP、WP Maintenance、Password Protected、My Private Site 與 Members。即使關閉自動清除，提前快取也會清除，否則會繼續送出舊頁面。在其他外掛開啟這類模式之後，請按「清除全站快取」。
 - 分類和標籤編輯、編輯 WooCommerce 商品屬性的值（例如改名，屬性沒有彙整頁時也一樣）、重新命名或刪除 WooCommerce 商品屬性、Woo Discount Rules 規則變更、WooCommerce 稅率變更，以及 WooCommerce 設定儲存，例如價格格式、稅金顯示、缺貨商品是否顯示與固定網址；以 REST API 或 WP-CLI 只改其中一個會影響商店頁面的設定時也一樣。自動計稅外掛（例如 WooCommerce Tax）在計算顧客購物車時存下的稅率不清除任何頁面。
@@ -767,7 +767,7 @@ Weglot 與 ConveyThis 把頁面的翻譯網址存在自己的服務裡，WordPre
 
 「自動清除」底下的「永遠清除這些頁面」可以填入最多 50 個本站的路徑或網址，一行一個，不支援萬用字元，與 WP Rocket 的「Always purge URL(s)」相同。任何會自動清除頁面的內容變更都會一起清除這些頁面，只有 WooCommerce 的庫存更新不會。路徑可以直接輸入中文，也可以用百分比編碼，兩種寫法都是同一頁；每個路徑編碼後最多 2048 位元組，中文約 220 字。只改這份清單時，已快取的頁面會保留。從 WP Rocket 匯入時會一併帶入它的清單。
 
-啟用、停用或更新外掛會清除全站。除了上面列出的外掛，YS CACHE 無法得知其他外掛的設定何時改變。更改會影響每一頁的外掛（例如 Cookie 同意、圖片、CDN 或翻譯外掛，以及 Yoast SEO 的全站設定）之後，請按「清除全站快取」。
+啟用、停用或更新外掛會清除全站。外掛或佈景的設定頁若使用 WordPress 的設定表單（`wp-admin/options.php`，例如 Yoast SEO），存檔而且設定真的改變時，也會清除全站。其他外掛用自己的方式儲存設定；除了上面列出的外掛，YS CACHE 無法得知它們的設定何時改變。改了這種外掛、而且會影響每一頁時，請按「清除全站快取」。
 
 設定頁的「自動清除」底下列出最近幾次清除全站的時間、原因，以及由誰觸發；`wp ys-cache status` 也有同一份清單。原因是 WordPress 掛鉤的名稱，後面是改變的選項、文章或分類；`in` 之後是當時在外層執行的 AJAX 動作、排程工作、REST API 的命名空間或其他掛鉤，例如 `updated_option widget_text in wp_ajax_save-widget`。快取一再被清空時，可以從這裡看出是哪個外掛造成的。一小時內同樣的原因算在同一行，保留最近 10 行。清單不記是哪一位使用者，也不記內容；停用 YS CACHE 時會刪除。
 

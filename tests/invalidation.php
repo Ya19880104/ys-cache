@@ -555,7 +555,8 @@ function get_adjacent_post( bool $in_same_term = false, $excluded_terms = '', bo
 }
 
 function current_user_can( string $capability ): bool {
-    return ( $capability === 'manage_woocommerce' && $GLOBALS['can_manage'] ) || ( $capability === 'manage_options' && ! empty( $GLOBALS['can_translate'] ) );
+    return ( $capability === 'manage_woocommerce' && $GLOBALS['can_manage'] ) || ( $capability === 'manage_options' && ! empty( $GLOBALS['can_translate'] ) )
+        || ( $capability === 'edit_posts' && ! empty( $GLOBALS['can_edit'] ) );
 }
 
 function wp_unslash( $value ) {
@@ -584,6 +585,7 @@ function request( bool $scoped = true ): void {
     $GLOBALS['logged_in'] = false;
     $GLOBALS['can_manage'] = false;
     $GLOBALS['can_translate'] = false;
+    $GLOBALS['can_edit'] = false;
     unset( $GLOBALS['scoped_result'], $GLOBALS['tagged_result'] );
     $_POST = [];
     $_SERVER['REQUEST_METHOD'] = 'GET';
@@ -3900,6 +3902,18 @@ $tagCase( 'page template', [], static fn () => fire( 'updated_post_meta', 1, 10,
 // Greenshift 在文章存完之後另外送出這一頁的 CSS；Bricks 換這一頁由誰顯示；Blocksy 的商品色塊也印在商品卡片上。
 $tagCase( 'the CSS of a Greenshift page', [], static fn () => fire( 'updated_post_meta', 1, 10, '_gspb_post_css', '.a{color:red}' ) );
 $tagCase( 'a page switched to Bricks', [], static fn () => fire( 'updated_post_meta', 1, 10, '_bricks_editor_mode', 'bricks' ) );
+// Blocksy 把一頁的顯示設定放在同一個欄位：後台人員只改它時清那一頁；訪客瀏覽時 Blocksy 也會補寫，不清除。
+foreach ( [ 'an editor' => true, 'a visitor' => false ] as $who => $editor ) {
+    $tagCase( 'the Blocksy settings of a page, written by ' . $who, [], static function () use ( $editor ): void {
+        $GLOBALS['can_edit'] = $editor;
+        $GLOBALS['did_actions'] = [ 'init' => 1 ];
+        fire( 'updated_post_meta', 1, 10, 'blocksy_post_meta_options', [ 'has_hero_section' => 'disabled' ] );
+    } );
+    $GLOBALS['did_actions'] = [];
+    if ( in_array( get_permalink( 10 ), array_merge( ...$GLOBALS['scoped_purges'] ), true ) !== $editor ) {
+        throw new RuntimeException( 'The Blocksy settings of a page, written by ' . $who . ': ' . json_encode( $GLOBALS['scoped_purges'] ) );
+    }
+}
 $tagCase( 'the swatches of a product', [ 'shows 12' ], static fn () => fire( 'updated_post_meta', 1, 12, '_ct-woo-attributes-list', '[]' ) );
 $tagCase( 'a field the site shows', [ 'shows 12' ], static function (): void {
     $GLOBALS['filter_overrides']['ys_cache_rendered_post_meta'] = static fn ( bool $rendered, string $key ): bool => $rendered || $key === '_badge';

@@ -116,7 +116,7 @@ final class YSCacheInvalidation {
     ];
     /** 只影響自己那一頁的欄位：頁面範本、由 Bricks 或 WordPress 顯示、Greenshift 在文章存完之後另外送出的 CSS（共用區塊的 CSS 則影響全站）。 */
     private const OWN_PAGE_META = [ '_wp_page_template', '_bricks_editor_mode', '_gspb_post_css' ];
-    /** Blocksy 把文章的顯示設定都放在這個欄位（blocksySettings()）。 */
+    /** Blocksy 的顯示設定，內容區塊清單上的開關與選單項目的彈出設定也只寫它。訪客瀏覽時 Blocksy 會補寫，所以只算後台人員的變更。 */
     private const BLOCKSY_META = 'blocksy_post_meta_options';
     /**
      * SEO 外掛印在頁首的欄位（文章與分類的 meta）：Rank Math 與 Yoast 的標題、描述、robots、canonical，加上 SEO_META_PREFIXES 的社群預覽。
@@ -151,6 +151,8 @@ final class YSCacheInvalidation {
         'wpr_product_single_conditions', 'wpr_popup_conditions',
         // Avada 的整個佈景設定，以及沒有指定版面的頁面用哪些頁首、頁尾與範本。
         'fusion_options', 'fusion_tb_layout_default',
+        // 不讓搜尋引擎索引（每一頁的 robots）與隱私權政策頁（頁尾與同意文字裡的連結）。
+        'blog_public', 'wp_page_for_privacy_policy',
     ];
     /** 上面討論設定裡的核取方塊：WordPress 讀取時只看真假值（if ( get_option( … ) )），'0'、'' 與 null 在畫面上相同。 */
     private const CHECKBOX_OPTIONS = [
@@ -1890,20 +1892,12 @@ final class YSCacheInvalidation {
         return in_array( $key, self::SEO_META, true ) || preg_match( self::SEO_META_PREFIXES, $key ) === 1;
     }
 
-    /**
-     * Blocksy 內容區塊清單上的開關、選單項目的彈出設定只寫這個欄位，不儲存文章。它也放一般頁面的設定，訪客瀏覽時會補寫，所以只看版面共用的
-     * 類型，而且只算後台人員的變更；一般頁面的設定與文章一起儲存。
-     */
-    private function blocksySettings( string $key, \WP_Post $post ): bool {
-        return $key === self::BLOCKSY_META && $this->isGlobalType( $post->post_type ) && self::editing();
-    }
-
     /** 這個 meta 改變時，其他頁面會變的是什麼。SEO 欄位與頁面範本只影響自己的頁面。 */
     private static function metaChange( string $key, bool $added ): int {
         if ( in_array( $key, [ ...self::PRODUCT_PRICES, '_wc_average_rating', '_wc_review_count' ], true ) ) {
             return self::PRICE;
         }
-        if ( in_array( $key, self::OWN_PAGE_META, true ) || self::seoMeta( $key ) ) {
+        if ( in_array( $key, [ ...self::OWN_PAGE_META, self::BLOCKSY_META ], true ) || self::seoMeta( $key ) ) {
             return 0;
         }
         if ( in_array( $key, self::ATTACHMENT_FILE_META, true ) ) {
@@ -1951,7 +1945,7 @@ final class YSCacheInvalidation {
         if ( $key !== '' && $key[0] !== '_' && ! str_starts_with( $key, 'rank_math_' ) ) {
             $this->customFields[ $postId ] = true;
         }
-        $rendered = in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ) || $this->blocksySettings( $key, $post );
+        $rendered = in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ) || ( $key === self::BLOCKSY_META && self::editing() );
         if ( apply_filters( 'ys_cache_rendered_post_meta', $rendered, $key, $post ) ) {
             $this->postChanged( $post, $key === '_price' && isset( $this->pricesBefore[ $postId ] ) ? 0 : self::metaChange( $key, $added ) );
             // 精選圖片也顯示在前後文章的上一篇／下一篇（Blocksy、Storefront 商品、OceanWP 商品）。
@@ -2425,9 +2419,21 @@ final class YSCacheInvalidation {
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
             || in_array( $option, self::YS_CART_OPTIONS, true ) || ( $option === self::YS_CART_CATALOG && self::ysCartCatalogRequest() )
-            || ( ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 || preg_match( self::BUILDER_OPTIONS, $option ) === 1 ) && self::editing() ) ) ) {
+            || ( ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 || preg_match( self::BUILDER_OPTIONS, $option ) === 1 || self::settingsPage( $option ) ) && self::editing() ) ) ) {
             $this->mark( $option );
         }
+    }
+
+    /**
+     * 外掛或佈景的設定頁送到 wp-admin/options.php，改的是用 register_setting() 登記在那一組裡的選項。同一個請求順便寫下的暫存、排程與紀錄
+     * 不在那一組，WordPress 自己的設定也不在這份名單（見 APPEARANCE_OPTIONS）。
+     */
+    private static function settingsPage( string $option ): bool {
+        // phpcs:disable WordPress.Security.NonceVerification.Missing -- 只看是哪一組設定，options.php 寫入之前已經驗證 nonce 與權限。
+        $group = $_POST['option_page'] ?? null;
+        $options = is_string( $group ) ? $GLOBALS['new_allowed_options'][ $group ] ?? null : null;
+        return ( $GLOBALS['pagenow'] ?? '' ) === 'options.php' && ( $_POST['action'] ?? '' ) === 'update' && is_array( $options ) && in_array( $option, $options, true );
+        // phpcs:enable
     }
 
     /** 店家在 YS CART 的匯入頁或商品 API 改商品。 */
