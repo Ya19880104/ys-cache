@@ -30,6 +30,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
         return isset( $_SERVER['HTTP_X_FIXTURE_PHONE'] );
     }
     function is_singular() { return false; }
+    function did_action( string $hook ): int { return 0; }
     function add_action( ...$args ) {
         if ( $args[0] === 'wp' && is_array( $args[1] ) && $args[1][1] === 'protectCartHeaders' ) {
             $GLOBALS['fixture_cart_header_hook'] = $args[1];

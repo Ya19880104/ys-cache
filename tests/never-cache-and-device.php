@@ -24,6 +24,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         define( 'LSCWP_V', '7.9.2' );
     }
     // 掛鉤的函式在 advanced-cache.php 之前就有（wp-includes/plugin.php）。
+    function did_action( string $hook ): int { return 0; }
     function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_actions'][ $hook ][ $prio ][] = $cb; }
     function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['fixture_filters'][ $hook ][ $prio ][] = $cb; }
     function remove_filter( $hook, $cb, $prio = 10 ) {

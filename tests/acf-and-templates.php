@@ -39,6 +39,7 @@ namespace {
     $GLOBALS['can_edit_posts'] = true;
     $GLOBALS['posts'] = [];
 
+    function did_action( string $hook ): int { return 0; }
     function add_action( $hook, $cb, $prio = 10, $args = 1 ) {
         $GLOBALS['actions'][ $hook ][ $prio ][] = [ $cb, $args ];
     }

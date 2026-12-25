@@ -188,6 +188,10 @@ final class FixtureDb {
     }
 }
 
+function did_action( string $hook ): int {
+    return $GLOBALS['did_actions'][ $hook ] ?? 0;
+}
+
 function add_action( string $name, callable $callback, int $priority = 10, int $accepted = 1 ): void {
     $GLOBALS['actions'][ $name ][ $priority ][] = [ $callback, $accepted ];
 }
@@ -843,6 +847,7 @@ foreach ( [
     'et_body_layout', 'et_footer_layout', 'fl-builder-template', 'fl-theme-layout', 'ct_content_block', 'gp_elements', 'kadence_element', 'kadence_header',
     'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
     'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
+    'fusion_tb_layout', 'fusion_tb_section', 'fusion_element', 'fusion_form', 'fusion_icons', 'awb_off_canvas', 'slide', 'themefusion_elastic',
 ] as $type ) {
     $form = new WP_Post( 27, $type, 'publish', 0, 'contact' );
     $draftForm = new WP_Post( 27, $type, 'draft', 0, 'contact' );
@@ -875,6 +880,13 @@ foreach ( [ 'header', 'footer', 'archive', 'single', 'product_archive', 'product
     expect_global( 'updated_option', 'wpr_' . $place . '_conditions', '{"user-header-1":["global"]}', '[]' );
 }
 unset( $GLOBALS['posts'][27] );
+// Avada：整個佈景的設定，以及全站共用的版面用哪些頁首、頁尾與範本。前台產生 CSS 檔時記下的進度不清除。
+foreach ( [ 'fusion_options', 'fusion_tb_layout_default' ] as $option ) {
+    expect_global( 'updated_option', $option, [ 'primary_color' => '#111' ], [ 'primary_color' => '#222' ] );
+}
+foreach ( [ 'fusion_dynamic_css_posts', 'fusion_dynamic_css_ids', 'fusion_dynamic_css_time', 'fusion_options-transients', 'fusion_supported_plugins_active' ] as $option ) {
+    expect_nothing( 'updated_option', $option, [], [ 27 => true ] );
+}
 // Fluent Forms 的表單在自己的資料表：編輯器與舊的設定頁以 AJAX 儲存，各有掛鉤；停用、改名、自訂 CSS 與對話式版面走它的 REST API。
 foreach ( [ 'fluentform/before_updating_form', 'fluentform/after_save_form_settings', 'fluentform/after_form_delete' ] as $hook ) {
     expect_global( $hook, 3, [] );
@@ -998,6 +1010,16 @@ expect_global( 'advanced_woo_discount_rules_after_save_rule', 3, [] );
 expect_global( 'advanced_woo_discount_rules_after_delete_rule', 3 );
 expect_global( 'advanced_woo_discount_rules_after_delete_rules' );
 expect_global( 'elementor/core/files/clear_cache' );
+// Avada 重設自己的快取時刪掉合併出來的 CSS 與 JS，存下的頁面引用的正是那些檔案。打開它的選項頁、以前台編輯器儲存都會重設（舊版是後面那個動作）。
+expect_global( 'fusion_cache_reset_after' );
+expect_global( 'avada_clear_dynamic_css_cache' );
+// Avada 的外掛更新後，第一個請求在載入時就重設，比 YS CACHE 掛上掛鉤早。
+$GLOBALS['did_actions'] = [ 'fusion_cache_reset_after' => 1 ];
+request();
+$GLOBALS['did_actions'] = [];
+fire( 'shutdown' );
+assert_count( 1, 'Avada deleted the files before YS CACHE was listening' );
+assert_why( 'fusion_cache_reset_after' );
 // Autoptimize 清掉自己合併出來的 CSS 與 JS 之後，在 shutdown 優先序 11 通知頁面快取：存下的頁面引用的正是那些檔案。
 request();
 add_action( 'shutdown', static fn () => fire( 'autoptimize_action_cachepurged' ), 11, 0 );

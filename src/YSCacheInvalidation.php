@@ -80,13 +80,14 @@ final class YSCacheInvalidation {
         'wpcf7_contact_form', 'wpforms', 'jet-form-builder', 'kadence_form', 'mc4wp-form', 'metform-form', 'everest_form', 'sureforms_form',
         'forminator_forms', 'forminator_polls', 'forminator_quizzes',
         // 頁面產生器的頁首、頁尾、浮動按鈕、彈窗與列表範本：Elementor 與它的擴充（Header Footer、ElementsKit、Royal、Happy）、JetThemeCore／JetEngine、
-        // Bricks、Divi、Beaver Builder、Oxygen、Breakdance、Brizy。
+        // Bricks、Divi、Beaver Builder、Oxygen、Breakdance、Brizy、Avada（版面、共用元素、表單、圖示、彈出區塊與兩種投影片）。
         'elementor_library', 'elementor_component', 'elementor_snippet', 'elementor_font', 'elementor_icons',
         'e-floating-buttons', 'elementor-hf', 'elementskit_template', 'elementskit_content',
         'wpr_templates', 'wpr_mega_menu', 'ha_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'bricks_template',
         'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'et_code_snippet', 'et_theme_options',
         'fl-builder-template', 'fl-theme-layout', 'ct_template',
         'breakdance_template', 'breakdance_header', 'breakdance_footer', 'breakdance_block', 'brizy-layout', 'brizy-global-block',
+        'fusion_tb_layout', 'fusion_tb_section', 'fusion_element', 'fusion_form', 'fusion_icons', 'awb_off_canvas', 'slide', 'themefusion_elastic',
         // 佈景的頁首、頁尾與共用區塊：Blocksy、Kadence、GeneratePress、Astra、OceanWP、Flatsome（blocks）、WoodMart（cms_block）。
         'ct_content_block', 'kadence_element', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'gp_elements',
         'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
@@ -138,6 +139,8 @@ final class YSCacheInvalidation {
         // Royal Elementor Addons 的頁首、頁尾、範本與彈窗顯示在哪些頁面。
         'wpr_header_conditions', 'wpr_footer_conditions', 'wpr_archive_conditions', 'wpr_single_conditions', 'wpr_product_archive_conditions',
         'wpr_product_single_conditions', 'wpr_popup_conditions',
+        // Avada 的整個佈景設定，以及沒有指定版面的頁面用哪些頁首、頁尾與範本。
+        'fusion_options', 'fusion_tb_layout_default',
     ];
     /** 上面討論設定裡的核取方塊：WordPress 讀取時只看真假值（if ( get_option( … ) )），'0'、'' 與 null 在畫面上相同。 */
     private const CHECKBOX_OPTIONS = [
@@ -416,6 +419,8 @@ final class YSCacheInvalidation {
             'advanced_woo_discount_rules_after_delete_rules', 'elementor/core/files/clear_cache',
             // Autoptimize 清掉自己合併出來的 CSS 與 JS（儲存設定、工具列、WP-CLI、更新）：存下的頁面引用的正是那些檔案。
             'autoptimize_action_cachepurged',
+            // Avada 重設自己的快取（打開或儲存它的選項頁、以前台編輯器儲存、更新）也刪掉合併出來的 CSS 與 JS；舊版是後面那個動作。
+            'fusion_cache_reset_after', 'avada_clear_dynamic_css_cache',
             // ConveyThis 後台改了翻譯：它以 WP-Cron 檢查（最多每 5 分鐘通知一次，有人接這個動作才檢查），翻譯頁要重新產生。
             'conveythis_translations_changed',
             // WooCommerce 設定頁儲存、商品拖曳排序（直接改 menu_order，不經文章 hook）。
@@ -437,6 +442,10 @@ final class YSCacheInvalidation {
             'disable_comments_purge_caches', 'wptb_after_table_save',
         ] as $hook ) {
             add_action( $hook, [ $this, 'mark' ], 10, 0 );
+        }
+        // Avada 的外掛更新後，第一個請求在載入時就重設，比這裡早。
+        if ( did_action( 'fusion_cache_reset_after' ) ) {
+            $this->mark( 'fusion_cache_reset_after' );
         }
         // 給其他外掛用：清除指定的頁面，以及它們自己資料表裡、有自己網址的內容改變。整站的改變用上面的 ys_cache_content_changed。
         add_action( 'ys_cache_purge_urls', [ $this, 'urlsGiven' ] );
