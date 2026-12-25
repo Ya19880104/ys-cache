@@ -10,7 +10,9 @@
 // 選項函式的替身與 WordPress 7.1 的 option.php 相同（讀取順序、寫入哪一份、刪除哪一份）。
 
 namespace {
+    use YangSheep\Cache\YSCacheCatchUp;
     use YangSheep\Cache\YSCacheEarly;
+    use YangSheep\Cache\YSCacheOptions;
     use YangSheep\Cache\YSCacheStorage;
 
     if ( PHP_SAPI !== 'cli' ) {
@@ -40,10 +42,15 @@ namespace {
     $GLOBALS['dropped'] = [];
     $GLOBALS['written'] = [];
     $GLOBALS['external'] = true;
-    // 接下來幾次查詢資料庫沒有回應。
+    // 資料庫先回應幾次，接下來幾次沒有回應。
+    $GLOBALS['answered'] = 0;
     $GLOBALS['unanswered'] = 0;
 
     function database_answers(): bool {
+        if ( $GLOBALS['answered'] > 0 ) {
+            $GLOBALS['answered']--;
+            return true;
+        }
         return $GLOBALS['unanswered'] <= 0 || $GLOBALS['unanswered']-- <= 0;
     }
     function wp_using_ext_object_cache(): bool {
@@ -175,6 +182,7 @@ namespace {
     require dirname( __DIR__ ) . '/src/YSCacheStorage.php';
     require dirname( __DIR__ ) . '/src/YSCacheEarly.php';
     require dirname( __DIR__ ) . '/src/YSCacheOptions.php';
+    require dirname( __DIR__ ) . '/src/YSCacheCatchUp.php';
 
     /** 一個新的請求或命令列程序：記憶體是空的，外掛的每個程序檢查一次的記號也都還沒設。 */
     $process = static function ( string $sapi, callable $work ) {
@@ -324,6 +332,46 @@ namespace {
                 } );
             }
         }
+
+        // 排程清單不一定自動載入（有些優化外掛會改）：整批的讀得到、清單自己讀不到，一樣是讀不到。手上的要和原來一模一樣，也不能記成沒有這個選項。
+        $GLOBALS['db']['cron'][1] = false;
+        foreach ( [ 'the options answer, the schedule does not' => 1, 'nothing answers' => 0 ] as $what => $answered ) {
+            $GLOBALS['redis'] = [];
+            $web( static function () use ( $answered, $what ): void {
+                get_option( 'cron' );
+                $before = $GLOBALS['memory'];
+                $GLOBALS['answered'] = $answered;
+                $GLOBALS['unanswered'] = 2;
+                $read = YSCacheCatchUp::reloadSchedule();
+                $GLOBALS['unanswered'] = 0;
+                expect_same( false, $read, 'A schedule that cannot be read is not taken for an empty one: ' . $what );
+                foreach ( [ 'alloptions', 'cron', 'notoptions' ] as $key ) {
+                    expect_same( $before[ $key ] ?? 'none', $GLOBALS['memory'][ $key ] ?? 'none', 'What the request had is back as it was, ' . $key . ': ' . $what );
+                }
+                expect_same( [ 'the jobs of every plugin' ], get_option( 'cron' ), 'and the schedule is read as before: ' . $what );
+            } );
+        }
+        // 清單自動載入時沒有單獨的一份，也不會多出一份。
+        $GLOBALS['db']['cron'][1] = true;
+        $GLOBALS['redis'] = [];
+        $web( static function (): void {
+            get_option( 'cron' );
+            $GLOBALS['unanswered'] = 2;
+            $read = YSCacheCatchUp::reloadSchedule();
+            $GLOBALS['unanswered'] = 0;
+            expect_same( false, $read, 'An autoloaded schedule cannot be read either' );
+            expect_same( [ true, false ], [ isset( $GLOBALS['memory']['alloptions']['cron'] ), array_key_exists( 'cron', $GLOBALS['memory'] ) ], 'Its copy stays where it was' );
+        } );
+        // 有 Redis 的網站：那裡是大家共用的一份，丟掉的正是可能過期的，資料庫沒有回應時不放回去。
+        $GLOBALS['external'] = true;
+        $GLOBALS['redis'] = [ 'alloptions' => [ YSCacheStorage::WEB_OPTION => 'outdated' ], YSCacheStorage::WEB_OPTION => 'outdated' ];
+        $web( static function (): void {
+            $GLOBALS['unanswered'] = 2;
+            $read = YSCacheOptions::reload( YSCacheStorage::WEB_OPTION );
+            $GLOBALS['unanswered'] = 0;
+            expect_same( false, $read, 'With Redis the options cannot be read either' );
+        } );
+        expect_same( false, str_contains( serialize( $GLOBALS['redis'] ), 'outdated' ), 'An old copy does not go back into the cache that every request shares' );
 
         echo "Option cache checks passed.\n";
     } finally {
