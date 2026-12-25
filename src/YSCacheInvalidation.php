@@ -283,6 +283,8 @@ final class YSCacheInvalidation {
     private const ATTACHMENT_FILE_META = [ '_wp_attached_file', '_wp_attachment_metadata', '_wp_attachment_image_alt' ];
     /** 一次請求最多逐頁清除的網址數，超過就改為全站清除。 */
     private const MAX_URLS = 300;
+    /** 不是後台人員觸發的整站清除（avadaReset()），全站清過之後隔這麼多秒才再清。 */
+    private const RESET_SECONDS = 300;
     /** 一張圖片最多逐頁清除的引用文章或分類數，超過就改為全站清除。 */
     private const MAX_REFERENCES = 100;
     /** 預設計算上一篇／下一篇的文章類型（佈景在單篇文章與商品頁顯示）；其他類型以 ys_cache_purge_adjacent 開啟。 */
@@ -482,8 +484,6 @@ final class YSCacheInvalidation {
             'advanced_woo_discount_rules_after_delete_rules', 'elementor/core/files/clear_cache',
             // Autoptimize 清掉自己合併出來的 CSS 與 JS（儲存設定、工具列、WP-CLI、更新）：存下的頁面引用的正是那些檔案。
             'autoptimize_action_cachepurged',
-            // Avada 重設自己的快取（打開或儲存它的選項頁、以前台編輯器儲存、更新）也刪掉合併出來的 CSS 與 JS；舊版是後面那個動作。
-            'fusion_cache_reset_after', 'avada_clear_dynamic_css_cache',
             // Bricks 在 WP-Cron 裡重建全部 CSS 檔（更新佈景、改了元件之後）。
             'bricks_regenerate_css_files',
             // ConveyThis 後台改了翻譯：它以 WP-Cron 檢查（最多每 5 分鐘通知一次，有人接這個動作才檢查），翻譯頁要重新產生。
@@ -509,6 +509,10 @@ final class YSCacheInvalidation {
             'revslider_purge_all',
         ] as $hook ) {
             add_action( $hook, [ $this, 'mark' ], 10, 0 );
+        }
+        // Avada 重設自己的快取（打開或儲存它的選項頁、以前台編輯器儲存、更新）也刪掉合併出來的 CSS 與 JS；舊版是後面那個動作。
+        foreach ( [ 'fusion_cache_reset_after', 'avada_clear_dynamic_css_cache' ] as $hook ) {
+            add_action( $hook, [ $this, 'avadaReset' ], 10, 0 );
         }
         // Avada 的外掛更新後，第一個請求在載入時就重設，比這裡早。
         if ( did_action( 'fusion_cache_reset_after' ) ) {
@@ -574,6 +578,22 @@ final class YSCacheInvalidation {
         if ( self::editing() ) {
             $this->mark();
         }
+    }
+
+    /**
+     * Avada 重設了自己的快取，存下的頁面引用的 CSS 與 JS 已經刪掉：清除全站。以 AJAX 動作 fusion_reset_all_caches 重設、又不是後台人員叫的，全站在
+     * RESET_SECONDS 內清過就不馬上再清，合併成一次，排在滿這段時間的時候：反覆重設時，網站才不會一直沒有快取。
+     */
+    public function avadaReset(): void {
+        if ( ( doing_action( 'wp_ajax_nopriv_fusion_reset_all_caches' ) || doing_action( 'wp_ajax_fusion_reset_all_caches' ) ) && ! self::editing()
+            && class_exists( YSCacheClears::class ) && is_callable( [ YSCacheEnhancePurge::class, 'owe' ] ) ) {
+            $wait = max( [ 0, ...array_column( YSCacheClears::recent(), 'last' ) ] ) + self::RESET_SECONDS - time();
+            if ( $wait > 0 && $wait <= self::RESET_SECONDS ) {
+                YSCacheEnhancePurge::owe( $wait );
+                return;
+            }
+        }
+        $this->mark();
     }
 
     public function flush(): void {

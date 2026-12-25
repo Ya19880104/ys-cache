@@ -4,6 +4,7 @@ if ( PHP_SAPI !== 'cli' ) {
     exit;
 }
 
+use YangSheep\Cache\YSCacheClears;
 use YangSheep\Cache\YSCacheInvalidation;
 
 define( 'ABSPATH', __DIR__ );
@@ -11,6 +12,8 @@ define( 'ABSPATH', __DIR__ );
 date_default_timezone_set( 'UTC' );
 /** 外掛看到的時間：$GLOBALS['clock'] 秒之後。 */
 eval( 'namespace YangSheep\\Cache; function time(): int { return \\time() + ( $GLOBALS["clock"] ?? 0 ); }' );
+/** 等一下再清一次整站（tests/enhance-purge-automation.php 驗證）：記下要等幾秒。 */
+eval( 'namespace YangSheep\\Cache; final class YSCacheEnhancePurge { public static function owe( int $wait = 60 ): void { $GLOBALS["owed"][] = $wait; } }' );
 
 // 警告與通知也算失敗（例如把陣列轉成字串）；以 @ 抑制的除外。
 set_error_handler( static function ( int $severity, string $message, string $file, int $line ): bool {
@@ -1042,6 +1045,44 @@ $GLOBALS['did_actions'] = [];
 fire( 'shutdown' );
 assert_count( 1, 'Avada deleted the files before YS CACHE was listening' );
 assert_why( 'fusion_cache_reset_after' );
+// 以 AJAX 動作 fusion_reset_all_caches 重設：後台人員叫的照常當場清除；其他人叫的，全站五分鐘內清過就只排一次清除，
+// 排在滿五分鐘的時候，反覆重設也不會讓網站一直沒有快取。沒有清過就當場清：檔案真的被刪掉了。
+$reset = static function ( string $action, bool $editor, ?int $clearedAgo ): array {
+    request();
+    $GLOBALS['can_edit'] = $editor;
+    $GLOBALS['did_actions'] = [ 'init' => 1 ];
+    $GLOBALS['owed'] = [];
+    $GLOBALS['options'][ YSCacheClears::OPTION ] = $clearedAgo === null ? [] : [
+        [ 'first' => time() - 90000, 'last' => time() - $clearedAgo, 'count' => 3, 'reason' => 'owed', 'source' => 'cron' ],
+        [ 'first' => time() - 99000, 'last' => time() - 98000, 'count' => 1, 'reason' => 'manual', 'source' => 'user' ],
+    ];
+    add_action( $action, static fn () => fire( 'fusion_cache_reset_after' ), 10, 0 );
+    fire( $action );
+    fire( 'shutdown' );
+    $GLOBALS['did_actions'] = [];
+    unset( $GLOBALS['options'][ YSCacheClears::OPTION ] );
+    return [ $GLOBALS['purges'], $GLOBALS['owed'] ];
+};
+foreach ( [ 'wp_ajax_nopriv_fusion_reset_all_caches', 'wp_ajax_fusion_reset_all_caches' ] as $action ) {
+    foreach ( [ 'never cleared' => [ null, 1, null ], 'cleared a second ago' => [ 1, 0, 299 ], 'cleared four minutes ago' => [ 240, 0, 60 ], 'cleared five minutes ago' => [ 300, 1, null ],
+        'a clock that went back' => [ -4000, 1, null ] ] as $when => [ $ago, $clears, $wait ] ) {
+        [ $purges, $owed ] = $reset( $action, false, $ago );
+        // 測試途中跨到下一秒時差一秒。
+        if ( $purges !== $clears || count( $owed ) !== ( $wait === null ? 0 : 1 ) || ( $wait !== null && abs( $owed[0] - $wait ) > 2 ) ) {
+            throw new RuntimeException( 'A visitor resets the caches of Avada (' . $action . '), the site was ' . $when . ': ' . $purges . ' clears, owed ' . json_encode( $owed ) );
+        }
+    }
+}
+if ( $reset( 'wp_ajax_fusion_reset_all_caches', true, 1 ) !== [ 1, [] ] ) {
+    throw new RuntimeException( 'Somebody who edits the site resets the caches of Avada: cleared at once' );
+}
+// 訪客的請求也可能真的要重設：佈景更新之後第一個打開頁面的人。那不是開放的動作，照常清除。
+request();
+$GLOBALS['options'][ YSCacheClears::OPTION ] = [ [ 'first' => time(), 'last' => time(), 'count' => 1, 'reason' => 'owed', 'source' => 'cron' ] ];
+fire( 'fusion_cache_reset_after' );
+fire( 'shutdown' );
+unset( $GLOBALS['options'][ YSCacheClears::OPTION ] );
+assert_count( 1, 'Avada resets its caches on the first visit after an update' );
 // Autoptimize 清掉自己合併出來的 CSS 與 JS 之後，在 shutdown 優先序 11 通知頁面快取：存下的頁面引用的正是那些檔案。
 request();
 add_action( 'shutdown', static fn () => fire( 'autoptimize_action_cachepurged' ), 11, 0 );
