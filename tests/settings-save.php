@@ -430,7 +430,7 @@ namespace {
     // 清除全站的紀錄。沒有 CDN：這裡只看頁面快取。
     expect_same( true, YSCache::save( [ 'auto_purge' => true, 'providers' => [ 'cdn' => [] ] ] ), 'without a CDN' );
     $reason = static function ( callable $act ): ?string {
-        ( new ReflectionProperty( YSCacheClears::class, 'recorded' ) )->setValue( null, null );
+        ( new ReflectionProperty( YSCacheClears::class, 'recorded' ) )->setValue( null, [] );
         unset( $GLOBALS['options'][ YSCacheClears::OPTION ] );
         $act();
         return YSCacheClears::recent()[0]['reason'] ?? null;

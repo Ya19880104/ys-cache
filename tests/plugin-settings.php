@@ -52,6 +52,8 @@ namespace {
     /** 資料庫：只有 Rank Math 的規則（$GLOBALS['rank_math_rows']），只認得讀出剛生效的規則的那一句。 */
     final class Rules_Database {
         public string $prefix = 'wp7_';
+        /** 上一條 SQL 真正改變了幾列。WordPress 先套 query 篩選器，才把它歸零並執行。 */
+        public int $rows_affected = 0;
 
         public function prepare( string $query, ...$values ): string {
             return vsprintf( str_replace( '%s', "'%s'", $query ), $values );
@@ -331,15 +333,15 @@ namespace {
         'pa_save_settings', 'pa_saved_features', 'pa_maps_save_settings', 'pa_site_custom_cursor', 'elementor_use_mini_cart_template',
         'xoo-el-gl-options', 'xoo-el-sy-options', 'xoo-el-av-options', 'xoo-easy-login-woocommerce-fields-options', 'xoo_aff_easy_login_woocommerce_fields',
         'woo-discount-config-v2', 'awdr_advanced_option_config_v2', 'awdr_compatibility', 'advanced_woo_discount_rules_load_version',
-        'tpt_custom_table_columns', 'tier_pricing_table_quote_global_settings', 'tier_pricing_table_quote_forms', '_tpt_role_tax_settings',
+        'tpt_custom_table_columns', 'tiered_pricing_table/features/tier-labels/labels', 'tier_pricing_table_quote_global_settings', 'tier_pricing_table_quote_forms', '_tpt_role_tax_settings',
         'woo_variation_swatches', 'wlr_settings',
         'googlesitekit_active_modules', 'googlesitekit_consent_mode', 'googlesitekit_conversion_tracking', 'googlesitekit_analytics-4_settings',
         'googlesitekit_tagmanager_settings', 'googlesitekit_adsense_settings', 'googlesitekit_ads_settings', 'googlesitekit_sign-in-with-google_settings',
         'googlesitekit_reader-revenue-manager_settings', 'rank_math_google_analytic_options', 'wp-piwik-tracking_code', 'wp-piwik-noscript_code',
         'nsc_bar_bannersettings_json', 'nsc_bar_activate_banner', 'nsc_bar_shortcode_link_show_banner_text', 'nsc_bar_cookie_name_nb',
         'age_gate_restrictions', 'age_gate_messages', 'age_gate_advanced', 'age_gate_content', 'age_gate_appearance',
-        'cptui_post_types', 'cptui_taxonomies', 'cpto_options', 'wpa_field_name', 'wpa_disable_jquery', 'rsssl_options', 'wp-smush-lazy_load',
-        'bsf_rt_general_settings', 'bsf_rt_read_time_settings', 'bsf_rt_progress_bar_settings', '_dflip_settings', '_wptm_global_config',
+        'cptui_post_types', 'cptui_taxonomies', 'cpto_options', 'wpa_field_name', 'wpa_disable_jquery', 'rsssl_options', 'wp-smush-lazy_load', 'wp-smush-settings',
+        'bsf_rt_general_settings', 'bsf_rt_read_time_settings', 'bsf_rt_progress_bar_settings', '_dflip_settings',
     ] as $option ) {
         foreach ( [ 'added_option' => [ $option, [ 1 ] ], 'updated_option' => [ $option, [ 1 ], [ 2 ] ], 'deleted_option' => [ $option ] ] as $hook => $arguments ) {
             expect_same( $site, changed( static fn () => fire( $hook, ...$arguments ) ), $hook . ' ' . $option );
@@ -355,9 +357,16 @@ namespace {
         'wdr_on_sale_list', 'tpt_plugin_activation_timestamp', 'woo_variation_swatches_do_activate_redirect', 'wlr_new_rewards_section_enabled',
         'googlesitekit_credentials', 'googlesitekit_has_connected_admins', 'googlesitekit_analytics-4_audience_settings', 'googlesitekit_search-console_settings',
         'wp-piwik-last_tracking_code_update', 'nsc_bar_first_activation', 'nsc_bar_intern_notice_review_later', 'age_gate_version', 'age_gate_access', 'wpa_stats',
-        'wp-smush-settings', 'spio_settings', 'old_wlr_settings', '_transient_cptui_post_types', 'bsf_rt_saved_msg', 'dflip_showratingdiv', 'wptm_tables_convert', 'ae_pro_template_debug',
+        // WP Table Manager 把上次同步的時間存在設定裡：開著後台時，每隔同步的間隔就換一次。
+        '_wptm_global_config', 'wp-smush-image_sizes', 'spio_settings', 'old_wlr_settings', '_transient_cptui_post_types', 'bsf_rt_saved_msg', 'dflip_showratingdiv', 'wptm_tables_convert', 'ae_pro_template_debug',
     ] as $option ) {
         expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ) ), 'Not a setting of the pages: ' . $option );
+    }
+    // Premium Addons 儲存小工具清單時，不管有沒有改變，都刪掉合併的 CSS 與 JS；值沒變時沒有 updated_option。
+    $addons = static fn () => expect_same( [ 'premium-banner' => true ], apply_filters( 'pre_update_option_pa_save_settings', [ 'premium-banner' => true ], [ 'premium-banner' => true ], 'pa_save_settings' ), 'The value is not changed' );
+    expect_same( $site, changed( $addons ), 'Premium Addons deletes the files it combined' );
+    foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
+        expect_same( $nothing, changed( $addons, $who ), 'Premium Addons: ' . $who );
     }
     // Blocksy 重做自己的 CSS：啟用擴充、換字體、主選單的彈出設定、重設外觀。佈景更新後，前台的每個請求都重做一次，直到有人進後台。
     $rebuild = static fn () => fire( 'blocksy:dynamic-css:refresh-caches' );
@@ -477,9 +486,11 @@ namespace {
     expect_same( $nothing, changed( static fn () => fire( 'jet-engine/options-pages/updated', $page ), 'visitor' ), 'A visitor sends a JetEngine form' );
 
     // 五、沒有掛鉤、直接寫自己資料表的外掛：從 SQL 看。
-    $write = static fn ( string $query ): callable => static function () use ( $query ): void {
+    $run = static function ( string $query, int $rows = 1 ): void {
         expect_same( $query, apply_filters( 'query', $query ), 'The query is not changed' );
+        $GLOBALS['wpdb']->rows_affected = $rows;
     };
+    $write = static fn ( string $query, int $rows = 1 ): callable => static fn () => $run( $query, $rows );
     foreach ( [
         "INSERT INTO `wp7_hfcm_scripts` (`name`) VALUES ('x')", "UPDATE `wp7_hfcm_scripts` SET `status` = 'active' WHERE `script_id` = 3",
         'DELETE FROM `wp7_hfcm_scripts` WHERE `script_id` = 3', "\n  insert into wp7_xyz_ips_short_code (title) values ('x')", 'delete from wp7_xyz_ips_short_code where id=3',
@@ -507,12 +518,44 @@ namespace {
     }
     changed( $write( 'UPDATE `wp7_hfcm_scripts` SET a = 1' ) );
     expect_same( 'hfcm_scripts', $GLOBALS['purge_reason'], 'The reason names the table' );
+    // 沒有改到任何一列的不算：WPLoyalty 每次打開後台頁都執行這兩條，JetEngine 刪除每一篇文章時都清一次關聯。
+    foreach ( [ "UPDATE `wp7_wlr_earn_campaign` SET active=0 WHERE active = 1 AND action_type != 'point_for_purchase'", 'UPDATE `wp7_wlr_rewards` SET active=1 WHERE id IN(3,4)',
+        'DELETE FROM `wp7_jet_rel_default` WHERE `parent_object_id` = 31' ] as $query ) {
+        expect_same( $nothing, changed( $write( $query, 0 ) ), 'Nothing was changed: ' . $query );
+    }
+    expect_same( $site, changed( static function () use ( $run ): void {
+        $run( 'UPDATE `wp7_hfcm_scripts` SET a = 1', 2 );
+        $run( 'SELECT * FROM `wp7_options`', 0 );
+    } ), 'A change, then a query that changes nothing' );
+    expect_same( $nothing, changed( static function () use ( $run ): void {
+        $run( 'UPDATE `wp7_hfcm_scripts` SET a = 1', 0 );
+        $run( 'UPDATE `wp7_options` SET option_value = 1' );
+    } ), 'The rows of another table do not count' );
+    expect_same( $site, changed( static function () use ( $run ): void {
+        $run( 'UPDATE `wp7_wlr_rewards` SET active = 1', 0 );
+        $run( 'UPDATE `wp7_wlr_levels` SET active = 1' );
+    } ), 'The second table was changed' );
+    expect_same( 'wlr_levels', $GLOBALS['purge_reason'], 'The reason names the table that was changed' );
+    // 原因是寫入當時的掛鉤，不是確認有沒有改變時的。
+    changed( static function () use ( $run ): void {
+        $GLOBALS['wp_current_filter'] = [ 'wp_ajax_hfcm-request', 'query' ];
+        $run( 'UPDATE `wp7_hfcm_scripts` SET a = 1' );
+        $GLOBALS['wp_current_filter'] = [];
+    } );
+    expect_same( 'query hfcm_scripts in wp_ajax_hfcm-request', $GLOBALS['purge_reason'], 'The reason is where the table was written' );
+    // WP Table Manager 的自動同步：後台只要開著一個分頁，每隔同步的間隔就把每張表格重寫一次。
+    $sync = static fn ( string $query ): callable => static function () use ( $run, $query ): void {
+        $_POST = [ 'id' => '3', 'sync' => '1' ];
+        $run( $query );
+    };
+    expect_same( $nothing, changed( $sync( 'UPDATE wp7_wptm_tables SET datas = 1 WHERE id = 3' ) ), 'A table that is synchronized again' );
+    expect_same( $site, changed( $sync( 'UPDATE wp7_hfcm_scripts SET a = 1' ) ), 'Another plugin with a field of the same name' );
     // 訪客瀏覽頁面時不接 query 篩選器：每一頁都有幾十到幾百個查詢。
     changed( static fn () => expect_same( false, isset( $GLOBALS['hooks']['query'] ), 'No query is checked while a page is viewed' ), 'browsing' );
     // init 之前（外掛更新自己的資料表）還不知道是誰：不問，也不清除。
-    expect_same( $nothing, changed( static function (): void {
+    expect_same( $nothing, changed( static function () use ( $run ): void {
         $GLOBALS['initialized'] = false;
-        apply_filters( 'query', 'UPDATE `wp7_hfcm_scripts` SET a = 1' );
+        $run( 'UPDATE `wp7_hfcm_scripts` SET a = 1' );
         $GLOBALS['initialized'] = true;
     } ), 'Written before the user is known' );
 

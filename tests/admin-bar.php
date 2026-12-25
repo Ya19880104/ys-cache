@@ -241,6 +241,7 @@ class Element {
     set textContent(value) { this.children = []; this.own = String(value); }
     set innerHTML(value) { throw new Error('Results are text, not markup'); }
     append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    contains(node) { for (; node; node = node.parent) { if (node === this) return true; } return false; }
     remove() { if (this.parent) { this.parent.children = this.parent.children.filter((child) => child !== this); this.parent = null; } }
     setAttribute(name, value) { this.attributes[name] = value; }
     removeAttribute(name) { delete this.attributes[name]; }
@@ -256,14 +257,16 @@ class Element {
 async function run(item, answer, options = {}) {
     let timers = [], id = 0, click;
     const spoken = [], sent = [];
-    const body = new Element('body'), menu = new Element('li'), li = new Element('li'), a = new Element('a');
+    const body = new Element('body'), menu = new Element('li'), top = new Element('div'), li = new Element('li'), a = new Element('a');
     menu.id = 'wp-admin-bar-ys-cache-purge';
     li.id = item;
     a.own = 'Purge';
-    body.append(menu); menu.append(li); li.append(a);
+    body.append(menu); menu.append(top, li); li.append(a);
+    const document = { body, activeElement: body, createElement: (tag) => new Element(tag), querySelector: (selector) => (selector === '#wp-admin-bar-ys-cache-purge > .ab-item' ? top : null) };
+    top.focus = () => { document.activeElement = top; };
     const window = { addEventListener: (name, listener, capture) => { if (name === 'click' && capture === true) click = listener; }, wp: { a11y: { speak: (text, level) => spoken.push([text, level]) } } };
     const context = {
-        window, Element, URLSearchParams, document: { body, createElement: (tag) => new Element(tag) },
+        window, Element, URLSearchParams, document,
         ysCacheToolbar: Object.assign({ endpoint: '/ajax', action: 'purge', nonce: 'n', page: 'https://example.test/a/', pending: 'Purging', complete: 'Done', failed: 'Failed', close: 'Close' }, options.config),
         setTimeout: (callback, wait) => { timers.push({ id: ++id, callback, wait }); return id; },
         clearTimeout: (which) => { timers = timers.filter((timer) => timer.id !== which); },
@@ -271,10 +274,10 @@ async function run(item, answer, options = {}) {
     };
     vm.runInNewContext(source, context);
     const press = (target = a) => click({ target, preventDefault() {}, stopPropagation() {} });
-    await press();
+    await (options.twice ? Promise.all([press(), press()]) : press());
     const notices = () => body.children.filter((child) => child.id === 'ys-cache-notice');
     const tick = () => { const due = timers; timers = []; due.forEach((timer) => timer.callback()); };
-    return { body, menu, a, spoken, sent, notices, tick, press, timers: () => timers };
+    return { body, menu, top, document, a, spoken, sent, notices, tick, press, timers: () => timers };
 }
 const answers = (status, payload) => async () => ({ ok: status === 200, json: async () => payload });
 const results = (...list) => answers(200, { success: true, data: { results: list } });
@@ -303,6 +306,16 @@ const results = (...list) => answers(200, { success: true, data: { results: list
     check(page.notices().length === 1 && page.timers().length === 1, 'the next result replaces the last one');
     page.notices()[0].children[1].listeners.click();
     check(page.notices().length === 0 && page.timers().length === 0, 'the close button closes the notice');
+    check(page.document.activeElement === page.body, 'closing it does not move the focus from elsewhere');
+    await page.press();
+    page.document.activeElement = page.notices()[0].children[1];
+    page.notices()[0].children[1].listeners.click();
+    check(page.document.activeElement === page.top, 'the keyboard goes back to the toolbar, not to the top of the page');
+    page = await run('wp-admin-bar-ys-cache-purge-site', results({ layer: 'Page cache', status: 'ok' }), { twice: true });
+    check(page.sent.length === 1 && page.notices().length === 1, 'pressing twice sends one request');
+    await page.press();
+    check(page.sent.length === 2, 'the next one is sent when the first is done');
+    page.notices()[0].children[1].listeners.click();
     await page.press(new Element('a'));
     check(page.sent.length === 2 && page.notices().length === 0, 'other links are left alone');
 

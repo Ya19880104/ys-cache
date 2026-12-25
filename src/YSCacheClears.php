@@ -24,7 +24,8 @@ final class YSCacheClears {
     private const NOT_REASONS = [ 'shutdown', 'ys_cache_purged_all' ];
     /** Action Scheduler（WooCommerce 等外掛的排隊工作）執行佇列的掛鉤：說得出是哪個外掛的是包在裡面的那個工作。 */
     private const QUEUES = [ 'action_scheduler_run_queue', 'wp_ajax_as_async_request_queue_runner', 'wp_ajax_nopriv_as_async_request_queue_runner' ];
-    private static ?int $recorded = null;
+    /** 這個請求什麼時候記過。以站的編號分開：多站網路可能在同一個請求裡逐站清除。 */
+    private static array $recorded = [];
     /** 這個請求停用了外掛的站（forget()）。 */
     private static array $off = [];
 
@@ -58,10 +59,11 @@ final class YSCacheClears {
     /** 清除了全站。$reason 是代號或 hook() 的結果，沒有說明時是正在執行的掛鉤。任何失敗都不影響清除。 */
     public static function record( string $reason = '' ): void {
         $now = time();
-        if ( isset( self::$off[ get_current_blog_id() ] ) || ( self::$recorded !== null && $now - self::$recorded < self::SAME ) ) {
+        $blog = get_current_blog_id();
+        if ( isset( self::$off[ $blog ] ) || ( isset( self::$recorded[ $blog ] ) && $now - self::$recorded[ $blog ] < self::SAME ) ) {
             return;
         }
-        self::$recorded = $now;
+        self::$recorded[ $blog ] = $now;
         try {
             $reason = $reason === '' ? self::hook() : $reason;
             // 選單名稱是中文的後台頁面，WordPress 給的掛鉤名稱是編碼過的（%e5%95%86…）。
@@ -140,6 +142,7 @@ final class YSCacheClears {
     /** 停用外掛：刪掉紀錄。同一個請求結束時還可能清除全站，不再寫回去。 */
     public static function forget(): void {
         self::$off[ get_current_blog_id() ] = true;
+        unset( self::$recorded[ get_current_blog_id() ] );
         delete_option( self::OPTION );
     }
 

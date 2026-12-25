@@ -262,10 +262,17 @@ namespace {
     $blog = 1;
     unset( $options[ YSCacheClears::OPTION ] );
     $request( $day, 'user' );
+    YSCacheClears::record( 'manual' );
     YSCacheClears::forget();
     YSCacheClears::activate();
     YSCacheClears::record( 'activated' );
     expect_same( [ [ 'activated' ] ], $rows( 'reason' ), 'The list starts again when the same request switches the plugin on again' );
+    // 多站網路在同一個請求裡逐站清除：每一站都記在自己的清單裡。
+    unset( $options[ YSCacheClears::OPTION ] );
+    $blog = 3;
+    YSCacheClears::record( 'manual' );
+    $blog = 1;
+    expect_same( [ [ 'manual' ] ], $rows( 'reason' ), 'Another site that is cleared in the same request' );
     expect_same( 1, preg_match( '~register_deactivation_hook\( __FILE__, static function \(\): void \{[^}]*YSCacheClears::forget\(\);~', (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' ) ),
         'The plugin forgets the list when it is deactivated' );
     // 退回舊版的那幾秒，OPcache 裡的新設定頁與主檔案可能配上沒有這個類別的舊資料夾：少一段清單，頁面和停用都照常完成。

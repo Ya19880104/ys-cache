@@ -115,6 +115,8 @@ final class YSCacheInvalidation {
         '_elementor_conditions', '_ha_display_cond', 'ml-slider_settings', 'metaslider_slideshow_theme',
         // PixelYourSite 的事件：內容、開關、觸發條件都是欄位，切換開關與批次操作不儲存文章。
         '_pys_event_data', '_pys_event_state', '_pys_event_triggers', '_pys_event_conditions',
+        // Element Pack 的範本顯示在哪裡；Tier Pricing Table 在清單上停用或恢復一條價格規則。
+        '_bdthemes_builder_template_conditions', '_tpt_is_suspended',
         // Bricks 只改範本的條件或類型時不儲存文章；Blocksy 的商品色塊由自己的按鈕儲存。
         '_bricks_template_settings', '_bricks_template_type', '_ct-woo-attributes-list', ...self::OWN_PAGE_META,
     ];
@@ -239,8 +241,8 @@ final class YSCacheInvalidation {
      * 相同，只算後台人員的變更。只列印在訪客頁面上、而且不會隨瀏覽後台或背景工作一直改寫的選項：ShortPixel 把設定與處理進度存在同一個選項，
      * 所以不列。依序是 Crocoblock 各外掛、AnyWhere Elementor 與 Ele Custom Skin、Element Pack、Premium Addons、Login & Register Customizer、
      * Woo Discount Rules、Tier Pricing Table、商品色塊與會員點數、Site Kit、Rank Math 的追蹤碼與 Matomo、Cookie 橫幅與年齡確認、
-     * CPT UI 與 Post Types Order、WP Armour（防垃圾訊息的欄位名稱，舊頁面送出的表單會被擋）、Really Simple Security 與 Smush 的延遲載入、
-     * Read Meter、DearFlip 與 WP Table Manager。
+     * CPT UI 與 Post Types Order、WP Armour（防垃圾訊息的欄位名稱，舊頁面送出的表單會被擋）、Really Simple Security 與 Smush（延遲載入的
+     * 開關在主設定裡）、Read Meter 與 DearFlip。
      */
     private const OTHER_OPTIONS = '/\A(?:jet-(?:elements|tabs|blog|blocks|woo-builder|woo-product-gallery|engine-maps)-settings|jet_elements_cache_generation'
         . '|jet_woo_builder|jet_theme_core_settings|jet_(?:page_template|site)_conditions|jet_engine_(?:modules|glossaries_orders)|jet-engine-performance-tweaks|profile-builder'
@@ -249,13 +251,13 @@ final class YSCacheInvalidation {
         . '|pa_(?:save_settings|saved_features|maps_save_settings|site_custom_cursor)|elementor_use_mini_cart_template'
         . '|xoo-el-(?:gl|sy|av)-options|xoo-easy-login-woocommerce-fields-options|xoo_aff_easy_login_woocommerce_fields'
         . '|woo-discount-config-v2|awdr_(?:advanced_option_config_v2|compatibility)|advanced_woo_discount_rules_load_version'
-        . '|tpt_custom_table_columns|tier_pricing_table_quote_(?:global_settings|forms)|_tpt_role_tax_settings|woo_variation_swatches|wlr_settings'
+        . '|tpt_custom_table_columns|tiered_pricing_table\/features\/tier-labels\/labels|tier_pricing_table_quote_(?:global_settings|forms)|_tpt_role_tax_settings|woo_variation_swatches|wlr_settings'
         . '|googlesitekit_(?:active_modules|consent_mode|conversion_tracking|(?:analytics-4|tagmanager|adsense|ads|sign-in-with-google|reader-revenue-manager)_settings)'
         . '|rank_math_google_analytic_options|wp-piwik-(?:tracking|noscript)_code'
         . '|nsc_bar_(?:bannersettings_json(?:_[\w-]+)?|activate_banner|shortcode_link_show_banner_text|cookie_name_nb)'
         . '|age_gate_(?:restrictions|messages|advanced|content|appearance)'
-        . '|cptui_(?:post_types|taxonomies)|cpto_options|wpa_(?:field_name|disable_jquery)|rsssl_options|wp-smush-lazy_load'
-        . '|bsf_rt_(?:general|read_time|progress_bar)_settings|_dflip_settings|_wptm_global_config)\z/';
+        . '|cptui_(?:post_types|taxonomies)|cpto_options|wpa_(?:field_name|disable_jquery)|rsssl_options|wp-smush-(?:lazy_load|settings)'
+        . '|bsf_rt_(?:general|read_time|progress_bar)_settings|_dflip_settings)\z/';
     /**
      * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine（自訂內容類型的資料；內容類型、
      * 查詢、詞彙表與動態表格的定義；內容之間的關聯）、YS Chat Widgets、YS CART 的品牌、Avada 的關鍵 CSS（一筆可以用在整類頁面）、
@@ -380,6 +382,8 @@ final class YSCacheInvalidation {
     private ?string $reason = null;
     /** 這次請求寫入過 Rank Math 的轉址規則。 */
     private bool $rankMathWritten = false;
+    /** 上一條 SQL 要寫入外掛的資料表（PLUGIN_TABLES）時的原因；還不知道有沒有改到東西（tableWritten()）。 */
+    private ?string $tableReason = null;
     private bool $flushed = false;
 
     /**
@@ -522,6 +526,8 @@ final class YSCacheInvalidation {
         add_action( 'ys_cache_purge_urls', [ $this, 'urlsGiven' ] );
         add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ], 10, 2 );
         add_action( 'revslider_purge_posts', [ $this, 'sliderPages' ] );
+        // Premium Addons 儲存小工具清單時一定刪掉合併的 CSS 與 JS。值沒變就沒有 updated_option，這個篩選器每次都有。
+        add_filter( 'pre_update_option_pa_save_settings', [ $this, 'assetsDeleted' ] );
         // 轉址規則：Rank Math 與 Redirection。
         add_action( 'rank_math/redirection/saved', [ $this, 'rankMathRedirectSaved' ], 10, 2 );
         // Rank Math Pro 依排程啟用：ALTERNATE_WP_CRON 在瀏覽前台的請求裡執行排程，那裡不接下面的 query 篩選器。
@@ -570,6 +576,7 @@ final class YSCacheInvalidation {
     }
 
     public function flush(): void {
+        $this->tableWritten();
         if ( $this->rankMathWritten && ! $this->globalPending() ) {
             $this->rankMathRedirects();
         }
@@ -1991,7 +1998,9 @@ final class YSCacheInvalidation {
         if ( $key !== '' && $key[0] !== '_' && ! str_starts_with( $key, 'rank_math_' ) ) {
             $this->customFields[ $postId ] = true;
         }
-        $rendered = in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ) || ( $key === self::BLOCKSY_META && self::editing() );
+        // JetThemeCore 的頁面範本用哪個頁首、內容與頁尾；_layout 這個名稱很常見，其他類型的不算。
+        $rendered = in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ) || ( $key === self::BLOCKSY_META && self::editing() )
+            || ( $key === '_layout' && $post->post_type === 'jet-page-template' );
         if ( apply_filters( 'ys_cache_rendered_post_meta', $rendered, $key, $post ) ) {
             $this->postChanged( $post, $key === '_price' && isset( $this->pricesBefore[ $postId ] ) ? 0 : self::metaChange( $key, $added ) );
             // 精選圖片也顯示在前後文章的上一篇／下一篇（Blocksy、Storefront 商品、OceanWP 商品）。
@@ -2493,22 +2502,44 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * 寫入沒有掛鉤的外掛的資料表（PLUGIN_TABLES），只算後台人員的變更：JetEngine 的自訂內容類型也收訪客送出的表單。Rank Math 的轉址規則
-     * 不看是誰：匯入在背景執行，沒有登入的使用者；訪客被轉走時只記次數，不會讓規則生效。
+     * 寫入沒有掛鉤的外掛的資料表（PLUGIN_TABLES），只算後台人員的變更：JetEngine 的自訂內容類型也收訪客送出的表單。執行之前還不知道有沒有
+     * 改到東西，先記下來（tableWritten()）。WP Table Manager 的自動同步（sync）不算：後台只要開著一個分頁，每隔同步的間隔就把每張表格重寫
+     * 一次，不管內容有沒有變。Rank Math 的轉址規則不看是誰：匯入在背景執行，沒有登入的使用者；訪客被轉走時只記次數，不會讓規則生效。
      */
     public function tableWriting( $query ) {
         global $wpdb;
+        $this->tableWritten();
         if ( ! $this->dirty && is_string( $query )
             && preg_match( '/\A\s*(?:INSERT\s+(?:IGNORE\s+)?INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?(\w+)/i', $query, $match ) === 1
             && str_starts_with( $match[1], $wpdb->prefix ) ) {
             $table = substr( $match[1], strlen( $wpdb->prefix ) );
             if ( $table === self::RANK_MATH_REDIRECTS ) {
                 $this->rankMathWritten = true;
-            } elseif ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() ) {
-                $this->mark( $table );
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- 只看是不是自動同步，寫入之前由 WP Table Manager 驗證。
+            } elseif ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() && ! ( str_starts_with( $table, 'wptm_' ) && ( $_POST['sync'] ?? '' ) === '1' ) ) {
+                $this->tableReason = class_exists( YSCacheClears::class ) ? YSCacheClears::hook( $table ) : '';
             }
         }
         return $query;
+    }
+
+    /**
+     * 上一條 SQL 寫入了外掛的資料表：真的改到了才清除。WPLoyalty 每次打開後台頁都執行同樣的 UPDATE，JetEngine 刪除每一篇文章時都清一次
+     * 關聯，平常一列都沒有改到。WordPress 先套 query 篩選器才把 rows_affected 歸零，所以下一條查詢進來時讀到的是上一條的。
+     */
+    private function tableWritten(): void {
+        global $wpdb;
+        if ( $this->tableReason !== null && (int) $wpdb->rows_affected > 0 ) {
+            $this->dirty = true;
+            $this->reason ??= $this->tableReason;
+        }
+        $this->tableReason = null;
+    }
+
+    /** 外掛刪掉了頁面連到的檔案，由後台人員儲存設定觸發。這是篩選器，原樣回傳設定的值。 */
+    public function assetsDeleted( $value ) {
+        $this->markByEditor();
+        return $value;
     }
 
     /**

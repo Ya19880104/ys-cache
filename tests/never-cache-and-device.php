@@ -524,9 +524,9 @@ expect_same( [ 'BYPASS', 'BYPASS', 'MISS', 'HIT' ], [ $visit( '/tracked/?utm_sou
 foreach ( [ '?utm_source=line&utm_campaign=x', '?fbclid=IwAR0abc', '?openExternalBrowser=1', '?', '?&gclid=1', '?my_ref=7' ] as $query ) {
     expect_same( 'HIT', $visit( '/tracked/' . $query ), 'A tracked visit gets the stored page: ' . $query );
 }
-// 其他參數、別人的標頭與 cookie、手機、排除的路徑照舊。
+// 其他參數、別人的標頭與 cookie、手機照舊。
 foreach ( [ 'another parameter' => [ '/tracked/?color=red', [] ], 'a tracked address with another parameter' => [ '/tracked/?utm_source=line&page=2', [] ], 'a cart' => [ '/tracked/?fbclid=1', [ 'Cookie: woocommerce_items_in_cart=1' ] ],
-    'a phone without a copy' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Phone: 1' ] ], 'an excluded path' => [ '/excluded/page/?fbclid=1', [] ], 'a page that is never cached' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Never-Cache: 1' ], 42 ],
+    'a phone without a copy' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Phone: 1' ] ], 'a page that is never cached' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Never-Cache: 1' ], 42 ],
     'a parameter that only PHP sees' => [ '/tracked/?fbclid=1', [ 'X-Fixture-Extra-Get: 1' ] ], 'the same at the clean address' => [ '/tracked/', [ 'X-Fixture-Extra-Get: 1' ] ] ] as $what => $request ) {
     expect_same( false, $visit( ...$request ) === 'HIT', 'Not for ' . $what );
 }

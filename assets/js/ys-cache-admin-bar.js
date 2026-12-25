@@ -12,8 +12,11 @@
 
     const close = () => {
         clearTimeout(timer);
+        const focused = notice?.contains(document.activeElement);
         notice?.remove();
         notice = null;
+        // 以鍵盤關掉的人回到工具列，不必從頁面最上面重新開始。
+        if (focused) document.querySelector('#wp-admin-bar-ys-cache-purge > .ab-item')?.focus();
     };
 
     // 結果顯示在工具列下方，不擋住操作。成功的過幾秒自己收起來，正在看（游標或焦點在上面）時先留著；失敗的等人關掉。

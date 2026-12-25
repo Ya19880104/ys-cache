@@ -677,9 +677,9 @@ function assert_lookups( int $expected, string $label ): void {
 }
 
 /** 計算前後文章之後：暫時掛上的篩選器都已移除，也沒有留下全域 $post。 */
-/** 暫時掛上的篩選器（register() 一直掛著的兩個不算）。 */
+/** 暫時掛上的篩選器（register() 一直掛著的不算）。 */
 function temporary_filters(): array {
-    return array_diff_key( $GLOBALS['filters'] ?? [], [ 'rest_request_after_callbacks' => true, 'query' => true ] );
+    return array_diff_key( $GLOBALS['filters'] ?? [], [ 'rest_request_after_callbacks' => true, 'query' => true, 'pre_update_option_pa_save_settings' => true ] );
 }
 
 function assert_clean( string $label ): void {
@@ -870,6 +870,7 @@ $GLOBALS['posts'][27] = new WP_Post( 27, 'slide', 'publish', 0, 'opening' );
 fire( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], true, $GLOBALS['posts'][27] );
 fire( 'shutdown' );
 assert_count( 0, 'a slide with an address of its own' );
+assert_scoped( [ [ 'https://store.example.test/?p=27', 'https://store.example.test/' ] ], 'a slide with an address of its own' );
 $GLOBALS['viewable_types'] = [];
 $GLOBALS['posts'][27] = new WP_Post( 27, 'metform-entry', 'publish', 0, 'entry-27' );
 expect_nothing( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], false, null );
@@ -881,6 +882,8 @@ foreach ( [
     [ 'ml-slider', 'ml-slider_settings' ], [ 'ml-slider', 'metaslider_slideshow_theme' ],
     // Bricks 只改範本的條件或類型，Greenshift 在共用區塊存完之後才另外送出它的 CSS。
     [ 'bricks_template', '_bricks_template_settings' ], [ 'bricks_template', '_bricks_template_type' ], [ 'wp_block', '_gspb_post_css' ],
+    // Element Pack 的範本顯示在哪裡、JetThemeCore 的頁面範本用哪個頁首與頁尾、Tier Pricing Table 在清單上停用一條價格規則。
+    [ 'bdt-template-builder', '_bdthemes_builder_template_conditions' ], [ 'jet-page-template', '_layout' ], [ 'tpt-global-rule', '_tpt_is_suspended' ],
 ] as [ $type, $key ] ) {
     $GLOBALS['posts'][27] = new WP_Post( 27, $type, 'publish', 0, 'call-us' );
     expect_global( 'added_post_meta', 1, 27, $key, [ 'include/general' ] );
@@ -895,6 +898,9 @@ foreach ( [ 'header', 'footer', 'archive', 'single', 'product_archive', 'product
     expect_global( 'added_option', 'wpr_' . $place . '_conditions', '{"user-header-1":["global"]}' );
     expect_global( 'updated_option', 'wpr_' . $place . '_conditions', '{"user-header-1":["global"]}', '[]' );
 }
+// _layout 是很常見的名稱：其他內容的不算。
+$GLOBALS['posts'][27] = new WP_Post( 27, 'elementor_library', 'publish', 0, 'call-us' );
+expect_nothing( 'updated_post_meta', 1, 27, '_layout', 'wide' );
 unset( $GLOBALS['posts'][27] );
 // Avada：整個佈景的設定，以及全站共用的版面用哪些頁首、頁尾與範本。前台產生 CSS 檔時記下的進度不清除。
 foreach ( [ 'fusion_options', 'fusion_tb_layout_default' ] as $option ) {
