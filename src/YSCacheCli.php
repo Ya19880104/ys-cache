@@ -42,6 +42,7 @@ final class YSCacheCli {
      * @param array<string,string> $assoc_args Named arguments.
      */
     public function status( $args = [], $assoc_args = [] ): void {
+        self::requireSettings();
         $report = self::report();
         if ( ( $assoc_args['format'] ?? 'table' ) === 'json' ) {
             // 以名稱為鍵的清單（逾時的工作、預載的備註、沒有 OPcache 或物件快取的網站）空的時候也輸出成物件 {}：
@@ -119,7 +120,7 @@ final class YSCacheCli {
             }
             return;
         }
-        $settings = YSCache::settings();
+        $settings = self::requireSettings();
         if ( empty( $settings['preload'] ) ) {
             \WP_CLI::error( __( 'Preload is turned off in the YS CACHE settings.', 'ys-cache' ) );
             return;
@@ -164,6 +165,15 @@ final class YSCacheCli {
             return;
         }
         \WP_CLI::success( __( 'One preload round finished.', 'ys-cache' ) );
+    }
+
+    /** 存著的設定；讀不到時以錯誤結束，不照預設值說「沒有啟用」。 */
+    private static function requireSettings(): array {
+        $settings = YSCache::knownSettings();
+        if ( $settings === null ) {
+            \WP_CLI::error( __( 'The YS CACHE settings could not be read from the database. Try again in a moment.', 'ys-cache' ) );
+        }
+        return (array) $settings;
     }
 
     /** 提前快取沒有運作的原因（與網站健康狀態相同的說明）；運作中時回傳空字串。 */

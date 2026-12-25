@@ -58,6 +58,9 @@ namespace YangSheep\Cache {
         public static function settings(): array {
             return $GLOBALS['settings'];
         }
+        public static function knownSettings(): ?array {
+            return ( $GLOBALS['unreadable'] ?? false ) ? null : $GLOBALS['settings'];
+        }
         public static function purge( string $scope ): array {
             $GLOBALS['calls'][] = [ 'purge', $scope ];
             return $GLOBALS['purge_results'];
@@ -174,6 +177,15 @@ namespace {
     expect_same( [ '1800000000', 'yes', '134217728', '-' ], [ $lines['upkeep.checked'], $lines['upkeep.opcache.full'], $lines['upkeep.opcache.used'], $lines['upkeep.object'] ], 'OPcache and the object cache' );
     expect_same( [ 'because: manual', 'because: many' ], [ $lines['whole_site_purges.0'] ?? null, $lines['whole_site_purges.1'] ?? null ], 'The latest whole-site purges and their reasons' );
     expect_same( [], array_filter( $out, static fn ( string $line ): bool => strpos( $line, 'Warning' ) === 0 ), 'No warning when the storage is fine' );
+
+    // 讀不到設定：說出來，不照預設值回報「沒有啟用」或「預載沒有開」。只看預載的狀態時不需要設定。
+    $GLOBALS['unreadable'] = true;
+    foreach ( [ [ 'status', [] ], [ 'status', [ 'format' => 'json' ] ], [ 'preload', [] ], [ 'preload', [ 'all' => true ] ] ] as [ $command, $options ] ) {
+        [ $failed, $out ] = $run( $command, [], $options );
+        expect_same( [ true, 1, true ], [ $failed, count( $out ), str_contains( $out[0], 'could not be read from the database' ) ], 'The settings cannot be read: ' . $command . ' ' . json_encode( $options ) );
+    }
+    expect_same( false, $run( 'preload', [], [ 'status' => true ] )[0], 'The settings cannot be read: the preload status is still shown' );
+    $GLOBALS['unreadable'] = false;
 
     // status --format=json。
     [ , $out ] = $run( 'status', [], [ 'format' => 'json' ] );
