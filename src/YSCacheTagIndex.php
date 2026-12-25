@@ -205,10 +205,12 @@ final class YSCacheTagIndex {
         }
     }
 
-    /** 手上的清單是請求開始時的：那時還排著的工作可能已經做完，那時沒有的工作可能已經有人排入。 */
+    /**
+     * 手上的清單是請求開始時的：那時還排著的工作可能已經做完，那時沒有的工作可能已經有人排入。讀不到清單時不寫（變更都還在，由 recover()
+     * 補排；更新外掛的那幾秒，舊版的 reloadSchedule() 不回傳值）。
+     */
     private static function schedule( int $delay ): void {
-        YSCacheCatchUp::reloadSchedule();
-        if ( ! wp_next_scheduled( self::HOOK ) ) {
+        if ( YSCacheCatchUp::reloadSchedule() !== false && ! wp_next_scheduled( self::HOOK ) ) {
             wp_schedule_single_event( time() + $delay, self::HOOK );
         }
     }

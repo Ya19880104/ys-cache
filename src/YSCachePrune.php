@@ -101,7 +101,10 @@ final class YSCachePrune {
             delete_option( 'ys_cache_guard' . $suffix );
         }
         // 選項已經不在資料表時 delete_option() 不碰物件快取：丟掉那裡的舊副本（同時有別的請求把整批選項寫回去時會留下），否則每個請求都會再清一次。
-        wp_cache_delete( 'alloptions', 'options' );
+        // 沒有外部物件快取時沒有這一份，手上的不丟（YSCacheOptions）。
+        if ( wp_using_ext_object_cache() ) {
+            wp_cache_delete( 'alloptions', 'options' );
+        }
     }
 
     /** 刪除資料夾與裡面的檔案；連結只刪連結本身。 */

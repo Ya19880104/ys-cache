@@ -83,6 +83,7 @@ $mainFiles = @(
     'src/YSCacheLiteSpeed.php',
     'src/YSCacheNginx.php',
     'src/YSCachePrefetch.php',
+    'src/YSCacheOptions.php',
     'src/YSCachePreload.php',
     'src/YSCachePreloadRules.php',
     'src/YSCachePreloadToken.php',

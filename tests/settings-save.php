@@ -145,12 +145,12 @@ namespace {
     function wp_send_json_success( $data ) { throw new JsonResponse( true, (array) $data ); }
     function wp_send_json_error( $data, $status = 400 ) { throw new JsonResponse( false, (array) $data ); }
     function get_option( $name, $default = false ) {
-        return [ 'home' => 'https://store.example.test', 'active_plugins' => [] ][ $name ] ?? $GLOBALS['options'][ $name ] ?? $default;
+        return [ 'home' => 'https://store.example.test', 'active_plugins' => [], 'cron' => [] ][ $name ] ?? $GLOBALS['options'][ $name ] ?? $default;
     }
     function get_site_option( $name, $default = false ) { return $default; }
     function update_option( $name, $value, $autoload = null ) { $GLOBALS['options'][ $name ] = $value; return true; }
     function delete_option( $name ) { unset( $GLOBALS['options'][ $name ] ); return true; }
-    function wp_load_alloptions() { return $GLOBALS['options']; }
+    function wp_load_alloptions() { return $GLOBALS['options'] + [ 'home' => 'https://store.example.test' ]; }
     function maybe_unserialize( $value ) { return $value; }
     /** WP-Cron 的清單：[ 掛鉤, 參數 ]。 */
     function wp_next_scheduled( $hook, $args = [] ) { return in_array( [ $hook, $args ], $GLOBALS['cron'], true ) ? time() + 60 : false; }
@@ -709,6 +709,8 @@ namespace {
     }
     // 伺服器與 CDN：等讀得到設定時清一次整站。還是讀不到就再等，不重複清自己的頁面。
     $owed = [ 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ];
+    // 沒有做成、再試的那一個，參數多了期限。
+    $again = static fn (): int => count( array_filter( $GLOBALS['cron'], static fn ( array $event ): bool => $event[0] === $owed[0] && $event[1][0] === $owed[1][0] && count( $event[1] ) === 2 ) );
     expect_same( [ $owed ], $GLOBALS['cron'], 'the server and the CDN get one job for all of these changes' );
     foreach ( [ 'still not readable' => -1, 'readable, reading fails once' => 2, 'readable' => 0 ] as $label => $failing ) {
         $request( $failing );
@@ -716,7 +718,7 @@ namespace {
         unset( $wpdb->rows['enhance_purge_pending'] );
         $pages = epoch();
         YSCacheEnhancePurge::run( ...$owed[1] );
-        expect_same( [ $failing >= 0, $failing >= 0, $failing < 0 ], [ epoch() !== $pages, isset( $wpdb->rows['enhance_purge_pending'] ), in_array( $owed, $GLOBALS['cron'], true ) ], 'the job for the server and the CDN: ' . $label );
+        expect_same( [ $failing >= 0, $failing >= 0, $failing < 0 ], [ epoch() !== $pages, isset( $wpdb->rows['enhance_purge_pending'] ), $again() === 1 ], 'the job for the server and the CDN: ' . $label );
     }
     // 讀得到設定，清除卻沒有做成（資料表寫不進去；命令列以別的使用者執行，碰不到存頁面的資料夾）：外層先不清，免得又從我們這裡拿到舊頁面。
     // 一樣欠著，讓排程再清一次整站。
@@ -738,13 +740,13 @@ namespace {
     $GLOBALS['cron'] = [];
     unset( $wpdb->rows['enhance_purge_pending'] );
     $wpdb->broken = true;
-    expect_same( [ 'owed', [] ], [ $reason( static function () use ( $wpdb, $owed ): void {
+    expect_same( [ 'owed', [] ], [ $reason( static function () use ( $wpdb, $owed, $again ): void {
         YSCacheEnhancePurge::run( ...$owed[1] );
-        expect_same( [ $owed ], $GLOBALS['cron'], 'the job fails as well: it stays owed' );
+        expect_same( [ 1, 1 ], [ $again(), count( $GLOBALS['cron'] ) ], 'the job fails as well: it stays owed' );
         $wpdb->broken = false;
         $GLOBALS['cron'] = [];
         YSCacheEnhancePurge::run( ...$owed[1] );
-    } ), array_values( array_filter( $GLOBALS['cron'], static fn ( array $event ): bool => $event === $owed ) ) ], 'the job works: nothing is owed any more, and the list of clears says why' );
+    } ), array_values( array_filter( $GLOBALS['cron'], static fn ( array $event ): bool => $event[1][0] === $owed[1][0] ) ) ], 'the job works: nothing is owed any more, and the list of clears says why' );
     expect_same( true, str_contains( YSCacheClears::describe( [ 'reason' => 'owed', 'source' => 'cron', 'count' => 1, 'first' => 1, 'last' => 1 ] ), 'earlier change' ), 'in words' );
     // 按鈕與命令：自己的頁面照樣清掉，並說明其他層還沒有清。只清自己的頁面、OPcache、物件快取時用不到設定，不必說。
     $told = static fn ( array $results ): array => array_map( static fn ( array $result ): string => $result['layer'] . ' ' . $result['status']

@@ -6,6 +6,7 @@
 // 這裡確認：
 // - 網頁請求記下的儲存環境（ys_cache_web_store）存得進資料庫；命令列看到舊的紀錄時先向資料庫確認，不把網頁的儲存區當成別人的。
 // - 寫接回紀錄時不刪 notoptions：那會讓其他外掛刪掉的選項又出現。
+// - 重新讀取整批選項時資料庫沒有回應：這個請求原來讀到的要留著，之後別的外掛排工作時，整個網站的排程才不會只剩那一項。
 // 選項函式的替身與 WordPress 7.1 的 option.php 相同（讀取順序、寫入哪一份、刪除哪一份）。
 
 namespace {
@@ -38,7 +39,16 @@ namespace {
     $GLOBALS['memory'] = [];
     $GLOBALS['dropped'] = [];
     $GLOBALS['written'] = [];
+    $GLOBALS['external'] = true;
+    // 接下來幾次查詢資料庫沒有回應。
+    $GLOBALS['unanswered'] = 0;
 
+    function database_answers(): bool {
+        return $GLOBALS['unanswered'] <= 0 || $GLOBALS['unanswered']-- <= 0;
+    }
+    function wp_using_ext_object_cache(): bool {
+        return $GLOBALS['external'];
+    }
     function wp_cache_get( $key, $group = '', $force = false ) {
         if ( ! $force && array_key_exists( $key, $GLOBALS['memory'] ) ) {
             return $GLOBALS['memory'][ $key ];
@@ -61,7 +71,8 @@ namespace {
     function wp_load_alloptions( $force = false ): array {
         $all = wp_cache_get( 'alloptions', 'options', $force );
         if ( ! $all ) {
-            $all = array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['db'], static fn ( array $row ): bool => $row[1] ) );
+            $all = database_answers() || database_answers()
+                ? array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['db'], static fn ( array $row ): bool => $row[1] ) ) : [];
             wp_cache_add( 'alloptions', $all, 'options' );
         }
         return $all;
@@ -81,7 +92,7 @@ namespace {
         }
         $value = wp_cache_get( $name, 'options' );
         if ( $value === false ) {
-            if ( ! isset( $GLOBALS['db'][ $name ] ) ) {
+            if ( ! database_answers() || ! isset( $GLOBALS['db'][ $name ] ) ) {
                 $missing[ $name ] = true;
                 wp_cache_set( 'notoptions', $missing, 'options' );
                 return $default;
@@ -163,6 +174,7 @@ namespace {
     }
     require dirname( __DIR__ ) . '/src/YSCacheStorage.php';
     require dirname( __DIR__ ) . '/src/YSCacheEarly.php';
+    require dirname( __DIR__ ) . '/src/YSCacheOptions.php';
 
     /** 一個新的請求或命令列程序：記憶體是空的，外掛的每個程序檢查一次的記號也都還沒設。 */
     $process = static function ( string $sapi, callable $work ) {
@@ -293,6 +305,25 @@ namespace {
         $web( [ YSCacheEarly::class, 'attachSoon' ] );
         expect_same( [ '0', 0 ], [ $GLOBALS['db'][ YSCacheEarly::REATTACH_OPTION ][0], $web( static fn () => (int) ( wp_load_alloptions()[ YSCacheEarly::REATTACH_OPTION ] ?? 99 ) ) ],
             'and replaces a note that the object cache does not know about' );
+
+        // 沒有 Redis 的網站，重讀整批選項時資料庫沒有回應，之後又好了。這個請求原來讀到的留著：之後別的外掛排一個工作，別人的都還在。
+        $GLOBALS['external'] = false;
+        $GLOBALS['db']['cron'] = [ serialize( [ 'the jobs of every plugin' ] ), true ];
+        $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ] = [ serialize( [ 'user' => 0, 'root' => 'another:root' ] ), true ];
+        foreach ( [ 'a command line checks the record of the web server' => [ $cli, static fn () => YSCacheStorage::directory() ],
+            'a note that the early cache should start' => [ $web, static fn () => YSCacheEarly::attachSoon() ] ] as $what => [ $as, $does ] ) {
+            foreach ( range( 0, 20 ) as $misses ) {
+                $GLOBALS['redis'] = [];
+                $as( static function () use ( $does, $misses, $what ): void {
+                    get_option( 'cron' );
+                    $GLOBALS['unanswered'] = $misses;
+                    $does();
+                    $jobs = get_option( 'cron', [] );
+                    $GLOBALS['unanswered'] = 0;
+                    expect_same( [ 'the jobs of every plugin' ], $jobs, 'The schedule of the site is still at hand after the database misses ' . $misses . ' queries: ' . $what );
+                } );
+            }
+        }
 
         echo "Option cache checks passed.\n";
     } finally {

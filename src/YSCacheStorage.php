@@ -370,9 +370,9 @@ final class YSCacheStorage {
      * 先看整批的，清單是舊的也不影響。
      */
     private static function forgetCachedRecord(): void {
-        if ( function_exists( 'wp_cache_delete' ) ) {
-            wp_cache_delete( 'alloptions', 'options' );
-            wp_cache_delete( self::WEB_OPTION, 'options' );
+        // class_exists()：更新外掛的那幾秒，新舊檔案可能混著用。
+        if ( class_exists( YSCacheOptions::class ) ) {
+            YSCacheOptions::reload( self::WEB_OPTION );
         }
     }
 

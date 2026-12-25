@@ -274,9 +274,9 @@ namespace {
         return $GLOBALS['page_uris'][ (int) $page ] ?? false;
     }
 
-    /** 未經篩選的自動載入選項（逐頁停用外掛的工具只篩選 get_option() 的結果）。 */
+    /** 未經篩選的自動載入選項（逐頁停用外掛的工具只篩選 get_option() 的結果）。真的網站一定有內容。 */
     function wp_load_alloptions(): array {
-        return $GLOBALS['alloptions'] ?? [];
+        return ( $GLOBALS['alloptions'] ?? [] ) + [ 'blogname' => 'Fixture' ];
     }
 
     function wp_using_ext_object_cache(): bool {
@@ -352,6 +352,7 @@ namespace {
     }
 
     try {
+        require YS_CACHE_DIR . 'src/YSCacheOptions.php';
         require YS_CACHE_DIR . 'src/YSCacheStorage.php';
         require YS_CACHE_DIR . 'src/YSCacheEarlyStore.php';
         require YS_CACHE_DIR . 'src/YSCacheEarlyRequest.php';

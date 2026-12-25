@@ -482,12 +482,11 @@ final class YSCacheEnhancePurge {
         }
     }
 
-    /** 這一筆還沒有排入。要寫排程清單時才重新讀取：手上的是請求開始時或送出清除之前的，別的請求可能又排入了工作。 */
+    /**
+     * 這一筆還沒有排入，可以寫排程清單。要寫時才重新讀取：手上的是請求開始時或送出清除之前的，別的請求可能又排入了工作。讀不到時不寫
+     * （YSCacheCatchUp::reloadSchedule()；更新外掛的那幾秒，舊版的不回傳值）。
+     */
     private static function missing( array $args ): bool {
-        if ( wp_next_scheduled( self::HOOK, $args ) ) {
-            return false;
-        }
-        YSCacheCatchUp::reloadSchedule();
-        return ! wp_next_scheduled( self::HOOK, $args );
+        return ! wp_next_scheduled( self::HOOK, $args ) && YSCacheCatchUp::reloadSchedule() !== false && ! wp_next_scheduled( self::HOOK, $args );
     }
 }

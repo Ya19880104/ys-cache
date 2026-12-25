@@ -520,7 +520,10 @@ namespace {
         }
         if ( str_starts_with( $path, '/__tags-' ) ) {
             // 快取標籤：/__tags-changed/ 記下內容變更，/__tags-run/ 執行排程的工作（主機排程以純 http 呼叫 wp-cron.php，網站位址是 http）。
+            $GLOBALS['fixture_options']['cron'] = [ 'version' => 2 ];
+            function wp_cache_get( string $key, string $group = '' ) { return false; }
             function wp_cache_delete( string $key, string $group ) { return true; }
+            function wp_load_alloptions(): array { return $GLOBALS['fixture_options']; }
             function wp_next_scheduled( string $hook ) { return false; }
             function wp_schedule_single_event( int $time, string $hook ) { fixture_log( 'schedule ' . $hook . ' ' . ( $time - time() ) ); }
             if ( $path === '/__tags-changed/' ) {

@@ -1288,9 +1288,9 @@ final class YSCacheEarly {
         if ( ! function_exists( 'update_option' ) ) {
             return;
         }
-        if ( function_exists( 'wp_cache_delete' ) ) {
-            wp_cache_delete( 'alloptions', 'options' );
-            wp_cache_delete( self::REATTACH_OPTION, 'options' );
+        // class_exists()：更新外掛的那幾秒，新舊檔案可能混著用。
+        if ( class_exists( YSCacheOptions::class ) ) {
+            YSCacheOptions::reload( self::REATTACH_OPTION );
         }
         update_option( self::REATTACH_OPTION, $time, true );
     }

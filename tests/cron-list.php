@@ -5,6 +5,7 @@
 // - 補作業的端點依序執行自己的工作期間；別的程序先接手的工作不再執行一次。
 // - 開始預載的端點等待與執行期間，之後這個請求又寫了排程清單。
 // - 請求開始之後、YS CACHE 排入自己的清除工作之前。
+// 重新讀取時資料庫剛好沒有回應，寫的那一刻又好了：WordPress 把讀不到當成沒有任何排程，那一次寫入不能讓整個網站的排程只剩一項。
 
 namespace YangSheep\Cache\Migration {
     final class YSCacheImport {
@@ -86,6 +87,13 @@ namespace {
     $GLOBALS['local'] = [];
     $GLOBALS['persistent'] = false;
     $GLOBALS['hooks'] = [];
+    // 接下來幾次查詢資料庫沒有回應（寫入時已經恢復）。
+    $GLOBALS['unanswered'] = 0;
+
+    /** 這一次查詢有沒有得到回應。 */
+    function database_answers(): bool {
+        return $GLOBALS['unanswered'] <= 0 || $GLOBALS['unanswered']-- <= 0;
+    }
 
     /** 別的請求：從空的程序快取開始，結束後回到原本的程序。 */
     function another_request( callable $does ): void {
@@ -114,6 +122,9 @@ namespace {
         }
         return true;
     }
+    function wp_cache_add( string $key, $value, string $group = '' ): bool {
+        return wp_cache_get( $key, $group ) === false && wp_cache_set( $key, $value, $group );
+    }
     function wp_cache_delete( string $key, string $group = '' ): bool {
         unset( $GLOBALS['local'][ $key ], $GLOBALS['shared'][ $key ] );
         return true;
@@ -121,8 +132,10 @@ namespace {
     function wp_load_alloptions( bool $force = false ): array {
         $all = wp_cache_get( 'alloptions', 'options', $force );
         if ( ! $all ) {
-            $all = array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['database'], static fn ( array $row ): bool => $row[1] ) );
-            wp_cache_set( 'alloptions', $all, 'options' );
+            // 同核心：整批的查詢沒有結果時再試一次，兩次都沒有就當成空的。
+            $all = database_answers() || database_answers()
+                ? array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['database'], static fn ( array $row ): bool => $row[1] ) ) : [];
+            wp_cache_add( 'alloptions', $all, 'options' );
         }
         return $all;
     }
@@ -131,16 +144,30 @@ namespace {
         if ( isset( $all[ $name ] ) ) {
             return $all[ $name ];
         }
+        $missing = wp_cache_get( 'notoptions', 'options' ) ?: [];
+        if ( isset( $missing[ $name ] ) ) {
+            return $default;
+        }
         $value = wp_cache_get( $name, 'options' );
-        if ( $value === false && isset( $GLOBALS['database'][ $name ] ) ) {
+        if ( $value === false ) {
+            if ( ! database_answers() || ! isset( $GLOBALS['database'][ $name ] ) ) {
+                // 同核心：讀不到和沒有這個選項分不出來。
+                wp_cache_set( 'notoptions', $missing + [ $name => true ], 'options' );
+                return $default;
+            }
             $value = $GLOBALS['database'][ $name ][0];
             wp_cache_set( $name, $value, 'options' );
         }
-        return $value === false ? $default : $value;
+        return $value;
     }
     function update_option( string $name, $value, $autoload = null ): bool {
         if ( get_option( $name ) === $value ) {
             return false;
+        }
+        $missing = wp_cache_get( 'notoptions', 'options' );
+        if ( isset( $missing[ $name ] ) ) {
+            unset( $missing[ $name ] );
+            wp_cache_set( 'notoptions', $missing, 'options' );
         }
         $loaded = $GLOBALS['database'][ $name ][1] ?? false;
         $GLOBALS['database'][ $name ] = [ $value, $loaded ];
@@ -210,6 +237,9 @@ namespace {
     function is_wp_error( $value ): bool {
         return false;
     }
+    function get_current_blog_id(): int {
+        return 1;
+    }
 
     function add_action( string $hook, $callback, int $priority = 10, int $args = 1 ): void {
         $GLOBALS['hooks'][ $hook ][ $priority ][] = $callback;
@@ -256,6 +286,7 @@ namespace {
     require dirname( __DIR__ ) . '/src/YSCacheEnhancePurge.php';
     require dirname( __DIR__ ) . '/src/YSCacheTagIndex.php';
     require dirname( __DIR__ ) . '/src/YSCacheCatchUp.php';
+    require dirname( __DIR__ ) . '/src/YSCacheOptions.php';
 
     use YangSheep\Cache\YSCacheCatchUp as CatchUp;
     use YangSheep\Cache\YSCacheEnhancePurge;
@@ -391,6 +422,60 @@ namespace {
             expect_same( [ false, 'ys_cache_purge_recovery' ], $jobs, 'One retry and one recovery job are scheduled: ' . $before . ', ' . $site );
         }
     }
+
+    // 重新讀取排程清單時資料庫沒有回應，之後任何一刻又好了：別人的工作一件都不能少。逐一試每一個恢復的時間點。
+    $others = [ 'publish_future_post' => [ 72 ], 'other_plugin_job' => [], 'other_plugin_once' => [] ];
+    $lost = static function () use ( $others, $scheduled ): array {
+        $GLOBALS['unanswered'] = 0;
+        return array_keys( array_filter( $others, static fn ( array $args, string $hook ): bool => ! $scheduled( $hook, $args ), ARRAY_FILTER_USE_BOTH ) );
+    };
+    $folder = sys_get_temp_dir() . '/ys-cache-cron-list-' . bin2hex( random_bytes( 6 ) ) . '/';
+    mkdir( $folder );
+    file_put_contents( $folder . ( new ReflectionClassConstant( YSCacheTagIndex::class, 'EVENTS' ) )->getValue(), "1.000\tp1\n" );
+    $writers = [
+        'a purge that is owed' => [ static fn () => YSCacheEnhancePurge::owe(), 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ],
+        'a purge retry' => [ static fn () => YSCacheEnhancePurge::recoverSchedule(), 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_recovery' ] ],
+        'clearing the pages that show an item' => [ static function () use ( $folder ): void {
+            YSCacheStorage::$directory = $folder;
+            YSCacheTagIndex::recover();
+        }, YSCacheTagIndex::HOOK, [] ],
+        // 自己的工作做完、預載等待過之後：接著寫清單的是別的外掛。
+        'another plugin after one of our jobs' => [ static function (): void {
+            CatchUp::reloadSchedule();
+            wp_schedule_single_event( time() + 60, 'other_plugin_at_shutdown' );
+        }, 'other_plugin_at_shutdown', [] ],
+    ];
+    foreach ( [ 'no object cache' => [ false, true ], 'no object cache, list not autoloaded' => [ false, false ],
+        'an object cache that dropped the options' => [ true, true ], 'an object cache that dropped the list' => [ true, false ] ] as $site => [ $persistent, $autoload ] ) {
+        foreach ( $writers as $who => [ $write, $hook, $args ] ) {
+            if ( $persistent && $who === 'another plugin after one of our jobs' ) {
+                // 物件快取丟掉了清單、資料庫又沒有回應：網站的每個請求都一樣，與這個外掛無關。
+                continue;
+            }
+            foreach ( range( 0, 12 ) as $silent ) {
+                $start( $persistent, $autoload, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
+                // 這個請求開始時讀過清單。
+                wp_next_scheduled( 'anything' );
+                if ( $persistent ) {
+                    $GLOBALS['shared'] = [];
+                }
+                $GLOBALS['unanswered'] = $silent;
+                $write();
+                expect_same( [], $lost(), 'Nothing of the other plugins is lost when the database misses ' . $silent . ' queries and answers again (' . $who . ', ' . $site . ')' );
+                if ( $silent === 0 || $who === 'another plugin after one of our jobs' ) {
+                    expect_same( true, $scheduled( $hook, $args ), 'The job itself is scheduled, ' . $silent . ' queries missed: ' . $who . ', ' . $site );
+                }
+            }
+        }
+    }
+    array_map( 'unlink', glob( $folder . '*' ) );
+    rmdir( $folder );
+
+    // 讀不到時告訴呼叫的人，讀得到時也是。
+    $start( false, true, [] );
+    wp_next_scheduled( 'anything' );
+    $GLOBALS['unanswered'] = 3;
+    expect_same( [ false, true ], [ CatchUp::reloadSchedule(), CatchUp::reloadSchedule() ], 'reloadSchedule() says whether the list was read' );
 
     // 外部物件快取裡是大家共用的一份：重新讀取時不刪除，否則每個請求都要再向資料庫讀一次。
     $start( true, true, [] );

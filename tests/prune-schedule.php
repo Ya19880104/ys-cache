@@ -108,9 +108,14 @@ namespace {
     function wp_load_alloptions(): array {
         return array_map( 'serialize', $GLOBALS['cached'] ?? $GLOBALS['options'] );
     }
+    function wp_using_ext_object_cache(): bool {
+        return $GLOBALS['cached'] !== null;
+    }
+    $GLOBALS['dropped'] = 0;
     function wp_cache_delete( string $key, string $group = '' ): bool {
         if ( [ $key, $group ] === [ 'alloptions', 'options' ] ) {
             $GLOBALS['cached'] = null;
+            $GLOBALS['dropped']++;
         }
         return true;
     }
@@ -240,6 +245,8 @@ namespace {
         Prune::maintainSchedule();
         expect_same( [ [ 'ys_cache_web_store' ], true ], [ $leftovers()[0], $leftovers()[2] ], 'A file at that place is not ours' );
         unlink( $folder );
+        // 沒有外部物件快取的網站，這個請求手上的整批選項（裡面有整個網站的排程）不能丟：重讀時資料庫沒有回應，就當成沒有任何排程。
+        expect_same( 0, $GLOBALS['dropped'], 'Without an object cache the request keeps the options it has read' );
         // 選項已經從資料表刪除，物件快取裡卻還有舊的一份（清除的同時，另一個請求把整批選項寫回去）：丟掉那一份，不會每個請求都再清一次。
         $GLOBALS['cached'] = $GLOBALS['options'] + [ 'ys_cache_guard' => [ 'mode' => 'off' ] ];
         Prune::maintainSchedule();

@@ -94,16 +94,21 @@ final class YSCacheCatchUp {
      *
      * WordPress 把所有外掛的排程存在同一個設定裡，每個程序只讀一次，改一項就把手上的整份寫回去。預載一輪最多 40 秒，這段時間別的請求
      * 排入的工作（例如編輯者排程的文章）不在手上那一份裡；wp-cron.php 或 wp cron event run 接著處理下一項時會把它蓋掉，文章就一直不上線。
+     *
+     * 回傳 false 表示讀不到，這時不能寫清單：WordPress 把讀不到當成沒有任何排程，寫的那一刻資料庫又好了，別的外掛的工作就都不見。
      */
-    public static function reloadSchedule(): void {
+    public static function reloadSchedule(): bool {
+        // 更新外掛的那幾秒，新舊檔案可能混著用。
+        if ( ! class_exists( YSCacheOptions::class ) ) {
+            return false;
+        }
         if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
             // 外部物件快取由寫入清單的程序更新：只換掉這個程序手上的，不刪大家共用的那一份（同核心讀 WP-Cron 的鎖）。
             wp_cache_get( 'alloptions', 'options', true );
             wp_cache_get( 'cron', 'options', true );
-            return;
+            return YSCacheOptions::found( 'cron' );
         }
-        wp_cache_delete( 'alloptions', 'options' );
-        wp_cache_delete( 'cron', 'options' );
+        return YSCacheOptions::reload( 'cron', true );
     }
 
     /** 這次請求是補作業或開始預載的端點本身。 */
