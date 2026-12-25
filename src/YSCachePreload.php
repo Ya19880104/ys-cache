@@ -2,6 +2,8 @@
 
 namespace YangSheep\Cache;
 
+use YangSheep\Cache\Database\YSCacheSettingsRepo;
+
 defined( 'ABSPATH' ) || exit;
 
 // 簽章與驗證在不依賴 WordPress 的 YSCachePreloadToken。不經過外掛的自動載入、直接載入這個檔案時也要找得到它。
@@ -154,6 +156,11 @@ final class YSCachePreload {
     /** 依設定排程或取消（只在狀態需要改變時才檢查 drop-in）。 */
     public static function maintainSchedule(): void {
         $settings = YSCache::settings();
+        // 讀不到設定時手上是預設值（快取關著），照它做就取消了：這次不動。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的
+        // YSCacheSettingsRepo。
+        if ( is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ) {
+            return;
+        }
         $next = wp_next_scheduled( self::HOOK );
         if ( empty( $settings['preload'] ) || ! YSCacheEarly::wanted( $settings ) ) {
             if ( $next ) {
@@ -422,6 +429,10 @@ final class YSCachePreload {
             return false;
         }
         $settings = YSCache::settings();
+        // 讀不到設定：與 maintainSchedule() 相同，排程留著，下一分鐘再來。
+        if ( is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ) {
+            return false;
+        }
         // 語言網域（TranslatePress Multiple Domains 存成 http://）觸發的 WP-Cron：home_url() 是語言網域、host() 是空字串，
         // 網站本身的提前快取卻照常運作。與 https 的語言網域相同，只處理佇列（請求一律送到網站本身的網域，drop-in 是我們的，
         // 網站本身以 HTTPS 服務），整批預載與覆蓋率留給網站本身網域的執行。

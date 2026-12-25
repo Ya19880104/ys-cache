@@ -100,8 +100,8 @@ final class YSCache {
         // 外掛更新後，舊版 drop-in 仍以舊格式呼叫讀取器；maybeUpgrade() 只在 drop-in 屬於 YS CACHE 時重新同步。讀不到設定時什麼都不做：
         // 預設值是關閉，照它做就把整站的提前快取卸下了。
         add_action( 'init', static function (): void {
-            $settings = self::knownSettings();
-            if ( $settings !== null ) {
+            $settings = self::settings();
+            if ( self::readable() ) {
                 YSCacheEarly::maybeUpgrade( $settings );
             }
         }, 1, 0 );
@@ -177,15 +177,20 @@ final class YSCache {
      * 要改寫設定、清除頁面，或依設定卸下提前快取時用的設定；讀不到（資料庫忙、連線斷掉）時是 null。settings() 這時給的是預設值：存回去，
      * CDN 的金鑰、排除規則這些沒送的設定就不見了；照它清除，快取是關著的，什麼都不會清。
      * 這次請求先前讀不到時在這裡再讀一次：能寫入內容的請求，資料庫多半已經恢復。
+     * $fresh：要的是現在存著的，不是這次請求先前讀到的；重讀失敗時也是 null。
      */
     public static function knownSettings( bool $fresh = false ): ?array {
         $settings = self::settings( $fresh );
-        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheSettingsRepo，它分不出讀不到和沒有存過。
-        if ( ! is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) || YSCacheSettingsRepo::readable() ) {
+        if ( self::readable( $fresh ) ) {
             return $settings;
         }
         $settings = self::settings( true );
-        return YSCacheSettingsRepo::readable() ? $settings : null;
+        return self::readable( $fresh ) ? $settings : null;
+    }
+
+    /** settings() 給的是網站的設定。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheSettingsRepo，它分不出讀不到和沒有存過。 */
+    private static function readable( bool $fresh = false ): bool {
+        return ! is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) || YSCacheSettingsRepo::readable( $fresh );
     }
 
     /**
@@ -249,17 +254,18 @@ final class YSCache {
      * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，記號留到下一次啟用。移轉失敗、還沒還原時也不開啟：
      * 我們的 advanced-cache.php 會擋住還原。
      * 命令列用不了網頁的儲存區時（別的使用者，或停用期間 /tmp 清空、資料夾換過）只存下「開啟」，由下一個網頁請求開始（enableLater()）。
-     * 直接刪除外掛資料夾時 WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更沒有人清除，啟用時清掉舊副本。
+     * 直接刪除外掛資料夾時 WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更沒有人清除，啟用時清掉舊副本。讀不到設定時也清。
      * 最後，需要提前快取時在 wp-config.php 開啟 WP_CACHE。
      */
     public static function activate(): void {
         YSCacheSettingsRepo::install();
-        if ( ( ! YSCacheSettingsRepo::stored() || ! empty( self::settings( true )['resume'] ) ) &&
+        $settings = self::knownSettings( true );
+        if ( ( ! YSCacheSettingsRepo::stored() || ! empty( $settings['resume'] ) ) &&
             ! Migration\YSCacheImport::sourceActive() && ! Migration\YSCacheImport::pending() ) {
             if ( ! self::enable() && is_callable( [ YSCacheStorage::class, 'leftToWeb' ] ) && YSCacheStorage::leftToWeb() ) {
                 self::enableLater();
             }
-        } elseif ( ! empty( self::settings()['enabled'] ) ) {
+        } elseif ( $settings === null || ! empty( $settings['enabled'] ) ) {
             YSCacheSettingsRepo::invalidate( 'activated' );
         }
         YSCacheWpConfig::ensure( self::settings( true ) );
@@ -816,8 +822,7 @@ final class YSCache {
     public function invalidateOnChange( string $reason = '' ): void {
         $settings = self::knownSettings();
         if ( $settings === null ) {
-            // 讀不到設定，不知道有哪些層：清掉自己的頁面（用不到設定），舊內容不會繼續送到到期。
-            YSCacheSettingsRepo::invalidate( $reason );
+            self::invalidateUnread( $reason );
             return;
         }
         if ( empty( $settings['auto_purge'] ) ) {
@@ -832,6 +837,17 @@ final class YSCache {
     }
 
     /**
+     * 內容改變，卻讀不到設定：不知道有哪些層要清。自己的頁面用不到設定，現在就全部清掉，舊內容不會繼續送到到期；伺服器與 CDN 等讀得到時再清。
+     */
+    public static function invalidateUnread( string $reason ): void {
+        YSCacheSettingsRepo::invalidate( $reason );
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheEnhancePurge。
+        if ( is_callable( [ YSCacheEnhancePurge::class, 'owe' ] ) ) {
+            YSCacheEnhancePurge::owe();
+        }
+    }
+
+    /**
      * 立即清除這些頁面：本機快取同步清除（同時通知預載重新產生），CDN 與主機層照舊排入背景佇列，接著立即寫入預載佇列。
      * $content 為 true 表示包含庫存以外的內容變更：YS CLOUD 只能整站清除，Weglot、ConveyThis 的翻譯頁網址換算不出來，這時改清全站。
      * 讀不到設定時也改清全站：不知道「永遠清除」的清單。
@@ -840,7 +856,7 @@ final class YSCache {
     public function invalidateStockOnChange( array $urls, bool $content = false ): bool {
         $settings = self::knownSettings();
         if ( $settings === null ) {
-            $this->invalidateOnChange( 'unreadable' );
+            self::invalidateUnread( 'unreadable' );
             return false;
         }
         if ( empty( $settings['auto_purge'] ) ) {
@@ -1455,11 +1471,11 @@ final class YSCache {
                     ( $delegated ? __( 'The server integration manages HTML caching.', 'ys-cache' ) : __( 'HTML cache cleared.', 'ys-cache' ) ),
                 'http'    => 0,
             ];
-            if ( ! $ok ) {
-                return $results;
-            }
             if ( $known === null && $scope !== 'local' ) {
                 return [ ...$results, self::unreadable() ];
+            }
+            if ( ! $ok ) {
+                return $results;
             }
         }
         if ( $scope !== 'local' ) {
@@ -1503,11 +1519,14 @@ final class YSCache {
         $results = [ self::pagePurgeResult( 'YS CACHE', $cleared ? ( $local ? 'ok' : 'skipped' ) : 'error', $cleared
             ? ( $local ? __( 'This page’s HTML cache was cleared.', 'ys-cache' ) : __( 'The local HTML cache is disabled.', 'ys-cache' ) )
             : __( 'The page cache generation could not be updated.', 'ys-cache' ) ) ];
-        if ( ! $cleared || $languageOnly || ! $outer ) {
+        if ( $languageOnly || ! $outer ) {
             return $results;
         }
         if ( $known === null ) {
             return [ ...$results, self::unreadable() ];
+        }
+        if ( ! $cleared ) {
+            return $results;
         }
 
         if ( self::cloudMayKeepPages( $settings ) ) {
@@ -1562,12 +1581,16 @@ final class YSCache {
 
     /**
      * 本站頁面的網址，寫成網站本身的樣子（設定的網域別名、:443 換成網站的主機；語言網域照舊）；不是本站的頁面時是 null。
-     * 其他外掛給的網址由此判斷（YSCacheInvalidation::givenUrls()）。
+     * 其他外掛給的網址由此判斷（YSCacheInvalidation::givenUrls()）。讀不到設定就不知道有哪些網域別名：網址照舊，請求結束時再判斷
+     * （invalidateStockOnChange()，那時還是讀不到就清全站）。
      */
     public static function ownAddress( string $url ): ?string {
         $target = self::pagePurgeTarget( $url, (array) ( self::settings()['providers']['alias_hosts'] ?? [] ) );
         if ( $target !== null ) {
             return $target['url'];
+        }
+        if ( ! self::readable() ) {
+            return $url;
         }
         $languages = YSCacheIntegrations::languageHosts();
         return $languages !== [] && self::pagePurgeTarget( $url, $languages, true ) !== null ? $url : null;

@@ -147,9 +147,14 @@ final class YSCacheUpkeep {
             return;
         }
         $settings = self::sanitize( YSCacheSettingsRepo::get() );
-        // 讀不到設定時手上是預設值（滿了就清），網站卻可能把整理關掉了：這次不做，之後的請求再檢查。
+        // 讀不到設定時手上是預設值（滿了就清），網站卻可能把整理關掉了：這次不做，一分鐘後再看。
         // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheSettingsRepo。
         if ( is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ) {
+            if ( ! self::$refused ) {
+                // Redis 拒絕寫入的請求不能存選項：又出錯，程式就結束了。
+                $state['next'] = $now + self::RETRY;
+                update_option( self::OPTION, $state, true );
+            }
             return;
         }
         $quiet = ( (int) wp_date( 'G', $now ) - $settings['upkeep_hour'] + 24 ) % 24 < self::WINDOW_HOURS;

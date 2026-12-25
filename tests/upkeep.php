@@ -6,7 +6,7 @@
 // - 物件快取：會自己淘汰舊資料的 Redis 不動；接近上限、或沒有上限而超過設定值時在離峰清除，快塞住時立刻清；清了沒用就停；
 //   PHP 的 session 也放在 Redis 時不自動清；讀不到用量的物件快取只照固定週期清。
 // - Redis 滿了、拒絕寫入時，Redis Object Cache 讓每個請求都變成錯誤頁：出錯的那個請求結束時就清，不等下一次檢查。
-// - 先記下再清；物件快取壞掉、讀到舊紀錄時不會重複清；清不成不算清過；任何錯誤都不影響訪客的請求。
+// - 先記下再清；物件快取壞掉、讀到舊紀錄時不會重複清；清不成不算清過；讀不到設定時不清，一分鐘後再看；任何錯誤都不影響訪客的請求。
 // - 等這個請求在 shutdown 上的收尾都做完、回應也送出了才檢查與清除，但要在 WordPress 關閉物件快取之前；停用外掛時不會又把紀錄寫回去。
 
 namespace YangSheep\Cache {
@@ -638,16 +638,25 @@ namespace {
         fresh( [ 'opcache_upkeep' => 'off' ] );
         $GLOBALS['opcache'] = opcache( true );
         expect_same( [], visit( '2026-12-24 05:00' ), 'off' );
-        // 這次讀不到設定：手上是預設值（滿了就清），網站卻可能把整理關掉了。不清也不記，讓之後的請求再檢查。
+        // 這次讀不到設定：手上是預設值（滿了就清），網站卻可能把整理關掉了。不清，一分鐘後再檢查；不記下時間的話，資料表壞掉的那幾天每個請求都來搶鎖。
         foreach ( [ 'off' => [], 'full' => [ ...FLUSH, ...RESET ] ] as $mode => $cleaned ) {
             fresh( [ 'opcache_upkeep' => $mode, 'object_upkeep' => $mode ] );
             $GLOBALS['opcache'] = opcache( true );
             redis( 300 );
             $GLOBALS['unreadable'] = true;
-            expect_same( [ [], false ], [ visit( '2026-12-24 05:00' ), isset( $GLOBALS['database'][ YSCacheUpkeep::OPTION ] ) ], 'nothing is cleaned while the settings cannot be read: ' . $mode );
+            expect_same( [], visit( '2026-12-24 05:00' ), 'nothing is cleaned while the settings cannot be read: ' . $mode );
             unset( $GLOBALS['unreadable'] );
-            expect_same( $cleaned, visit( '2026-12-24 05:01' ), 'the next check knows the settings: ' . $mode );
+            expect_same( [ [], $cleaned ], [ visit( '2026-12-24 05:00:55' ), visit( '2026-12-24 05:01' ) ], 'the check a minute later knows the settings: ' . $mode );
         }
+
+        // Redis 拒絕寫入的請求也一樣：不清，也不能存選項（又出錯，程式就結束了）。
+        fresh();
+        YSCacheUpkeep::register();
+        redis( 1025, 1024 );
+        $GLOBALS['unreadable'] = true;
+        expect_same( [ [], [] ], [ visit( '2026-12-24 05:00', 'refuse' ), $GLOBALS['database'] ], 'Redis refuses new data and the settings cannot be read' );
+        unset( $GLOBALS['unreadable'] );
+        expect_same( FLUSH, visit( '2026-12-24 05:01', 'refuse' ), 'the next refusal is cleaned' );
 
         // 主機不讓 PHP 讀或重設 OPcache，或 OPcache 正在重來。
         foreach ( [ [ 'opcache_get_status' ], [ 'opcache_reset' ] ] as $missing ) {

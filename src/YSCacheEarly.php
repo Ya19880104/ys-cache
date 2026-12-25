@@ -1174,8 +1174,14 @@ final class YSCacheEarly {
      * 舊頁面，預載也不會補回。$what 是改了什麼，與正在執行的掛鉤一起記成原因（YSCacheClears）。
      */
     private static function invalidateSite( string $what = '' ): void {
-        $settings = is_callable( [ YSCache::class, 'settings' ] ) ? YSCache::settings() : [];
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。
+        $settings = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings()
+            : ( is_callable( [ YSCache::class, 'settings' ] ) ? YSCache::settings() : [] );
         $reason = class_exists( YSCacheClears::class ) ? YSCacheClears::hook( $what ) : '';
+        if ( $settings === null ) {
+            YSCache::invalidateUnread( $reason );
+            return;
+        }
         if ( ! empty( $settings['auto_purge'] ) && class_exists( \YangSheep\Cache\Database\YSCacheSettingsRepo::class ) ) {
             // 先清下層，免得重新補滿的上游又拿到舊 HTML（與 YSCache::invalidateOnChange() 相同）。
             // 更新（upgrader_process_complete）的外部整站清除由 YSCacheInvalidation 在請求結束時排入一次：背景自動更新逐項觸發、

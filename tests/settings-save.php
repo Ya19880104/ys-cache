@@ -9,7 +9,8 @@
 // - 購物車有商品的 YS CART 訪客（serve_ys_cart_visitors）：預設關閉；也只在提前快取。
 // - 清除全站的紀錄（YSCacheClears，內容見 tests/clears.php）：按鈕、存設定、內容變更各記下自己的原因；只清單頁、只改整理的設定不算。
 //   設定頁列出來。
-// - 讀不到設定時不改寫：存檔、開啟、停用都不會用預設值蓋掉存著的設定，每個請求的檢查也不會把提前快取卸下。
+// - 讀不到設定時不改寫：存檔、開啟、停用都不會用預設值蓋掉存著的設定，每個請求的檢查也不會把提前快取卸下、把排程取消。
+//   這時內容改變：自己的頁面當場全部清掉，伺服器與 CDN 欠著，讀得到時再清（佇列見 tests/enhance-purge-automation.php）。
 // - 「不要快取這個頁面」：不論從哪裡勾選，每個請求都會清掉那些頁面，CDN 只排一筆工作；自動清除關著也一樣（判斷本身見 tests/post-admin.php）。
 
 namespace YangSheep\Cache {
@@ -37,8 +38,10 @@ namespace {
     use YangSheep\Cache\YSCacheCli;
     use YangSheep\Cache\YSCacheEarly;
     use YangSheep\Cache\YSCacheEarlyStore;
+    use YangSheep\Cache\YSCacheEnhancePurge;
     use YangSheep\Cache\YSCacheInvalidation;
     use YangSheep\Cache\YSCachePreload;
+    use YangSheep\Cache\YSCachePrune;
     use YangSheep\Cache\YSCacheSiteHealth;
     use YangSheep\Cache\YSCacheStorage;
     use YangSheep\Cache\YSCacheUpkeep;
@@ -149,13 +152,14 @@ namespace {
     function delete_option( $name ) { unset( $GLOBALS['options'][ $name ] ); return true; }
     function wp_load_alloptions() { return $GLOBALS['options']; }
     function maybe_unserialize( $value ) { return $value; }
-    function wp_next_scheduled( $hook ) { return false; }
-    function wp_schedule_single_event( ...$args ) { return true; }
-    function wp_clear_scheduled_hook( $hook ) { return 0; }
+    /** WP-Cron 的清單：[ 掛鉤, 參數 ]。 */
+    function wp_next_scheduled( $hook, $args = [] ) { return in_array( [ $hook, $args ], $GLOBALS['cron'], true ) ? time() + 60 : false; }
+    function wp_schedule_single_event( $time, $hook, $args = [] ) { $GLOBALS['cron'][] = [ $hook, $args ]; return true; }
+    function wp_clear_scheduled_hook( $hook, $args = [] ) { $GLOBALS['cron'] = array_values( array_diff_key( $GLOBALS['cron'], array_flip( array_keys( $GLOBALS['cron'], [ $hook, $args ], true ) ) ) ); return 0; }
     function wp_cache_delete( ...$args ) { return true; }
     function wp_cache_get( ...$args ) { return false; }
     function wp_cache_add( ...$args ) { return true; }
-    function wp_schedule_event( ...$args ) { return true; }
+    function wp_schedule_event( $time, $recurrence, $hook, $args = [] ) { return wp_schedule_single_event( $time, $hook, $args ); }
     function wp_get_schedule( $hook ) { return false; }
     function wp_installing() { return false; }
     function _get_cron_array() { return []; }
@@ -165,9 +169,9 @@ namespace {
     function get_permalink( $post ) { return home_url( $post->ID === 42 ? '/members/' : '/staff/' ); }
     function wp_get_upload_dir() { return [ 'baseurl' => home_url( '/wp-content/uploads' ) ]; }
     function is_customize_preview() { return false; }
-    function doing_action( $hook ) { return false; }
+    function doing_action( $hook ) { return $hook === ( $GLOBALS['doing_action'] ?? null ); }
     function did_action( $hook ) { return 0; }
-    function wp_doing_cron() { return false; }
+    function wp_doing_cron() { return $GLOBALS['cron_request'] ?? false; }
     function is_user_logged_in() { return true; }
     function get_file_data( $file, $headers ) { return array_map( static fn (): string => 'Example Object Cache Drop-In', $headers ); }
     function wp_using_ext_object_cache() { return $GLOBALS['external_cache']; }
@@ -182,6 +186,8 @@ namespace {
         public array $rows = [];
         /** 接下來這麼多次讀取設定會失敗（資料庫忙、連線斷掉）；-1 是一直失敗。 */
         public int $failing = 0;
+        /** 資料表不見或壞掉：也寫不進去。 */
+        public bool $broken = false;
         private ?string $found = null;
 
         /** 與 WordPress 相同：沒有這一列和查詢失敗都是 null；不給查詢時，回傳上一次 query() 找到的值。 */
@@ -192,6 +198,9 @@ namespace {
             return $this->found;
         }
         public function replace( $table, $row ) {
+            if ( $this->broken ) {
+                return false;
+            }
             $this->rows[ $row['setting_name'] ] = $row['setting_value'];
             return 1;
         }
@@ -249,7 +258,7 @@ namespace {
 
     // 設定頁與網站健康狀態是網頁請求。
     ( new ReflectionProperty( YSCacheStorage::class, 'sapi' ) )->setValue( null, 'fpm-fcgi' );
-    $GLOBALS['options'] = [];
+    $GLOBALS['options'] = $GLOBALS['cron'] = [];
     $GLOBALS['cleared'] = [];
     $GLOBALS['opcache_allowed'] = true;
     $GLOBALS['fpm'] = true;
@@ -543,6 +552,22 @@ namespace {
     expect_same( [ '/private/', 1, true ], [ YSCache::settings()['exclude_paths'], count( YSCache::settings()['providers']['cdn'] ?? [] ), $attached() ], 'a read that fails once is tried again' );
     $request( -1 );
     expect_same( [ true, $pages ], [ $attached(), epoch() ], 'a request that cannot read the settings leaves the early cache alone' );
+    // 資料表壞掉好幾天時每個請求都走到這裡：讀不到就不做，不必馬上再讀一次。沒有值時會再問一次，所以是兩個查詢。
+    expect_same( -3, $wpdb->failing, 'and does not ask again right away' );
+    // 預載與清理的排程也是每個請求檢查：預設值是快取關著，照它做就取消了。
+    $scheduled = static function (): array {
+        YSCachePrune::maintainSchedule();
+        YSCachePreload::maintainSchedule();
+        return array_values( array_intersect( [ YSCachePreload::HOOK, YSCachePrune::HOOK ], array_column( $GLOBALS['cron'], 0 ) ) );
+    };
+    foreach ( [ 'a normal request schedules both jobs' => 0, 'a request that cannot read the settings keeps them' => -1 ] as $label => $failing ) {
+        $request( $failing );
+        expect_same( [ YSCachePreload::HOOK, YSCachePrune::HOOK ], $scheduled(), $label );
+    }
+    $request( -1 );
+    $GLOBALS['cron_request'] = true;
+    expect_same( [ false, [ YSCachePreload::HOOK, YSCachePrune::HOOK ] ], [ YSCachePreload::run(), $scheduled() ], 'and so does the preload itself' );
+    $GLOBALS['cron_request'] = false;
     $request( -1 );
     expect_same( [ false, true ], [ YSCacheSettingsRepo::readable(), YSCacheSettingsRepo::stored() ], 'asked first: they cannot be read, and that is not a new site' );
     $request( 0 );
@@ -579,7 +604,18 @@ namespace {
     YSCache::settings();
     $wpdb->rows['settings'] = json_encode( [ 'exclude_paths' => '/other/' ] + json_decode( $stored, true ) );
     expect_same( [ '/private/', '/other/' ], [ YSCache::knownSettings()['exclude_paths'], YSCache::knownSettings( true )['exclude_paths'] ], 'settings that another request has changed are read again when asked for' );
+    // 重讀失敗時手上的是舊的：背景工作照它判斷，會把別的請求剛替新的 CDN 排入的工作刪掉。
+    $other = $wpdb->rows['settings'];
+    foreach ( [ 'once' => [ 2, '/other/' ], 'every time' => [ -1, null ] ] as $label => [ $failing, $expected ] ) {
+        $wpdb->rows['settings'] = $stored;
+        $request( 0 );
+        YSCache::settings();
+        $wpdb->rows['settings'] = $other;
+        $wpdb->failing = $failing;
+        expect_same( $expected, YSCache::knownSettings( true )['exclude_paths'] ?? null, 'reading them again fails ' . $label );
+    }
     $wpdb->rows['settings'] = $stored;
+    $wpdb->failing = 0;
     // 請求開始時讀不到、後來讀得到：要改寫或清除之前再讀一次，照存著的設定做，不是照手上的預設值。
     $soap = home_url( '/soap/' );
     $group = static fn (): ?array => YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), '/soap/' );
@@ -605,7 +641,39 @@ namespace {
     $GLOBALS['http'] = [];
     $mark( 42, 'added_post_meta' );
     expect_same( [ [ true, false, false ], [ [ 'files' => [ home_url( '/members/' ) ] ] ] ], [ $changed(), $GLOBALS['http'] ], 'read again: a page marked “never cache” is cleared at once when automatic purges are off' );
+    // 勾選當下兩次都讀不到、請求結束時讀得到：自己的副本當場清掉，CDN 在請求結束時清。
+    $request( 4 );
+    $GLOBALS['http'] = $GLOBALS['actions']['shutdown'][0] = [];
+    $mark( 42, 'added_post_meta' );
+    expect_same( [ [ true, false, false ], [], 0 ], [ $changed(), $GLOBALS['http'], $wpdb->failing ], 'not readable while the page is marked: its own copy is gone at once' );
+    $GLOBALS['doing_action'] = 'shutdown';
+    foreach ( $GLOBALS['actions']['shutdown'][0] as $callback ) {
+        $callback();
+    }
+    $GLOBALS['doing_action'] = null;
+    expect_same( [ [ 'files' => [ home_url( '/members/' ) ] ] ], $GLOBALS['http'], 'and the CDN gets it at the end of the request' );
     $wpdb->rows['settings'] = $stored;
+    // 只有提前快取在看的選項（YSCacheEarly::observeChanges()）：CDN 一樣要排入。
+    $option = static function ( string $name ): void {
+        foreach ( $GLOBALS['actions']['updated_option'][10] as $callback ) {
+            $callback instanceof Closure ? $callback( $name ) : $callback( $name, 'no', 'yes' );
+        }
+    };
+    foreach ( [ 'readable' => 0, 'read again' => 2, 'not readable at all' => -1 ] as $label => $failing ) {
+        $request( $failing );
+        YSCache::settings();
+        unset( $wpdb->rows['enhance_purge_pending'] );
+        $GLOBALS['cron'] = [];
+        $pages = epoch();
+        $option( 'woocommerce_coming_soon' );
+        expect_same( [ true, $failing >= 0, $failing < 0 ], [ epoch() !== $pages, isset( $wpdb->rows['enhance_purge_pending'] ), in_array( [ 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ], $GLOBALS['cron'], true ) ],
+            'an option that only the early cache watches: ' . $label );
+    }
+    // 其他外掛給的網址：讀不到設定就不知道有沒有網域別名，不能當成別的網站丟掉。
+    foreach ( [ 'readable' => [ 0, null ], 'not readable' => [ -1, 'https://www.example.test/soap/' ] ] as $label => [ $failing, $expected ] ) {
+        $request( $failing );
+        expect_same( $expected, YSCache::ownAddress( 'https://www.example.test/soap/' ), 'an address on another host: ' . $label );
+    }
 
     // 一直讀不到：不知道有哪些層，也不知道「永遠清除」的清單，自己的頁面全部清掉。讀取器留著，不清的話舊的價格與庫存會一直送到到期。
     foreach ( [
@@ -624,6 +692,17 @@ namespace {
         } ), 'The reason, settings that cannot be read: ' . $label );
         expect_same( [ false, true, true ], [ $answer, epoch() !== $pages, YSCacheEarly::owned() ], 'all own pages are cleared, and the reader stays: ' . $label );
     }
+    // 伺服器與 CDN：等讀得到設定時清一次整站。還是讀不到就再等，不重複清自己的頁面。
+    $owed = [ 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ];
+    expect_same( [ $owed ], $GLOBALS['cron'], 'the server and the CDN get one job for all of these changes' );
+    foreach ( [ 'still not readable' => -1, 'readable, reading fails once' => 2, 'readable' => 0 ] as $label => $failing ) {
+        $request( $failing );
+        $GLOBALS['cron'] = [];
+        unset( $wpdb->rows['enhance_purge_pending'] );
+        $pages = epoch();
+        YSCacheEnhancePurge::run( ...$owed[1] );
+        expect_same( [ $failing >= 0, $failing >= 0, $failing < 0 ], [ epoch() !== $pages, isset( $wpdb->rows['enhance_purge_pending'] ), in_array( $owed, $GLOBALS['cron'], true ) ], 'the job for the server and the CDN: ' . $label );
+    }
     // 按鈕與命令：自己的頁面照樣清掉，並說明其他層還沒有清。只清自己的頁面、OPcache、物件快取時用不到設定，不必說。
     $told = static fn ( array $results ): array => array_map( static fn ( array $result ): string => $result['layer'] . ' ' . $result['status']
         . ( str_contains( $result['message'], 'could not be read' ) ? ', could not be read' : '' ), $results );
@@ -640,6 +719,15 @@ namespace {
         $GLOBALS['cleared'] = [];
         expect_same( $expected, [ $told( YSCache::purge( $scope ) ), epoch() !== $pages ], 'Purging without readable settings: ' . $scope );
     }
+    // 資料表不見或壞掉時也寫不進去：同樣要說出原因。
+    $wpdb->broken = true;
+    foreach ( [ 'all' => [ 'YS CACHE error', $unread ], 'local' => [ 'YS CACHE error' ] ] as $scope => $expected ) {
+        $request( -1 );
+        expect_same( $expected, $told( YSCache::purge( $scope ) ), 'Purging without the table: ' . $scope );
+    }
+    $request( -1 );
+    expect_same( [ 'YS CACHE error', $unread ], $told( YSCache::purgePage( $soap ) ), 'Purging one page without the table' );
+    $wpdb->broken = false;
     foreach ( [ 'this page' => [ true, [ 'YS CACHE ok', $unread ] ], 'only the own copy' => [ false, [ 'YS CACHE ok' ] ] ] as $label => [ $outer, $expected ] ) {
         $request( -1 );
         $pages = epoch();

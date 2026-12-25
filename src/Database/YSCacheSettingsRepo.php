@@ -117,10 +117,14 @@ final class YSCacheSettingsRepo {
         return self::$settings[ $table ] ?? self::defaults();
     }
 
-    /** get() 給的是網站的設定（還沒有存過時是預設值）。false：這次請求讀不到，給的只是預設值，存回去或照它關掉提前快取都不對。 */
-    public static function readable(): bool {
+    /**
+     * get() 給的是網站的設定（還沒有存過時是預設值）。false：這次請求讀不到，給的只是預設值，存回去或照它關掉提前快取都不對。
+     * $fresh：最近一次讀取也要成功；先前讀到、重讀時失敗，手上的可能已經被別的請求改過。
+     */
+    public static function readable( bool $fresh = false ): bool {
         self::get();
-        return isset( self::$settings[ self::table() ] );
+        $table = self::table();
+        return isset( self::$settings[ $table ] ) && ! ( $fresh && isset( self::$unread[ $table ] ) );
     }
 
     /**

@@ -32,6 +32,14 @@ namespace YangSheep\Cache {
             return $GLOBALS['unreadable'] ? null : $settings;
         }
 
+        public static function instance(): self {
+            return new self();
+        }
+
+        public function invalidateOnChange( string $reason = '' ): void {
+            $GLOBALS['site_purges'][] = $reason;
+        }
+
         public static function purgeStockPages( array $urls, array $providers ): array {
             \verify( $GLOBALS['running_worker'], 'stock dispatch only runs in the worker' );
             \verify( count( $urls ) <= 20, 'stock worker respects its per-dispatch URL limit' );
@@ -147,8 +155,9 @@ namespace {
         }
     }
 
-    function add_action( string $hook, callable $callback ): void {
+    function add_action( string $hook, callable $callback, int $priority = 10, int $accepted = 1 ): void {
         $GLOBALS['hooks'][ $hook ] = $callback;
+        $GLOBALS['accepted'][ $hook ] = $accepted;
     }
 
     function add_filter( string $hook, callable $callback ): void {
@@ -205,6 +214,7 @@ namespace {
         $GLOBALS['on_dispatch'] = null;
         $GLOBALS['running_worker'] = $GLOBALS['unreadable'] = false;
         $GLOBALS['fresh_reads'] = 0;
+        $GLOBALS['site_purges'] = [];
         $GLOBALS['master_auto_purge'] = true;
         $GLOBALS['local_cache'] = false;
         $GLOBALS['stock_batch_limit'] = 100;
@@ -260,6 +270,15 @@ namespace {
         } finally {
             $GLOBALS['running_worker'] = false;
         }
+    }
+
+    /** WP-Cron 執行最早的那個事件，把它的參數交給掛鉤（add_action() 登記了要收幾個）。 */
+    function run_event(): void {
+        $key = array_search( min( array_column( $GLOBALS['scheduled'], 'when' ) ), array_map( static fn ( array $event ): int => $event['when'], $GLOBALS['scheduled'] ), true );
+        [ $hook, $args ] = explode( '|', $key, 2 );
+        $GLOBALS['now'] = $GLOBALS['scheduled'][ $key ]['when'];
+        unset( $GLOBALS['scheduled'][ $key ] );
+        ( $GLOBALS['hooks'][ $hook ] )( ...array_slice( unserialize( $args ), 0, $GLOBALS['accepted'][ $hook ] ) );
     }
 
     require dirname( __DIR__ ) . '/src/Database/YSCacheSettingsRepo.php';
@@ -336,6 +355,33 @@ namespace {
     $unreadable = 'at first';
     run_worker();
     verify( $dispatched === [ 'mutation-1' ] && ! pending(), 'settings that can be read the second time are the ones the purge is checked against' );
+
+    // 內容改變時讀不到設定（YSCache::invalidateUnread()）：不知道要清哪些服務，只排一個工作，讀得到時清一次整站。資料表多半也寫不進去，不靠它記。
+    prepare_fixture();
+    $wpdb->rejectWrites = true;
+    $due = $now + 60;
+    YSCacheEnhancePurge::owe();
+    $now += 30;
+    YSCacheEnhancePurge::owe();
+    verify( array_column( $scheduled, 'when' ) === [ $due ], 'several changes owe one purge, within a minute' );
+    $unreadable = true;
+    run_event();
+    verify( $now === $due && $site_purges === [] && array_column( $scheduled, 'when' ) === [ $due + 60 ], 'the settings still cannot be read: the purge waits another minute' );
+    $unreadable = 'at first';
+    $fresh_reads = 0;
+    run_event();
+    verify( $fresh_reads > 0 && $site_purges === [ 'unreadable' ] && $scheduled === [], 'the site is purged once the settings can be read, without waiting for another job' );
+    YSCacheEnhancePurge::owe();
+    YSCacheEnhancePurge::cancel();
+    verify( $scheduled === [], 'turning automatic purges off, or deactivating the plugin, cancels it as well' );
+    // 其他工作的參數是它的時間：照常處理佇列，不清整站。
+    $responses = [ [ 'status' => 'ok', 'http' => 204 ] ];
+    $wpdb->rejectWrites = false;
+    content_change( $provider_settings );
+    $running_worker = true;
+    run_event();
+    $running_worker = false;
+    verify( $dispatched !== [] && $site_purges === [ 'unreadable' ], 'the other jobs work as before' );
 
     $settings = prepare_fixture();
     $responses = [ [ 'status' => 'error', 'http' => 403 ] ];
@@ -487,6 +533,13 @@ namespace {
     $new_target = pending();
     content_change( $old_settings );
     verify( pending() === $new_target, 'a stale settings request cannot replace a newer provider target' );
+    // 重讀失敗：分不出哪一份設定比較新。排好的工作不動，等讀得到時再清整站。
+    $before = $scheduled;
+    $unreadable = true;
+    content_change( $old_settings );
+    verify( pending() === $new_target && count( array_diff_key( $scheduled, $before ) ) === 1, 'which provider is newer cannot be told: the queued job stays, and the site is purged later' );
+    $unreadable = false;
+    $scheduled = $before;
     YSCacheEnhancePurge::cancel();
     verify( ! pending() && $scheduled === [], 'cancel removes the durable job and all wake-ups' );
 

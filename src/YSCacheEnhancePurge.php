@@ -12,6 +12,8 @@ final class YSCacheEnhancePurge {
     private const STOCK_PENDING = 'stock_purge_pending';
     private const RESULT = 'enhance_purge_result';
     private const RECOVERY = 'ys_cache_purge_recovery';
+    /** HOOK 的參數：內容改變時讀不到設定，伺服器與 CDN 還沒有清（owe()）。 */
+    private const OWED = 'ys_cache_purge_owed';
     private const COALESCE_SECONDS = 15;
     private const STOCK_COALESCE_SECONDS = 60;
     private const RECOVERY_SECONDS = 300;
@@ -21,13 +23,23 @@ final class YSCacheEnhancePurge {
     private const WRITE_ATTEMPTS = 8;
 
     public static function register(): void {
-        add_action( self::HOOK, [ self::class, 'run' ], 10, 0 );
+        add_action( self::HOOK, [ self::class, 'run' ], 10, 1 );
         add_action( 'admin_init', [ self::class, 'recoverSchedule' ] );
         add_filter( 'cron_schedules', [ self::class, 'cronSchedules' ] );
     }
 
     public static function onContentChange( array $settings ): void {
         self::enqueue( self::PENDING, $settings, [] );
+    }
+
+    /**
+     * 內容改變，卻讀不到設定（YSCache::invalidateUnread()）：不知道要清哪些服務，排一個工作，讀得到時再清整站。記在 WP-Cron，不記在 PENDING：
+     * 那一筆要有服務的身分，而且和設定在同一張資料表，多半也寫不進去。
+     */
+    public static function owe(): void {
+        if ( self::missing( [ self::OWED ] ) ) {
+            wp_schedule_single_event( time() + self::STOCK_COALESCE_SECONDS, self::HOOK, [ self::OWED ] );
+        }
     }
 
     public static function onStockChange( array $settings, array $urls ): void {
@@ -80,7 +92,12 @@ final class YSCacheEnhancePurge {
             // 升級前以舊身分排入的同一個設定的工作：合併後換成目前的身分（legacyTarget()）。
             $sameTarget = ( $previous['target'] ?? '' ) === $target || ( $legacy !== '' && ( $previous['target'] ?? '' ) === $legacy );
             if ( $previous !== [] && ! $sameTarget ) {
-                $current = YSCache::settings( true );
+                $current = self::current();
+                if ( $current === null ) {
+                    // 分不出哪一份設定比較新：排好的工作不動，讀得到時再清整站。
+                    self::owe();
+                    return;
+                }
                 $currentProviders = (array) ( $current['providers'] ?? [] );
                 if ( empty( $current['auto_purge'] ) || self::target( $currentProviders, self::automaticCdnLayers( $currentProviders ), $stock, ! empty( $current['enabled'] ) ) !== $target ) {
                     // A request using older settings must not replace a newer target.
@@ -160,8 +177,23 @@ final class YSCacheEnhancePurge {
         }
     }
 
-    public static function run(): void {
+    /** 現在存著的設定；讀不到時是 null。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。 */
+    private static function current(): ?array {
+        return is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings( true ) : YSCache::settings( true );
+    }
+
+    /** @param mixed $job WP-Cron 給的參數：OWED，或這個工作的時間、RECOVERY（這兩種不必分）。 */
+    public static function run( $job = null ): void {
         global $wpdb;
+        if ( $job === self::OWED ) {
+            // 還是讀不到就再等一輪；自己的頁面在內容改變的當下已經清掉了。
+            if ( self::current() === null ) {
+                self::owe();
+            } else {
+                YSCache::instance()->invalidateOnChange( 'unreadable' );
+            }
+            return;
+        }
         $lock = 'ys_cache_enhance_' . substr( hash( 'sha256', DB_NAME . '/' . $wpdb->options ), 0, 44 );
         if ( (string) $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 0)', $lock ) ) !== '1' ) {
             self::schedule( time() + self::COALESCE_SECONDS );
@@ -180,8 +212,7 @@ final class YSCacheEnhancePurge {
         if ( empty( $pending['change'] ) ) {
             return;
         }
-        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。
-        $settings = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings( true ) : YSCache::settings( true );
+        $settings = self::current();
         if ( $settings === null ) {
             // 這次讀不到設定：工作留著，晚一點再做。預設值裡沒有 CDN，照它判斷會把工作刪掉，CDN 就一直送出舊頁面。
             self::schedule( time() + self::COALESCE_SECONDS );

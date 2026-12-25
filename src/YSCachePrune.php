@@ -2,6 +2,8 @@
 
 namespace YangSheep\Cache;
 
+use YangSheep\Cache\Database\YSCacheSettingsRepo;
+
 defined( 'ABSPATH' ) || exit;
 
 /**
@@ -30,8 +32,14 @@ final class YSCachePrune {
     /** 依設定排程或取消；只讀排程清單與自動載入的選項，不碰儲存區。 */
     public static function maintainSchedule(): void {
         self::removeObservation();
+        $settings = YSCache::settings();
+        // 讀不到設定時手上是預設值（快取關著），照它做就取消了：這次不動。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的
+        // YSCacheSettingsRepo。
+        if ( is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ) {
+            return;
+        }
         $next = wp_next_scheduled( self::HOOK );
-        if ( YSCache::usesLocalHtml( YSCache::settings() ) ) {
+        if ( YSCache::usesLocalHtml( $settings ) ) {
             if ( ! $next ) {
                 wp_schedule_event( time() + 300, 'hourly', self::HOOK );
             }

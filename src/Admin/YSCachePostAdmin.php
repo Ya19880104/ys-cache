@@ -130,9 +130,17 @@ final class YSCachePostAdmin {
         }
         // 與內容變更走同一條路（YSCacheInvalidation）：請求結束時一次清除，一次勾很多頁不會逐頁連外；CDN 與主機層清不掉時會重試，
         // 只能整站清除的也清得到。
-        // knownSettings()：這次請求先前讀不到設定時再讀一次，不照預設值判斷自動清除。還是讀不到時走這條路，請求結束時會清掉自己的全部頁面。
-        $settings = ( is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings() : null ) ?? YSCache::settings();
-        if ( ! empty( $settings['auto_purge'] ) ) {
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。
+        $settings = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings() : YSCache::settings();
+        if ( $settings === null && ! doing_action( 'shutdown' ) ) {
+            // 讀不到設定，不知道自動清除開著沒有，也不知道還有哪些層：自己的副本先清掉，請求結束時再看一次。
+            YSCache::purgePage( $url, false );
+            add_action( 'shutdown', static function () use ( $metaId, $postId, $key, $value ): void {
+                self::marked( $metaId, $postId, $key, $value );
+            }, 0, 0 );
+            return;
+        }
+        if ( $settings === null || ! empty( $settings['auto_purge'] ) ) {
             do_action( 'ys_cache_purge_urls', $url );
             return;
         }

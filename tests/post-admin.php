@@ -1,5 +1,5 @@
 <?php
-/** F6 後台介面：編輯頁「不要快取這個頁面」中繼方塊（meta 存取、權限、nonce、改了才動作；從別處勾選也會清掉那一頁）與文章／分類列表「清除快取」列動作。 */
+/** F6 後台介面：編輯頁「不要快取這個頁面」中繼方塊（meta 存取、權限、nonce、改了才動作；從別處勾選也會清掉那一頁，這時讀不到設定就等請求結束再判斷）與文章／分類列表「清除快取」列動作。 */
 
 namespace YangSheep\Cache {
     final class YSCache {
@@ -16,8 +16,13 @@ namespace YangSheep\Cache {
         public static bool $wholeSite = false;
         public static array $purges = [];
 
+        /** $GLOBALS['unreadable']：這次讀不到設定，settings() 給的是預設值（自動清除開著）。 */
         public static function settings(): array {
-            return [ 'auto_purge' => self::$autoPurge ];
+            return [ 'auto_purge' => self::$autoPurge || ! empty( $GLOBALS['unreadable'] ) ];
+        }
+
+        public static function knownSettings(): ?array {
+            return empty( $GLOBALS['unreadable'] ) ? self::settings() : null;
         }
 
         public static function purgesWholeSite( array $settings ): bool {
@@ -104,6 +109,7 @@ namespace {
     function add_action( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['actions'][ $hook ][] = $cb; $GLOBALS['priority'][ $hook ] = $prio; }
     function add_filter( $hook, $cb, $prio = 10, $args = 1 ) { $GLOBALS['hooks']['filters'][ $hook ][] = $cb; }
     function do_action( $hook, ...$args ) { $GLOBALS['fired'][] = [ $hook, ...$args ]; }
+    function doing_action( $hook ) { return in_array( $hook, $GLOBALS['wp_current_filter'] ?? [], true ); }
     function add_meta_box( $id, $title, $cb, $screen, $context, $priority ) {
         $GLOBALS['metaboxes'][] = compact( 'id', 'title', 'screen', 'context', 'priority' );
     }
@@ -414,6 +420,24 @@ namespace {
         expect_same( [ 2, [] ], [ count( YSCache::$purgedUrls ), YSCache::$purges ], $label . ' does not cost the whole site its cache' );
     }
     YSCache::$purgeResults = $results;
+    // 勾選時讀不到設定：不知道自動清除開著沒有。自己的副本當場清掉，其餘等請求結束時再看；那時還是讀不到，就交給內容變更那條路。
+    $landing = 'https://store.example.test/landing/';
+    foreach ( [
+        'readable at the end, automatic purges off' => [ false, false, [ $landing . ' (own copy)', $landing ], [] ],
+        'readable at the end, automatic purges on' => [ true, false, [ $landing . ' (own copy)' ], [ [ 'ys_cache_purge_urls', $landing ] ] ],
+        'not readable at all' => [ false, true, [ $landing . ' (own copy)' ], [ [ 'ys_cache_purge_urls', $landing ] ] ],
+    ] as $label => [ $auto, $still, $purged, $fired ] ) {
+        YSCache::$autoPurge = $auto;
+        $GLOBALS['unreadable'] = true;
+        $GLOBALS['fired'] = [];
+        $mark( 11 );
+        expect_same( [ [ $landing . ' (own copy)' ], [] ], [ YSCache::$purgedUrls, $GLOBALS['fired'] ], 'Settings that cannot be read while a page is marked: ' . $label );
+        $GLOBALS['unreadable'] = $still;
+        $end();
+        expect_same( [ $purged, $fired, [] ], [ YSCache::$purgedUrls, $GLOBALS['fired'], YSCache::$purges ], 'At the end of that request: ' . $label );
+    }
+    $GLOBALS['unreadable'] = YSCache::$autoPurge = false;
+    $GLOBALS['fired'] = [];
     $GLOBALS['can_manage'] = $GLOBALS['can_edit'] = true;
     YSCache::$purgedUrls = [ 'https://store.example.test/hello-world/' ];
 

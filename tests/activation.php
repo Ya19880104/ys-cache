@@ -4,7 +4,7 @@
 // - 停用時關閉快取、卸下讀取器；重新啟用時恢復成停用前的樣子：原本開著就開啟（與 WP Rocket 相同），原本關著就維持關閉。
 // - 期間換成別的頁面快取時不開啟；它不在了之後再啟用一次就恢復。啟用中的 WP Rocket 或 FlyingPress 交給自動移轉，沒有完成的移轉
 //   先等它還原。
-// - 沒有經過停用（外掛資料夾被直接刪除）、設定仍是開啟的，啟用時也清掉舊副本。
+// - 沒有經過停用（外掛資料夾被直接刪除）、設定仍是開啟的，啟用時也清掉舊副本；讀不到設定時也清，設定不動。
 // - 之後在設定頁儲存過，就以那次的設定為準。
 
 namespace YangSheep\Cache\Migration {
@@ -282,15 +282,17 @@ namespace {
     expect_same( [ false, false ], $activate(), 'Saving the settings with the cache off counts' );
 
     // 資料庫讀不到設定時啟用：不是第一次安裝。照第一次安裝處理的話，網站管理員關掉的快取會打開，設定也換成預設值。
-    foreach ( [ 'only at first' => 2, 'the whole time' => 99 ] as $label => $failing ) {
+    // 一直讀不到時，快取可能是開著的（外掛資料夾被直接刪除）：停用期間的舊副本照樣清掉。
+    foreach ( [ 'only at first' => [ 2, [ 'table', 'wp-config off' ] ], 'the whole time' => [ 99, [ 'table', 'clear', 'wp-config off' ] ] ] as $label => [ $times, $steps ] ) {
         $rows = $GLOBALS['rows'];
         foreach ( [ 'settings', 'unread' ] as $name ) {
             ( new ReflectionProperty( YangSheep\Cache\Database\YSCacheSettingsRepo::class, $name ) )->setValue( null, [] );
         }
-        $GLOBALS['failing'] = $failing;
+        $GLOBALS['failing'] = $times;
         expect_same( [ false, false ], $activate(), 'Settings that cannot be read are not a first install: ' . $label );
         $GLOBALS['failing'] = 0;
-        expect_same( $rows, $GLOBALS['rows'], 'and they are kept: ' . $label );
+        expect_same( $rows['settings'], $GLOBALS['rows']['settings'], 'and they are kept: ' . $label );
+        expect_same( $steps, $GLOBALS['log'], 'Copies that nobody may have cleared: ' . $label );
     }
     // 資料表不見了（搬站時漏了），用同一個程序停用再啟用：外掛載入時讀不到設定，資料表建好之後要再讀一次。
     foreach ( [ 'settings', 'unread' ] as $name ) {
