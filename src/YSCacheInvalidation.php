@@ -87,7 +87,7 @@ final class YSCacheInvalidation {
         'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'et_code_snippet', 'et_theme_options',
         'fl-builder-template', 'fl-theme-layout', 'ct_template',
         'breakdance_template', 'breakdance_header', 'breakdance_footer', 'breakdance_block', 'brizy-layout', 'brizy-global-block',
-        'fusion_tb_layout', 'fusion_tb_section', 'fusion_element', 'fusion_form', 'fusion_icons', 'awb_off_canvas', 'slide', 'themefusion_elastic',
+        'fusion_tb_layout', 'fusion_tb_section', 'fusion_element', 'fusion_form', 'fusion_icons', 'awb_off_canvas', 'themefusion_elastic',
         // 佈景的頁首、頁尾與共用區塊：Blocksy（含商品頁籤與尺寸表）、Kadence、GeneratePress、Astra、OceanWP、Flatsome（blocks）。
         'ct_content_block', 'ct_product_tab', 'ct_size_guide', 'kadence_element', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'gp_elements',
         'astra-advanced-hook', 'oceanwp_library', 'blocks',
@@ -218,6 +218,8 @@ final class YSCacheInvalidation {
      * PLUGIN_OPTIONS 相同，只算後台人員的變更：Bricks 的排程把 Instagram 的權杖換在同一個選項裡，Stackable 由訪客的請求補寫缺少的設定。
      * WoodMart 存檔後，下一個請求才刪掉舊的 CSS 檔、換成新檔名，所以另外看記著檔名的選項（-file-data）；-css-data 等其他選項在前台產生頁面時
      * 也會寫，不列入（本地字體的那一個除外：它是字體檔換了的唯一線索）。Blocksy 的其他設定由它重做 CSS 的動作知道（register()）。
+     * 最後一行是 Avada 不經過「重設快取」（fusion_cache_reset_after）就生效的設定：多語網站各語言自己的一份（第一次有人瀏覽時由訪客的請求複製）、
+     * 效能精靈關掉的元素、自訂側欄、重新整理 Adobe 字體與作品集的網址。
      */
     private const BUILDER_OPTIONS = '/\A(?:gspb_(?:global_settings|block_js)|greenshift_theme_options'
         . '|blocksy_(?:active_extensions|dynamic_sidebars_storage|preload_fonts_settings|ext_(?!demos_|white_label_)\w+)'
@@ -226,12 +228,13 @@ final class YSCacheInvalidation {
         . '|google_maps_api_key|v2_(?:frontend_compatibility|editor_compatibility(?:_usage)?))'
         . '|whb_[\w-]+|wd_layouts_conditions|xts-(?:woodmart-options|options-presets|local-google-fonts-css-data|(?!admin-custom-)[\w-]+-file-data)'
         . '|bricks_(?:global_(?:settings|classes|variables|elements|queries|pseudo_classes)|theme_styles|color_palette|components|breakpoints'
-        . '|element_manager|font_face_rules|adobe_fonts|sidebars))\z/';
+        . '|element_manager|font_face_rules|adobe_fonts|sidebars)'
+        . '|fusion_(?:options_[a-z]{2,3}(?:[_-][\w-]+)?|builder_settings)|sbg_sidebars|avada_(?:adobe_fonts_refresh_time|permalinks))\z/';
     /**
      * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine 的自訂內容類型、
-     * YS Chat Widgets 與 YS CART 的品牌。它們直接寫入，只能從 SQL 知道（tableWriting()）。
+     * YS Chat Widgets、YS CART 的品牌與 Avada 的關鍵 CSS（一筆可以用在整類頁面）。它們直接寫入，只能從 SQL 知道（tableWriting()）。
      */
-    private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_cct_\w+|ys_chat_widgets_settings|ys_ec_brands)\z/';
+    private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_cct_\w+|ys_chat_widgets_settings|ys_ec_brands|awb_critical_css)\z/';
     /**
      * Rank Math 的轉址規則。只有設定頁存檔有掛鉤（rankMathRedirectSaved()）；清單上的啟用與還原、文章編輯頁的轉址與匯入都直接寫入
      *（tableWriting()），送出清除之前讀出剛生效的規則（rankMathRedirects()）。
@@ -1440,11 +1443,12 @@ final class YSCacheInvalidation {
         return array_merge( $urls, self::languageUrls( 'term', (int) $term->term_id, [ self::archivePageId( 'product' ) ] ) );
     }
 
+    /** Avada 的投影片叫 slide，這個名稱很常見：別的佈景或外掛用它做有自己網址的內容時不算。 */
     private function isGlobalType( string $type ): bool {
         $this->globalTypes ??= array_values( array_filter(
             (array) apply_filters( 'ys_cache_global_post_types', self::GLOBAL_POST_TYPES ), 'is_string'
         ) );
-        return in_array( $type, $this->globalTypes, true );
+        return in_array( $type, $this->globalTypes, true ) || ( $type === 'slide' && ! is_post_type_viewable( $type ) );
     }
 
     /**
@@ -2183,8 +2187,8 @@ final class YSCacheInvalidation {
 
     /** 分類名稱會出現在選單、麵包屑與篩選器，新增、編輯或刪除時清除全站。 */
     public function termChanged( $termId, $taxonomyId, $taxonomy ): void {
-        // woodmart_slider：WoodMart 的一組投影片，改它的設定就刪掉它的 CSS 檔，任何頁面都可能放著它。
-        if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || in_array( $taxonomy, [ 'product_visibility', 'woodmart_slider' ], true ) ) ) {
+        // woodmart_slider、slide-page：WoodMart 與 Avada 的一組投影片，寬高、箭頭等設定存在詞彙裡，任何頁面都可能放著它。
+        if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || in_array( $taxonomy, [ 'product_visibility', 'woodmart_slider', 'slide-page' ], true ) ) ) {
             $this->mark( $taxonomy . ' ' . (int) $termId );
             return;
         }

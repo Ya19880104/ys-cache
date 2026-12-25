@@ -14,6 +14,11 @@ namespace YangSheep\Cache {
         public static function reloadSchedule(): void {}
     }
 
+    final class YSCacheLiteSpeed {
+        /** 命令列與別的伺服器上清不了 LiteSpeed。 */
+        public static function status(): array { return [ 'available' => $GLOBALS['litespeed_here'] ?? true ]; }
+    }
+
     final class YSCacheNginx {
         public static function fingerprint(): string { return $GLOBALS['nginx_fingerprint'] ?? 'configured-host'; }
         /** beta.5 以這次請求的 home_url() 算出的身分；與目前相同時是空字串。 */
@@ -43,6 +48,9 @@ namespace YangSheep\Cache {
         /** 'site_purge_fails'：清不掉、寫不進去，真的 invalidateOnChange() 這時再欠一次。 */
         public function invalidateOnChange( string $reason = '' ): void {
             $GLOBALS['site_purges'][] = $reason;
+            if ( $GLOBALS['site_purge_breaks'] ?? false ) {
+                throw new \RuntimeException( 'Another plugin failed' );
+            }
             if ( $GLOBALS['site_purge_fails'] ) {
                 YSCacheEnhancePurge::owe();
             }
@@ -96,6 +104,10 @@ namespace {
 
     define( 'ABSPATH', __DIR__ );
     define( 'DB_NAME', 'enhance-purge-test' );
+
+    function get_current_blog_id(): int {
+        return $GLOBALS['blog'] ?? 1;
+    }
 
     final class TestPurgeDatabase {
         public string $prefix = 'wp_';
@@ -415,6 +427,17 @@ namespace {
     verify( owed() === $now + 60, 'a later change is purged within a minute again' );
     YSCacheEnhancePurge::cancel();
     verify( $scheduled === [], 'turning automatic purges off, or deactivating the plugin, cancels it as well' );
+    // 掛在清除上的其他程式出錯：同一個程序（命令列、一次執行好幾個工作的 WP-Cron）之後欠下的照樣一分鐘後做。
+    $site_purge_breaks = true;
+    try {
+        YSCacheEnhancePurge::run( 'ys_cache_purge_owed' );
+        verify( false, 'the error is passed on' );
+    } catch ( RuntimeException $error ) {
+        $site_purge_breaks = false;
+    }
+    YSCacheEnhancePurge::owe();
+    verify( owed() === $now + 60 && array_pop( $site_purges ) === 'owed', 'an error in between does not delay later purges' );
+    YSCacheEnhancePurge::cancel();
     // 其他工作的參數是它的時間：照常處理佇列，不清整站。
     $responses = [ [ 'status' => 'ok', 'http' => 204 ] ];
     $wpdb->rejectWrites = false;
@@ -766,6 +789,36 @@ namespace {
     verify( ! pending() && ! pending( true ) && ! $scheduled, 'and nothing is left behind, although that purge failed' );
     verify( preg_match( '~register_deactivation_hook\( __FILE__, static function \(\): void \{[^}]*YSCacheEnhancePurge::deactivate\(\);~', (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' ) ) === 1,
         'the deactivation hook calls it' );
+    // 多站網路在同一個請求裡逐站停用（命令列、維護工具）：每個站各清一次。還開著的站照常排入佇列。
+    $on_dispatch = null;
+    $sent_at_once = [];
+    $blog = 2;
+    content_change( $provider_settings );
+    verify( pending() !== [] && $sent_at_once === [], 'another site of the network is still on' );
+    YSCacheEnhancePurge::deactivate();
+    content_change( $provider_settings );
+    $blog = 1;
+    content_change( $provider_settings );
+    verify( count( $sent_at_once ) === 1 && ! pending() && ! $scheduled, 'every site of a network is purged once' );
+    // 同一個請求裡停用之後又啟用：回到平常的樣子，之後再停用也一樣清一次。
+    YSCacheEnhancePurge::activate();
+    content_change( $provider_settings );
+    YSCacheEnhancePurge::owe();
+    verify( pending() !== [] && owed() !== null && count( $sent_at_once ) === 1, 'switched on again: changes wait in the queue' );
+    YSCacheEnhancePurge::deactivate();
+    // 命令列清不了 LiteSpeed：不能因此連 CDN 都沒清。清得了時先清它。
+    $provider_settings['litespeed'] = [ 'enabled' => true ];
+    $litespeed_here = false;
+    $sent_at_once = [];
+    content_change( $provider_settings );
+    verify( array_keys( $sent_at_once[0][0] ) === [ 'enhance', 'cdn' ] && ! $scheduled, 'LiteSpeed cannot be purged from here: the CDN still is' );
+    YSCacheEnhancePurge::activate();
+    YSCacheEnhancePurge::deactivate();
+    $litespeed_here = true;
+    content_change( $provider_settings );
+    verify( array_keys( $sent_at_once[1][0] ) === [ 'enhance', 'cdn', 'litespeed' ], 'LiteSpeed can be purged from here' );
+    YSCacheEnhancePurge::activate();
+    $switched_off = false;
 
     echo "Automatic origin and CDN purge checks passed.\n";
 }

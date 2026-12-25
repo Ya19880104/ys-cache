@@ -259,7 +259,7 @@ namespace {
     function get_post_types( array $args = [], string $output = 'names' ): array {
         $GLOBALS['post_type_query'] = [ $args, $output ];
         return [ 'post' => 'post', 'page' => 'page', 'attachment' => 'attachment', 'product' => 'product', 'portfolio' => 'portfolio', 'hidden_type' => 'hidden_type',
-            'ct_content_block' => 'ct_content_block', 'bricks_template' => 'bricks_template' ];
+            'ct_content_block' => 'ct_content_block', 'bricks_template' => 'bricks_template', ...( $GLOBALS['more_types'] ?? [] ) ];
     }
 
     function is_post_type_viewable( $type ): bool {
@@ -405,7 +405,7 @@ namespace {
     }
 
     function post_type_exists( string $type ): bool {
-        return in_array( $type, [ 'page', 'post', 'product', 'portfolio', 'ct_content_block', 'bricks_template' ], true );
+        return in_array( $type, [ 'page', 'post', 'product', 'portfolio', 'ct_content_block', 'bricks_template', ...( $GLOBALS['more_types'] ?? [] ) ], true );
     }
 
     function get_object_taxonomies( string $type ): array {
@@ -1224,6 +1224,10 @@ namespace {
             'https://a.test/wp-sitemap-users-1.xml', 'https://a.test/author-sitemap.xml', 'https://a.test/attachment-sitemap.xml', 'https://a.test/sitemap-1.xml' ] ), 'Tell which child sitemaps other groups cover' );
         expect_same( [ true, true ], array_map( static fn ( string $url ): bool => YSCacheSitemaps::covered( $url, $kindTypes, $kindTaxonomies ),
             [ 'https://a.test/bricks_template-sitemap.xml', 'https://a.test/wp-sitemap-posts-ct_content_block-1.xml' ] ), 'Sitemaps do not bring layout templates back' );
+        // slide 是 Avada 的投影片，沒有自己的網址；別的佈景用這個名稱做有網址的內容時照常預載。
+        $GLOBALS['more_types'] = [ 'slide' => 'slide' ];
+        expect_same( true, in_array( 'slide', Closure::bind( static fn (): array => Preload::contentTypes(), null, Preload::class )(), true ), 'Slides with an address of their own are preloaded' );
+        unset( $GLOBALS['more_types'] );
         expect_same( [ 'https://a.test/blog/x.xml', 'https://a.test/blog/?p=1' ], YSCacheSitemaps::local( [ 'http://A.test/blog/x.xml#frag', 'https://a.test/other.xml', 'https://b.test/blog/y.xml',
             'ftp://a.test/blog/z.xml', 'https://user:pass@a.test/blog/w.xml', 'https://a.test/blog/?p=1', 'https://a.test:8443/blog/v.xml', 42 ], 'a.test', '/blog/' ), 'Keep same-site addresses under the site address' );
 

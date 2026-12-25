@@ -42,7 +42,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         public function __construct( public int $ID, public string $post_type = 'post', public string $post_content = '' ) {}
     }
 
-    function is_admin() { return false; }
+    function is_admin() { return isset( $_SERVER['HTTP_X_FIXTURE_ADMIN'] ); }
     function wp_doing_cron() { return false; }
     function is_multisite() { return false; }
     function is_ssl() { return ( $_SERVER['HTTPS'] ?? '' ) === 'on'; }
@@ -73,7 +73,16 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         function WC() {}
         function is_cart() { return $_SERVER['HTTP_X_FIXTURE_CART'] === 'cart'; }
         function is_checkout() { return $_SERVER['HTTP_X_FIXTURE_CART'] === 'checkout'; }
+        function is_account_page() { return $_SERVER['HTTP_X_FIXTURE_CART'] === 'account'; }
+        function is_wc_endpoint_url() { return $_SERVER['HTTP_X_FIXTURE_CART'] === 'endpoint'; }
     }
+    // YS CART 的頁面：設定裡某一種頁面是 42。
+    if ( isset( $_SERVER['HTTP_X_FIXTURE_YS_CART'] ) ) {
+        define( 'YS_ECOMMERCE_VERSION', '3.0.7' );
+        function get_query_var( $name, $default = '' ) { return $default; }
+    }
+    function has_shortcode( $content, $tag ) { return str_contains( $content, '[' . $tag . ']' ); }
+    function has_block( $block, $content ) { return str_contains( $content, '<!-- wp:' . $block ); }
     function get_queried_object_id() { return (int) ( $_SERVER['HTTP_X_FIXTURE_POST_ID'] ?? 0 ); }
     function get_queried_object() {
         $id = get_queried_object_id();
@@ -115,6 +124,9 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         }
         if ( $name === 'home' ) {
             return home_url();
+        }
+        if ( $name === 'ys_ec_page_' . ( $_SERVER['HTTP_X_FIXTURE_YS_CART'] ?? '' ) . '_id' ) {
+            return 42;
         }
         return $default;
     }
@@ -446,7 +458,7 @@ expect_same( $edgeFilesBefore, count_files( $root . '/storage', '.html' ), 'Edge
 expect_same( true, str_contains( $h['cache-control'] ?? '', 'public, max-age=0, s-maxage=' ), 'Edge HTML still releases s-maxage on normal post' );
 
 // ===== 讀不到設定：不知道外面有沒有 CDN、伺服器快取 =====
-// 購物車、結帳與勾選「不要快取這個頁面」的頁面照樣不讓任何一層存；其他頁面和 YS CACHE 關著時一樣，不送標頭（送了的話，資料庫一直壞著的網站整站沒有快取）。
+// 購物車、結帳、帳戶頁、YS CART 的這類頁面與勾選「不要快取這個頁面」的頁面照樣不讓任何一層存；其他頁面和 YS CACHE 關著時一樣，不送標頭（送了的話，資料庫一直壞著的網站整站沒有快取）。
 $private = static function ( string $path, array $headers ) use ( $address ): array {
     [ , $h ] = http_get( $address, $path, [ 'X-Fixture-Singular: 1', ...$headers ] );
     return [ $h['cache-control'] ?? '', $h['x-accel-expires'] ?? '', $h['x-fixture-ls-nocache'] ?? '' ];
@@ -455,14 +467,20 @@ $nowhere = [ 'private, no-cache, no-store, must-revalidate', '0', 'yes' ];
 foreach ( [
     'the cart' => [ $nowhere, [ 'X-Fixture-Cart: cart' ] ],
     'the checkout' => [ $nowhere, [ 'X-Fixture-Cart: checkout' ] ],
+    'the account page' => [ $nowhere, [ 'X-Fixture-Cart: account' ] ],
+    'an order in the account' => [ $nowhere, [ 'X-Fixture-Cart: endpoint' ] ],
+    ...array_map( static fn ( string $page ): array => [ $nowhere, [ 'X-Fixture-Ys-Cart: ' . $page, 'X-Fixture-Post-Id: 42' ] ],
+        [ 'cart' => 'cart', 'thankyou' => 'thankyou', 'dashboard' => 'dashboard', 'login' => 'login', 'register' => 'register', 'order_lookup' => 'order_lookup', 'coupon_center' => 'coupon_center' ] ),
+    'another page of YS CART' => [ [ '', '', '' ], [ 'X-Fixture-Ys-Cart: shop', 'X-Fixture-Post-Id: 99' ] ],
     'a page of the shop' => [ [ '', '', '' ], [ 'X-Fixture-Cart: no' ] ],
+    'the cart in the admin' => [ [ '', '', '' ], [ 'X-Fixture-Cart: cart', 'X-Fixture-Admin: 1' ] ],
     'a page' => [ [ '', '', '' ], [] ],
     'a page marked never cache' => [ $nowhere, [ 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ],
 ] as $what => [ $expected, $headers ] ) {
     expect_same( $expected, $private( '/unreadable/', [ 'X-Fixture-Mode: unreadable', ...$headers ] ), 'The settings cannot be read: ' . $what );
 }
 // 讀得到、快取關著、也沒有別的層：和以前一樣，什麼都不送。
-foreach ( [ 'the cart' => [ 'X-Fixture-Cart: cart' ], 'a page marked never cache' => [ 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ] as $what => $headers ) {
+foreach ( [ 'the cart' => [ 'X-Fixture-Cart: cart' ], 'the account page' => [ 'X-Fixture-Cart: account' ], 'a page marked never cache' => [ 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ] as $what => $headers ) {
     expect_same( [ '', '', '' ], $private( '/disabled/', [ 'X-Fixture-Mode: disabled', ...$headers ] ), 'YS CACHE is off: ' . $what );
 }
 expect_same( [ $nowhere[0], '0', '' ], $private( '/cart/', [ 'X-Fixture-Mode: edge', 'X-Fixture-Cart: cart' ] ), 'A CDN keeps the pages: the cart' );

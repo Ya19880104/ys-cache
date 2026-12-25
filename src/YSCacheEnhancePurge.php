@@ -21,10 +21,8 @@ final class YSCacheEnhancePurge {
     private const RETRY_DELAYS = [ 30, 120, 300, 900, 1800, 3600, 7200, 14400 ];
     private const STOCK_BATCH = 20;
     private const WRITE_ATTEMPTS = 8;
-    /** 這個請求停用了外掛（deactivate()）。 */
-    private static bool $off = false;
-    /** 停用外掛的這個請求已經當場清過。 */
-    private static bool $sent = false;
+    /** 這個請求停用了外掛的站（deactivate()；多站網路可以在一個請求裡逐站停用）=> 已經當場清過了沒有。 */
+    private static array $off = [];
     /** 正在執行欠著的那一次清除（run()）。 */
     private static bool $late = false;
 
@@ -43,7 +41,7 @@ final class YSCacheEnhancePurge {
      * 之後再清一次整站。記在 WP-Cron，不記在 PENDING：那一筆要有服務的身分，而且和設定在同一張資料表，多半也寫不進去。
      */
     public static function owe(): void {
-        if ( self::$off || ! self::missing( [ self::OWED ] ) ) {
+        if ( isset( self::$off[ get_current_blog_id() ] ) || ! self::missing( [ self::OWED ] ) ) {
             return;
         }
         wp_schedule_single_event( time() + ( self::$late ? self::RECOVERY_SECONDS : self::STOCK_COALESCE_SECONDS ), self::HOOK, [ self::OWED ] );
@@ -91,10 +89,15 @@ final class YSCacheEnhancePurge {
         if ( $target === '' ) {
             return;
         }
-        if ( self::$off ) {
+        $sent = self::$off[ get_current_blog_id() ] ?? null;
+        if ( $sent !== null ) {
             // 停用外掛的請求結束前還會送來整站清除（deactivate()），只送一次。只放圖片與樣式檔的 CDN 沒有頁面，不必清。
-            if ( ! $stock && ! self::$sent ) {
-                self::$sent = true;
+            if ( ! $stock && ! $sent ) {
+                self::$off[ get_current_blog_id() ] = true;
+                if ( ! YSCacheLiteSpeed::status()['available'] ) {
+                    // 命令列清不了 LiteSpeed。留著的話，它的失敗會讓排在後面的 CDN 也不清，這裡又沒有下一次。
+                    unset( $providers['litespeed'] );
+                }
                 try {
                     self::send( $providers, array_values( array_filter( self::automaticCdnLayers( $providers ), [ YSCacheProviders::class, 'scopeSupportsHtml' ] ) ) );
                 } catch ( \Throwable $error ) {
@@ -189,8 +192,13 @@ final class YSCacheEnhancePurge {
      * YSCacheInvalidation）。外掛已經停了，排進佇列也沒有人執行，所以當場清一次（enqueue()），CDN 才不會留著舊頁面到它們自己到期。
      */
     public static function deactivate(): void {
-        self::$off = true;
+        self::$off[ get_current_blog_id() ] = false;
         self::cancel();
+    }
+
+    /** 啟用外掛：同一個請求裡先停用過的話，回到平常的樣子。 */
+    public static function activate(): void {
+        unset( self::$off[ get_current_blog_id() ] );
     }
 
     public static function cronSchedules( array $schedules ): array {
@@ -222,12 +230,15 @@ final class YSCacheEnhancePurge {
         if ( $job === self::OWED ) {
             // 這一次又沒有做成（還是讀不到設定、清不掉、寫不進去）時隔五分鐘再來：一直壞著的網站，不會每分鐘清一次整站。
             self::$late = true;
-            if ( self::current() === null ) {
-                self::owe();
-            } else {
-                YSCache::instance()->invalidateOnChange( 'owed' );
+            try {
+                if ( self::current() === null ) {
+                    self::owe();
+                } else {
+                    YSCache::instance()->invalidateOnChange( 'owed' );
+                }
+            } finally {
+                self::$late = false;
             }
-            self::$late = false;
             return;
         }
         $lock = 'ys_cache_enhance_' . substr( hash( 'sha256', DB_NAME . '/' . $wpdb->options ), 0, 44 );

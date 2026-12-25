@@ -250,11 +250,12 @@ function get_post_meta( int $id, string $key, bool $single = false ) {
 }
 
 function get_post_type_object( string $type ): object {
-    return (object) [ 'public' => in_array( $type, [ 'page', 'post', 'product', 'novel', 'tome' ], true ) ];
+    return (object) [ 'public' => in_array( $type, [ 'page', 'post', 'product', 'novel', 'tome', ...( $GLOBALS['viewable_types'] ?? [] ) ], true ) ];
 }
 
-function is_post_type_viewable( object $type ): bool {
-    return $type->public;
+/** @param object|string $type */
+function is_post_type_viewable( $type ): bool {
+    return ( is_string( $type ) ? get_post_type_object( $type ) : $type )->public;
 }
 
 /** viewable_statuses：測試另外開放的公開狀態（外掛註冊的自訂狀態）。 */
@@ -861,6 +862,13 @@ foreach ( [
     expect_nothing( 'wp_after_insert_post', 27, $draftForm, true, $draftForm );
     expect_nothing( 'updated_post_meta', 1, 27, 'wpforms_entries_count', 12 );
 }
+// slide 是 Avada 的投影片，也是很常見的名稱：別的佈景或外掛用它做有自己網址的內容時，和一般文章一樣。
+$GLOBALS['viewable_types'] = [ 'slide' ];
+$GLOBALS['posts'][27] = new WP_Post( 27, 'slide', 'publish', 0, 'opening' );
+fire( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], true, $GLOBALS['posts'][27] );
+fire( 'shutdown' );
+assert_count( 0, 'a slide with an address of its own' );
+$GLOBALS['viewable_types'] = [];
 $GLOBALS['posts'][27] = new WP_Post( 27, 'metform-entry', 'publish', 0, 'entry-27' );
 expect_nothing( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], false, null );
 expect_nothing( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], true, $GLOBALS['posts'][27] );
@@ -1152,6 +1160,9 @@ expect_nothing( 'edited_term', 16, 16, 'product_shipping_class' );
 // WoodMart 的投影片（一組投影片是一個沒有彙整頁的詞彙）：改它的設定就刪掉它的 CSS 檔，任何頁面都可能放著它。
 expect_global( 'edited_term', 40, 40, 'woodmart_slider' );
 expect_global( 'delete_term', 40, 40, 'woodmart_slider' );
+// Avada 的一組投影片也一樣：寬高、箭頭與自動播放存在這個詞彙。
+expect_global( 'edited_term', 40, 40, 'slide-page' );
+expect_global( 'delete_term', 40, 40, 'slide-page' );
 unset( $GLOBALS['terms'][70], $GLOBALS['terms'][71] );
 expect_nothing( 'updated_term_meta', 3, 9, 'product_count_product_cat' );
 // 只用 REST 或 WP-CLI 改商品分類的顯示方式（只寫 term meta）：分類頁改成列出商品或子分類，與分類縮圖相同範圍。

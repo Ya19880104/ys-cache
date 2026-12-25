@@ -25,7 +25,8 @@ final class YSCacheClears {
     /** Action Scheduler（WooCommerce 等外掛的排隊工作）執行佇列的掛鉤：說得出是哪個外掛的是包在裡面的那個工作。 */
     private const QUEUES = [ 'action_scheduler_run_queue', 'wp_ajax_as_async_request_queue_runner', 'wp_ajax_nopriv_as_async_request_queue_runner' ];
     private static ?int $recorded = null;
-    private static bool $off = false;
+    /** 這個請求停用了外掛的站（forget()）。 */
+    private static array $off = [];
 
     /**
      * 正在執行的掛鉤，加上它改的是什麼（$what：選項名稱、文章類型與編號……）。包在別的掛鉤裡時附上最外層的那個：AJAX 動作、排程的工作
@@ -57,7 +58,7 @@ final class YSCacheClears {
     /** 清除了全站。$reason 是代號或 hook() 的結果，沒有說明時是正在執行的掛鉤。任何失敗都不影響清除。 */
     public static function record( string $reason = '' ): void {
         $now = time();
-        if ( self::$off || ( self::$recorded !== null && $now - self::$recorded < self::SAME ) ) {
+        if ( isset( self::$off[ get_current_blog_id() ] ) || ( self::$recorded !== null && $now - self::$recorded < self::SAME ) ) {
             return;
         }
         self::$recorded = $now;
@@ -138,8 +139,13 @@ final class YSCacheClears {
 
     /** 停用外掛：刪掉紀錄。同一個請求結束時還可能清除全站，不再寫回去。 */
     public static function forget(): void {
-        self::$off = true;
+        self::$off[ get_current_blog_id() ] = true;
         delete_option( self::OPTION );
+    }
+
+    /** 啟用外掛：同一個請求裡先停用過的話，重新開始記。 */
+    public static function activate(): void {
+        unset( self::$off[ get_current_blog_id() ] );
     }
 
     /** 誰觸發的。WordPress 的 init 之前還沒有決定使用者：提早去問會讓其他外掛提早執行。 */

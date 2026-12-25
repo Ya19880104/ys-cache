@@ -45,6 +45,9 @@ namespace {
         public function __construct( public int $ID, public string $post_type ) {}
     }
 
+    function get_current_blog_id(): int {
+        return $GLOBALS['blog'] ?? 1;
+    }
     function get_option( string $name, $default = false ) {
         return $GLOBALS['options'][ $name ] ?? $default;
     }
@@ -253,6 +256,16 @@ namespace {
     YSCacheClears::forget();
     YSCacheClears::record( 'deactivated_plugin' );
     expect_same( false, isset( $options[ YSCacheClears::OPTION ] ), 'Deactivation leaves nothing behind, not even when the request goes on to clear the site' );
+    $blog = 2;
+    YSCacheClears::record( 'manual' );
+    expect_same( true, isset( $options[ YSCacheClears::OPTION ] ), 'Another site of the network, where the plugin is still on, keeps its list' );
+    $blog = 1;
+    unset( $options[ YSCacheClears::OPTION ] );
+    $request( $day, 'user' );
+    YSCacheClears::forget();
+    YSCacheClears::activate();
+    YSCacheClears::record( 'activated' );
+    expect_same( [ [ 'activated' ] ], $rows( 'reason' ), 'The list starts again when the same request switches the plugin on again' );
     expect_same( 1, preg_match( '~register_deactivation_hook\( __FILE__, static function \(\): void \{[^}]*YSCacheClears::forget\(\);~', (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' ) ),
         'The plugin forgets the list when it is deactivated' );
     // 退回舊版的那幾秒，OPcache 裡的新設定頁與主檔案可能配上沒有這個類別的舊資料夾：少一段清單，頁面和停用都照常完成。

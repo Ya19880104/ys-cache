@@ -71,6 +71,29 @@ namespace YangSheep\Cache {
         }
     }
 
+    // 停用與清除的紀錄（tests/enhance-purge-automation.php、tests/clears.php）：啟用時先回到平常的樣子。舊版沒有這個方法。
+    if ( ( $argv[1] ?? '' ) === 'older' ) {
+        final class YSCacheEnhancePurge {}
+
+        final class YSCacheClears {
+            public static function record( string $reason = '' ): void {}
+        }
+    } else {
+        final class YSCacheEnhancePurge {
+            public static function activate(): void {
+                $GLOBALS['on_again'][] = [ 'purges', $GLOBALS['log'] ?? [] ];
+            }
+        }
+
+        final class YSCacheClears {
+            public static function activate(): void {
+                $GLOBALS['on_again'][] = [ 'list', $GLOBALS['log'] ?? [] ];
+            }
+
+            public static function record( string $reason = '' ): void {}
+        }
+    }
+
     final class YSCacheTagIndex {
         public static function clear(): void {
         }
@@ -211,6 +234,7 @@ namespace {
     expect_same( [ true, true ], $activate(), 'A first install turns the cache on' );
     expect_same( [ 'table', 'clear', 'wp-config on' ], $GLOBALS['log'], 'The table comes first and WP_CACHE follows the new setting' );
     expect_same( 'activated', $GLOBALS['clear_reason'], 'The first install says why the site was cleared' );
+    expect_same( [ [ 'purges', [] ], [ 'list', [] ] ], $GLOBALS['on_again'], 'A deactivation earlier in the same request is over before anything else happens' );
 
     YSCache::disable();
     expect_same( [ false, false ], $state(), 'Deactivation turns the cache off and removes the reader' );

@@ -64,8 +64,18 @@ final class YSCacheAdminBar {
             'pending'  => __( 'Purging cache…', 'ys-cache' ),
             'complete' => __( 'Cache purge finished.', 'ys-cache' ),
             'failed'   => __( 'Cache purge failed. Reload the page and try again.', 'ys-cache' ),
+            'close'    => __( 'Close', 'ys-cache' ),
         ] );
-        wp_add_inline_style( 'admin-bar', '@media screen and (max-width: 782px) { #wpadminbar li#wp-admin-bar-ys-cache-purge { display: block; } }' );
+        wp_add_inline_style( 'admin-bar', '@media screen and (max-width: 782px) { #wpadminbar li#wp-admin-bar-ys-cache-purge { display: block; } }'
+            // 清除的結果（ys-cache-admin-bar.js）。前台的佈景樣式也會套到它，所以外觀全部自己寫。
+            . '#ys-cache-notice { position: fixed; z-index: 99999; top: calc(var(--wp-admin--admin-bar--height, 32px) + 12px); inset-inline-end: 16px; box-sizing: border-box;'
+            . ' max-width: min(420px, calc(100vw - 32px)); max-height: 60vh; overflow: auto; margin: 0; padding: 12px 16px; padding-inline-end: 48px; border: 0;'
+            . ' border-inline-start: 4px solid #00a32a; background: #fff; color: #1d2327; box-shadow: 0 3px 16px rgba(0, 0, 0, .3); text-align: start; overflow-wrap: anywhere;'
+            . ' font: 400 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; white-space: pre-line; }'
+            . '#ys-cache-notice div { all: unset; display: block; }'
+            . '#ys-cache-notice.ys-cache-failed { border-inline-start-color: #d63638; }'
+            . '#ys-cache-notice button { all: unset; position: absolute; top: 4px; inset-inline-end: 4px; width: 36px; height: 36px; text-align: center; font-size: 20px; line-height: 36px; cursor: pointer; }'
+            . '#ys-cache-notice button:focus-visible { outline: 2px solid #2271b1; outline-offset: -4px; }' );
     }
 
     /**

@@ -258,6 +258,12 @@ final class YSCache {
      * 最後，需要提前快取時在 wp-config.php 開啟 WP_CACHE。
      */
     public static function activate(): void {
+        // 同一個請求裡先停用過：清除與它的紀錄回到平常的樣子。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別。
+        foreach ( [ YSCacheEnhancePurge::class, YSCacheClears::class ] as $class ) {
+            if ( is_callable( [ $class, 'activate' ] ) ) {
+                $class::activate();
+            }
+        }
         YSCacheSettingsRepo::install();
         $settings = self::knownSettings( true );
         if ( ( ! YSCacheSettingsRepo::stored() || ! empty( $settings['resume'] ) ) &&
@@ -1661,14 +1667,15 @@ final class YSCache {
     }
 
     public function protectCartHeaders(): void {
-        if ( headers_sent() ) {
+        // 後台的文章列表也會查詢，查到的可能剛好是結帳頁。
+        if ( headers_sent() || is_admin() ) {
             return;
         }
         $settings = self::settings();
-        // 讀不到設定：外面可能有 CDN 或伺服器快取，當成有。
+        // 讀不到設定：外面可能有 CDN 或伺服器快取，當成有。帳戶、訂單完成之類的頁面平常由 protectPrivateResponse() 處理，它這時不知道有哪些層。
         $unread = ! self::readable();
         if ( ( ! $unread && ! self::usesLocalHtml( $settings ) && ! self::delegatesHtml( $settings ) &&
-            ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) ) || ! self::isCartOrCheckout() ) {
+            ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) ) || ! ( self::isCartOrCheckout() || ( $unread && self::isAccount() ) ) ) {
             return;
         }
         self::sendPrivateNoStore();
@@ -1704,6 +1711,12 @@ final class YSCache {
             }
         }
         return false;
+    }
+
+    /** WooCommerce 的帳戶頁與它的端點，以及 YS CART 的會員、登入、訂單完成、訂單查詢等頁面。 */
+    private static function isAccount(): bool {
+        $post = get_queried_object();
+        return ( function_exists( 'WC' ) && ( is_account_page() || is_wc_endpoint_url() ) ) || ( $post instanceof \WP_Post && YSCacheIntegrations::privatePost( $post ) );
     }
 
     private static function sendPrivateNoStore(): void {

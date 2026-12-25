@@ -136,7 +136,7 @@ namespace {
     expect( $bar->nodes['ys-cache-purge']['meta']['tabindex'] === 0, 'The menu without a destination is keyboard reachable.' );
     expect( toolbar_offers_page(), 'A public page offers its own purge.' );
     expect( $GLOBALS['localization']['page'] === 'https://example.test/site/example-page/', 'Frontend uses the public URL without tracking parameters.' );
-    expect( array_diff( array_keys( $GLOBALS['localization'] ), [ 'endpoint', 'action', 'nonce', 'page', 'pending', 'complete', 'failed' ] ) === [],
+    expect( array_diff( array_keys( $GLOBALS['localization'] ), [ 'endpoint', 'action', 'nonce', 'page', 'pending', 'complete', 'failed', 'close' ] ) === [],
         'The toolbar never asks for a URL, so it carries no prompt text or host lists.' );
     $_GET = [ 'p' => '123' ];
     $_SERVER['REQUEST_URI'] = '/site/?p=123';
@@ -188,9 +188,10 @@ namespace {
         'The toolbar script handles clicks on window in the capture phase.' );
     expect( ! str_contains( $script, 'getElementById' ) && ! str_contains( $script, 'prompt(' ), 'The toolbar script neither looks up the toolbar at load time nor asks for a URL.' );
     expect( str_contains( $script, "url: scope === 'page' ? config.page : ''" ), 'The page purge sends the URL the server computed.' );
-    expect( preg_match( "/if \\(scope === 'page' && !config\\.page\\) \\{[^}]*window\\.alert\\(config\\.failed\\);\\s*return;/", $script ) === 1,
-        'A page purge without a URL still answers the click.' );
-    expect( strpos( $script, 'anchor.textContent = config.pending' ) < strpos( $script, 'await fetch(' ), 'Progress shows before the purge request starts.' );
+    expect( ! str_contains( $script, 'alert(' ), 'The result does not block the page.' );
+    foreach ( [ 'pending', 'complete', 'failed', 'close' ] as $text ) {
+        expect( ( $GLOBALS['localization'][ $text ] ?? '' ) !== '', 'The script gets the text: ' . $text );
+    }
 
     expect( submit( 'site', 'toolbar-test-nonce', 'GET' ) === 403, 'GET must never purge.' );
     expect( submit( 'site', 'invalid' ) === 403, 'Ajax requires a valid nonce.' );
@@ -213,5 +214,118 @@ namespace {
     reset_toolbar_page();
     YSCacheAdminBar::enqueue();
     expect( $GLOBALS['localization']['page'] === 'https://example.test/site/de/hallo-welt/', 'The page purge targets the address the visitor requested.' );
+
+    // 在 Node.js 裡執行腳本：結果顯示在自己的通知裡，不擋住操作；成功的過幾秒收起來，失敗的等人關掉。
+    $node = getenv( 'NODE_BINARY' ) ?: '';
+    foreach ( $node === '' ? explode( PATH_SEPARATOR, (string) getenv( 'PATH' ) ) : [] as $directory ) {
+        foreach ( [ 'node', 'node.exe' ] as $name ) {
+            if ( $node === '' && $directory !== '' && is_file( $directory . DIRECTORY_SEPARATOR . $name ) ) {
+                $node = $directory . DIRECTORY_SEPARATOR . $name;
+            }
+        }
+    }
+    if ( $node === '' ) {
+        echo "Admin bar checks passed (script behavior skipped: Node.js unavailable).\n";
+        exit( 0 );
+    }
+    $harness = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ys-cache-admin-bar-' . getmypid() . '.js';
+    file_put_contents( $harness, <<<'JS'
+'use strict';
+const vm = require('vm');
+const source = require('fs').readFileSync(process.argv[2], 'utf8');
+let failures = 0;
+const check = (condition, label) => { if (!condition) { failures++; console.error('FAIL ' + label); } };
+class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.parent = null; this.attributes = {}; this.listeners = {}; this.id = ''; this.className = ''; this.over = false; this.own = ''; }
+    get textContent() { return this.own + this.children.map((child) => child.textContent).join(''); }
+    set textContent(value) { this.children = []; this.own = String(value); }
+    set innerHTML(value) { throw new Error('Results are text, not markup'); }
+    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    remove() { if (this.parent) { this.parent.children = this.parent.children.filter((child) => child !== this); this.parent = null; } }
+    setAttribute(name, value) { this.attributes[name] = value; }
+    removeAttribute(name) { delete this.attributes[name]; }
+    addEventListener(name, listener) { this.listeners[name] = listener; }
+    matches(selector) { return selector.includes(':hover') && this.over; }
+    closest(selector) {
+        for (let node = this; node; node = node.parent) {
+            if (selector === node.tag || selector === '#' + node.id) return node;
+        }
+        return null;
+    }
+}
+async function run(item, answer, options = {}) {
+    let timers = [], id = 0, click;
+    const spoken = [], sent = [];
+    const body = new Element('body'), menu = new Element('li'), li = new Element('li'), a = new Element('a');
+    menu.id = 'wp-admin-bar-ys-cache-purge';
+    li.id = item;
+    a.own = 'Purge';
+    body.append(menu); menu.append(li); li.append(a);
+    const window = { addEventListener: (name, listener, capture) => { if (name === 'click' && capture === true) click = listener; }, wp: { a11y: { speak: (text, level) => spoken.push([text, level]) } } };
+    const context = {
+        window, Element, URLSearchParams, document: { body, createElement: (tag) => new Element(tag) },
+        ysCacheToolbar: Object.assign({ endpoint: '/ajax', action: 'purge', nonce: 'n', page: 'https://example.test/a/', pending: 'Purging', complete: 'Done', failed: 'Failed', close: 'Close' }, options.config),
+        setTimeout: (callback, wait) => { timers.push({ id: ++id, callback, wait }); return id; },
+        clearTimeout: (which) => { timers = timers.filter((timer) => timer.id !== which); },
+        fetch: async (url, request) => { sent.push([url, Object.fromEntries(request.body), a.textContent, menu.attributes['aria-busy']]); return answer(); },
+    };
+    vm.runInNewContext(source, context);
+    const press = (target = a) => click({ target, preventDefault() {}, stopPropagation() {} });
+    await press();
+    const notices = () => body.children.filter((child) => child.id === 'ys-cache-notice');
+    const tick = () => { const due = timers; timers = []; due.forEach((timer) => timer.callback()); };
+    return { body, menu, a, spoken, sent, notices, tick, press, timers: () => timers };
+}
+const answers = (status, payload) => async () => ({ ok: status === 200, json: async () => payload });
+const results = (...list) => answers(200, { success: true, data: { results: list } });
+(async () => {
+    let page = await run('wp-admin-bar-ys-cache-purge-page', results({ layer: 'Page cache', status: 'ok', message: '<b>3</b> pages' }, { layer: 'CDN', status: 'ok' }));
+    check(JSON.stringify(page.sent) === JSON.stringify([['/ajax', { action: 'purge', nonce: 'n', scope: 'page', url: 'https://example.test/a/' }, 'Purging', 'true']]), 'progress shows while the request is sent');
+    check(page.a.textContent === 'Purge' && !('aria-busy' in page.menu.attributes), 'the menu is back to normal');
+    check(page.notices().length === 1, 'one notice');
+    let [notice] = page.notices();
+    check(notice.children[0].textContent === 'Done\nPage cache — <b>3</b> pages\nCDN', 'the notice lists every layer as text: ' + notice.children[0].textContent);
+    check(!/failed/.test(notice.className), 'a success does not look like a failure');
+    check(JSON.stringify(page.spoken) === JSON.stringify([['Purging', undefined], ['Done\nPage cache — <b>3</b> pages\nCDN', 'polite']]), 'screen readers hear the progress and the result');
+    const [text, button] = notice.children;
+    check(button.tag === 'button' && button.type === 'button' && button.attributes['aria-label'] === 'Close', 'the notice has a close button');
+    check(page.timers().length === 1 && page.timers()[0].wait >= 5000, 'a success closes itself, not too soon');
+    notice.over = true;
+    page.tick();
+    check(page.notices().length === 1 && page.timers().length === 1, 'the notice stays while someone reads it');
+    notice.over = false;
+    page.tick();
+    check(page.notices().length === 0 && page.timers().length === 0, 'the notice is gone');
+
+    page = await run('wp-admin-bar-ys-cache-purge-site', results({ layer: 'Page cache', status: 'ok' }));
+    check(page.sent[0][1].scope === 'site' && page.sent[0][1].url === '', 'the whole site has no address');
+    await page.press();
+    check(page.notices().length === 1 && page.timers().length === 1, 'the next result replaces the last one');
+    page.notices()[0].children[1].listeners.click();
+    check(page.notices().length === 0 && page.timers().length === 0, 'the close button closes the notice');
+    await page.press(new Element('a'));
+    check(page.sent.length === 2 && page.notices().length === 0, 'other links are left alone');
+
+    for (const [label, answer, expected] of [
+        ['a layer that fails', results({ layer: 'Page cache', status: 'ok' }, { layer: 'CDN', status: 'error', message: 'Token refused' }), 'Failed\nPage cache\nCDN — Token refused'],
+        ['an answer with a reason', answers(403, { success: false, data: { message: 'Reload the page.' } }), 'Reload the page.'],
+        ['an answer without a reason', answers(500, null), 'Failed'],
+        ['an answer that is not JSON', async () => ({ ok: true, json: async () => { throw new SyntaxError(); } }), 'Failed'],
+        ['no answer', async () => { throw new TypeError(); }, 'Failed'],
+    ]) {
+        page = await run('wp-admin-bar-ys-cache-purge-site', answer);
+        [notice] = page.notices();
+        check(notice && notice.children[0].textContent === expected && /failed/.test(notice.className), label + ': ' + notice?.children[0].textContent);
+        check(page.timers().length === 0, label + ' stays until it is closed');
+        check(page.spoken[1]?.[1] === 'assertive', label + ' is announced at once');
+    }
+    page = await run('wp-admin-bar-ys-cache-purge-page', results(), { config: { page: '' } });
+    check(page.sent.length === 0 && page.notices()[0]?.children[0].textContent === 'Failed', 'a page without an address still answers the click');
+    process.exit(failures ? 1 : 0);
+})();
+JS );
+    exec( escapeshellarg( $node ) . ' ' . escapeshellarg( $harness ) . ' ' . escapeshellarg( dirname( __DIR__ ) . '/assets/js/ys-cache-admin-bar.js' ) . ' 2>&1', $output, $exit );
+    unlink( $harness );
+    expect( $exit === 0, "The toolbar script in a browser:\n" . implode( "\n", $output ) );
     echo "Admin bar checks passed.\n";
 }

@@ -53,6 +53,10 @@ namespace {
         }
     }
 
+    function get_current_blog_id(): int {
+        return 1;
+    }
+
     function get_option( string $name, $default = false ) {
         return $GLOBALS['options'][ $name ] ?? $default;
     }

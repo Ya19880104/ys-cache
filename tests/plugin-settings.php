@@ -293,6 +293,9 @@ namespace {
         'bricks_global_settings', 'bricks_theme_styles', 'bricks_global_classes', 'bricks_global_variables', 'bricks_color_palette', 'bricks_global_elements',
         'bricks_components', 'bricks_global_queries', 'bricks_global_pseudo_classes', 'bricks_breakpoints', 'bricks_element_manager',
         'bricks_font_face_rules', 'bricks_adobe_fonts', 'bricks_sidebars',
+        // Avada：其他語言各存一份設定（第一次有人瀏覽那個語言時，由訪客的請求從主要語言複製），以及不經過它自己的「重設快取」的設定。
+        'fusion_options_de', 'fusion_options_zh-hant', 'fusion_options_pt_br', 'fusion_builder_settings', 'sbg_sidebars',
+        'avada_adobe_fonts_refresh_time', 'avada_permalinks',
     ] as $option ) {
         foreach ( [ 'added_option' => [ $option, [ 1 ] ], 'updated_option' => [ $option, [ 1 ], [ 2 ] ], 'deleted_option' => [ $option ] ] as $hook => $arguments ) {
             expect_same( $site, changed( static fn () => fire( $hook, ...$arguments ) ), $hook . ' ' . $option );
@@ -312,6 +315,7 @@ namespace {
         'xts-theme_settings_default-css-data', 'xts-theme_settings_default-status', 'xts-theme_settings_default-credentials', 'xts-header_528910-css-data',
         'xts-admin-custom-file-data', 'xts_backups_auto', 'wd_page_css_files_cache_version', 'wd_wishlist_cache_version', 'woodmart-update-time',
         'bricks_indexer_running', 'bricks_license_key', 'bricks_global_classes_trash', 'bricks_global_classes_timestamp', 'bricks_global_classes_locked',
+        'fusion_options_500_backup', 'fusion_options_added', 'avada_version', 'fusion_builder_version',
         'bricks_css_files_last_generated', 'bricks_css_files_last_generated_timestamp', 'bricks_panel_width', 'bricks_font_favorites',
     ] as $option ) {
         expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ) ), 'Not a setting of the pages: ' . $option );
@@ -429,6 +433,7 @@ namespace {
         'REPLACE INTO `wp7_ys_chat_widgets_settings` (`a`) VALUES (1)', 'INSERT IGNORE INTO wp7_ys_chat_widgets_settings (a) VALUES (1)',
         "UPDATE `wp7_jet_cct_annual_reports` SET `year` = '2026' WHERE `_ID` = 4", "INSERT INTO `wp7_jet_cct_shareholders` (`name`) VALUES ('x')",
         "UPDATE `wp7_ys_ec_brands` SET `name` = 'Soap House' WHERE `id` = 2",
+        "INSERT INTO `wp7_awb_critical_css` (`css_key`) VALUES ('homepage')", 'DELETE FROM wp7_awb_critical_css WHERE id IN (3,4)',
     ] as $query ) {
         expect_same( $site, changed( $write( $query ) ), 'Written by an editor: ' . $query );
         expect_same( $nothing, changed( $write( $query ), 'visitor' ), 'Written by a visitor: ' . $query );

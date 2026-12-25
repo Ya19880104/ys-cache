@@ -104,6 +104,10 @@ msgstr "快取時效"
 msgid "Cache purge failed. Reload the page and try again."
 msgstr "快取清除失敗。請重新載入頁面再試一次。"
 
+#: src/Admin/YSCacheAdminBar.php:67
+msgid "Close"
+msgstr "關閉"
+
 #: src/Admin/YSCacheAdminBar.php:61
 msgid "Cache purge finished."
 msgstr "快取清除已完成。"
