@@ -706,7 +706,7 @@ final class YSCacheInvalidation {
 
     /** Slider Revolution 儲存或刪除投影片後，自己找出放了它的文章（一組編號，最多 100 篇），通知快取外掛清除。 */
     public function sliderPages( $ids = [] ): void {
-        foreach ( is_array( $ids ) ? $ids : [] as $id ) {
+        foreach ( (array) $ids as $id ) {
             $post = is_numeric( $id ) && (int) $id > 0 ? get_post( (int) $id ) : null;
             if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
                 $this->postChanged( $post, 0 );

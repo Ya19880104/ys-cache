@@ -355,7 +355,7 @@ namespace {
         'wdr_on_sale_list', 'tpt_plugin_activation_timestamp', 'woo_variation_swatches_do_activate_redirect', 'wlr_new_rewards_section_enabled',
         'googlesitekit_credentials', 'googlesitekit_has_connected_admins', 'googlesitekit_analytics-4_audience_settings', 'googlesitekit_search-console_settings',
         'wp-piwik-last_tracking_code_update', 'nsc_bar_first_activation', 'nsc_bar_intern_notice_review_later', 'age_gate_version', 'age_gate_access', 'wpa_stats',
-        'wp-smush-settings', 'spio_settings', 'bsf_rt_saved_msg', 'dflip_showratingdiv', 'wptm_tables_convert', 'ae_pro_template_debug',
+        'wp-smush-settings', 'spio_settings', 'old_wlr_settings', '_transient_cptui_post_types', 'bsf_rt_saved_msg', 'dflip_showratingdiv', 'wptm_tables_convert', 'ae_pro_template_debug',
     ] as $option ) {
         expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ) ), 'Not a setting of the pages: ' . $option );
     }

@@ -1286,10 +1286,14 @@ fire( 'revslider_purge_posts', [ $page->ID, (string) $news->ID, 999, 'x', [], $d
 fire( 'shutdown' );
 assert_count( 0, 'a slider on two pages does not purge the site' );
 assert_scoped( [ array_values( array_unique( [ ...$pageUrls, ...$newsUrls ] ) ) ], 'the pages with the slider' );
-foreach ( [ [], null, 'x', [ 0 ], [ 999 ] ] as $given ) {
+expect_scoped( $pageUrls, 'revslider_purge_posts', $page->ID );
+$GLOBALS['posts'][1] ??= new WP_Post( 1, 'page', 'publish', 0, 'other' );
+$GLOBALS['posts'][28] = new WP_Post( 28, 'page', 'draft', 0, 'not-yet' );
+foreach ( [ [], null, 'x', [ 0 ], [ 999 ], [ [ $page->ID ] ], [ 28 ] ] as $given ) {
     expect_nothing( 'revslider_purge_posts', $given );
 }
 expect_nothing( 'revslider_purge_posts' );
+unset( $GLOBALS['posts'][28] );
 expect_scoped( $newsUrls, 'wp_after_insert_post', $news->ID, $news, true, $news );
 expect_scoped( $productUrls, 'wp_after_insert_post', $product->ID, $product, true, $product );
 expect_scoped( $productUrls, 'wp_after_insert_post', $variation->ID, $variation, true, $variation );
