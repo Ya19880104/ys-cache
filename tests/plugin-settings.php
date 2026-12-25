@@ -275,6 +275,78 @@ namespace {
         expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, 'a', 'b' ) ), 'Not shown on pages: ' . $option );
     }
 
+    // 佈景與頁面產生器的全站設定：顏色、字體、樣式、頁首、版面條件與自訂程式碼印在每一頁，有些改變時還刪掉或換掉頁面引用的 CSS 與字體檔。
+    foreach ( [
+        'gspb_global_settings', 'greenshift_theme_options', 'gspb_block_js',
+        'blocksy_active_extensions', 'blocksy_dynamic_sidebars_storage', 'blocksy_preload_fonts_settings', 'blocksy_ext_adobe_typekit_settings',
+        'blocksy_ext_mailchimp_credentials', 'blocksy_ext_product_reviews_settings', 'blocksy_ext_local_google_fonts_settings',
+        'stackable_global_colors', 'stackable_global_typography', 'stackable_global_typography_apply_to', 'stackable_global_force_typography',
+        'stackable_global_spacing_and_borders', 'stackable_global_buttons_and_icons', 'stackable_global_color_schemes', 'stackable_global_base_color_scheme',
+        'stackable_global_background_mode_color_scheme', 'stackable_global_container_mode_color_scheme', 'stackable_global_block_styles',
+        'stackable_global_custom_preset_controls', 'stackable_is_apply_body_to_html', 'stackable_use_v3_16_0_color_scheme_inheritance',
+        'stackable_disable_block_style_inheritance', 'stackable_dynamic_breakpoints', 'stackable_block_default_width', 'stackable_block_wide_width',
+        'stackable_optimize_inline_css', 'stackable_optimize_script_load', 'stackable_google_maps_api_key', 'stackable_v2_frontend_compatibility',
+        'stackable_v2_editor_compatibility', 'stackable_v2_editor_compatibility_usage',
+        'xts-woodmart-options', 'xts-options-presets', 'xts-theme_settings_default-file-data', 'xts-theme_settings_1766-file-data', 'xts-header_528910-file-data',
+        'xts-default_header-file-data', 'xts-local-google-fonts-css-data', 'whb_header_528910', 'whb_default_header', 'whb_main_header', 'whb_saved_headers',
+        'wd_layouts_conditions',
+        'bricks_global_settings', 'bricks_theme_styles', 'bricks_global_classes', 'bricks_global_variables', 'bricks_color_palette', 'bricks_global_elements',
+        'bricks_components', 'bricks_global_queries', 'bricks_global_pseudo_classes', 'bricks_breakpoints', 'bricks_element_manager',
+        'bricks_font_face_rules', 'bricks_adobe_fonts', 'bricks_sidebars',
+    ] as $option ) {
+        foreach ( [ 'added_option' => [ $option, [ 1 ] ], 'updated_option' => [ $option, [ 1 ], [ 2 ] ], 'deleted_option' => [ $option ] ] as $hook => $arguments ) {
+            expect_same( $site, changed( static fn () => fire( $hook, ...$arguments ) ), $hook . ' ' . $option );
+        }
+        // Bricks 每 20 天以 WP-Cron 換 Instagram 的權杖，也寫在它的全站設定裡；佈景更新後的第一個訪客會補寫缺少的設定。
+        foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
+            expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ), $who ), $who . ' writes ' . $option );
+        }
+    }
+    // 它們自己記的進度、授權、提示與產生出來的 CSS：訪客瀏覽、排程或打開後台時就會寫，或只有編輯器用得到。
+    foreach ( [
+        'gspb_edd_licenses', 'gspb_css_save', 'gspb_stylebook_id', 'greenshift_global_classes', '_transient_gspb_request_count_gsbp-99',
+        'blocksy_db_versions', 'blocksy_taxonomy_lookup_regeneration_state', 'blocksy_custom_palettes', 'blocksy_ext_demos_current_demo',
+        'blocksy_ext_white_label_settings', 'blocksy_active_extensions_old', 'blocksy_companion_activation_redirect',
+        'stackable_global_color_scheme_generated_css', 'stackable_global_colors_native_compatibility', 'stackable_global_hide_theme_colors',
+        'stackable_v2_frontend_detector_counter', 'stackable_block_styles', 'stackable_current_version_installed', 'stackable_notifications_dismissed',
+        'xts-theme_settings_default-css-data', 'xts-theme_settings_default-status', 'xts-theme_settings_default-credentials', 'xts-header_528910-css-data',
+        'xts-admin-custom-file-data', 'xts_backups_auto', 'wd_page_css_files_cache_version', 'wd_wishlist_cache_version', 'woodmart-update-time',
+        'bricks_indexer_running', 'bricks_license_key', 'bricks_global_classes_trash', 'bricks_global_classes_timestamp', 'bricks_global_classes_locked',
+        'bricks_css_files_last_generated', 'bricks_css_files_last_generated_timestamp', 'bricks_panel_width', 'bricks_font_favorites',
+    ] as $option ) {
+        expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ) ), 'Not a setting of the pages: ' . $option );
+    }
+    // Blocksy 重做自己的 CSS：啟用擴充、換字體、主選單的彈出設定、重設外觀。佈景更新後，前台的每個請求都重做一次，直到有人進後台。
+    $rebuild = static fn () => fire( 'blocksy:dynamic-css:refresh-caches' );
+    expect_same( $site, changed( $rebuild ), 'Blocksy rebuilds its CSS' );
+    foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
+        expect_same( $nothing, changed( $rebuild, $who ), 'Blocksy rebuilds its CSS: ' . $who );
+    }
+    // Blocksy 內容區塊清單上的開關與選單項目的彈出設定只寫欄位，不儲存文章。同一個欄位在一般頁面上，訪客瀏覽時也會補寫：不清除。
+    $options = static fn ( string $type, string $status = 'publish' ): callable => static function () use ( $type, $status ): void {
+        $GLOBALS['posts'][7] = new WP_Post( 7, $type, $status );
+        fire( 'updated_post_meta', 1, 7, 'blocksy_post_meta_options', [ 'is_hook_enabled' => 'no' ] );
+    };
+    foreach ( [ 'ct_content_block', 'ct_product_tab', 'ct_size_guide', 'nav_menu_item' ] as $type ) {
+        expect_same( $site, changed( $options( $type ) ), 'Blocksy settings of ' . $type );
+        expect_same( $nothing, changed( $options( $type, 'draft' ) ), 'Blocksy settings of a draft: ' . $type );
+        foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
+            expect_same( $nothing, changed( $options( $type ), $who ), 'Blocksy settings of ' . $type . ': ' . $who );
+        }
+    }
+    foreach ( [ 'editor', 'visitor', 'browsing' ] as $who ) {
+        expect_same( $nothing, changed( $options( 'page' ), $who ), 'Blocksy settings of a page: ' . $who );
+    }
+    // Bricks 重建 CSS 檔：先全部刪掉，再一個一個產生（後台的按鈕每個檔案一個請求，其餘在 WP-Cron 裡一次做完）。途中產生的頁面沒有還沒做好的樣式。
+    foreach ( [ 'wp_ajax_bricks_regenerate_css_file', 'wp_ajax_bricks_regenerate_bricks_css_files' ] as $hook ) {
+        expect_same( $site, changed( static fn () => fire( $hook ) ), $hook );
+        expect_same( $nothing, changed( static function () use ( $hook ): void {
+            $GLOBALS['capabilities'] = [ 'read' ];
+            fire( $hook );
+        } ), 'A customer sends ' . $hook );
+    }
+    expect_same( $site, changed( static fn () => fire( 'bricks_regenerate_css_files' ), 'cron' ), 'Bricks rebuilds its CSS files in WP-Cron' );
+
     // YS CART 每次改到商品都換掉 ys_ec_product_sitemap_generation。以貨號比對的匯入、還原商品的舊版本與切換精選不發商品事件，只有它知道；訂單
     // 扣回庫存也換它，所以只算店家在匯入頁或商品 API 改的。
     $in = static fn ( string $page, string $route, string $hook = 'updated_option' ): callable => static function () use ( $page, $route, $hook ): void {
@@ -463,7 +535,8 @@ namespace {
     define( 'WP_CLI', true );
     $script = "UPDATE `wp7_hfcm_scripts` SET `status` = 'inactive'";
     foreach ( [ 'a table' => $write( $script ), 'an option' => static fn () => fire( 'updated_option', 'gtm4wp-options', [], [ 1 ] ),
-        'an options page' => static fn () => fire( 'jet-engine/options-pages/updated', $page ) ] as $what => $change ) {
+        'an options page' => static fn () => fire( 'jet-engine/options-pages/updated', $page ),
+        'the settings of a page builder' => static fn () => fire( 'updated_option', 'bricks_global_settings', [], [ 1 ] ), 'the CSS of Blocksy' => $rebuild ] as $what => $change ) {
         expect_same( $site, changed( $change, 'cli' ), 'WP-CLI changes ' . $what );
         $commandLine[ $what ] = $change;
     }
@@ -473,6 +546,7 @@ namespace {
     foreach ( $commandLine as $what => $change ) {
         expect_same( $nothing, changed( $change, 'cli cron' ), 'A scheduled job that WP-CLI runs changes ' . $what );
     }
+    expect_same( $site, changed( static fn () => fire( 'bricks_regenerate_css_files' ), 'cli cron' ), 'A scheduled job that WP-CLI runs rebuilds the CSS files of Bricks' );
 
     echo "Plugin settings checks passed.\n";
 }

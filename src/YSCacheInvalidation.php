@@ -80,17 +80,21 @@ final class YSCacheInvalidation {
         'wpcf7_contact_form', 'wpforms', 'jet-form-builder', 'kadence_form', 'mc4wp-form', 'metform-form', 'everest_form', 'sureforms_form',
         'forminator_forms', 'forminator_polls', 'forminator_quizzes',
         // 頁面產生器的頁首、頁尾、浮動按鈕、彈窗與列表範本：Elementor 與它的擴充（Header Footer、ElementsKit、Royal、Happy）、JetThemeCore／JetEngine、
-        // Bricks、Divi、Beaver Builder、Oxygen、Breakdance、Brizy、Avada（版面、共用元素、表單、圖示、彈出區塊與兩種投影片）。
+        // Bricks（範本與字體）、Divi、Beaver Builder、Oxygen、Breakdance、Brizy、Avada（版面、共用元素、表單、圖示、彈出區塊與兩種投影片）。
         'elementor_library', 'elementor_component', 'elementor_snippet', 'elementor_font', 'elementor_icons',
         'e-floating-buttons', 'elementor-hf', 'elementskit_template', 'elementskit_content',
-        'wpr_templates', 'wpr_mega_menu', 'ha_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'bricks_template',
+        'wpr_templates', 'wpr_mega_menu', 'ha_library', 'jet-theme-core', 'jet-engine', 'jet-popup', 'bricks_template', 'bricks_fonts',
         'et_pb_layout', 'et_template', 'et_header_layout', 'et_body_layout', 'et_footer_layout', 'et_code_snippet', 'et_theme_options',
         'fl-builder-template', 'fl-theme-layout', 'ct_template',
         'breakdance_template', 'breakdance_header', 'breakdance_footer', 'breakdance_block', 'brizy-layout', 'brizy-global-block',
         'fusion_tb_layout', 'fusion_tb_section', 'fusion_element', 'fusion_form', 'fusion_icons', 'awb_off_canvas', 'slide', 'themefusion_elastic',
-        // 佈景的頁首、頁尾與共用區塊：Blocksy、Kadence、GeneratePress、Astra、OceanWP、Flatsome（blocks）、WoodMart（cms_block）。
-        'ct_content_block', 'kadence_element', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'gp_elements',
-        'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
+        // 佈景的頁首、頁尾與共用區塊：Blocksy（含商品頁籤與尺寸表）、Kadence、GeneratePress、Astra、OceanWP、Flatsome（blocks）。
+        'ct_content_block', 'ct_product_tab', 'ct_size_guide', 'kadence_element', 'kadence_header', 'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'gp_elements',
+        'astra-advanced-hook', 'oceanwp_library', 'blocks',
+        // WoodMart：共用區塊、版面、投影片、側欄、彈窗、浮動區塊，以及印在許多商品上的標籤、頁籤、尺寸表、變體連結、合購、折扣與到貨日。後台人員
+        // 登入時它們算可公開瀏覽，訪客打開卻是 404，所以不能靠文章類型的登記判斷。
+        'cms_block', 'woodmart_layout', 'woodmart_slide', 'woodmart_sidebar', 'wd_popup', 'wd_floating_block', 'wd_custom_label', 'wd_product_tabs',
+        'woodmart_size_guide', 'woodmart_woo_lv', 'woodmart_woo_fbt', 'wd_woo_discounts', 'wd_woo_est_del',
         // 彈窗、投影片與表格：Popup Maker、Spectra、MetaSlider、TablePress。
         'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
         // 印在每一頁的程式碼與追蹤事件：WPCode、PixelYourSite。
@@ -100,14 +104,20 @@ final class YSCacheInvalidation {
     private const CHILD_POST_TYPES = [ 'attachment', 'product_variation' ];
     private const PRODUCT_PRICES = [ '_regular_price', '_sale_price', '_price' ];
     private const RENDERED_POST_META = [
-        '_thumbnail_id', '_wp_page_template', '_wp_attached_file', '_wp_attachment_image_alt',
+        '_thumbnail_id', '_wp_attached_file', '_wp_attachment_image_alt',
         '_wp_attachment_metadata', ...self::PRODUCT_PRICES,
         '_product_image_gallery', '_product_attributes', '_wc_average_rating', '_wc_review_count',
         // 共用版面只寫欄位、不儲存文章的設定：範本與浮動按鈕顯示在哪些頁面（Elementor 的「設為全站」、Happy Addons），MetaSlider 的投影片設定與佈景。
         '_elementor_conditions', '_ha_display_cond', 'ml-slider_settings', 'metaslider_slideshow_theme',
         // PixelYourSite 的事件：內容、開關、觸發條件都是欄位，切換開關與批次操作不儲存文章。
         '_pys_event_data', '_pys_event_state', '_pys_event_triggers', '_pys_event_conditions',
+        // Bricks 只改範本的條件或類型時不儲存文章；Blocksy 的商品色塊由自己的按鈕儲存。
+        '_bricks_template_settings', '_bricks_template_type', '_ct-woo-attributes-list', ...self::OWN_PAGE_META,
     ];
+    /** 只影響自己那一頁的欄位：頁面範本、由 Bricks 或 WordPress 顯示、Greenshift 在文章存完之後另外送出的 CSS（共用區塊的 CSS 則影響全站）。 */
+    private const OWN_PAGE_META = [ '_wp_page_template', '_bricks_editor_mode', '_gspb_post_css' ];
+    /** Blocksy 把文章的顯示設定都放在這個欄位（blocksySettings()）。 */
+    private const BLOCKSY_META = 'blocksy_post_meta_options';
     /**
      * SEO 外掛印在頁首的欄位（文章與分類的 meta）：Rank Math 與 Yoast 的標題、描述、robots、canonical，加上 SEO_META_PREFIXES 的社群預覽。
      * 批次編輯與區塊編輯器的側欄只寫 meta，不經過文章儲存。外掛自己在 WP-Cron、前台渲染或分析時寫入的欄位（內部連結紀錄、自動抓的
@@ -201,6 +211,20 @@ final class YSCacheInvalidation {
     private const PLUGIN_OPTIONS = '/\A(?:gtm4wp-options\z|ihaf_insert_(?:header|footer|body)\z|c4wp_admin_options\z|cht_(?!(?:created_on|redirect|is_chatway_added)\z)'
         . '|chaty_(?!(?:views|intro_popup|contact_us_setting|show_signup_modal|update_message|next_signup_date|db_version)\z|(?:show|hide)_(?:review|upgrade)_box)'
         . '|cfturnstile_(?!(?:log|analytics|invalid_secret_notice|soft_tested|do_activation_redirect|uninstall_remove)\z))/';
+    /**
+     * 佈景與頁面產生器的全站設定：Greenshift、Blocksy、Stackable、WoodMart、Bricks 的顏色、字體、樣式、頁首、版面條件與自訂程式碼。與
+     * PLUGIN_OPTIONS 相同，只算後台人員的變更：Bricks 的排程把 Instagram 的權杖換在同一個選項裡，Stackable 由訪客的請求補寫缺少的設定。
+     * WoodMart 存檔後，下一個請求才刪掉舊的 CSS 檔、換成新檔名，所以另外看記著檔名的選項（-file-data）；-css-data 等其他選項在前台產生頁面時
+     * 也會寫，不列入（本地字體的那一個除外：它是字體檔換了的唯一線索）。Blocksy 的其他設定由它重做 CSS 的動作知道（register()）。
+     */
+    private const BUILDER_OPTIONS = '/\A(?:gspb_(?:global_settings|block_js)|greenshift_theme_options'
+        . '|blocksy_(?:active_extensions|dynamic_sidebars_storage|preload_fonts_settings|ext_(?!demos_|white_label_)\w+)'
+        . '|stackable_(?:global_(?!(?:color_scheme_generated_css|colors_native_compatibility|hide_\w+)\z)\w+|is_apply_body_to_html|dynamic_breakpoints'
+        . '|use_v3_16_0_color_scheme_inheritance|disable_block_style_inheritance|block_(?:default|wide)_width|optimize_(?:inline_css|script_load)'
+        . '|google_maps_api_key|v2_(?:frontend_compatibility|editor_compatibility(?:_usage)?))'
+        . '|whb_[\w-]+|wd_layouts_conditions|xts-(?:woodmart-options|options-presets|local-google-fonts-css-data|(?!admin-custom-)[\w-]+-file-data)'
+        . '|bricks_(?:global_(?:settings|classes|variables|elements|queries|pseudo_classes)|theme_styles|color_palette|components|breakpoints'
+        . '|element_manager|font_face_rules|adobe_fonts|sidebars))\z/';
     /**
      * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine 的自訂內容類型、
      * YS Chat Widgets 與 YS CART 的品牌。它們直接寫入，只能從 SQL 知道（tableWriting()）。
@@ -421,6 +445,8 @@ final class YSCacheInvalidation {
             'autoptimize_action_cachepurged',
             // Avada 重設自己的快取（打開或儲存它的選項頁、以前台編輯器儲存、更新）也刪掉合併出來的 CSS 與 JS；舊版是後面那個動作。
             'fusion_cache_reset_after', 'avada_clear_dynamic_css_cache',
+            // Bricks 在 WP-Cron 裡重建全部 CSS 檔（更新佈景、改了元件之後）。
+            'bricks_regenerate_css_files',
             // ConveyThis 後台改了翻譯：它以 WP-Cron 檢查（最多每 5 分鐘通知一次，有人接這個動作才檢查），翻譯頁要重新產生。
             'conveythis_translations_changed',
             // WooCommerce 設定頁儲存、商品拖曳排序（直接改 menu_order，不經文章 hook）。
@@ -447,6 +473,15 @@ final class YSCacheInvalidation {
         if ( did_action( 'fusion_cache_reset_after' ) ) {
             $this->mark( 'fusion_cache_reset_after' );
         }
+        // 只算後台人員的（markByEditor()）：Blocksy 重做自己的 CSS（啟用擴充、換字體、主選單的彈出設定、重設外觀），佈景更新後前台的每個請求也會重做，
+        // 直到有人進後台；Bricks 後台的按鈕刪掉全部 CSS 檔再一個一個產生，途中產生的頁面沒有還沒做好的樣式；JetEngine 的選項頁（公司資料、頁首與
+        // 頁尾的文字），前台表單也能寫入。
+        foreach ( [
+            'blocksy:dynamic-css:refresh-caches', 'wp_ajax_bricks_regenerate_css_file', 'wp_ajax_bricks_regenerate_bricks_css_files',
+            'jet-engine/options-pages/updated',
+        ] as $hook ) {
+            add_action( $hook, [ $this, 'markByEditor' ], 1, 0 );
+        }
         // 給其他外掛用：清除指定的頁面，以及它們自己資料表裡、有自己網址的內容改變。整站的改變用上面的 ys_cache_content_changed。
         add_action( 'ys_cache_purge_urls', [ $this, 'urlsGiven' ] );
         add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ], 10, 2 );
@@ -456,7 +491,6 @@ final class YSCacheInvalidation {
         add_action( 'rank_math/redirections/scheduled_activate', [ $this, 'rankMathScheduled' ], 10, 0 );
         add_action( 'redirection_redirect_updated', [ $this, 'redirectionSaved' ], 10, 2 );
         add_action( 'redirection_redirect_enabled', [ $this, 'redirectionEnabled' ] );
-        add_action( 'jet-engine/options-pages/updated', [ $this, 'jetOptionsSaved' ] );
         // 每個查詢都會經過這個篩選器：瀏覽前台的請求不接。主機可能以 GET 呼叫 wp-cron.php。
         if ( self::editRequest() || wp_doing_cron() ) {
             add_filter( 'query', [ $this, 'tableWriting' ] );
@@ -489,6 +523,13 @@ final class YSCacheInvalidation {
     public function mark( string $what = '' ): void {
         $this->dirty = true;
         $this->reason ??= class_exists( YSCacheClears::class ) ? YSCacheClears::hook( $what ) : '';
+    }
+
+    /** 訪客的請求也會觸發的動作：後台人員觸發的才清除全站。 */
+    public function markByEditor(): void {
+        if ( self::editing() ) {
+            $this->mark();
+        }
     }
 
     public function flush(): void {
@@ -1849,12 +1890,20 @@ final class YSCacheInvalidation {
         return in_array( $key, self::SEO_META, true ) || preg_match( self::SEO_META_PREFIXES, $key ) === 1;
     }
 
+    /**
+     * Blocksy 內容區塊清單上的開關、選單項目的彈出設定只寫這個欄位，不儲存文章。它也放一般頁面的設定，訪客瀏覽時會補寫，所以只看版面共用的
+     * 類型，而且只算後台人員的變更；一般頁面的設定與文章一起儲存。
+     */
+    private function blocksySettings( string $key, \WP_Post $post ): bool {
+        return $key === self::BLOCKSY_META && $this->isGlobalType( $post->post_type ) && self::editing();
+    }
+
     /** 這個 meta 改變時，其他頁面會變的是什麼。SEO 欄位與頁面範本只影響自己的頁面。 */
     private static function metaChange( string $key, bool $added ): int {
         if ( in_array( $key, [ ...self::PRODUCT_PRICES, '_wc_average_rating', '_wc_review_count' ], true ) ) {
             return self::PRICE;
         }
-        if ( $key === '_wp_page_template' || self::seoMeta( $key ) ) {
+        if ( in_array( $key, self::OWN_PAGE_META, true ) || self::seoMeta( $key ) ) {
             return 0;
         }
         if ( in_array( $key, self::ATTACHMENT_FILE_META, true ) ) {
@@ -1902,7 +1951,8 @@ final class YSCacheInvalidation {
         if ( $key !== '' && $key[0] !== '_' && ! str_starts_with( $key, 'rank_math_' ) ) {
             $this->customFields[ $postId ] = true;
         }
-        if ( apply_filters( 'ys_cache_rendered_post_meta', in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ), $key, $post ) ) {
+        $rendered = in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( $key ) || $this->blocksySettings( $key, $post );
+        if ( apply_filters( 'ys_cache_rendered_post_meta', $rendered, $key, $post ) ) {
             $this->postChanged( $post, $key === '_price' && isset( $this->pricesBefore[ $postId ] ) ? 0 : self::metaChange( $key, $added ) );
             // 精選圖片也顯示在前後文章的上一篇／下一篇（Blocksy、Storefront 商品、OceanWP 商品）。
             if ( $key === '_thumbnail_id' && $this->ownAddress( $post ) && ! $this->globalPending() ) {
@@ -2139,7 +2189,8 @@ final class YSCacheInvalidation {
 
     /** 分類名稱會出現在選單、麵包屑與篩選器，新增、編輯或刪除時清除全站。 */
     public function termChanged( $termId, $taxonomyId, $taxonomy ): void {
-        if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || $taxonomy === 'product_visibility' ) ) {
+        // woodmart_slider：WoodMart 的一組投影片，改它的設定就刪掉它的 CSS 檔，任何頁面都可能放著它。
+        if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || in_array( $taxonomy, [ 'product_visibility', 'woodmart_slider' ], true ) ) ) {
             $this->mark( $taxonomy . ' ' . (int) $termId );
             return;
         }
@@ -2374,7 +2425,7 @@ final class YSCacheInvalidation {
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
             || in_array( $option, self::YS_CART_OPTIONS, true ) || ( $option === self::YS_CART_CATALOG && self::ysCartCatalogRequest() )
-            || ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 && self::editing() ) ) ) {
+            || ( ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 || preg_match( self::BUILDER_OPTIONS, $option ) === 1 ) && self::editing() ) ) ) {
             $this->mark( $option );
         }
     }
@@ -2404,13 +2455,6 @@ final class YSCacheInvalidation {
             }
         }
         return $query;
-    }
-
-    /** JetEngine 的選項頁（公司資料、頁首與頁尾的文字）。前台表單也能寫入，只算後台人員的變更。 */
-    public function jetOptionsSaved(): void {
-        if ( self::editing() ) {
-            $this->mark();
-        }
     }
 
     /**

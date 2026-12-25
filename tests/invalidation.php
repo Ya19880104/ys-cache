@@ -848,6 +848,8 @@ foreach ( [
     'kadence_navigation', 'kadence_lottie', 'kadence_vector', 'astra-advanced-hook', 'oceanwp_library', 'blocks', 'cms_block',
     'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
     'fusion_tb_layout', 'fusion_tb_section', 'fusion_element', 'fusion_form', 'fusion_icons', 'awb_off_canvas', 'slide', 'themefusion_elastic',
+    'ct_product_tab', 'ct_size_guide', 'bricks_fonts', 'woodmart_layout', 'woodmart_slide', 'woodmart_sidebar', 'wd_popup', 'wd_floating_block',
+    'wd_custom_label', 'wd_product_tabs', 'woodmart_size_guide', 'woodmart_woo_lv', 'woodmart_woo_fbt', 'wd_woo_discounts', 'wd_woo_est_del',
 ] as $type ) {
     $form = new WP_Post( 27, $type, 'publish', 0, 'contact' );
     $draftForm = new WP_Post( 27, $type, 'draft', 0, 'contact' );
@@ -865,6 +867,8 @@ expect_nothing( 'wp_after_insert_post', 27, $GLOBALS['posts'][27], true, $GLOBAL
 foreach ( [
     [ 'e-floating-buttons', '_elementor_conditions' ], [ 'elementor_library', '_elementor_conditions' ], [ 'ha_library', '_ha_display_cond' ],
     [ 'ml-slider', 'ml-slider_settings' ], [ 'ml-slider', 'metaslider_slideshow_theme' ],
+    // Bricks 只改範本的條件或類型，Greenshift 在共用區塊存完之後才另外送出它的 CSS。
+    [ 'bricks_template', '_bricks_template_settings' ], [ 'bricks_template', '_bricks_template_type' ], [ 'wp_block', '_gspb_post_css' ],
 ] as [ $type, $key ] ) {
     $GLOBALS['posts'][27] = new WP_Post( 27, $type, 'publish', 0, 'call-us' );
     expect_global( 'added_post_meta', 1, 27, $key, [ 'include/general' ] );
@@ -1143,6 +1147,9 @@ expect_global( 'edited_term', 71, 71, 'pa_color' );
 expect_nothing( 'created_term', 71, 71, 'pa_color' );
 expect_nothing( 'delete_term', 71, 71, 'pa_color' );
 expect_nothing( 'edited_term', 16, 16, 'product_shipping_class' );
+// WoodMart 的投影片（一組投影片是一個沒有彙整頁的詞彙）：改它的設定就刪掉它的 CSS 檔，任何頁面都可能放著它。
+expect_global( 'edited_term', 40, 40, 'woodmart_slider' );
+expect_global( 'delete_term', 40, 40, 'woodmart_slider' );
 unset( $GLOBALS['terms'][70], $GLOBALS['terms'][71] );
 expect_nothing( 'updated_term_meta', 3, 9, 'product_count_product_cat' );
 // 只用 REST 或 WP-CLI 改商品分類的顯示方式（只寫 term meta）：分類頁改成列出商品或子分類，與分類縮圖相同範圍。
@@ -3890,6 +3897,10 @@ $tagCase( 'two posts', [ 'shows 12', 'links /blog/news', 'content 10' ], static 
 $tagCase( 'featured image', [ 'shows 12' ], static fn () => fire( 'updated_post_meta', 1, 12, '_thumbnail_id', 18 ) );
 $tagCase( 'SEO title', [], static fn () => fire( 'updated_post_meta', 1, 12, 'rank_math_title', 'x' ) );
 $tagCase( 'page template', [], static fn () => fire( 'updated_post_meta', 1, 10, '_wp_page_template', 'wide.php' ) );
+// Greenshift 在文章存完之後另外送出這一頁的 CSS；Bricks 換這一頁由誰顯示；Blocksy 的商品色塊也印在商品卡片上。
+$tagCase( 'the CSS of a Greenshift page', [], static fn () => fire( 'updated_post_meta', 1, 10, '_gspb_post_css', '.a{color:red}' ) );
+$tagCase( 'a page switched to Bricks', [], static fn () => fire( 'updated_post_meta', 1, 10, '_bricks_editor_mode', 'bricks' ) );
+$tagCase( 'the swatches of a product', [ 'shows 12' ], static fn () => fire( 'updated_post_meta', 1, 12, '_ct-woo-attributes-list', '[]' ) );
 $tagCase( 'a field the site shows', [ 'shows 12' ], static function (): void {
     $GLOBALS['filter_overrides']['ys_cache_rendered_post_meta'] = static fn ( bool $rendered, string $key ): bool => $rendered || $key === '_badge';
     fire( 'updated_post_meta', 1, 12, '_badge', 'x' );
