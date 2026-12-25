@@ -295,6 +295,10 @@ expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc'
 expect_same( [ 'cookie', null, true ], [ $hit( $request, [ 'yith_wcmcs_currency' => 'USD' ], $config + [ 'deny_cookies' => Request::DENY_COOKIES ] ),
     Request::writerPath( $request, [ 'yith_wcmcs_currency' => 'USD' ], $config + [ 'writer_cookies' => [ 'yith_' ] ] ),
     is_array( Request::writerPath( $request, [ 'yith_other' => '1' ], $config + [ 'writer_cookies' => [ 'yith_' ] ] ) ) ], 'Leave a chosen currency to WordPress although the drop-in does not list its cookie' );
+// 外掛在這次請求才寫進 $_COOKIE 的名稱不是訪客帶來的，去掉；代表個人化的留著，包含後來才排除的。
+expect_same( [ 'woocs_current_currency' => 'USD', 'yith_wcmcs_currency' => 'USD', 'woocommerce_cart_hash' => 'a', '_ga' => '1' ], Request::sentCookies(
+    [ 'woocs_current_currency' => 'USD', 'yith_wcmcs_currency' => 'USD', 'woocommerce_cart_hash' => 'a', 'swpm_session' => 'b', '_ga' => '1' ], '_ga=1', [ 'deny_cookies' => Request::DENY_COOKIES ]
+), 'Cookies made during the request that say who the visitor is' );
 foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc', 'comment_author_abc', 'comment_author_email_abc',
     'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session',
     'blc_products_wish_list', 'blc_products_compare_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'yith_wcmcs_currency', 'trp_language', 'woo-share',

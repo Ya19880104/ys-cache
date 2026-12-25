@@ -2521,7 +2521,9 @@ final class YSCache {
      */
     private static function earlyStateCookies( array $settings, string $html ): array {
         $state = array_diff( YSCacheEarly::config( $settings )['deny_cookies'], [ 'ys_ec_session', 'wp_woocommerce_session_' ] );
-        array_push( $state, 'woocommerce_items_in_cart', 'woocommerce_cart_hash' );
+        // 更新外掛時新舊檔案會同時存在一小段時間：舊的 YSCacheEarlyRequest 還沒有這份清單。
+        $later = defined( YSCacheEarlyRequest::class . '::LATER_COOKIES' ) ? YSCacheEarlyRequest::LATER_COOKIES : [];
+        array_push( $state, 'woocommerce_items_in_cart', 'woocommerce_cart_hash', ...$later );
         if ( ! self::emptyWooSession( $html ) ) {
             $state[] = 'wp_woocommerce_session_';
         }

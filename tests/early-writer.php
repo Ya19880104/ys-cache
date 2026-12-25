@@ -1305,6 +1305,9 @@ namespace {
         if ( $path === '/reflected-cookie/' ) {
             header( 'Set-Cookie: fixture_visitor=9f8e7d6c5b4a39281706; path=/', false );
         }
+        if ( $path === '/currency-cookie/' ) {
+            header( 'Set-Cookie: yith_wcmcs_currency=USD; path=/', false );
+        }
         if ( $path === '/state-cookie/' ) {
             header( 'Set-Cookie: woocommerce_items_in_cart=1; path=/', false );
         }
@@ -2121,6 +2124,13 @@ namespace {
         expect_same( null, $stored( '/member-odd-name/' ), 'Nothing was stored for a cookie whose name has an ampersand' );
         $bypassed( $fetch( '/member-state/', [ 'X-Fixture-Made-Cookie: woocommerce_items_in_cart', 'X-Fixture-Made-Quiet: 1' ] ), 'A render with a cart cookie a plugin made without sending it' );
         expect_same( null, $stored( '/member-state/' ), 'Nothing was stored for a cart cookie made during the render' );
+        // 後來才排除的 cookie（LATER_COOKIES）不在 drop-in 的清單裡，外掛在這次渲染才選好幣別時同樣不寫入，不管有沒有送出 cookie。
+        foreach ( [ 'sent' => [], 'quiet' => [ 'X-Fixture-Made-Quiet: 1' ] ] as $how => $quiet ) {
+            $bypassed( $fetch( '/member-currency-' . $how . '/', [ 'X-Fixture-Made-Cookie: yith_wcmcs_currency', ...$quiet ] ), 'A render with a currency a plugin chose, ' . $how );
+            expect_same( null, $stored( '/member-currency-' . $how . '/' ), 'Nothing was stored for a currency chosen during the render, ' . $how );
+        }
+        $bypassed( $fetch( '/currency-cookie/' ), 'A page that sends a currency cookie' );
+        expect_same( null, $stored( '/currency-cookie/' ), 'Nothing was stored for a page that sends a currency cookie' );
         $bypassed( $fetch( '/member-printed/', $member ), 'A page that prints the cookie made during the render' );
         expect_same( null, $stored( '/member-printed/' ), 'Nothing was stored for a page that prints the cookie made during the render' );
         // WooCommerce 迷你購物車片段：cart-fragments.js 以 POST 送到首頁的 ?wc-ajax=get_refreshed_fragments。購物車是空的訪客由讀取器

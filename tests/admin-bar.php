@@ -242,7 +242,15 @@ class Element {
     set innerHTML(value) { throw new Error('Results are text, not markup'); }
     append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
     contains(node) { for (; node; node = node.parent) { if (node === this) return true; } return false; }
-    remove() { if (this.parent) { this.parent.children = this.parent.children.filter((child) => child !== this); this.parent = null; } }
+    // 與瀏覽器相同：焦點在被拿掉的元素裡時，回到 body。
+    remove() {
+        if (!this.parent) return;
+        let body = this.parent;
+        while (body.parent) body = body.parent;
+        this.parent.children = this.parent.children.filter((child) => child !== this);
+        this.parent = null;
+        if (this.contains(body.document.activeElement)) body.document.activeElement = body;
+    }
     setAttribute(name, value) { this.attributes[name] = value; }
     removeAttribute(name) { delete this.attributes[name]; }
     addEventListener(name, listener) { this.listeners[name] = listener; }
@@ -263,6 +271,7 @@ async function run(item, answer, options = {}) {
     a.own = 'Purge';
     body.append(menu); menu.append(top, li); li.append(a);
     const document = { body, activeElement: body, createElement: (tag) => new Element(tag), querySelector: (selector) => (selector === '#wp-admin-bar-ys-cache-purge > .ab-item' ? top : null) };
+    body.document = document;
     top.focus = () => { document.activeElement = top; };
     const window = { addEventListener: (name, listener, capture) => { if (name === 'click' && capture === true) click = listener; }, wp: { a11y: { speak: (text, level) => spoken.push([text, level]) } } };
     const context = {

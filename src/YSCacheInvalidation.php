@@ -382,8 +382,9 @@ final class YSCacheInvalidation {
     private ?string $reason = null;
     /** 這次請求寫入過 Rank Math 的轉址規則。 */
     private bool $rankMathWritten = false;
-    /** 上一條 SQL 要寫入外掛的資料表（PLUGIN_TABLES）時的原因；還不知道有沒有改到東西（tableWritten()）。 */
-    private ?string $tableReason = null;
+    /** 要寫入外掛資料表（PLUGIN_TABLES）的 SQL 與清除的原因；還不知道有沒有改到東西（tableWritten()）。 */
+    private ?string $tableQuery = null;
+    private string $tableReason = '';
     private bool $flushed = false;
 
     /**
@@ -534,9 +535,9 @@ final class YSCacheInvalidation {
         add_action( 'rank_math/redirections/scheduled_activate', [ $this, 'rankMathScheduled' ], 10, 0 );
         add_action( 'redirection_redirect_updated', [ $this, 'redirectionSaved' ], 10, 2 );
         add_action( 'redirection_redirect_enabled', [ $this, 'redirectionEnabled' ] );
-        // 每個查詢都會經過這個篩選器：瀏覽前台的請求不接。主機可能以 GET 呼叫 wp-cron.php。
+        // 每個查詢都會經過這個篩選器：瀏覽前台的請求不接。主機可能以 GET 呼叫 wp-cron.php。最後才執行：看到的就是要執行的 SQL。
         if ( self::editRequest() || wp_doing_cron() ) {
-            add_filter( 'query', [ $this, 'tableWriting' ] );
+            add_filter( 'query', [ $this, 'tableWriting' ], PHP_INT_MAX );
         }
         add_filter( 'rest_request_after_callbacks', [ $this, 'fluentFormsRequest' ], 10, 3 );
         // 在 WooCommerce 的處理器之前執行（處理器最後會 wp_die()，shutdown 的清除照常送出）。
@@ -2517,6 +2518,7 @@ final class YSCacheInvalidation {
                 $this->rankMathWritten = true;
             // phpcs:ignore WordPress.Security.NonceVerification.Missing -- 只看是不是自動同步，寫入之前由 WP Table Manager 驗證。
             } elseif ( preg_match( self::PLUGIN_TABLES, $table ) === 1 && self::editing() && ! ( str_starts_with( $table, 'wptm_' ) && ( $_POST['sync'] ?? '' ) === '1' ) ) {
+                $this->tableQuery = $query;
                 $this->tableReason = class_exists( YSCacheClears::class ) ? YSCacheClears::hook( $table ) : '';
             }
         }
@@ -2524,16 +2526,22 @@ final class YSCacheInvalidation {
     }
 
     /**
-     * 上一條 SQL 寫入了外掛的資料表：真的改到了才清除。WPLoyalty 每次打開後台頁都執行同樣的 UPDATE，JetEngine 刪除每一篇文章時都清一次
-     * 關聯，平常一列都沒有改到。WordPress 先套 query 篩選器才把 rows_affected 歸零，所以下一條查詢進來時讀到的是上一條的。
+     * 寫入外掛資料表的 SQL 執行過了：真的改到了才清除。WPLoyalty 每次打開後台頁都執行同樣的 UPDATE，JetEngine 刪除每一篇文章時都清一次
+     * 關聯，平常一列都沒有改到。WordPress 先套 query 篩選器才把 rows_affected 歸零，所以下一條查詢進來時讀到的是上一條的。外掛直接以
+     * $wpdb->query() 寫入中文時，WordPress 在執行之前先插進查欄位編碼的查詢：最後執行的還不是那條 SQL，繼續等。
      */
     private function tableWritten(): void {
         global $wpdb;
-        if ( $this->tableReason !== null && (int) $wpdb->rows_affected > 0 ) {
+        if ( $this->tableQuery === null ) {
+            return;
+        }
+        if ( (int) $wpdb->rows_affected > 0 ) {
             $this->dirty = true;
             $this->reason ??= $this->tableReason;
+        } elseif ( $wpdb->last_query !== $this->tableQuery ) {
+            return;
         }
-        $this->tableReason = null;
+        $this->tableQuery = null;
     }
 
     /** 外掛刪掉了頁面連到的檔案，由後台人員儲存設定觸發。這是篩選器，原樣回傳設定的值。 */

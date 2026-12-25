@@ -54,6 +54,8 @@ namespace {
         public string $prefix = 'wp7_';
         /** 上一條 SQL 真正改變了幾列。WordPress 先套 query 篩選器，才把它歸零並執行。 */
         public int $rows_affected = 0;
+        /** 上一條執行的 SQL；WordPress 套過 query 篩選器後先清空，要執行時才填。 */
+        public ?string $last_query = null;
 
         public function prepare( string $query, ...$values ): string {
             return vsprintf( str_replace( '%s', "'%s'", $query ), $values );
@@ -89,7 +91,9 @@ namespace {
     }
 
     function apply_filters( string $hook, $value, ...$arguments ) {
-        foreach ( $GLOBALS['hooks'][ $hook ] ?? [] as $callbacks ) {
+        $priorities = $GLOBALS['hooks'][ $hook ] ?? [];
+        ksort( $priorities );
+        foreach ( $priorities as $callbacks ) {
             foreach ( $callbacks as [ $callback, $accepted ] ) {
                 $value = $callback( ...array_slice( [ $value, ...$arguments ], 0, $accepted ) );
             }
@@ -485,10 +489,19 @@ namespace {
     expect_same( $site, changed( static fn () => fire( 'jet-engine/options-pages/updated' ) ), 'A JetEngine options page without its object' );
     expect_same( $nothing, changed( static fn () => fire( 'jet-engine/options-pages/updated', $page ), 'visitor' ), 'A visitor sends a JetEngine form' );
 
-    // 五、沒有掛鉤、直接寫自己資料表的外掛：從 SQL 看。
-    $run = static function ( string $query, int $rows = 1 ): void {
-        expect_same( $query, apply_filters( 'query', $query ), 'The query is not changed' );
-        $GLOBALS['wpdb']->rows_affected = $rows;
+    // 五、沒有掛鉤、直接寫自己資料表的外掛：從 SQL 看。與 wpdb::query() 相同：先套 query 篩選器，再把上一條的結果清空；SQL 有中文時，
+    // 執行之前先用同一個方法查欄位的編碼、轉換內容（第二條只在資料表不是 utf8 時才有），然後再清空一次。
+    $run = static function ( string $query, int $rows = 1 ) use ( &$run ): void {
+        $database = $GLOBALS['wpdb'];
+        $filtered = (string) apply_filters( 'query', $query );
+        expect_same( $query, str_replace( ' /* tagged */', '', $filtered ), 'The query is not changed' );
+        [ $database->last_query, $database->rows_affected ] = [ null, 0 ];
+        if ( preg_match( '/[^\x00-\x7f]/', $query ) === 1 ) {
+            $run( 'SHOW FULL COLUMNS FROM `wp7_hfcm_scripts`', 0 );
+            $run( "SELECT CONVERT( CONVERT( 'x' USING big5 ) USING utf8mb4 ) AS x_0", 0 );
+            [ $database->last_query, $database->rows_affected ] = [ null, 0 ];
+        }
+        [ $database->last_query, $database->rows_affected ] = [ $filtered, $rows ];
     };
     $write = static fn ( string $query, int $rows = 1 ): callable => static fn () => $run( $query, $rows );
     foreach ( [
@@ -536,6 +549,23 @@ namespace {
         $run( 'UPDATE `wp7_wlr_levels` SET active = 1' );
     } ), 'The second table was changed' );
     expect_same( 'wlr_levels', $GLOBALS['purge_reason'], 'The reason names the table that was changed' );
+    // 內容有中文：WordPress 在執行之前插進來的查詢不是下一條查詢，寫入的結果還沒有出來。
+    foreach ( [ "INSERT INTO `wp7_wlr_earn_campaign` (`name`) VALUES ('滿千送百')", "UPDATE wp7_wptm_tables SET title = '尺寸表' WHERE id = 3",
+        "INSERT INTO wp7_ys_chat_widgets_settings (a) VALUES ('歡迎') ON DUPLICATE KEY UPDATE a = VALUES(a)" ] as $query ) {
+        expect_same( $site, changed( $write( $query ) ), 'Written in Chinese: ' . $query );
+        expect_same( $nothing, changed( $write( $query, 0 ) ), 'Written in Chinese, nothing was changed: ' . $query );
+        expect_same( $nothing, changed( $write( $query ), 'visitor' ), 'Written in Chinese by a visitor: ' . $query );
+    }
+    expect_same( $nothing, changed( static function () use ( $run ): void {
+        $run( "UPDATE `wp7_wlr_rewards` SET name = '折價券'", 0 );
+        $run( 'UPDATE `wp7_options` SET option_value = 1' );
+    } ), 'Written in Chinese, nothing was changed; the rows of another table do not count' );
+    // 查詢分析工具在 SQL 後面加上註解：實際執行的文字與外掛送出的不同，照樣認得出來。
+    expect_same( $nothing, changed( static function () use ( $run ): void {
+        add_filter( 'query', static fn ( string $query ): string => $query . ' /* tagged */', 20 );
+        $run( 'UPDATE `wp7_wlr_rewards` SET active = 1', 0 );
+        $run( 'UPDATE `wp7_options` SET option_value = 1' );
+    } ), 'A query that another plugin adds a comment to' );
     // 原因是寫入當時的掛鉤，不是確認有沒有改變時的。
     changed( static function () use ( $run ): void {
         $GLOBALS['wp_current_filter'] = [ 'wp_ajax_hfcm-request', 'query' ];

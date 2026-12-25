@@ -64,10 +64,11 @@ final class YSCacheEarlyRequest {
         'wp-jp-premium-content-session',
     ];
     /**
-     * 後來才排除的 cookie。上面那份清單寫在每個網站的 drop-in 裡，多一個名稱，更新外掛就會清除全站；這裡的由 cookieReason() 自己看（讀取器與寫入端都經過它），
-     * 不寫進 drop-in。下次 YSCacheEarly::PAGES_VERSION 加 1 時併入上面。
+     * 後來才排除的 cookie。上面那份清單寫在每個網站的 drop-in 裡，多一個名稱，更新外掛就會清除全站；這裡的不寫進 drop-in，由讀這份清單的地方
+     * 自己加上：cookieReason()（讀取器與寫入端都經過它）、sentCookies() 與 YSCache::earlyStateCookies()。下次 YSCacheEarly::PAGES_VERSION
+     * 加 1 時併入上面。
      */
-    private const LATER_COOKIES = [ 'yith_wcmcs_currency' ];
+    public const LATER_COOKIES = [ 'yith_wcmcs_currency' ];
     /**
      * 購物車可能有商品：WooCommerce（傳統流程與區塊的 Store API）加入商品時設定前兩個 cookie，購物車清空時刪掉；它們在瀏覽器關閉時
      * 消失，wp_woocommerce_session_ 則保留約兩天，所以重開瀏覽器後回訪、購物車仍有商品的顧客只剩 session cookie。
@@ -328,7 +329,7 @@ final class YSCacheEarlyRequest {
                 $sent[ array_key_first( $parsed ) ] = true;
             }
         }
-        $keep = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::CART_COOKIES ];
+        $keep = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::LATER_COOKIES, ...self::CART_COOKIES ];
         return array_filter( $cookies, static fn ( $name ): bool => isset( $sent[ $name ] ) || self::matches( (string) $name, $keep ), ARRAY_FILTER_USE_KEY );
     }
 
