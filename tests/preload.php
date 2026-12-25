@@ -1,9 +1,12 @@
 <?php
 
 namespace YangSheep\Cache {
-    /** 測試用的時鐘：比真的時間快 $GLOBALS['clock'] 秒（模擬頁面要好幾秒才回應，不必真的等）。 */
+    /**
+     * 測試用的時鐘：比真的時間快 $GLOBALS['clock'] 秒（模擬頁面要好幾秒才回應，不必真的等）。$GLOBALS['stopped_clock'] 有值時真的時間不走：
+     * 檢查一輪做得完幾頁時只算模擬的秒數，機器忙的時候結果才不會少一頁。
+     */
     function microtime( bool $float = false ) {
-        return $float ? \microtime( true ) + ( $GLOBALS['clock'] ?? 0.0 ) : \microtime();
+        return $float ? ( $GLOBALS['stopped_clock'] ?? \microtime( true ) ) + ( $GLOBALS['clock'] ?? 0.0 ) : \microtime();
     }
 
     final class YSCache {
@@ -2506,12 +2509,13 @@ namespace {
             file_put_contents( $directory . '/preload.json', json_encode( $state ) );
             $GLOBALS['remote'] = [];
             $GLOBALS['page_seconds'] = $seconds;
+            $GLOBALS['stopped_clock'] = \microtime( true );
             YSCacheCatchUp::$relays = 0;
             if ( $loopback ) {
                 Preload::startedByLoopback();
             }
             Preload::run();
-            unset( $GLOBALS['page_seconds'], $GLOBALS['clock'] );
+            unset( $GLOBALS['page_seconds'], $GLOBALS['clock'], $GLOBALS['stopped_clock'] );
             return [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays ];
         };
         expect_same( [ [ 14, 1 ], [ 14, 1 ], [ 27, 1 ], [ 27, 1 ], [ 5, 1 ], [ 5, 1 ] ],
