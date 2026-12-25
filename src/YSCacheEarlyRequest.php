@@ -57,12 +57,17 @@ final class YSCacheEarlyRequest {
         'ys_ec_session', '__Host-ys_ec_coupon_handoff',
         'blc_products_wish_list', 'blc_products_compare_list', 'yith_wcwl_session_', 'tinv_wishlistkey',
         'woocommerce_current_currency', 'wmc_current_currency', 'woocs_current_currency', 'aelia_cs_selected_currency',
-        'wcml_client_currency', 'yith_wcmcs_currency', 'trp_language', 'woo-share',
+        'wcml_client_currency', 'trp_language', 'woo-share',
         // Weglot 的未公開語言：開過私人連結的訪客在語言切換選單看得到它。
         'weglot_allow_private',
         // Jetpack 電子報的付費訂閱者看得到付費牆後面的內容（Jetpack 也替 WP Super Cache 登記這個 cookie）。
         'wp-jp-premium-content-session',
     ];
+    /**
+     * 後來才排除的 cookie。上面那份清單寫在每個網站的 drop-in 裡，多一個名稱，更新外掛就會清除全站；這裡的由 cookieReason() 自己看（讀取器與寫入端都經過它），
+     * 不寫進 drop-in。下次 YSCacheEarly::PAGES_VERSION 加 1 時併入上面。
+     */
+    private const LATER_COOKIES = [ 'yith_wcmcs_currency' ];
     /**
      * 購物車可能有商品：WooCommerce（傳統流程與區塊的 Store API）加入商品時設定前兩個 cookie，購物車清空時刪掉；它們在瀏覽器關閉時
      * 消失，wp_woocommerce_session_ 則保留約兩天，所以重開瀏覽器後回訪、購物車仍有商品的顧客只剩 session cookie。
@@ -196,7 +201,7 @@ final class YSCacheEarlyRequest {
      * $allowed 裡的（markedCarts()）不算。
      */
     private static function cookieReason( array $server, array $cookies, array $config, array $extra = [], array $allowed = [] ): ?string {
-        $deny = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...$extra ];
+        $deny = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::LATER_COOKIES, ...$extra ];
         $allowed += self::verifiedEmptyCarts( $cookies, $config );
         foreach ( array_keys( $cookies ) as $name ) {
             if ( ! is_string( $name ) || ( ! isset( $allowed[ $name ] ) && self::matches( $name, $deny ) ) ) {

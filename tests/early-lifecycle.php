@@ -938,6 +938,10 @@ namespace {
         // 更新外掛：drop-in 只差外掛版本號，已存頁面的版本（PAGES_VERSION）相同時，只改寫 drop-in，不清全站。其他情況照樣清除。
         $line = static fn ( int $pages, string $version ): string => "// YS CACHE early cache v$pages $version\n";
         expect_same( 1, substr_count( $code, "\n" . $line( Early::PAGES_VERSION, YS_CACHE_VERSION ) ), 'The drop-in names the version of the stored pages and of the plugin' );
+        // drop-in 的內容（路徑、版本號與由它們算出的編號除外）鎖在這裡：改了任何一個字，每個網站更新時都會清除全站。真的要改時，PAGES_VERSION 加 1，
+        // 再換掉這個值；只是多排除一個 cookie，放進 YSCacheEarlyRequest::LATER_COOKIES，由讀取器自己看。
+        $plain = (string) preg_replace( "~'(?=[^'\n]*[/\\\\])[^'\n]+'~", "'path'", str_replace( [ $line( Early::PAGES_VERSION, YS_CACHE_VERSION ), Early::dropinId( $code ) ], '', $code ) );
+        expect_same( [ 5, '531bb343d676b835b53014f4f68d3fb2' ], [ Early::PAGES_VERSION, md5( $plain ) ], 'An update leaves the drop-in as it is, so that the stored pages stay' );
         $written = static function ( string $version, string $more = '', int $pages = Early::PAGES_VERSION ) use ( $code, $line ): string {
             $other = str_replace( $line( Early::PAGES_VERSION, YS_CACHE_VERSION ), $line( $pages, $version ) . $more, $code );
             return str_replace( Early::dropinId( $code ), Early::dropinId( $other ), $other );

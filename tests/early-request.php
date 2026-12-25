@@ -291,6 +291,10 @@ expect_same( 'd', $hit( $request, $analytics + [ 'wp_woocommerce_session_abc' =>
 expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ], $config ), 'Do not store a render for a WooCommerce session' );
 expect_same( null, Request::writerPath( $request, [ 'wp_woocommerce_session_abc' => 't_1%7C%7C1800000000' ], $config + [ 'deny_cookies' => Request::DENY_COOKIES ] ),
     'Do not store a render for a WooCommerce session when cart visitors are served' );
+// 後來才排除的 cookie 不在 drop-in 的清單裡（多一個名稱，更新時就會清除全站）：讀取器與寫入端自己看，網站用篩選器加了也一樣。
+expect_same( [ 'cookie', null, true ], [ $hit( $request, [ 'yith_wcmcs_currency' => 'USD' ], $config + [ 'deny_cookies' => Request::DENY_COOKIES ] ),
+    Request::writerPath( $request, [ 'yith_wcmcs_currency' => 'USD' ], $config + [ 'writer_cookies' => [ 'yith_' ] ] ),
+    is_array( Request::writerPath( $request, [ 'yith_other' => '1' ], $config + [ 'writer_cookies' => [ 'yith_' ] ] ) ) ], 'Leave a chosen currency to WordPress although the drop-in does not list its cookie' );
 foreach ( [ 'wordpress_logged_in_abc123', 'wordpress_sec_abc', 'wp-postpass_abc', 'comment_author_abc', 'comment_author_email_abc',
     'woocommerce_items_in_cart', 'woocommerce_cart_hash', 'ys_ec_session',
     'blc_products_wish_list', 'blc_products_compare_list', 'yith_wcwl_session_abc', 'woocs_current_currency', 'wmc_current_currency', 'yith_wcmcs_currency', 'trp_language', 'woo-share',
