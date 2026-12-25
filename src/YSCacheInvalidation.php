@@ -95,6 +95,10 @@ final class YSCacheInvalidation {
         // 登入時它們算可公開瀏覽，訪客打開卻是 404，所以不能靠文章類型的登記判斷。
         'cms_block', 'woodmart_layout', 'woodmart_slide', 'woodmart_sidebar', 'wd_popup', 'wd_floating_block', 'wd_custom_label', 'wd_product_tabs',
         'woodmart_size_guide', 'woodmart_woo_lv', 'woodmart_woo_fbt', 'wd_woo_discounts', 'wd_woo_est_del',
+        // 其他範本與規則：JetWooBuilder、JetThemeCore 的頁面範本、AnyWhere Elementor（範本、查詢與顯示條件）、Element Pack（佈景範本、自訂範本與
+        // 大型選單）、Tier Pricing Table 套用到許多商品的價格規則、Rank Math 的結構化資料範本（以 SQL 直接讀，快取標籤看不出來）。
+        'jet-woo-builder', 'jet-page-template', 'ae_global_templates', 'ae_preset_query', 'ae_preset_rule',
+        'bdt-template-builder', 'bdt-custom-template', 'ep_megamenu_content', 'tpt-global-rule', 'rank_math_schema',
         // 彈窗、投影片與表格：Popup Maker、Spectra、MetaSlider、TablePress。
         'popup', 'popup_theme', 'spectra-popup', 'ml-slider', 'ml-slide', 'tablepress_table',
         // 印在每一頁的程式碼與追蹤事件：WPCode、PixelYourSite。
@@ -231,10 +235,35 @@ final class YSCacheInvalidation {
         . '|element_manager|font_face_rules|adobe_fonts|sidebars)'
         . '|fusion_(?:options_[a-z]{2,3}(?:[_-][\w-]+)?|builder_settings)|sbg_sidebars|avada_(?:adobe_fonts_refresh_time|permalinks))\z/';
     /**
-     * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine 的自訂內容類型、
-     * YS Chat Widgets、YS CART 的品牌與 Avada 的關鍵 CSS（一筆可以用在整類頁面）。它們直接寫入，只能從 SQL 知道（tableWriting()）。
+     * 其他外掛以自己的方式存檔（AJAX、REST API、自己的表單）的設定：送到 options.php 的由 settingsPage() 知道，這些不經過那裡。與 PLUGIN_OPTIONS
+     * 相同，只算後台人員的變更。只列印在訪客頁面上、而且不會隨瀏覽後台或背景工作一直改寫的選項：ShortPixel 把設定與處理進度存在同一個選項，
+     * 所以不列。依序是 Crocoblock 各外掛、AnyWhere Elementor 與 Ele Custom Skin、Element Pack、Premium Addons、Login & Register Customizer、
+     * Woo Discount Rules、Tier Pricing Table、商品色塊與會員點數、Site Kit、Rank Math 的追蹤碼與 Matomo、Cookie 橫幅與年齡確認、
+     * CPT UI 與 Post Types Order、WP Armour（防垃圾訊息的欄位名稱，舊頁面送出的表單會被擋）、Really Simple Security 與 Smush 的延遲載入、
+     * Read Meter、DearFlip 與 WP Table Manager。
      */
-    private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_cct_\w+|ys_chat_widgets_settings|ys_ec_brands|awb_critical_css)\z/';
+    private const OTHER_OPTIONS = '/\A(?:jet-(?:elements|tabs|blog|blocks|woo-builder|woo-product-gallery|engine-maps)-settings|jet_elements_cache_generation'
+        . '|jet_woo_builder|jet_theme_core_settings|jet_(?:page_template|site)_conditions|jet_engine_(?:modules|glossaries_orders)|jet-engine-performance-tweaks|profile-builder'
+        . '|aep_modules|ae_pro_(?:gmap_api|generic_theme)|ecs_(?:active_modules|style_templates_v1)'
+        . '|element_pack_(?:active_modules|third_party_widget|elementor_extend|other_settings|api_settings)|ep_(?:custom_(?:css|js)(?:_2)?|excluded_pages)'
+        . '|pa_(?:save_settings|saved_features|maps_save_settings|site_custom_cursor)|elementor_use_mini_cart_template'
+        . '|xoo-el-(?:gl|sy|av)-options|xoo-easy-login-woocommerce-fields-options|xoo_aff_easy_login_woocommerce_fields'
+        . '|woo-discount-config-v2|awdr_(?:advanced_option_config_v2|compatibility)|advanced_woo_discount_rules_load_version'
+        . '|tpt_custom_table_columns|tier_pricing_table_quote_(?:global_settings|forms)|_tpt_role_tax_settings|woo_variation_swatches|wlr_settings'
+        . '|googlesitekit_(?:active_modules|consent_mode|conversion_tracking|(?:analytics-4|tagmanager|adsense|ads|sign-in-with-google|reader-revenue-manager)_settings)'
+        . '|rank_math_google_analytic_options|wp-piwik-(?:tracking|noscript)_code'
+        . '|nsc_bar_(?:bannersettings_json(?:_[\w-]+)?|activate_banner|shortcode_link_show_banner_text|cookie_name_nb)'
+        . '|age_gate_(?:restrictions|messages|advanced|content|appearance)'
+        . '|cptui_(?:post_types|taxonomies)|cpto_options|wpa_(?:field_name|disable_jquery)|rsssl_options|wp-smush-lazy_load'
+        . '|bsf_rt_(?:general|read_time|progress_bar)_settings|_dflip_settings|_wptm_global_config)\z/';
+    /**
+     * 沒有掛鉤的外掛存放內容的資料表（不含前綴）：Header Footer Code Manager、Insert PHP Code Snippet、JetEngine（自訂內容類型的資料；內容類型、
+     * 查詢、詞彙表與動態表格的定義；內容之間的關聯）、YS Chat Widgets、YS CART 的品牌、Avada 的關鍵 CSS（一筆可以用在整類頁面）、
+     * WP Loyalty Rules 的活動、獎勵與等級（顧客的點數在別的資料表），以及 WP Table Manager 的表格與圖表。它們直接寫入，只能從 SQL 知道
+     *（tableWriting()）。
+     */
+    private const PLUGIN_TABLES = '/\A(?:hfcm_scripts|xyz_ips_short_code|jet_(?:cct|rel)_\w+|jet_(?:post_types|taxonomies)|ys_chat_widgets_settings|ys_ec_brands'
+        . '|awb_critical_css|wlr_(?:earn_campaign|rewards|levels)|wptm_(?:tables|charts|styles|range_styles))\z/';
     /**
      * Rank Math 的轉址規則。只有設定頁存檔有掛鉤（rankMathRedirectSaved()）；清單上的啟用與還原、文章編輯頁的轉址與匯入都直接寫入
      *（tableWriting()），送出清除之前讀出剛生效的規則（rankMathRedirects()）。
@@ -471,6 +500,8 @@ final class YSCacheInvalidation {
             'fluent_snippets/snippet_created', 'fluent_snippets/snippet_updated', 'fluent_snippets/snippet_deleted',
             // Disable Comments 改了設定（通知頁面快取的掛鉤）；WP Table Builder 的表格由短碼印出，看不出放在哪些頁面。
             'disable_comments_purge_caches', 'wptb_after_table_save',
+            // Slider Revolution 存檔後看不出投影片放在哪裡，或放在共用的範本裡（知道是哪幾頁時見 sliderPages()）。
+            'revslider_purge_all',
         ] as $hook ) {
             add_action( $hook, [ $this, 'mark' ], 10, 0 );
         }
@@ -490,6 +521,7 @@ final class YSCacheInvalidation {
         // 給其他外掛用：清除指定的頁面，以及它們自己資料表裡、有自己網址的內容改變。整站的改變用上面的 ys_cache_content_changed。
         add_action( 'ys_cache_purge_urls', [ $this, 'urlsGiven' ] );
         add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ], 10, 2 );
+        add_action( 'revslider_purge_posts', [ $this, 'sliderPages' ] );
         // 轉址規則：Rank Math 與 Redirection。
         add_action( 'rank_math/redirection/saved', [ $this, 'rankMathRedirectSaved' ], 10, 2 );
         // Rank Math Pro 依排程啟用：ALTERNATE_WP_CRON 在瀏覽前台的請求裡執行排程，那裡不接下面的 query 篩選器。
@@ -668,6 +700,16 @@ final class YSCacheInvalidation {
         foreach ( is_array( $ids ) ? $ids : [ $ids ] as $id ) {
             if ( is_numeric( $id ) && (int) $id > 0 ) {
                 $this->buttons[ (int) $id ] = true;
+            }
+        }
+    }
+
+    /** Slider Revolution 儲存或刪除投影片後，自己找出放了它的文章（一組編號，最多 100 篇），通知快取外掛清除。 */
+    public function sliderPages( $ids = [] ): void {
+        foreach ( is_array( $ids ) ? $ids : [] as $id ) {
+            $post = is_numeric( $id ) && (int) $id > 0 ? get_post( (int) $id ) : null;
+            if ( $post instanceof \WP_Post && $this->publicPost( $post ) ) {
+                $this->postChanged( $post, 0 );
             }
         }
     }
@@ -2423,20 +2465,22 @@ final class YSCacheInvalidation {
             in_array( $option, self::APPEARANCE_OPTIONS, true ) || in_array( $option, self::WOO_OPTIONS, true )
             || in_array( $option, self::TRANSLATEPRESS_OPTIONS, true ) || $option === self::POLYLANG_OPTION || in_array( $option, self::CLOSED_SITE_OPTIONS, true )
             || in_array( $option, self::YS_CART_OPTIONS, true ) || ( $option === self::YS_CART_CATALOG && self::ysCartCatalogRequest() )
-            || ( ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 || preg_match( self::BUILDER_OPTIONS, $option ) === 1 || self::settingsPage( $option ) ) && self::editing() ) ) ) {
+            || ( ( preg_match( self::PLUGIN_OPTIONS, $option ) === 1 || preg_match( self::BUILDER_OPTIONS, $option ) === 1
+                || preg_match( self::OTHER_OPTIONS, $option ) === 1 || self::settingsPage( $option ) ) && self::editing() ) ) ) {
             $this->mark( $option );
         }
     }
 
     /**
      * 外掛或佈景的設定頁送到 wp-admin/options.php，改的是用 register_setting() 登記在那一組裡的選項。同一個請求順便寫下的暫存、排程與紀錄
-     * 不在那一組，WordPress 自己的設定也不在這份名單（見 APPEARANCE_OPTIONS）。
+     * 不在那一組，WordPress 自己的設定也不在這份名單（見 APPEARANCE_OPTIONS）。固定網址頁送給自己，不寫是哪一組，永遠是 permalink。
      */
     private static function settingsPage( string $option ): bool {
         // phpcs:disable WordPress.Security.NonceVerification.Missing -- 只看是哪一組設定，options.php 寫入之前已經驗證 nonce 與權限。
-        $group = $_POST['option_page'] ?? null;
+        $page = $GLOBALS['pagenow'] ?? '';
+        $group = $page === 'options-permalink.php' ? 'permalink' : ( $page === 'options.php' && ( $_POST['action'] ?? '' ) === 'update' ? $_POST['option_page'] ?? null : null );
         $options = is_string( $group ) ? $GLOBALS['new_allowed_options'][ $group ] ?? null : null;
-        return ( $GLOBALS['pagenow'] ?? '' ) === 'options.php' && ( $_POST['action'] ?? '' ) === 'update' && is_array( $options ) && in_array( $option, $options, true );
+        return is_array( $options ) && in_array( $option, $options, true );
         // phpcs:enable
     }
 

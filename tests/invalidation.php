@@ -853,6 +853,8 @@ foreach ( [
     'fusion_tb_layout', 'fusion_tb_section', 'fusion_element', 'fusion_form', 'fusion_icons', 'awb_off_canvas', 'slide', 'themefusion_elastic',
     'ct_product_tab', 'ct_size_guide', 'bricks_fonts', 'woodmart_layout', 'woodmart_slide', 'woodmart_sidebar', 'wd_popup', 'wd_floating_block',
     'wd_custom_label', 'wd_product_tabs', 'woodmart_size_guide', 'woodmart_woo_lv', 'woodmart_woo_fbt', 'wd_woo_discounts', 'wd_woo_est_del',
+    'jet-woo-builder', 'jet-page-template', 'ae_global_templates', 'ae_preset_query', 'ae_preset_rule', 'bdt-template-builder', 'bdt-custom-template',
+    'ep_megamenu_content', 'tpt-global-rule', 'rank_math_schema',
 ] as $type ) {
     $form = new WP_Post( 27, $type, 'publish', 0, 'contact' );
     $draftForm = new WP_Post( 27, $type, 'draft', 0, 'contact' );
@@ -1277,6 +1279,17 @@ expect_scoped( urls( '/blog/hello/', '/', '/blog/', '/author/3/', '/2026/', '/20
 expect_scoped( $pageUrls, 'transition_post_status', 'trash', 'publish', $page );
 expect_scoped( $pageUrls, 'deleted_post', $page->ID, $page );
 expect_scoped( $newsUrls, 'before_delete_post', $news->ID, $news );
+// Slider Revolution 儲存或刪除投影片後，自己找出放了它的頁面通知快取外掛；看不出放在哪裡、放在共用的範本裡或超過 100 頁時通知整站。
+expect_global( 'revslider_purge_all' );
+request();
+fire( 'revslider_purge_posts', [ $page->ID, (string) $news->ID, 999, 'x', [], $draft->ID ] );
+fire( 'shutdown' );
+assert_count( 0, 'a slider on two pages does not purge the site' );
+assert_scoped( [ array_values( array_unique( [ ...$pageUrls, ...$newsUrls ] ) ) ], 'the pages with the slider' );
+foreach ( [ [], null, 'x', [ 0 ], [ 999 ] ] as $given ) {
+    expect_nothing( 'revslider_purge_posts', $given );
+}
+expect_nothing( 'revslider_purge_posts' );
 expect_scoped( $newsUrls, 'wp_after_insert_post', $news->ID, $news, true, $news );
 expect_scoped( $productUrls, 'wp_after_insert_post', $product->ID, $product, true, $product );
 expect_scoped( $productUrls, 'wp_after_insert_post', $variation->ID, $variation, true, $variation );

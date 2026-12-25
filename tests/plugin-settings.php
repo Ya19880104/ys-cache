@@ -320,6 +320,45 @@ namespace {
     ] as $option ) {
         expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ) ), 'Not a setting of the pages: ' . $option );
     }
+    // 其他外掛以自己的方式存檔（AJAX、REST API、自己的表單）的設定，不經過 options.php：小工具的開關、按鈕與價格的樣式、橫幅、追蹤碼、內容類型。
+    foreach ( [
+        'jet-elements-settings', 'jet_elements_cache_generation', 'jet-tabs-settings', 'jet-blog-settings', 'jet-blocks-settings', 'jet-woo-builder-settings',
+        'jet_woo_builder', 'jet-woo-product-gallery-settings', 'jet_theme_core_settings', 'jet_page_template_conditions', 'jet_site_conditions',
+        'jet_engine_modules', 'jet-engine-maps-settings', 'jet-engine-performance-tweaks', 'jet_engine_glossaries_orders', 'profile-builder',
+        'aep_modules', 'ae_pro_gmap_api', 'ae_pro_generic_theme', 'ecs_active_modules', 'ecs_style_templates_v1',
+        'element_pack_active_modules', 'element_pack_third_party_widget', 'element_pack_elementor_extend', 'element_pack_other_settings',
+        'element_pack_api_settings', 'ep_custom_css', 'ep_custom_js', 'ep_custom_css_2', 'ep_custom_js_2', 'ep_excluded_pages',
+        'pa_save_settings', 'pa_saved_features', 'pa_maps_save_settings', 'pa_site_custom_cursor', 'elementor_use_mini_cart_template',
+        'xoo-el-gl-options', 'xoo-el-sy-options', 'xoo-el-av-options', 'xoo-easy-login-woocommerce-fields-options', 'xoo_aff_easy_login_woocommerce_fields',
+        'woo-discount-config-v2', 'awdr_advanced_option_config_v2', 'awdr_compatibility', 'advanced_woo_discount_rules_load_version',
+        'tpt_custom_table_columns', 'tier_pricing_table_quote_global_settings', 'tier_pricing_table_quote_forms', '_tpt_role_tax_settings',
+        'woo_variation_swatches', 'wlr_settings',
+        'googlesitekit_active_modules', 'googlesitekit_consent_mode', 'googlesitekit_conversion_tracking', 'googlesitekit_analytics-4_settings',
+        'googlesitekit_tagmanager_settings', 'googlesitekit_adsense_settings', 'googlesitekit_ads_settings', 'googlesitekit_sign-in-with-google_settings',
+        'googlesitekit_reader-revenue-manager_settings', 'rank_math_google_analytic_options', 'wp-piwik-tracking_code', 'wp-piwik-noscript_code',
+        'nsc_bar_bannersettings_json', 'nsc_bar_activate_banner', 'nsc_bar_shortcode_link_show_banner_text', 'nsc_bar_cookie_name_nb',
+        'age_gate_restrictions', 'age_gate_messages', 'age_gate_advanced', 'age_gate_content', 'age_gate_appearance',
+        'cptui_post_types', 'cptui_taxonomies', 'cpto_options', 'wpa_field_name', 'wpa_disable_jquery', 'rsssl_options', 'wp-smush-lazy_load',
+        'bsf_rt_general_settings', 'bsf_rt_read_time_settings', 'bsf_rt_progress_bar_settings', '_dflip_settings', '_wptm_global_config',
+    ] as $option ) {
+        foreach ( [ 'added_option' => [ $option, [ 1 ] ], 'updated_option' => [ $option, [ 1 ], [ 2 ] ], 'deleted_option' => [ $option ] ] as $hook => $arguments ) {
+            expect_same( $site, changed( static fn () => fire( $hook, ...$arguments ) ), $hook . ' ' . $option );
+        }
+        foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
+            expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ), $who ), $who . ' writes ' . $option );
+        }
+    }
+    // 同一批外掛自己記的進度、統計、提示與授權，以及只在後台、結帳或排程用到的。
+    foreach ( [
+        'jet-engine-misc-settings', 'jet_elements_download_button_hashes', 'jet_elements_unique_id', 'jet_woo_builder_wc_fields_7', 'ecs_drb_binding_index',
+        'element_pack_license_key', 'element_pack_activation_source', 'pa_mc_layout', 'xoo-el-settings-init', 'xoo_tracking_consent_easy-login-woocommerce',
+        'wdr_on_sale_list', 'tpt_plugin_activation_timestamp', 'woo_variation_swatches_do_activate_redirect', 'wlr_new_rewards_section_enabled',
+        'googlesitekit_credentials', 'googlesitekit_has_connected_admins', 'googlesitekit_analytics-4_audience_settings', 'googlesitekit_search-console_settings',
+        'wp-piwik-last_tracking_code_update', 'nsc_bar_first_activation', 'nsc_bar_intern_notice_review_later', 'age_gate_version', 'age_gate_access', 'wpa_stats',
+        'wp-smush-settings', 'spio_settings', 'bsf_rt_saved_msg', 'dflip_showratingdiv', 'wptm_tables_convert', 'ae_pro_template_debug',
+    ] as $option ) {
+        expect_same( $nothing, changed( static fn () => fire( 'updated_option', $option, [ 1 ], [ 2 ] ) ), 'Not a setting of the pages: ' . $option );
+    }
     // Blocksy 重做自己的 CSS：啟用擴充、換字體、主選單的彈出設定、重設外觀。佈景更新後，前台的每個請求都重做一次，直到有人進後台。
     $rebuild = static fn () => fire( 'blocksy:dynamic-css:refresh-caches' );
     expect_same( $site, changed( $rebuild ), 'Blocksy rebuilds its CSS' );
@@ -410,6 +449,20 @@ namespace {
     ] as $what => $case ) {
         expect_same( $nothing, changed( $saves( ...$case ) ), 'A settings page: ' . $what );
     }
+    // 固定網址頁（options-permalink.php）送給自己，不寫是哪一組：外掛登記在 permalink 那一組的，例如各種文章類型的網址結構。
+    $permalinks = [ 'page' => 'options-permalink.php', 'allowed' => [ 'permalink' => [ 'book_structure', 'no_taxonomy_structure' ], 'media' => [ 'default_picture' ] ] ];
+    expect_same( $site, changed( $saves( null, 'book_structure', 'updated_option', $permalinks ) ), 'The permalinks page: the addresses of a post type' );
+    expect_same( $site, changed( $saves( 'media', 'no_taxonomy_structure', 'added_option', $permalinks ) ), 'The permalinks page: always its own group' );
+    foreach ( [ 'visitor', 'browsing', 'cron' ] as $who ) {
+        expect_same( $nothing, changed( $saves( null, 'book_structure', 'updated_option', $permalinks ), $who ), 'The permalinks page: ' . $who );
+    }
+    foreach ( [
+        'the rules' => [ null, 'rewrite_rules', 'updated_option', $permalinks ], 'an option of another group' => [ 'media', 'default_picture', 'updated_option', $permalinks ],
+        'another page' => [ null, 'book_structure', 'updated_option', [ 'page' => 'edit.php' ] + $permalinks ],
+        'no group' => [ null, 'book_structure', 'updated_option', [ 'allowed' => [] ] + $permalinks ],
+    ] as $what => $case ) {
+        expect_same( $nothing, changed( $saves( ...$case ) ), 'The permalinks page: ' . $what );
+    }
     unset( $GLOBALS['pagenow'], $GLOBALS['allowed_options'], $GLOBALS['new_allowed_options'] );
     expect_same( $nothing, changed( static fn () => fire( 'updated_option', 'cookie_bar', 'a', 'b' ) ), 'A request that is not a page of WordPress' );
     // WordPress 自己的設定：不讓搜尋引擎索引（每一頁的 robots）與隱私權政策頁（頁尾的連結）。
@@ -434,6 +487,11 @@ namespace {
         "UPDATE `wp7_jet_cct_annual_reports` SET `year` = '2026' WHERE `_ID` = 4", "INSERT INTO `wp7_jet_cct_shareholders` (`name`) VALUES ('x')",
         "UPDATE `wp7_ys_ec_brands` SET `name` = 'Soap House' WHERE `id` = 2",
         "INSERT INTO `wp7_awb_critical_css` (`css_key`) VALUES ('homepage')", 'DELETE FROM wp7_awb_critical_css WHERE id IN (3,4)',
+        // JetEngine：內容類型、查詢、詞彙表與動態表格的定義，以及內容之間的關聯。WP Loyalty Rules 的活動、獎勵與等級。WP Table Manager 的表格。
+        "UPDATE `wp7_jet_post_types` SET `status` = 'query' WHERE `id` = 4", 'DELETE FROM `wp7_jet_taxonomies` WHERE `id` = 4',
+        'INSERT INTO `wp7_jet_rel_default` (`parent_object_id`) VALUES (3)', 'DELETE FROM `wp7_jet_rel_12_meta` WHERE `rel_id` = 12',
+        "UPDATE `wp7_wlr_earn_campaign` SET `active` = '1' WHERE `id` = 2", "INSERT INTO `wp7_wlr_rewards` (`name`) VALUES ('x')", 'DELETE FROM `wp7_wlr_levels` WHERE `id` = 2',
+        'UPDATE wp7_wptm_tables SET title = 1 WHERE id = 3', 'INSERT INTO wp7_wptm_charts (id_table) VALUES (3)', 'insert into wp7_wptm_range_styles (id_table) values (3)',
     ] as $query ) {
         expect_same( $site, changed( $write( $query ) ), 'Written by an editor: ' . $query );
         expect_same( $nothing, changed( $write( $query ), 'visitor' ), 'Written by a visitor: ' . $query );
@@ -442,7 +500,8 @@ namespace {
         'SELECT * FROM `wp7_hfcm_scripts`', "UPDATE `wp7_posts` SET post_title = 'hfcm_scripts'", "INSERT INTO `wp7_postmeta` (`a`) VALUES ('UPDATE wp7_hfcm_scripts SET a = 1')",
         "SELECT 'UPDATE wp7_hfcm_scripts SET a = 1'", "UPDATE `wp8_hfcm_scripts` SET `status` = 'active'", "UPDATE `hfcm_scripts` SET `status` = 'active'",
         'UPDATE `wp7_hfcm_scripts_log` SET a = 1', 'UPDATE `wp7_old_hfcm_scripts` SET a = 1', 'UPDATE `wp7_jet_cct_` SET a = 1', 'SHOW TABLES LIKE "wp7_hfcm_scripts"', '',
-        "UPDATE `wp7_ys_ec_orders` SET `status` = 'paid'", 'INSERT INTO `wp7_ys_ec_product_brands` (`product_id`) VALUES (31)',
+        'INSERT INTO `wp7_wlr_earn_campaign_transaction` (`points`) VALUES (5)', 'UPDATE `wp7_wlr_users` SET `points` = 5', 'UPDATE `wp7_wptm_categories` SET lft = 2',
+        'UPDATE `wp7_jet_post_types_old` SET a = 1', 'INSERT INTO `wp7_jet_smart_filters_indexer` (`a`) VALUES (1)', "UPDATE `wp7_ys_ec_orders` SET `status` = 'paid'", 'INSERT INTO `wp7_ys_ec_product_brands` (`product_id`) VALUES (31)',
     ] as $query ) {
         expect_same( $nothing, changed( $write( $query ) ), 'Not a change: ' . $query );
     }
