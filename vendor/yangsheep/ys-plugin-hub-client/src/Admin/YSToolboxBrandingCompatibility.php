@@ -24,13 +24,30 @@ final class YSToolboxBrandingCompatibility {
      * blocksy 2.0.8 載入檔呼叫的入口：只註冊名稱校正（重複呼叫不會多註冊）。
      */
     public static function register(): void {
-        YSToolboxLabelPass::register();
+        if ( self::has_label_pass() ) {
+            YSToolboxLabelPass::register();
+        }
     }
 
     /**
      * 與 blocksy 2.0.8 同名的公開方法，行為改成名稱校正。
      */
     public static function normalize_label(): void {
-        YSToolboxLabelPass::apply();
+        if ( self::has_label_pass() ) {
+            YSToolboxLabelPass::apply();
+        }
+    }
+
+    /**
+     * 更新外掛之後的一兩秒，OPcache 可能還在用 2.0.8 的主檔，卻已經載入新的這一支：主檔不知道 YSToolboxLabelPass，
+     * 由這裡載入，才不會每個頁面都是找不到類別的致命錯誤。
+     */
+    private static function has_label_pass(): bool {
+        $file = __DIR__ . '/YSToolboxLabelPass.php';
+        if ( ! class_exists( YSToolboxLabelPass::class, false ) && file_exists( $file ) ) {
+            require_once $file;
+        }
+
+        return class_exists( YSToolboxLabelPass::class, false );
     }
 }
