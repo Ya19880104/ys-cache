@@ -17,15 +17,19 @@ namespace YangSheep\Cache {
     }
 
     final class YSCache {
-        /** 測試替身：$GLOBALS['unreadable'] 是這次請求讀不到設定，與 YS CACHE 相同，settings() 給的是預設值。 */
+        /** 測試替身：$GLOBALS['unreadable'] 是這次請求讀不到設定，settings() 給的是預設值；'at first' 是 knownSettings() 再讀一次就讀到了。 */
         public static function settings( bool $fresh = false ): array {
             $GLOBALS['fresh_reads'] += (int) $fresh;
             return $GLOBALS['unreadable'] ? [ 'providers' => [], 'auto_purge' => true, 'enabled' => false ] :
                 [ 'providers' => $GLOBALS['provider_settings'], 'auto_purge' => $GLOBALS['master_auto_purge'], 'enabled' => $GLOBALS['local_cache'] ];
         }
 
-        public static function knownSettings(): ?array {
-            return $GLOBALS['unreadable'] ? null : self::settings();
+        public static function knownSettings( bool $fresh = false ): ?array {
+            if ( $GLOBALS['unreadable'] === 'at first' ) {
+                $GLOBALS['unreadable'] = false;
+            }
+            $settings = self::settings( $fresh );
+            return $GLOBALS['unreadable'] ? null : $settings;
         }
 
         public static function purgeStockPages( array $urls, array $providers ): array {
@@ -326,6 +330,12 @@ namespace {
     $unreadable = false;
     run_worker();
     verify( $dispatched === [ 'mutation-1' ] && ! pending(), 'the kept purge runs once the settings can be read' );
+    $settings = prepare_fixture();
+    $responses = [ [ 'status' => 'ok', 'http' => 204 ] ];
+    content_change( $settings );
+    $unreadable = 'at first';
+    run_worker();
+    verify( $dispatched === [ 'mutation-1' ] && ! pending(), 'settings that can be read the second time are the ones the purge is checked against' );
 
     $settings = prepare_fixture();
     $responses = [ [ 'status' => 'error', 'http' => 403 ] ];

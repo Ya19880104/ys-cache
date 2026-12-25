@@ -522,7 +522,7 @@ namespace {
 
     // 讀不到設定（資料庫忙、連線剛好斷掉）不是「還沒有設定」，這時手上的是預設值：照它存檔，沒送的設定（CDN 金鑰、排除規則）就不見了；
     // 照它檢查 drop-in，這一個請求就把整站的提前快取關掉。
-    expect_same( [ true, true ], [ YSCache::save( [ 'enabled' => true, 'exclude_paths' => '/private/', 'providers' => [ 'cdn' => [ $layer ] ] ] ), YSCacheEarly::owned() ], 'settings that must not get lost' );
+    expect_same( [ true, true ], [ YSCache::save( [ 'enabled' => true, 'exclude_paths' => '/private/', 'always_purge' => '/news/', 'providers' => [ 'cdn' => [ $layer ] ] ] ), YSCacheEarly::owned() ], 'settings that must not get lost' );
     $stored = $wpdb->rows['settings'];
     $pages = epoch();
     // 一個新的請求：還沒有讀過設定，接下來 $failing 次讀取失敗（問「有沒有存過設定」的查詢也算）。
@@ -574,6 +574,78 @@ namespace {
     YSCacheAdmin::render();
     $page = (string) ob_get_clean();
     expect_same( [ false, true ], [ str_contains( $page, '<form' ), str_contains( $page, 'could not be read' ) ], 'the settings page shows no form with defaults that could be saved' );
+    // 別的請求剛改了設定：背景工作要的是現在存著的。
+    $request( 0 );
+    YSCache::settings();
+    $wpdb->rows['settings'] = json_encode( [ 'exclude_paths' => '/other/' ] + json_decode( $stored, true ) );
+    expect_same( [ '/private/', '/other/' ], [ YSCache::knownSettings()['exclude_paths'], YSCache::knownSettings( true )['exclude_paths'] ], 'settings that another request has changed are read again when asked for' );
+    $wpdb->rows['settings'] = $stored;
+    // 請求開始時讀不到、後來讀得到：要改寫或清除之前再讀一次，照存著的設定做，不是照手上的預設值。
+    $soap = home_url( '/soap/' );
+    $group = static fn (): ?array => YSCacheEarlyStore::snapshot( YSCacheEarly::directory(), '/soap/' );
+    $late = static function () use ( $request ): void {
+        $request( 2 );
+        expect_same( '', YSCache::settings()['exclude_paths'], 'the first read of this request fails' );
+    };
+    $late();
+    $response = endpoint( [ YSCacheAdmin::class, 'save' ], [ 'settings' => addslashes( json_encode( [ 'upkeep_hour' => 3 ] ) ) ] );
+    expect_same( [ true, 'Settings saved. Cached pages were kept.', '/private/', $pages ], [ $response->ok, $response->data['message'], YSCache::settings( true )['exclude_paths'], epoch() ],
+        'read again: the settings page compares with the stored settings' );
+    $wpdb->rows['settings'] = $stored;
+    $late();
+    expect_same( [ '/news/' ], YSCache::alwaysPurgePaths(), 'read again: the pages that are always purged' );
+    $late();
+    unset( $wpdb->rows['stock_purge_pending'] );
+    $old = $group();
+    expect_same( [ true, true, $pages, [ $soap ] ], [ YSCache::instance()->invalidateStockOnChange( [ $soap ], true ), $group() !== $old, epoch(), array_keys( json_decode( $wpdb->rows['stock_purge_pending'] ?? '[]', true )['urls'] ?? [] ) ],
+        'read again: a changed page is cleared alone, and the CDN gets its job' );
+    $wpdb->rows['settings'] = json_encode( [ 'auto_purge' => false ] + json_decode( $stored, true ) );
+    $late();
+    $changed();
+    $GLOBALS['http'] = [];
+    $mark( 42, 'added_post_meta' );
+    expect_same( [ [ true, false, false ], [ [ 'files' => [ home_url( '/members/' ) ] ] ] ], [ $changed(), $GLOBALS['http'] ], 'read again: a page marked “never cache” is cleared at once when automatic purges are off' );
+    $wpdb->rows['settings'] = $stored;
+
+    // 一直讀不到：不知道有哪些層，也不知道「永遠清除」的清單，自己的頁面全部清掉。讀取器留著，不清的話舊的價格與庫存會一直送到到期。
+    foreach ( [
+        'a changed page' => [ 'unreadable', static fn (): bool => YSCache::instance()->invalidateStockOnChange( [ $soap ], true ) ],
+        'a sold product' => [ 'unreadable', static fn (): bool => YSCache::instance()->invalidateStockOnChange( [ $soap ] ) ],
+        'a change of the whole site' => [ 'updated_option blogname', static function (): bool {
+            YSCache::instance()->invalidateOnChange( 'updated_option blogname' );
+            return false;
+        } ],
+    ] as $label => [ $expected, $act ] ) {
+        $request( -1 );
+        $pages = epoch();
+        $answer = null;
+        expect_same( $expected, $reason( static function () use ( $act, &$answer ): void {
+            $answer = $act();
+        } ), 'The reason, settings that cannot be read: ' . $label );
+        expect_same( [ false, true, true ], [ $answer, epoch() !== $pages, YSCacheEarly::owned() ], 'all own pages are cleared, and the reader stays: ' . $label );
+    }
+    // 按鈕與命令：自己的頁面照樣清掉，並說明其他層還沒有清。只清自己的頁面、OPcache、物件快取時用不到設定，不必說。
+    $told = static fn ( array $results ): array => array_map( static fn ( array $result ): string => $result['layer'] . ' ' . $result['status']
+        . ( str_contains( $result['message'], 'could not be read' ) ? ', could not be read' : '' ), $results );
+    $unread = 'YS CACHE error, could not be read';
+    foreach ( [
+        'all' => [ [ 'YS CACHE ok', $unread ], true ],
+        'cdn' => [ [ 'YS CACHE ok', $unread ], true ],
+        'local' => [ [ 'YS CACHE ok' ], true ],
+        'opcache' => [ [ 'OPcache ok' ], false ],
+        'object' => [ [ 'Object cache skipped' ], false ],
+    ] as $scope => $expected ) {
+        $request( -1 );
+        $pages = epoch();
+        $GLOBALS['cleared'] = [];
+        expect_same( $expected, [ $told( YSCache::purge( $scope ) ), epoch() !== $pages ], 'Purging without readable settings: ' . $scope );
+    }
+    foreach ( [ 'this page' => [ true, [ 'YS CACHE ok', $unread ] ], 'only the own copy' => [ false, [ 'YS CACHE ok' ] ] ] as $label => [ $outer, $expected ] ) {
+        $request( -1 );
+        $pages = epoch();
+        $old = $group();
+        expect_same( [ $expected, true, $pages ], [ $told( YSCache::purgePage( $soap, $outer ) ), $group() !== $old, epoch() ], 'Purging one page without readable settings: ' . $label );
+    }
     // 停用外掛：讀取器照樣卸下，設定留著。
     $request( -1 );
     expect_same( [ false, $stored, false ], [ YSCache::disable(), $wpdb->rows['settings'], YSCacheEarly::owned() ], 'switching the plugin off removes the reader and keeps the settings' );

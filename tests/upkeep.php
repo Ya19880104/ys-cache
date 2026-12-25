@@ -142,7 +142,12 @@ namespace YangSheep\Cache\Database {
     final class YSCacheSettingsRepo {
         public static function get(): array {
             $GLOBALS['log'][] = 'read settings';
-            return \YangSheep\Cache\YSCache::$settings;
+            return self::readable() ? \YangSheep\Cache\YSCache::$settings : [];
+        }
+
+        /** $GLOBALS['unreadable']：這次讀不到設定，get() 給的是預設值。 */
+        public static function readable(): bool {
+            return empty( $GLOBALS['unreadable'] );
         }
     }
 }
@@ -633,6 +638,16 @@ namespace {
         fresh( [ 'opcache_upkeep' => 'off' ] );
         $GLOBALS['opcache'] = opcache( true );
         expect_same( [], visit( '2026-12-24 05:00' ), 'off' );
+        // 這次讀不到設定：手上是預設值（滿了就清），網站卻可能把整理關掉了。不清也不記，讓之後的請求再檢查。
+        foreach ( [ 'off' => [], 'full' => [ ...FLUSH, ...RESET ] ] as $mode => $cleaned ) {
+            fresh( [ 'opcache_upkeep' => $mode, 'object_upkeep' => $mode ] );
+            $GLOBALS['opcache'] = opcache( true );
+            redis( 300 );
+            $GLOBALS['unreadable'] = true;
+            expect_same( [ [], false ], [ visit( '2026-12-24 05:00' ), isset( $GLOBALS['database'][ YSCacheUpkeep::OPTION ] ) ], 'nothing is cleaned while the settings cannot be read: ' . $mode );
+            unset( $GLOBALS['unreadable'] );
+            expect_same( $cleaned, visit( '2026-12-24 05:01' ), 'the next check knows the settings: ' . $mode );
+        }
 
         // 主機不讓 PHP 讀或重設 OPcache，或 OPcache 正在重來。
         foreach ( [ [ 'opcache_get_status' ], [ 'opcache_reset' ] ] as $missing ) {

@@ -275,6 +275,7 @@ namespace {
         [ 'content', 'user', 1, '2026-12-24 07:44 — content changed, and this site can only be purged as a whole (signed-in user)' ],
         [ 'pages', 'cron', 1, '2026-12-24 07:44 — too many pages were purged one by one (WP-Cron)' ],
         [ 'folder', 'cli', 1, '2026-12-24 07:44 — a single page could not be purged in the cache folder (command line)' ],
+        [ 'unreadable', 'visitor', 1, '2026-12-24 07:44 — content changed while the YS CACHE settings could not be read from the database (request without sign-in)' ],
         [ 'everywhere popup faq', 'user', 1, '2026-12-24 07:44 — content that most pages show changed: popup faq (signed-in user)' ],
         [ '', 'visitor', 1, '2026-12-24 07:44 — unknown (request without sign-in)' ],
         [ 'a', 'something new', 1, '2026-12-24 07:44 — a (something new)' ],

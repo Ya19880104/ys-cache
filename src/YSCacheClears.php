@@ -104,6 +104,7 @@ final class YSCacheClears {
             'content'    => __( 'content changed, and this site can only be purged as a whole', 'ys-cache' ),
             'pages'      => __( 'too many pages were purged one by one', 'ys-cache' ),
             'folder'     => __( 'a single page could not be purged in the cache folder', 'ys-cache' ),
+            'unreadable' => __( 'content changed while the YS CACHE settings could not be read from the database', 'ys-cache' ),
             ''           => __( 'unknown', 'ys-cache' ),
         ];
         $sources = [

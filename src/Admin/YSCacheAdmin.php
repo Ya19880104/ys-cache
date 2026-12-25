@@ -65,9 +65,9 @@ final class YSCacheAdmin {
         if ( ! current_user_can( 'manage_options' ) ) {
             return;
         }
-        $settings = YSCache::settings();
         // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache（save() 也是）。
-        if ( is_callable( [ YSCache::class, 'knownSettings' ] ) && YSCache::knownSettings() === null ) {
+        $settings = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings() : YSCache::settings();
+        if ( $settings === null ) {
             // 存檔會送出畫面上的每一項：畫面上只有預設值時，不能讓人存下。
             echo '<div class="wrap"><h1>' . esc_html( __( 'Cache Management', 'ys-cache' ) ) . '</h1><div class="notice notice-error"><p>'
                 . esc_html( __( 'The settings could not be read from the database. The form is not shown, because saving it now would replace your settings with the defaults. Reload this page. If this message stays, deactivate YS CACHE and activate it again.', 'ys-cache' ) )
@@ -216,9 +216,9 @@ final class YSCacheAdmin {
         if ( $alwaysPurge['errors'] !== [] ) {
             wp_send_json_error( [ 'message' => self::alwaysPurgeError( $alwaysPurge['errors'][0] ) ], 400 );
         }
-        $before = YSCache::settings();
-        if ( is_callable( [ YSCache::class, 'knownSettings' ] ) && YSCache::knownSettings() === null ) {
-            wp_send_json_error( [ 'message' => __( 'The YS CACHE settings could not be read from the database, so nothing was changed. Try again in a moment.', 'ys-cache' ) ], 503 );
+        $before = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings() : YSCache::settings();
+        if ( $before === null ) {
+            wp_send_json_error( [ 'message' => __( 'The YS CACHE settings could not be read from the database. Try again in a moment.', 'ys-cache' ) ], 503 );
         }
         $candidate = YSCacheProviders::sanitize( (array) ( $settings['providers'] ?? $before['providers'] ), $before['providers'] );
         $candidateSettings = [ 'providers' => $candidate ];

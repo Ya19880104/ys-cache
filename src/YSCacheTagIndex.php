@@ -226,7 +226,13 @@ final class YSCacheTagIndex {
      * 它開始之後才記下的變更才不會沒有人處理。
      */
     public static function run(): void {
-        $settings = YSCache::settings();
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。
+        $settings = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings() : YSCache::settings();
+        if ( $settings === null ) {
+            // 這次讀不到設定：變更都還在，晚一點再來。沒有 CDN 的網站沒有復原的排程（recover()）。
+            self::schedule( self::INTERVAL );
+            return;
+        }
         $directory = self::wanted( $settings ) ? YSCacheStorage::directory() : '';
         if ( $directory !== '' && self::locked( $directory, self::RUN_LOCK, static fn (): bool => self::purge( $directory, $settings ), 0.0 ) !== false ) {
             self::schedule( self::INTERVAL );

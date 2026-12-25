@@ -180,9 +180,9 @@ final class YSCacheEnhancePurge {
         if ( empty( $pending['change'] ) ) {
             return;
         }
-        $settings = YSCache::settings( true );
         // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。
-        if ( is_callable( [ YSCache::class, 'knownSettings' ] ) && YSCache::knownSettings() === null ) {
+        $settings = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings( true ) : YSCache::settings( true );
+        if ( $settings === null ) {
             // 這次讀不到設定：工作留著，晚一點再做。預設值裡沒有 CDN，照它判斷會把工作刪掉，CDN 就一直送出舊頁面。
             self::schedule( time() + self::COALESCE_SECONDS );
             return;

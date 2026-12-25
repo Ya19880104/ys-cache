@@ -3,15 +3,18 @@
 namespace YangSheep\Cache {
     final class YSCache
     {
-        /** 測試替身：$GLOBALS['unreadable'] 是資料庫讀不到設定，與 YS CACHE 相同，settings() 給的是預設值。 */
+        /** 測試替身：$GLOBALS['unreadable'] 是資料庫讀不到設定，settings() 給的是預設值；'at first' 是 knownSettings() 再讀一次就讀到了。 */
         public static function settings(bool $fresh = false): array
         {
             return empty($GLOBALS['unreadable']) ? $GLOBALS['cache_settings'] : ['enabled' => false];
         }
 
-        public static function knownSettings(): ?array
+        public static function knownSettings(bool $fresh = false): ?array
         {
-            return empty($GLOBALS['unreadable']) ? self::settings() : null;
+            if (($GLOBALS['unreadable'] ?? false) === 'at first') {
+                $GLOBALS['unreadable'] = false;
+            }
+            return empty($GLOBALS['unreadable']) ? self::settings($fresh) : null;
         }
 
         public static function enable(array $settings, ?string $migrationId = null): bool
@@ -475,6 +478,25 @@ namespace {
     do_action(RECOVERY_EVENT);
     verify(!is_plugin_active(SOURCE_PLUGIN_FILE) && is_plugin_active(CORE_FILE) && !YSCacheImport::pending(), 'recovery recognizes a committed migration');
 
+    // 讀不到 YS CACHE 的設定：看不出移轉完成了沒有。這時還原，兩個快取外掛就同時開著。一分鐘後再看。
+    foreach (['a committed migration' => true, 'a failed switch' => false] as $label => $committed) {
+        fixture();
+        $can_enable = false;
+        YSCacheImport::migrate();
+        $record = YSCacheMigrationState::read('restore');
+        $cache_settings = ['enabled' => $committed, 'rocket_migration_id' => $record['migration_id']];
+        fresh_request();
+        $cron = [];
+        $GLOBALS['unreadable'] = true;
+        do_action(RECOVERY_EVENT);
+        $GLOBALS['unreadable'] = false;
+        verify(!is_plugin_active(SOURCE_PLUGIN_FILE) && YSCacheImport::pending() && (int) wp_next_scheduled(RECOVERY_EVENT) > 0
+            && str_contains(YSCacheImport::lastResult()['message'], 'could not be read'), 'settings that cannot be read postpone the recovery: ' . $label);
+        fresh_request();
+        do_action(RECOVERY_EVENT);
+        verify(is_plugin_active(SOURCE_PLUGIN_FILE) === !$committed && !YSCacheImport::pending(), 'the recovery finishes once they can be read: ' . $label);
+    }
+
     $existing = ['providers' => ['enhance' => ['enabled' => true]], 'exclude_paths' => '/existing/'];
     $result = YSCacheImportSettings::convert(['cache_reject_uri' => ['/new/(.*)']], $existing);
     verify($result['settings']['exclude_paths'] === "/existing/\n/new/*" && $result['settings']['providers']['enhance']['enabled'], 'existing exclusions and providers survive');
@@ -809,6 +831,11 @@ namespace {
             && is_plugin_active($source) && $cache_settings === ['enabled' => false, 'exclude_paths' => '/existing/'], 'settings that cannot be read stop the import before anything changes: ' . $source);
         $result = YSCacheImport::migrate();
         verify(!is_wp_error($result) && str_starts_with($cache_settings['exclude_paths'], "/existing/\n"), 'trying again keeps the stored rules: ' . $source);
+        $prepare();
+        $cache_settings['exclude_paths'] = '/existing/';
+        $GLOBALS['unreadable'] = 'at first';
+        $result = YSCacheImport::migrate();
+        verify(!is_wp_error($result) && str_starts_with($cache_settings['exclude_paths'], "/existing/\n"), 'settings that can be read the second time keep the stored rules: ' . $source);
     }
 
     // 第一次安裝與重新啟用（YSCache::activate()，見 tests/activation.php）：沒有啟用中的 WP Rocket 或 FlyingPress 時才直接開啟快取；有的話交給自動移轉。

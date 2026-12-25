@@ -292,6 +292,14 @@ namespace {
         $GLOBALS['failing'] = 0;
         expect_same( $rows, $GLOBALS['rows'], 'and they are kept: ' . $label );
     }
+    // 資料表不見了（搬站時漏了），用同一個程序停用再啟用：外掛載入時讀不到設定，資料表建好之後要再讀一次。
+    foreach ( [ 'settings', 'unread' ] as $name ) {
+        ( new ReflectionProperty( YangSheep\Cache\Database\YSCacheSettingsRepo::class, $name ) )->setValue( null, [] );
+    }
+    $GLOBALS['rows'] = [];
+    $GLOBALS['failing'] = 2;
+    YSCache::settings();
+    expect_same( [ 0, true, true ], [ $GLOBALS['failing'], ...$activate() ], 'A site whose table was missing while the plugin loaded' );
 
     echo "Activation tests passed.\n";
 }

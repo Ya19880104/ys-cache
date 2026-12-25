@@ -98,7 +98,7 @@ final class YSCacheImport
         // Only a recorded, previously authorized switch can be rolled back.
         if (!self::$sourceTouched && !is_multisite() && self::pending()) {
             $result = self::recover();
-            if (is_wp_error($result) && $result->get_error_code() === 'lock' && !wp_next_scheduled(self::RECOVERY_EVENT)) {
+            if (is_wp_error($result) && in_array($result->get_error_code(), ['lock', 'unreadable'], true) && !wp_next_scheduled(self::RECOVERY_EVENT)) {
                 wp_schedule_single_event(time() + 60, self::RECOVERY_EVENT);
             }
         }
@@ -204,6 +204,17 @@ final class YSCacheImport
     private static function permissionError(): WP_Error
     {
         return new WP_Error('permission', __('Your account does not have permission to run the import.', 'ys-cache'));
+    }
+
+    /** YS CACHE 存著的設定，讀不到時是 null。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。 */
+    private static function cacheSettings(): ?array
+    {
+        return is_callable([YSCache::class, 'knownSettings']) ? YSCache::knownSettings(true) : YSCache::settings(true);
+    }
+
+    private static function unreadableError(): WP_Error
+    {
+        return new WP_Error('unreadable', __('The YS CACHE settings could not be read from the database. Try again in a moment.', 'ys-cache'));
     }
 
     private static function stateError(): WP_Error
@@ -312,11 +323,10 @@ final class YSCacheImport
         if (!is_array($source) || !$source) {
             return new WP_Error('settings', __('No compatible cache settings were found to import.', 'ys-cache'));
         }
-        $current = YSCache::settings(true);
-        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCache。
-        if (is_callable([YSCache::class, 'knownSettings']) && YSCache::knownSettings() === null) {
+        $current = self::cacheSettings();
+        if ($current === null) {
             // 照預設值合併的話，存著的排除規則與 CDN 就不見了。
-            return new WP_Error('unreadable', __('The YS CACHE settings could not be read from the database, so nothing was changed. Try again in a moment.', 'ys-cache'));
+            return self::unreadableError();
         }
         if ($kind === 'flyingpress') {
             // FlyingPress 還在運作，它的篩選器現在讀得到：flying_press_cache_include_cookies 由它自己的多幣別整合或網站程式填入；
@@ -521,7 +531,11 @@ final class YSCacheImport
         if ($kind === '') {
             return new WP_Error('restore_failed', __('Could not find the previous cache plugin. Check the Plugins screen and try again.', 'ys-cache'));
         }
-        $settings = is_plugin_active(self::$plugin) ? YSCache::settings(true) : [];
+        $settings = is_plugin_active(self::$plugin) ? self::cacheSettings() : [];
+        if ($settings === null) {
+            // 看不出移轉完成了沒有：照預設值（沒有開啟）判斷會把舊的快取外掛重新啟用，兩個同時運作。
+            return self::unreadableError();
+        }
         $id = $record['migration_id'] ?? null;
         $saved = $settings['rocket_migration_id'] ?? null;
         $legacySuccess = array_key_exists('legacy_enabled', $record) && !$record['legacy_enabled'];

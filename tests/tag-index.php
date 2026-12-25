@@ -55,8 +55,13 @@ namespace YangSheep\Cache {
     }
 
     final class YSCache {
+        /** $GLOBALS['unreadable']：這次讀不到設定，settings() 給的是預設值。 */
         public static function settings(): array {
-            return $GLOBALS['settings'];
+            return self::knownSettings() ?? [ 'auto_purge' => true ];
+        }
+
+        public static function knownSettings(): ?array {
+            return empty( $GLOBALS['unreadable'] ) ? $GLOBALS['settings'] : null;
         }
 
         public static function delegatesToCloud( array $settings ): bool {
@@ -964,6 +969,10 @@ namespace {
     $GLOBALS['storage'] = '';
     expect_same( [ [], [] ], [ run_job(), $GLOBALS['scheduled'] ], 'a command line without the store' );
     $GLOBALS['storage'] = $folder;
+    // 讀不到設定：不知道用不用標籤。沒有別人會再排程，自己晚一點再來。
+    $GLOBALS['unreadable'] = true;
+    expect_same( [ [], [ HOOK => (int) $GLOBALS['now'] + 91 ] ], [ run_job(), $GLOBALS['scheduled'] ], 'settings that cannot be read: it comes back' );
+    unset( $GLOBALS['unreadable'] );
     expect_same( $events, file_text( 'tags.events' ), 'the change is still there' );
 
     // 變更檔改寫不了（鎖被占住、暫存檔建不了）：變更留著，頁面不會再清一次。

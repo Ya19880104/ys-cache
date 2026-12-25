@@ -174,13 +174,18 @@ final class YSCache {
     }
 
     /**
-     * 要改寫設定，或依設定卸下提前快取時用的設定；這次請求讀不到（資料庫忙、連線斷掉）時是 null。settings() 這時給的是預設值：存回去，
-     * CDN 的金鑰、排除規則這些沒送的設定就不見了。
+     * 要改寫設定、清除頁面，或依設定卸下提前快取時用的設定；讀不到（資料庫忙、連線斷掉）時是 null。settings() 這時給的是預設值：存回去，
+     * CDN 的金鑰、排除規則這些沒送的設定就不見了；照它清除，快取是關著的，什麼都不會清。
+     * 這次請求先前讀不到時在這裡再讀一次：能寫入內容的請求，資料庫多半已經恢復。
      */
-    public static function knownSettings(): ?array {
-        $settings = self::settings();
+    public static function knownSettings( bool $fresh = false ): ?array {
+        $settings = self::settings( $fresh );
         // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheSettingsRepo，它分不出讀不到和沒有存過。
-        return is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ? null : $settings;
+        if ( ! is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) || YSCacheSettingsRepo::readable() ) {
+            return $settings;
+        }
+        $settings = self::settings( true );
+        return YSCacheSettingsRepo::readable() ? $settings : null;
     }
 
     /**
@@ -660,7 +665,7 @@ final class YSCache {
     /** 目前設定的「永遠清除」路徑清單（供 YSCacheInvalidation::pageUrls() 使用）。 */
     public static function alwaysPurgePaths(): array {
         // 清除時一律用標準寫法：設定裡的中文路徑原樣送出，本機清除鍵比對不到、預載不收、CDN 也不認得。
-        return array_map( [ self::class, 'encodedPath' ], self::alwaysPurgeList( self::settings()['always_purge'] ?? '' )['paths'] );
+        return array_map( [ self::class, 'encodedPath' ], self::alwaysPurgeList( self::knownSettings()['always_purge'] ?? '' )['paths'] );
     }
 
     /**
@@ -809,7 +814,12 @@ final class YSCache {
 
     /** 內容或外觀改變，清除全站（開啟「自動清除」時）。$reason 是記下的原因（YSCacheClears）。 */
     public function invalidateOnChange( string $reason = '' ): void {
-        $settings = self::settings();
+        $settings = self::knownSettings();
+        if ( $settings === null ) {
+            // 讀不到設定，不知道有哪些層：清掉自己的頁面（用不到設定），舊內容不會繼續送到到期。
+            YSCacheSettingsRepo::invalidate( $reason );
+            return;
+        }
         if ( empty( $settings['auto_purge'] ) ) {
             return;
         }
@@ -824,10 +834,15 @@ final class YSCache {
     /**
      * 立即清除這些頁面：本機快取同步清除（同時通知預載重新產生），CDN 與主機層照舊排入背景佇列，接著立即寫入預載佇列。
      * $content 為 true 表示包含庫存以外的內容變更：YS CLOUD 只能整站清除，Weglot、ConveyThis 的翻譯頁網址換算不出來，這時改清全站。
+     * 讀不到設定時也改清全站：不知道「永遠清除」的清單。
      * 回傳 false 表示沒有逐頁清除（關閉自動清除，或已改清全站）：YSCacheInvalidation 不再計算上一篇／下一篇。
      */
     public function invalidateStockOnChange( array $urls, bool $content = false ): bool {
-        $settings = self::settings();
+        $settings = self::knownSettings();
+        if ( $settings === null ) {
+            $this->invalidateOnChange( 'unreadable' );
+            return false;
+        }
         if ( empty( $settings['auto_purge'] ) ) {
             return false;
         }
@@ -1424,7 +1439,8 @@ final class YSCache {
 
     /** @param string $reason 清除整站的原因（YSCacheClears）：按鈕與命令是 manual。 */
     public static function purge( string $scope, string $reason = 'manual' ): array {
-        $settings = self::settings();
+        $known = self::knownSettings();
+        $settings = $known ?? self::settings();
         $providers = $settings['providers'];
         $results = [];
         // OPcache（opcache）與物件快取（object）和頁面快取各自獨立：各有自己的按鈕與定期整理（YSCacheUpkeep），不清頁面；清除整站也不動它們。
@@ -1442,6 +1458,9 @@ final class YSCache {
             if ( ! $ok ) {
                 return $results;
             }
+            if ( $known === null && $scope !== 'local' ) {
+                return [ ...$results, self::unreadable() ];
+            }
         }
         if ( $scope !== 'local' ) {
             $providerScope = $scope === 'cdn' && ( ! empty( $providers['enhance']['enabled'] ) || self::usesLiteSpeed( $settings ) || self::usesNginx( $settings ) ) ? 'all' : $scope;
@@ -1452,7 +1471,9 @@ final class YSCache {
 
     /** @param bool $outer 也清除 YS CLOUD 與 CDN；false 只清網站自己的副本，不連外。 */
     public static function purgePage( string $url, bool $outer = true ): array {
-        $settings = self::settings();
+        $known = self::knownSettings();
+        // 讀不到設定時當成快取開著：自己的副本照樣清得掉。
+        $settings = $known ?? ( [ 'enabled' => true ] + self::settings() );
         $providers = $settings['providers'];
         $target = self::pagePurgeTarget( $url, (array) ( $providers['alias_hosts'] ?? [] ) );
         // 語言網域（TranslatePress Multiple Domains）的頁面只在 WordPress 內的本機快取：清除它的路徑群組，不送 CDN。
@@ -1485,6 +1506,9 @@ final class YSCache {
         if ( ! $cleared || $languageOnly || ! $outer ) {
             return $results;
         }
+        if ( $known === null ) {
+            return [ ...$results, self::unreadable() ];
+        }
 
         if ( self::cloudMayKeepPages( $settings ) ) {
             $state = self::delegatesToCloud( $settings ) ? true : YSCacheEnhanceIntegration::status( $providers )['enabled'];
@@ -1509,6 +1533,11 @@ final class YSCache {
 
     private static function pagePurgeResult( string $layer, string $status, string $message ): array {
         return compact( 'layer', 'status', 'message' ) + [ 'http' => 0 ];
+    }
+
+    /** 讀不到設定時的清除結果多這一行：自己的頁面清了，伺服器與 CDN 還沒有。 */
+    private static function unreadable(): array {
+        return self::pagePurgeResult( 'YS CACHE', 'error', __( 'The YS CACHE settings could not be read from the database. Try again in a moment.', 'ys-cache' ) );
     }
 
     /**

@@ -148,7 +148,7 @@ namespace {
     }
 
     function wp_doing_cron(): bool {
-        return defined( 'DOING_CRON' ) && DOING_CRON;
+        return $GLOBALS['cron'];
     }
 
     function user_trailingslashit( string $path ): string {
@@ -184,7 +184,8 @@ namespace {
 
     /**
      * 一次請求。$who：editor 是後台人員在後台送出表單，visitor 是訪客送出表單（例如加入購物車），browsing 是後台人員瀏覽前台，
-     * cli 是命令列（沒有使用者，也沒有請求方法）。
+     * cli 是命令列（沒有使用者，也沒有請求方法），cron 是主機以 GET 呼叫的 wp-cron.php（WordPress 自己呼叫時是 POST），cli cron 是
+     * 主機排程執行的 wp cron event run。
      * 回傳 [ 全站清除幾次, 逐頁清除的網址 ]。
      */
     function changed( callable $changes, string $who = 'editor' ): array {
@@ -198,9 +199,10 @@ namespace {
         $GLOBALS['slashes'] ??= true;
         $GLOBALS['home'] ??= 'https://site.test';
         $GLOBALS['admin'] = $who === 'editor';
-        $GLOBALS['capabilities'] = in_array( $who, [ 'visitor', 'cli' ], true ) ? [] : [ 'edit_posts', 'manage_options', 'manage_pys' ];
-        $_SERVER['REQUEST_METHOD'] = $who === 'browsing' ? 'GET' : 'POST';
-        if ( $who === 'cli' ) {
+        $GLOBALS['cron'] = in_array( $who, [ 'cron', 'cli cron' ], true );
+        $GLOBALS['capabilities'] = in_array( $who, [ 'editor', 'browsing' ], true ) ? [ 'edit_posts', 'manage_options', 'manage_pys' ] : [];
+        $_SERVER['REQUEST_METHOD'] = in_array( $who, [ 'browsing', 'cron' ], true ) ? 'GET' : 'POST';
+        if ( in_array( $who, [ 'cli', 'cli cron' ], true ) ) {
             unset( $_SERVER['REQUEST_METHOD'] );
         }
         $result = [ 0, [] ];
@@ -413,12 +415,15 @@ namespace {
     $old = [ 0, [ 'https://site.test/old-page/' ] ];
     expect_same( $old, changed( $rules( [ $before, $rule( 'old-page' ) ] ) ), 'A Rank Math redirect is switched on in the list' );
     expect_same( $old, changed( $rules( [ $before, $rule( 'old-page', '2026-12-25 02:00:07' ) ], "INSERT INTO `wp7_rank_math_redirections` (`sources`) VALUES ('x')" ) ), 'A Rank Math redirect from the page editor' );
-    // 匯入在背景執行，沒有登入的使用者。
-    expect_same( [ 0, [ 'https://site.test/a/', 'https://site.test/%e9%97%9c%e6%96%bc/' ] ], changed( $rules( [ $rule( 'a' ), $before, $rule( '關於' ) ] ), 'visitor' ), 'Rank Math redirects imported in the background' );
+    // 匯入在背景執行，沒有登入的使用者；中斷時由 WP-Cron 接著做。
+    foreach ( [ 'visitor', 'cron' ] as $who ) {
+        expect_same( [ 0, [ 'https://site.test/a/', 'https://site.test/%e9%97%9c%e6%96%bc/' ] ], changed( $rules( [ $rule( 'a' ), $before, $rule( '關於' ) ] ), $who ), 'Rank Math redirects imported in the background: ' . $who );
+    }
+    expect_same( $nothing, changed( $write( 'UPDATE `wp7_hfcm_scripts` SET a = 1' ), 'cron' ), 'Other plugins may write to their tables in every WP-Cron run' );
     foreach ( [ 'regex', 'contains', 'start', 'end' ] as $comparison ) {
         expect_same( $site, changed( $rules( [ $rule( 'old', '2026-12-25 02:00:01', $comparison ) ] ) ), 'A Rank Math redirect by pattern is switched on: ' . $comparison );
     }
-    // Rank Math Pro 的排程：WP-Cron 的請求不看 SQL，從它的動作知道。
+    // Rank Math Pro 的排程：ALTERNATE_WP_CRON 在訪客瀏覽的請求裡執行，那裡不看 SQL，從它的動作知道。
     expect_same( $old, changed( static function () use ( $before, $rule ): void {
         $GLOBALS['rank_math_rows'] = [ $before, $rule( 'old-page' ) ];
         fire( 'rank_math/redirections/scheduled_activate', 2 );
@@ -464,10 +469,9 @@ namespace {
     }
     // Rank Math 的規則從哪裡寫入都算：命令列，以及主機排程以 WP-CLI 執行的排程啟用。
     expect_same( $old, changed( $rules( [ $rule( 'old-page' ) ] ), 'cli' ), 'WP-CLI switches a Rank Math redirect on' );
-    define( 'DOING_CRON', true );
-    expect_same( $old, changed( $rules( [ $rule( 'old-page' ) ] ), 'cli' ), 'A scheduled job that WP-CLI runs switches a Rank Math redirect on' );
+    expect_same( $old, changed( $rules( [ $rule( 'old-page' ) ] ), 'cli cron' ), 'A scheduled job that WP-CLI runs switches a Rank Math redirect on' );
     foreach ( $commandLine as $what => $change ) {
-        expect_same( $nothing, changed( $change, 'cli' ), 'A scheduled job that WP-CLI runs changes ' . $what );
+        expect_same( $nothing, changed( $change, 'cli cron' ), 'A scheduled job that WP-CLI runs changes ' . $what );
     }
 
     echo "Plugin settings checks passed.\n";

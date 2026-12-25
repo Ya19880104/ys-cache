@@ -443,13 +443,13 @@ final class YSCacheInvalidation {
         add_action( 'ys_cache_item_changed', [ $this, 'itemsChanged' ], 10, 2 );
         // 轉址規則：Rank Math 與 Redirection。
         add_action( 'rank_math/redirection/saved', [ $this, 'rankMathRedirectSaved' ], 10, 2 );
-        // Rank Math Pro 依排程啟用：WP-Cron 的請求不接下面的 query 篩選器。
+        // Rank Math Pro 依排程啟用：ALTERNATE_WP_CRON 在瀏覽前台的請求裡執行排程，那裡不接下面的 query 篩選器。
         add_action( 'rank_math/redirections/scheduled_activate', [ $this, 'rankMathScheduled' ], 10, 0 );
         add_action( 'redirection_redirect_updated', [ $this, 'redirectionSaved' ], 10, 2 );
         add_action( 'redirection_redirect_enabled', [ $this, 'redirectionEnabled' ] );
         add_action( 'jet-engine/options-pages/updated', [ $this, 'jetOptionsSaved' ] );
-        // 每個查詢都會經過這個篩選器：瀏覽前台的請求不接。
-        if ( self::editRequest() ) {
+        // 每個查詢都會經過這個篩選器：瀏覽前台的請求不接。主機可能以 GET 呼叫 wp-cron.php。
+        if ( self::editRequest() || wp_doing_cron() ) {
             add_filter( 'query', [ $this, 'tableWriting' ] );
         }
         add_filter( 'rest_request_after_callbacks', [ $this, 'fluentFormsRequest' ], 10, 3 );

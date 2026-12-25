@@ -41,6 +41,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     }
 
     function is_admin() { return false; }
+    function wp_doing_cron() { return false; }
     function is_multisite() { return false; }
     function is_ssl() { return ( $_SERVER['HTTPS'] ?? '' ) === 'on'; }
     function is_user_logged_in() { return false; }

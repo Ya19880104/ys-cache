@@ -12,6 +12,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     define( 'LSCWP_V', '7.9.2' );
 
     function is_admin() { return false; }
+    function wp_doing_cron() { return false; }
     function is_ssl() { return isset( $_SERVER['HTTP_X_FIXTURE_HTTPS'] ); }
     function is_user_logged_in() { return false; }
     function is_404() { return false; }
