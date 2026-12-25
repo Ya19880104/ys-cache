@@ -588,6 +588,21 @@ namespace {
         $wpdb->rows['settings'] = $stored;
         $pages = epoch();
     }
+    // YS CLOUD 的三個動作、尋找 CDN 的設定也一樣：照預設值同步的話，沒有送出排除路徑，畫面卻說已經同步；照預設值找，存著的金鑰就不見了。
+    $asked = 0;
+    $GLOBALS['cloud_api'] = static function () use ( &$asked ): array {
+        $asked++;
+        return [ 'code' => 200, 'body' => 'true' ];
+    };
+    foreach ( [ 'status', 'preview', 'sync' ] as $operation ) {
+        $request( -1 );
+        $response = endpoint( [ YSCacheAdmin::class, 'enhance' ], [ 'operation' => $operation, 'connection' => '{}' ] );
+        expect_same( [ false, true, 0 ], [ $response->ok, str_contains( $response->data['message'] ?? '', 'could not be read' ), $asked ], 'YS CLOUD, settings that cannot be read: ' . $operation );
+    }
+    $request( -1 );
+    $response = endpoint( [ YSCacheAdmin::class, 'discoverCdn' ], [ 'row' => '{"provider":"cloudflare"}', 'index' => '0' ] );
+    expect_same( [ false, true, 0 ], [ $response->ok, str_contains( $response->data['message'] ?? '', 'could not be read' ), $asked ], 'looking up a CDN, settings that cannot be read' );
+    unset( $GLOBALS['cloud_api'] );
     // 同一個請求先讀到了、重新讀取時才失敗：用先前讀到的。
     $request( 0 );
     YSCache::settings();
@@ -703,6 +718,34 @@ namespace {
         YSCacheEnhancePurge::run( ...$owed[1] );
         expect_same( [ $failing >= 0, $failing >= 0, $failing < 0 ], [ epoch() !== $pages, isset( $wpdb->rows['enhance_purge_pending'] ), in_array( $owed, $GLOBALS['cron'], true ) ], 'the job for the server and the CDN: ' . $label );
     }
+    // 讀得到設定，清除卻沒有做成（資料表寫不進去；命令列以別的使用者執行，碰不到存頁面的資料夾）：外層先不清，免得又從我們這裡拿到舊頁面。
+    // 一樣欠著，讓排程再清一次整站。
+    foreach ( [
+        'a change of the whole site' => static fn () => YSCache::instance()->invalidateOnChange( 'updated_option blogname' ),
+        'an option that only the early cache watches' => static fn () => $option( 'woocommerce_coming_soon' ),
+    ] as $label => $act ) {
+        $request( 0 );
+        $GLOBALS['cron'] = [];
+        unset( $wpdb->rows['enhance_purge_pending'] );
+        $wpdb->broken = true;
+        $act();
+        expect_same( [ [ $owed ], false ], [ $GLOBALS['cron'], isset( $wpdb->rows['enhance_purge_pending'] ) ], 'a clear that failed is owed: ' . $label );
+        $wpdb->broken = false;
+        $GLOBALS['cron'] = [];
+        $act();
+        expect_same( [ false, true ], [ in_array( $owed, $GLOBALS['cron'], true ), isset( $wpdb->rows['enhance_purge_pending'] ) ], 'a clear that worked is not: ' . $label );
+    }
+    $GLOBALS['cron'] = [];
+    unset( $wpdb->rows['enhance_purge_pending'] );
+    $wpdb->broken = true;
+    expect_same( [ 'owed', [] ], [ $reason( static function () use ( $wpdb, $owed ): void {
+        YSCacheEnhancePurge::run( ...$owed[1] );
+        expect_same( [ $owed ], $GLOBALS['cron'], 'the job fails as well: it stays owed' );
+        $wpdb->broken = false;
+        $GLOBALS['cron'] = [];
+        YSCacheEnhancePurge::run( ...$owed[1] );
+    } ), array_values( array_filter( $GLOBALS['cron'], static fn ( array $event ): bool => $event === $owed ) ) ], 'the job works: nothing is owed any more, and the list of clears says why' );
+    expect_same( true, str_contains( YSCacheClears::describe( [ 'reason' => 'owed', 'source' => 'cron', 'count' => 1, 'first' => 1, 'last' => 1 ] ), 'earlier change' ), 'in words' );
     // 按鈕與命令：自己的頁面照樣清掉，並說明其他層還沒有清。只清自己的頁面、OPcache、物件快取時用不到設定，不必說。
     $told = static fn ( array $results ): array => array_map( static fn ( array $result ): string => $result['layer'] . ' ' . $result['status']
         . ( str_contains( $result['message'], 'could not be read' ) ? ', could not be read' : '' ), $results );

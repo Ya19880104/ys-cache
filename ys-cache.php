@@ -41,7 +41,7 @@ register_activation_hook( __FILE__, static function ( bool $network ): void {
 register_deactivation_hook( __FILE__, static function (): void {
     \YangSheep\Cache\YSCache::disable();
     \YangSheep\Cache\YSCachePreload::cancel();
-    \YangSheep\Cache\YSCacheEnhancePurge::cancel();
+    \YangSheep\Cache\YSCacheEnhancePurge::deactivate();
     \YangSheep\Cache\YSCacheTagIndex::cancel();
     \YangSheep\Cache\YSCachePrune::cancel();
     \YangSheep\Cache\YSCacheCatchUp::deactivate();

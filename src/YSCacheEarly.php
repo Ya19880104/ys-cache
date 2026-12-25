@@ -1186,8 +1186,12 @@ final class YSCacheEarly {
             // 先清下層，免得重新補滿的上游又拿到舊 HTML（與 YSCache::invalidateOnChange() 相同）。
             // 更新（upgrader_process_complete）的外部整站清除由 YSCacheInvalidation 在請求結束時排入一次：背景自動更新逐項觸發、
             // 整輪可能超過一分鐘，在這裡就排入的話，更新途中執行的 WP-Cron 會多送幾次 YS CLOUD／CDN 整站清除。
-            if ( \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate( $reason ) && class_exists( YSCacheEnhancePurge::class )
-                && ! ( function_exists( 'doing_action' ) && doing_action( 'upgrader_process_complete' ) ) ) {
+            if ( ! \YangSheep\Cache\Database\YSCacheSettingsRepo::invalidate( $reason ) ) {
+                // 沒有清成：之後再清一次整站。
+                if ( is_callable( [ YSCacheEnhancePurge::class, 'owe' ] ) ) {
+                    YSCacheEnhancePurge::owe();
+                }
+            } elseif ( class_exists( YSCacheEnhancePurge::class ) && ! ( function_exists( 'doing_action' ) && doing_action( 'upgrader_process_complete' ) ) ) {
                 YSCacheEnhancePurge::onContentChange( $settings );
             }
             return;

@@ -216,10 +216,7 @@ final class YSCacheAdmin {
         if ( $alwaysPurge['errors'] !== [] ) {
             wp_send_json_error( [ 'message' => self::alwaysPurgeError( $alwaysPurge['errors'][0] ) ], 400 );
         }
-        $before = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings() : YSCache::settings();
-        if ( $before === null ) {
-            wp_send_json_error( [ 'message' => __( 'The YS CACHE settings could not be read from the database. Try again in a moment.', 'ys-cache' ) ], 503 );
-        }
+        $before = self::storedSettings();
         $candidate = YSCacheProviders::sanitize( (array) ( $settings['providers'] ?? $before['providers'] ), $before['providers'] );
         $candidateSettings = [ 'providers' => $candidate ];
         $wasDelegated = YSCache::delegatesToCloud( $before );
@@ -387,6 +384,15 @@ final class YSCacheAdmin {
         return implode( wp_get_list_item_separator(), array_slice( $rules, 0, 5 ) ) . ( count( $rules ) > 5 ? '…' : '' );
     }
 
+    /** 存著的設定；讀不到時直接回答請稍後再試：照預設值做，存檔會換掉沒送的設定，同步排除路徑什麼都沒送、畫面卻說完成。 */
+    private static function storedSettings(): array {
+        $settings = is_callable( [ YSCache::class, 'knownSettings' ] ) ? YSCache::knownSettings() : YSCache::settings();
+        if ( $settings === null ) {
+            wp_send_json_error( [ 'message' => __( 'The YS CACHE settings could not be read from the database. Try again in a moment.', 'ys-cache' ) ], 503 );
+        }
+        return $settings;
+    }
+
     private static function postedObject( string $name, int $limit ): array {
         $input = $_POST[ $name ] ?? null;
         $value = is_string( $input ) && strlen( $input ) <= $limit ? json_decode( wp_unslash( $input ), true ) : null;
@@ -399,7 +405,7 @@ final class YSCacheAdmin {
     public static function enhance(): void {
         self::authorize();
         $operation = isset( $_POST['operation'] ) && is_string( $_POST['operation'] ) ? sanitize_key( $_POST['operation'] ) : '';
-        $settings = YSCache::settings();
+        $settings = self::storedSettings();
         $providers = $settings['providers'];
         if ( $operation === 'status' ) {
             $enhance = self::postedObject( 'connection', 5000 );
@@ -427,7 +433,7 @@ final class YSCacheAdmin {
         self::authorize();
         $row = self::postedObject( 'row', 6000 );
         $index = filter_var( $_POST['index'] ?? null, FILTER_VALIDATE_INT, [ 'options' => [ 'min_range' => 0, 'max_range' => YSCacheProviders::MAX_CDN_LAYERS - 1 ] ] );
-        $saved = $index !== false ? ( YSCache::settings()['providers']['cdn'][ $index ] ?? [] ) : [];
+        $saved = $index !== false ? ( self::storedSettings()['providers']['cdn'][ $index ] ?? [] ) : [];
         $result = YSCacheCdnDiscovery::discover( $row, $saved );
         if ( $result['status'] !== 'ok' ) {
             wp_send_json_error( $result, 422 );

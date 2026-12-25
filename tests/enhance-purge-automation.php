@@ -5,6 +5,10 @@ namespace YangSheep\Cache {
         return $GLOBALS['now'];
     }
 
+    function usleep( int $microseconds ): void {
+        $GLOBALS['pauses'][] = $microseconds;
+    }
+
     /** 重新讀取排程清單（tests/cron-list.php 驗證）。 */
     final class YSCacheCatchUp {
         public static function reloadSchedule(): void {}
@@ -36,8 +40,12 @@ namespace YangSheep\Cache {
             return new self();
         }
 
+        /** 'site_purge_fails'：清不掉、寫不進去，真的 invalidateOnChange() 這時再欠一次。 */
         public function invalidateOnChange( string $reason = '' ): void {
             $GLOBALS['site_purges'][] = $reason;
+            if ( $GLOBALS['site_purge_fails'] ) {
+                YSCacheEnhancePurge::owe();
+            }
         }
 
         public static function purgeStockPages( array $urls, array $providers ): array {
@@ -54,10 +62,18 @@ namespace YangSheep\Cache {
             return $GLOBALS['stock_batch_limit'];
         }
 
+        public static function scopeSupportsHtml( array $layer ): bool {
+            return ( $layer['scope'] ?? 'all' ) !== 'static';
+        }
+
         public static function autoPurgePolicy( array $layer ): string {
             return in_array( $layer['auto_purge'] ?? 'inherit', [ 'off', false ], true ) ? 'off' : 'inherit';
         }
         public static function purge( array $providers, string $scope = 'all' ): array {
+            if ( $GLOBALS['switched_off'] ) {
+                $GLOBALS['sent_at_once'][] = [ $providers, $scope ];
+                return \test_provider_response();
+            }
             \verify( $GLOBALS['running_worker'], 'provider dispatch only runs in the worker' );
             \verify( $scope === $GLOBALS['purge_scope'], 'automatic dispatch uses the expected scope' );
             \verify( $providers === ( $GLOBALS['purge_settings'] ?? $GLOBALS['provider_settings'] ), 'uses current provider settings' );
@@ -88,6 +104,8 @@ namespace {
         public bool $locked = false;
         public bool $rejectWrites = false;
         public $beforeInsert = null;
+        /** 還有幾次寫入前被別人搶先（同一刻完成的訂單）。 */
+        public int $rivals = 0;
 
         public function prepare( string $query, string ...$parameters ): array {
             return [ $query, ...$parameters ];
@@ -147,6 +165,12 @@ namespace {
         public function update( string $table, array $row, array $where ): int {
             verify( $table === 'wp_ys_cache_settings', 'conditional retry stays in the settings table' );
             $name = $where['setting_name'];
+            if ( $this->rivals > 0 ) {
+                $this->rivals--;
+                $record = json_decode( $this->rows[ $name ], true );
+                $record['urls'][ 'https://example.test/rival-' . $this->rivals . '/' ] = 'rival';
+                $this->rows[ $name ] = json_encode( $record );
+            }
             if ( ( $this->rows[ $name ] ?? null ) !== $where['setting_value'] ) {
                 return 0;
             }
@@ -214,7 +238,8 @@ namespace {
         $GLOBALS['on_dispatch'] = null;
         $GLOBALS['running_worker'] = $GLOBALS['unreadable'] = false;
         $GLOBALS['fresh_reads'] = 0;
-        $GLOBALS['site_purges'] = [];
+        $GLOBALS['site_purges'] = $GLOBALS['pauses'] = $GLOBALS['sent_at_once'] = [];
+        $GLOBALS['site_purge_fails'] = $GLOBALS['switched_off'] = false;
         $GLOBALS['master_auto_purge'] = true;
         $GLOBALS['local_cache'] = false;
         $GLOBALS['stock_batch_limit'] = 100;
@@ -246,6 +271,11 @@ namespace {
 
     function stock_change( array $urls ): void {
         YSCacheEnhancePurge::onStockChange( \YangSheep\Cache\YSCache::settings(), $urls );
+    }
+
+    /** 欠著的整站清除（owe()）排在什麼時候；沒有欠是 null。 */
+    function owed(): ?int {
+        return $GLOBALS['scheduled'][ event_key( 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ) ]['when'] ?? null;
     }
 
     function run_worker( ?int $at = null ): void {
@@ -295,10 +325,13 @@ namespace {
     content_change( $settings );
     verify( ! $dispatched && ! $scheduled && ! pending(), 'master off prevents all provider dispatch' );
 
-    $settings = prepare_fixture();
-    $wpdb->rejectWrites = true;
-    content_change( $settings );
-    verify( ! $dispatched && ! $scheduled, 'failed durable write prevents dispatch' );
+    // 寫不進去（資料表壞了）：不能就這樣漏掉，欠一次整站清除，記在 WP-Cron。
+    foreach ( [ 'the site' => static fn ( array $settings ) => content_change( $settings ), 'one page' => static fn () => stock_change( [ 'https://example.test/soap/' ] ) ] as $what => $change ) {
+        $settings = prepare_fixture();
+        $wpdb->rejectWrites = true;
+        $change( $settings );
+        verify( ! $dispatched && count( $scheduled ) === 1 && owed() === $now + 60, 'a purge that cannot be recorded is owed: ' . $what );
+    }
 
     $settings = prepare_fixture();
     $responses = [ [ 'status' => 'ok', 'http' => 204 ] ];
@@ -366,12 +399,20 @@ namespace {
     verify( array_column( $scheduled, 'when' ) === [ $due ], 'several changes owe one purge, within a minute' );
     $unreadable = true;
     run_event();
-    verify( $now === $due && $site_purges === [] && array_column( $scheduled, 'when' ) === [ $due + 60 ], 'the settings still cannot be read: the purge waits another minute' );
+    verify( $now === $due && $site_purges === [] && array_column( $scheduled, 'when' ) === [ $due + 300 ], 'the settings still cannot be read: the purge waits five minutes' );
+    // 讀得到、卻清不掉或寫不進去：還是欠著，同樣隔五分鐘，不會每分鐘清一次整站。
+    $unreadable = false;
+    $site_purge_fails = true;
+    $due = owed();
+    run_event();
+    verify( $site_purges === [ 'owed' ] && owed() === $due + 300, 'a purge that fails again stays owed' );
+    $site_purge_fails = false;
     $unreadable = 'at first';
     $fresh_reads = 0;
     run_event();
-    verify( $fresh_reads > 0 && $site_purges === [ 'unreadable' ] && $scheduled === [], 'the site is purged once the settings can be read, without waiting for another job' );
+    verify( $fresh_reads > 0 && $site_purges === [ 'owed', 'owed' ] && $scheduled === [], 'the site is purged once the settings can be read, without waiting for another job' );
     YSCacheEnhancePurge::owe();
+    verify( owed() === $now + 60, 'a later change is purged within a minute again' );
     YSCacheEnhancePurge::cancel();
     verify( $scheduled === [], 'turning automatic purges off, or deactivating the plugin, cancels it as well' );
     // 其他工作的參數是它的時間：照常處理佇列，不清整站。
@@ -381,7 +422,7 @@ namespace {
     $running_worker = true;
     run_event();
     $running_worker = false;
-    verify( $dispatched !== [] && $site_purges === [ 'unreadable' ], 'the other jobs work as before' );
+    verify( $dispatched !== [] && $site_purges === [ 'owed', 'owed' ], 'the other jobs work as before' );
 
     $settings = prepare_fixture();
     $responses = [ [ 'status' => 'error', 'http' => 403 ] ];
@@ -689,6 +730,42 @@ namespace {
         $tagged_pages( [ $stock_urls[0] ] );
         verify( array_keys( pending( true )['urls'] ?? [] ) === [ $stock_urls[0] ] && $room() === 19, 'tagged pages reach ' . $layer );
     }
+
+    // 很多訂單在同一刻完成：每次寫入前都被別人搶先。前兩次馬上再試，之後錯開一點，頁面照樣排得進去，不必欠一次整站清除。
+    prepare_fixture();
+    stock_change( [ $stock_urls[0] ] );
+    $wpdb->rivals = 7;
+    stock_change( [ $stock_urls[1] ] );
+    verify( isset( pending( true )['urls'][ $stock_urls[0] ], pending( true )['urls'][ $stock_urls[1] ] ) && count( pending( true )['urls'] ) === 9 && owed() === null,
+        'a page is recorded although others keep writing' );
+    verify( count( $pauses ) === 6 && min( $pauses ) >= 1000 && max( $pauses ) <= 20000 && count( array_unique( $pauses ) ) > 1, 'the later attempts wait a moment, not all for the same time' );
+    prepare_fixture();
+    stock_change( [ $stock_urls[0] ] );
+    stock_change( [ $stock_urls[1] ] );
+    verify( $pauses === [], 'nobody waits as long as nobody else writes' );
+
+    // 停用外掛：WordPress 先叫停用的掛鉤，接著才改 active_plugins、結束請求，這兩步都會再送來一次整站清除（YSCacheEarly、YSCacheInvalidation）。
+    // 之後沒有人執行佇列：當場清一次，不排入，也不欠。只放圖片與樣式檔的 CDN 沒有頁面，不必清。
+    $settings = prepare_fixture();
+    $provider_settings['cdn'] = [ [ 'provider' => 'bunny', 'enabled' => true, 'zone_id' => '7' ], [ 'provider' => 'gcore', 'enabled' => true, 'zone_id' => '8', 'auto_purge' => 'off' ],
+        [ 'provider' => 'bunny', 'enabled' => true, 'zone_id' => '9', 'scope' => 'static' ] ];
+    content_change( $provider_settings );
+    YSCacheEnhancePurge::owe();
+    verify( pending() !== [] && count( $scheduled ) === 3, 'jobs that wait when the plugin is switched off' );
+    $switched_off = true;
+    $on_dispatch = static function (): void {
+        throw new RuntimeException( 'The CDN library failed' );
+    };
+    YSCacheEnhancePurge::deactivate();
+    stock_change( [ $stock_urls[0] ] );
+    YSCacheEnhancePurge::owe();
+    verify( ! pending() && ! pending( true ) && ! $scheduled && ! $sent_at_once, 'switching the plugin off cancels the jobs' );
+    content_change( $provider_settings );
+    content_change( $provider_settings );
+    verify( $sent_at_once === [ [ [ 'enhance' => $settings['enhance'], 'cdn' => [ $provider_settings['cdn'][0] ] ], 'all' ] ], 'the server and the CDN are purged once, at once' );
+    verify( ! pending() && ! pending( true ) && ! $scheduled, 'and nothing is left behind, although that purge failed' );
+    verify( preg_match( '~register_deactivation_hook\( __FILE__, static function \(\): void \{[^}]*YSCacheEnhancePurge::deactivate\(\);~', (string) file_get_contents( dirname( __DIR__ ) . '/ys-cache.php' ) ) === 1,
+        'the deactivation hook calls it' );
 
     echo "Automatic origin and CDN purge checks passed.\n";
 }

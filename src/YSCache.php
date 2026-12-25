@@ -831,6 +831,7 @@ final class YSCache {
         // Clear the lower layer first so a refilled origin cannot reuse older HTML.
         if ( ( self::usesLocalHtml( $settings ) || self::delegatesHtml( $settings ) || self::usesLiteSpeed( $settings ) || self::hasEdgeHtml( $settings ) ) &&
             ! YSCacheSettingsRepo::invalidate( $reason ) ) {
+            self::owe();
             return;
         }
         YSCacheEnhancePurge::onContentChange( $settings );
@@ -841,7 +842,11 @@ final class YSCache {
      */
     public static function invalidateUnread( string $reason ): void {
         YSCacheSettingsRepo::invalidate( $reason );
-        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheEnhancePurge。
+        self::owe();
+    }
+
+    /** 現在清不了，之後再清一次整站。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheEnhancePurge。 */
+    private static function owe(): void {
         if ( is_callable( [ YSCacheEnhancePurge::class, 'owe' ] ) ) {
             YSCacheEnhancePurge::owe();
         }
@@ -1660,12 +1665,14 @@ final class YSCache {
             return;
         }
         $settings = self::settings();
-        if ( ( ! self::usesLocalHtml( $settings ) && ! self::delegatesHtml( $settings ) &&
+        // 讀不到設定：外面可能有 CDN 或伺服器快取，當成有。
+        $unread = ! self::readable();
+        if ( ( ! $unread && ! self::usesLocalHtml( $settings ) && ! self::delegatesHtml( $settings ) &&
             ! self::hasEdgeHtml( $settings ) && ! self::usesLiteSpeed( $settings ) ) || ! self::isCartOrCheckout() ) {
             return;
         }
         self::sendPrivateNoStore();
-        if ( self::usesLiteSpeed( $settings ) ) {
+        if ( $unread || self::usesLiteSpeed( $settings ) ) {
             YSCacheLiteSpeed::noCache();
         }
         // A vendor template can replace Cache-Control and exit before later WordPress hooks.
@@ -1746,7 +1753,7 @@ final class YSCache {
 
     /**
      * template_redirect 時把勾選「不要快取這個頁面」的單篇標成不可快取：定義 DONOTCACHEPAGE 讓既有的四條快取路徑與其他外掛一致遵守，
-     * 同時標記 privateResponse 與 LiteSpeed no-cache。
+     * 同時標記 privateResponse 與 LiteSpeed no-cache。讀不到設定時，protectPrivateResponse() 不知道外面有沒有 CDN 或伺服器快取，標頭在這裡送出。
      */
     public function applyNeverCachePost(): void {
         if ( ! self::isNeverCachePost() ) {
@@ -1756,7 +1763,12 @@ final class YSCache {
         if ( ! defined( 'DONOTCACHEPAGE' ) ) {
             define( 'DONOTCACHEPAGE', true );
         }
-        if ( self::usesLiteSpeed( self::settings() ) ) {
+        $settings = self::settings();
+        $unread = ! self::readable();
+        if ( $unread ) {
+            self::sendPrivateNoStore();
+        }
+        if ( $unread || self::usesLiteSpeed( $settings ) ) {
             YSCacheLiteSpeed::noCache();
         }
     }

@@ -12,7 +12,7 @@ final class YSCacheEnhancePurge {
     private const STOCK_PENDING = 'stock_purge_pending';
     private const RESULT = 'enhance_purge_result';
     private const RECOVERY = 'ys_cache_purge_recovery';
-    /** HOOK 的參數：內容改變時讀不到設定，伺服器與 CDN 還沒有清（owe()）。 */
+    /** HOOK 的參數：內容改變了，伺服器與 CDN 卻還沒有清，也排不進佇列（owe()）。 */
     private const OWED = 'ys_cache_purge_owed';
     private const COALESCE_SECONDS = 15;
     private const STOCK_COALESCE_SECONDS = 60;
@@ -21,6 +21,12 @@ final class YSCacheEnhancePurge {
     private const RETRY_DELAYS = [ 30, 120, 300, 900, 1800, 3600, 7200, 14400 ];
     private const STOCK_BATCH = 20;
     private const WRITE_ATTEMPTS = 8;
+    /** 這個請求停用了外掛（deactivate()）。 */
+    private static bool $off = false;
+    /** 停用外掛的這個請求已經當場清過。 */
+    private static bool $sent = false;
+    /** 正在執行欠著的那一次清除（run()）。 */
+    private static bool $late = false;
 
     public static function register(): void {
         add_action( self::HOOK, [ self::class, 'run' ], 10, 1 );
@@ -33,13 +39,14 @@ final class YSCacheEnhancePurge {
     }
 
     /**
-     * 內容改變，卻讀不到設定（YSCache::invalidateUnread()）：不知道要清哪些服務，排一個工作，讀得到時再清整站。記在 WP-Cron，不記在 PENDING：
-     * 那一筆要有服務的身分，而且和設定在同一張資料表，多半也寫不進去。
+     * 內容改變了，現在卻清不了：讀不到設定（YSCache::invalidateUnread()），不知道要清哪些服務；自己的頁面沒有清成；或是佇列寫不進去。排一個工作，
+     * 之後再清一次整站。記在 WP-Cron，不記在 PENDING：那一筆要有服務的身分，而且和設定在同一張資料表，多半也寫不進去。
      */
     public static function owe(): void {
-        if ( self::missing( [ self::OWED ] ) ) {
-            wp_schedule_single_event( time() + self::STOCK_COALESCE_SECONDS, self::HOOK, [ self::OWED ] );
+        if ( self::$off || ! self::missing( [ self::OWED ] ) ) {
+            return;
         }
+        wp_schedule_single_event( time() + ( self::$late ? self::RECOVERY_SECONDS : self::STOCK_COALESCE_SECONDS ), self::HOOK, [ self::OWED ] );
     }
 
     public static function onStockChange( array $settings, array $urls ): void {
@@ -84,10 +91,26 @@ final class YSCacheEnhancePurge {
         if ( $target === '' ) {
             return;
         }
+        if ( self::$off ) {
+            // 停用外掛的請求結束前還會送來整站清除（deactivate()），只送一次。只放圖片與樣式檔的 CDN 沒有頁面，不必清。
+            if ( ! $stock && ! self::$sent ) {
+                self::$sent = true;
+                try {
+                    self::send( $providers, array_values( array_filter( self::automaticCdnLayers( $providers ), [ YSCacheProviders::class, 'scopeSupportsHtml' ] ) ) );
+                } catch ( \Throwable $error ) {
+                    // 停用照常完成：這些頁面等它們自己到期。
+                }
+            }
+            return;
+        }
         $change = wp_generate_uuid4();
         $now = time();
         $legacy = self::legacyTarget( $providers, self::automaticCdnLayers( $providers ), $stock, ! empty( $settings['enabled'] ) );
         for ( $try = 0; $try < self::WRITE_ATTEMPTS; $try++ ) {
+            if ( $try > 1 ) {
+                // 同一刻還有很多請求在寫（訂單一起完成）：錯開一點再試。
+                usleep( random_int( 1000, 20000 ) );
+            }
             $previous = YSCacheSettingsRepo::readPurgeRecord( $name );
             // 升級前以舊身分排入的同一個設定的工作：合併後換成目前的身分（legacyTarget()）。
             $sameTarget = ( $previous['target'] ?? '' ) === $target || ( $legacy !== '' && ( $previous['target'] ?? '' ) === $legacy );
@@ -120,6 +143,8 @@ final class YSCacheEnhancePurge {
                 return;
             }
         }
+        // 寫不進去：不能就這樣漏掉。
+        self::owe();
     }
 
     public static function lastResult(): array {
@@ -159,6 +184,15 @@ final class YSCacheEnhancePurge {
         wp_unschedule_hook( self::HOOK );
     }
 
+    /**
+     * 停用外掛：排好的工作都取消。停用本身也是一次整站變更：WordPress 接著改 active_plugins、結束請求，這時才會送來（YSCacheEarly 與
+     * YSCacheInvalidation）。外掛已經停了，排進佇列也沒有人執行，所以當場清一次（enqueue()），CDN 才不會留著舊頁面到它們自己到期。
+     */
+    public static function deactivate(): void {
+        self::$off = true;
+        self::cancel();
+    }
+
     public static function cronSchedules( array $schedules ): array {
         $schedules[self::RECOVERY] = [ 'interval' => self::RECOVERY_SECONDS, 'display' => 'YS CACHE' ];
         return $schedules;
@@ -186,12 +220,14 @@ final class YSCacheEnhancePurge {
     public static function run( $job = null ): void {
         global $wpdb;
         if ( $job === self::OWED ) {
-            // 還是讀不到就再等一輪；自己的頁面在內容改變的當下已經清掉了。
+            // 這一次又沒有做成（還是讀不到設定、清不掉、寫不進去）時隔五分鐘再來：一直壞著的網站，不會每分鐘清一次整站。
+            self::$late = true;
             if ( self::current() === null ) {
                 self::owe();
             } else {
-                YSCache::instance()->invalidateOnChange( 'unreadable' );
+                YSCache::instance()->invalidateOnChange( 'owed' );
             }
+            self::$late = false;
             return;
         }
         $lock = 'ys_cache_enhance_' . substr( hash( 'sha256', DB_NAME . '/' . $wpdb->options ), 0, 44 );
@@ -271,9 +307,7 @@ final class YSCacheEnhancePurge {
         self::ensureRecovery();
         self::schedule( $claimed['next_run'] );
         try {
-            $results = $stock ? YSCache::purgeStockPages( array_keys( $batch ), $dispatchProviders ) :
-                ( $cdn === [] && ! isset( $dispatchProviders['litespeed'] ) && ! isset( $dispatchProviders['nginx'] )
-                    ? YSCacheProviders::purge( $providers, 'enhance' ) : YSCacheProviders::purge( $dispatchProviders ) );
+            $results = $stock ? YSCache::purgeStockPages( array_keys( $batch ), $dispatchProviders ) : self::send( $providers, $cdn );
             $result = end( $results ) ?: [ 'status' => 'skipped' ];
         } catch ( \Throwable $error ) {
             $results = [];
@@ -286,6 +320,13 @@ final class YSCacheEnhancePurge {
         $http = (int) ( $result['http'] ?? 0 );
         $retryable = $status === 'error' && ( ! empty( $result['retryable'] ) || $http === 408 || $http === 429 || $http >= 500 );
         self::finish( $name, $claimed, $batch, $status, $retryable, $http, $results );
+    }
+
+    /** 清除整站：自動清除的每一個服務。 */
+    private static function send( array $providers, array $cdn ): array {
+        $targets = self::dispatchProviders( $providers, $cdn );
+        return $cdn === [] && ! isset( $targets['litespeed'] ) && ! isset( $targets['nginx'] )
+            ? YSCacheProviders::purge( $providers, 'enhance' ) : YSCacheProviders::purge( $targets );
     }
 
     private static function dispatchProviders( array $providers, array $cdn ): array {

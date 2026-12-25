@@ -19,7 +19,8 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
 
     $path = (string) parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
     $mode = (string) ( $_SERVER['HTTP_X_FIXTURE_MODE'] ?? 'local' );
-    if ( $mode === 'litespeed' ) {
+    // unreadable：讀不到設定（資料庫忙、資料表壞了），網站其實用著 LiteSpeed 和 CDN。
+    if ( in_array( $mode, [ 'litespeed', 'unreadable' ], true ) ) {
         define( 'LSCWP_V', '7.9.2' );
     }
     // 掛鉤的函式在 advanced-cache.php 之前就有（wp-includes/plugin.php）。
@@ -66,6 +67,12 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     function is_home() { before_query( __FUNCTION__ ); return ( $_SERVER['HTTP_X_FIXTURE_POSTS_PAGE'] ?? '0' ) === '1'; }
     function is_shop() { before_query( __FUNCTION__ ); return ( $_SERVER['HTTP_X_FIXTURE_SHOP'] ?? '0' ) === '1'; }
     function wc_get_page_id( $page ) { return $page === 'shop' && is_shop() ? 42 : -1; }
+    // WooCommerce 的購物車與結帳頁。
+    if ( isset( $_SERVER['HTTP_X_FIXTURE_CART'] ) ) {
+        function WC() {}
+        function is_cart() { return $_SERVER['HTTP_X_FIXTURE_CART'] === 'cart'; }
+        function is_checkout() { return $_SERVER['HTTP_X_FIXTURE_CART'] === 'checkout'; }
+    }
     function get_queried_object_id() { return (int) ( $_SERVER['HTTP_X_FIXTURE_POST_ID'] ?? 0 ); }
     function get_queried_object() {
         $id = get_queried_object_id();
@@ -171,10 +178,11 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         ],
     ];
 
-    $wpdb = new class( $settingsPayload ) {
+    $wpdb = new class( $settingsPayload, $mode !== 'unreadable' ) {
         public string $prefix = 'wp_';
-        public function __construct( private array $settings ) {}
+        public function __construct( private array $settings, private bool $works ) {}
         public function get_var( $query ) {
+            if ( ! $this->works ) { return null; }
             if ( str_contains( (string) $query, "setting_name = 'generation'" ) ) { return 'g1'; }
             if ( str_contains( (string) $query, "setting_name = 'settings'" ) ) { return json_encode( $this->settings ); }
             return null;
@@ -182,7 +190,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
         public function prepare( $query, ...$args ) { return $query; }
         public function get_results( $query ) { return [ (object) [ 'setting_name' => 'generation', 'setting_value' => 'g1' ] ]; }
         public function replace( $table, $row ) { return 1; }
-        public function query( $query ) { return 0; }
+        public function query( $query ) { return $this->works ? 0 : false; }
     };
 
     spl_autoload_register( static function ( string $class ): void {
@@ -253,6 +261,7 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_F689_ROOT' ) ) {
     $cache->captureGeneration();
     $seen[] = wp_is_mobile() ? 'P' : 'D';
     $cache->reviewSharedRender();
+    $cache->protectCartHeaders();
     $seen[] = wp_is_mobile() ? 'P' : 'D';
     // 別的外掛在 template_redirect 才決定這一頁不要快取。
     if ( isset( $_SERVER['HTTP_X_FIXTURE_LATE_NOCACHE'] ) ) {
@@ -434,6 +443,28 @@ expect_same( $edgeFilesBefore, count_files( $root . '/storage', '.html' ), 'Edge
 
 [ , $h ] = http_get( $address, '/edge-normal/', [ 'X-Fixture-Mode: edge', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99', 'X-Fixture-Never-Cache: 0' ] );
 expect_same( true, str_contains( $h['cache-control'] ?? '', 'public, max-age=0, s-maxage=' ), 'Edge HTML still releases s-maxage on normal post' );
+
+// ===== 讀不到設定：不知道外面有沒有 CDN、伺服器快取 =====
+// 購物車、結帳與勾選「不要快取這個頁面」的頁面照樣不讓任何一層存；其他頁面和 YS CACHE 關著時一樣，不送標頭（送了的話，資料庫一直壞著的網站整站沒有快取）。
+$private = static function ( string $path, array $headers ) use ( $address ): array {
+    [ , $h ] = http_get( $address, $path, [ 'X-Fixture-Singular: 1', ...$headers ] );
+    return [ $h['cache-control'] ?? '', $h['x-accel-expires'] ?? '', $h['x-fixture-ls-nocache'] ?? '' ];
+};
+$nowhere = [ 'private, no-cache, no-store, must-revalidate', '0', 'yes' ];
+foreach ( [
+    'the cart' => [ $nowhere, [ 'X-Fixture-Cart: cart' ] ],
+    'the checkout' => [ $nowhere, [ 'X-Fixture-Cart: checkout' ] ],
+    'a page of the shop' => [ [ '', '', '' ], [ 'X-Fixture-Cart: no' ] ],
+    'a page' => [ [ '', '', '' ], [] ],
+    'a page marked never cache' => [ $nowhere, [ 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ],
+] as $what => [ $expected, $headers ] ) {
+    expect_same( $expected, $private( '/unreadable/', [ 'X-Fixture-Mode: unreadable', ...$headers ] ), 'The settings cannot be read: ' . $what );
+}
+// 讀得到、快取關著、也沒有別的層：和以前一樣，什麼都不送。
+foreach ( [ 'the cart' => [ 'X-Fixture-Cart: cart' ], 'a page marked never cache' => [ 'X-Fixture-Post-Id: 42', 'X-Fixture-Never-Cache: 1' ] ] as $what => $headers ) {
+    expect_same( [ '', '', '' ], $private( '/disabled/', [ 'X-Fixture-Mode: disabled', ...$headers ] ), 'YS CACHE is off: ' . $what );
+}
+expect_same( [ $nowhere[0], '0', '' ], $private( '/cart/', [ 'X-Fixture-Mode: edge', 'X-Fixture-Cart: cart' ] ), 'A CDN keeps the pages: the cart' );
 
 // ===== F8：內嵌本機快取分電腦與手機 =====
 [ $d1, $hd1 ] = http_get( $address, '/local-device/', [ 'X-Fixture-Mode: local', 'X-Fixture-Singular: 1', 'X-Fixture-Post-Id: 99' ] );

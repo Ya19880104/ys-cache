@@ -2288,6 +2288,10 @@ msgstr "快取資料夾裡清不掉單一頁面"
 msgid "content changed while the YS CACHE settings could not be read from the database"
 msgstr "內容改變時，資料庫讀不到 YS CACHE 的設定"
 
+#: src/YSCacheClears.php
+msgid "an earlier change that could not be purged everywhere at the time"
+msgstr "先前有一次變更當時沒有全部清完，這次補清"
+
 #: src/YSCacheClears.php:84
 msgid "unknown"
 msgstr "原因不明"
