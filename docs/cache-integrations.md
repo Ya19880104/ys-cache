@@ -106,7 +106,7 @@ Cookies are checked against a deny-list. A request goes to WordPress when it car
 | WooCommerce cart | `woocommerce_items_in_cart`, `woocommerce_cart_hash` and `wp_woocommerce_session_`, unless the cart option is on. The first two disappear when the browser closes, but the session cookie lasts about two days, so a shopper who restarts the browser can have items in the cart and only the session cookie |
 | YS CART | `ys_ec_session` (unless YS CACHE verified the cart is empty or the site serves cached pages to shoppers, see below), `ys_ec_session_<scope>`, `__Host-ys_ec_coupon_handoff` |
 | Wishlists and comparisons | `blc_products_wish_list` and `blc_products_compare_list` (Blocksy), `yith_wcwl_session_`, `tinv_wishlistkey` |
-| Currency and language | `woocommerce_current_currency`, `wmc_current_currency`, `woocs_current_currency`, `aelia_cs_selected_currency`, `wcml_client_currency`, `trp_language`, `weglot_allow_private` |
+| Currency and language | `woocommerce_current_currency`, `wmc_current_currency`, `woocs_current_currency`, `aelia_cs_selected_currency`, `wcml_client_currency`, `yith_wcmcs_currency`, `trp_language`, `weglot_allow_private` |
 | Private store link | `woo-share` (WooCommerce coming soon) |
 | Paid content | `wp-jp-premium-content-session` (Jetpack newsletter subscribers who can read past the paywall) |
 | Your rules | Each prefix under **Exclusions → Cookie** |
@@ -599,7 +599,7 @@ Cookie 採排除清單。請求帶有名稱以下列前綴開頭的 Cookie 時�
 | WooCommerce 購物車 | `woocommerce_items_in_cart`、`woocommerce_cart_hash` 與 `wp_woocommerce_session_`，開啟購物車選項時不排除。前兩個在瀏覽器關閉時消失，工作階段 Cookie 則保留約兩天，所以重開瀏覽器的顧客可能只剩工作階段 Cookie，購物車卻仍有商品 |
 | YS CART | `ys_ec_session`（YS CACHE 確認購物車是空的，或網站也送快取頁面給有商品的訪客時除外，見下文）、`ys_ec_session_<scope>`、`__Host-ys_ec_coupon_handoff` |
 | 願望清單與商品比較 | `blc_products_wish_list`、`blc_products_compare_list`（Blocksy）、`yith_wcwl_session_`、`tinv_wishlistkey` |
-| 幣別與語言 | `woocommerce_current_currency`、`wmc_current_currency`、`woocs_current_currency`、`aelia_cs_selected_currency`、`wcml_client_currency`、`trp_language`、`weglot_allow_private` |
+| 幣別與語言 | `woocommerce_current_currency`、`wmc_current_currency`、`woocs_current_currency`、`aelia_cs_selected_currency`、`wcml_client_currency`、`yith_wcmcs_currency`、`trp_language`、`weglot_allow_private` |
 | 私人商店連結 | `woo-share`（WooCommerce 即將推出） |
 | 付費內容 | `wp-jp-premium-content-session`（看得到付費牆後面內容的 Jetpack 電子報訂閱者） |
 | 自訂規則 | 「排除 → Cookie」中的每個前綴 |

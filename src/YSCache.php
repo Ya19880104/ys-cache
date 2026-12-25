@@ -2371,7 +2371,7 @@ final class YSCache {
             foreach ( [ 'WOOCS', 'WOOMULTI_CURRENCY', 'WOOMULTI_CURRENCY_F', 'WC_Aelia_CurrencySwitcher', 'WCPBC_Pricing_Zones', 'WC_Product_Price_Based_Country' ] as $class ) {
                 $varies = $varies || class_exists( $class, false );
             }
-            $varies = $varies || ( function_exists( 'wcml_is_multi_currency_on' ) && wcml_is_multi_currency_on() );
+            $varies = $varies || defined( 'YITH_WCMCS_VERSION' ) || ( function_exists( 'wcml_is_multi_currency_on' ) && wcml_is_multi_currency_on() );
         }
         return (bool) apply_filters( 'ys_cache_varies_by_location', $varies );
     }

@@ -727,6 +727,13 @@ namespace {
                 $GLOBALS['fixture_options']['woocommerce_calc_taxes'] = 'yes';
                 $GLOBALS['fixture_options']['woocommerce_default_customer_address'] = (string) $_SERVER['HTTP_X_FIXTURE_CUSTOMER_ADDRESS'];
             }
+            // 多幣別外掛：同一個網址依訪客顯示不同的價格。YITH 的沒有固定的類別，只看它的版本常數。
+            $currency = (string) ( $_SERVER['HTTP_X_FIXTURE_CURRENCY'] ?? '' );
+            if ( $currency === 'YITH_WCMCS_VERSION' ) {
+                define( $currency, '1.60.0' );
+            } elseif ( $currency !== '' ) {
+                class_alias( FixtureWooCart::class, $currency );
+            }
         }
         if ( ( $_GET['wc-ajax'] ?? '' ) === 'get_refreshed_fragments' ) {
             // WooCommerce 的迷你購物車片段：X-Fixture-Cart-Items 模擬購物車有商品（例如 cookie 被擋掉）。
@@ -2545,6 +2552,10 @@ namespace {
         // 依訪客所在地計稅的商店不寫入。「地理位置（支援頁面快取）」把所在地寫在網址的 ?v=，WooCommerce 只渲染雜湊相符的網址，照常寫入；
         // 網站的程式移除了它的轉址時，沒有 ?v= 的網址也會渲染，看不出是哪裡的含稅價，不寫入。
         $bypassed( $fetch( '/woo-geo/', [ 'X-Fixture-Customer-Address: geolocation' ] ), 'A store that taxes by the visitor\'s location' );
+        foreach ( [ 'WOOCS', 'WOOMULTI_CURRENCY', 'WOOMULTI_CURRENCY_F', 'WC_Aelia_CurrencySwitcher', 'WCPBC_Pricing_Zones', 'WC_Product_Price_Based_Country',
+            'YITH_WCMCS_VERSION' ] as $currency ) {
+            $bypassed( $fetch( '/woo-geo/', [ 'X-Fixture-Currency: ' . $currency ] ), 'A store that shows prices in the visitor\'s currency (' . $currency . ')' );
+        }
         expect_same( null, $stored( '/woo-geo/' ), 'A store that taxes by the visitor\'s location is not stored' );
         foreach ( [ 'v=84de8e2b14bb', 'color=red&v=84de8e2b14bb' ] as $query ) {
             expect_same( 'MISS', $header( $fetch( '/woo-geo-hash/?' . $query, [ 'X-Fixture-Customer-Address: geolocation_ajax' ] ), 'x-ys-cache' ), 'A taxed store that keeps the location in ?v= is a candidate (' . $query . ')' );
