@@ -100,6 +100,8 @@ namespace {
         public bool $quiet = false;
         /** 查詢送出、還沒有換掉物件快取的這時，另一個請求做的事。 */
         public ?Closure $meanwhile = null;
+        /** 整批的查詢沒有送出（wpdb 沒有準備好，或 query 篩選器拿掉它）：get_results() 給的是上一次查詢的結果。 */
+        public bool $unsent = false;
 
         public function suppress_errors( bool $quiet = true ): bool {
             [ $before, $this->quiet ] = [ $this->quiet, $quiet ];
@@ -119,6 +121,9 @@ namespace {
             if ( ! database_answers() ) {
                 database_gone();
                 return [];
+            }
+            if ( $this->unsent ) {
+                return [ [ 'option_value' => 'of the previous query' ] ];
             }
             $rows = [];
             foreach ( $GLOBALS['db'] as $name => [ $value, $autoload ] ) {
@@ -491,22 +496,23 @@ namespace {
         } );
 
         // Redis 滿了，把共用的那一份擠掉了：手上的是請求開始時的，這段時間別的請求改過排程，也改過別的設定。
-        // $one、$all 是讀到這個選項、讀到整批選項之後馬上發生的事。
-        $full = static function ( string $does, ?Closure $one = null, ?Closure $all = null ) use ( $web ): array {
+        // $first、$second 是第一次、第二次查詢之後馬上發生的事。
+        $full = static function ( string $does, ?Closure $first = null, ?Closure $second = null, int $unanswered = 0 ) use ( $web ): array {
             $GLOBALS['redis'] = [];
             $GLOBALS['db']['cron'] = [ serialize( [ 'the jobs of every plugin' ] ), true ];
             $GLOBALS['db']['siteurl'][0] = 'https://store.example.test';
-            return $web( static function () use ( $web, $does, $one, $all ): array {
+            return $web( static function () use ( $web, $does, $first, $second, $unanswered ): array {
                 wp_load_alloptions();
                 $web( static function (): void {
                     update_option( 'cron', [ 'the jobs of every plugin', 'an article' ], true );
                     update_option( 'siteurl', 'https://moved.example.test', true );
                 } );
                 $GLOBALS['redis'] = [];
-                $GLOBALS['wpdb']->meanwhile = static function () use ( $one, $all ): void {
-                    $one && $one();
-                    $GLOBALS['wpdb']->meanwhile = $all;
+                $GLOBALS['wpdb']->meanwhile = static function () use ( $first, $second ): void {
+                    $first && $first();
+                    $GLOBALS['wpdb']->meanwhile = $second;
                 };
+                $GLOBALS['unanswered'] = $unanswered;
                 $read = $does === 'reload' ? YSCacheOptions::reload( 'cron' ) : YSCacheCatchUp::reloadSchedule();
                 $GLOBALS['unanswered'] = 0;
                 $GLOBALS['wpdb']->meanwhile = null;
@@ -520,15 +526,39 @@ namespace {
             }
             // 讀整批的時候，別的請求又改了設定並放回去：那一份比較新。
             $newer = static fn () => $web( static fn (): bool => update_option( 'siteurl', 'https://again.example.test', true ) );
-            expect_same( [ true, $fresh[1], 'https://again.example.test', 'https://again.example.test' ], $full( 'reload', null, $newer ), 'The newer copy that another request has put there stays' );
+            expect_same( [ true, $fresh[1], 'https://again.example.test', 'https://again.example.test' ], $full( 'reload', $newer ), 'The newer copy that another request has put there stays' );
+            // 別的請求這時又排了一項工作：查到的已經是舊的，不能蓋掉共用的那一份。
+            $jobs = [ 'the jobs of every plugin', 'an article', 'another article' ];
+            $job = static fn () => $web( static fn (): bool => update_option( 'cron', $jobs, true ) );
+            foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {
+                expect_same( [ true, $jobs, $fresh[2], $fresh[3] ], $full( $does, $job ), 'A job that another request has just scheduled stays: ' . $does );
+                expect_same( $jobs, unserialize( $GLOBALS['redis']['alloptions']['cron'] ?? '' ), 'and is what the next request reads: ' . $does );
+            }
         }
         $GLOBALS['strict'] = false;
-        // 選項讀到了，讀整批時卻沒有回應：當成讀不到，手上的不動，也不放回共用的地方。
+        // 共用的那一份還在、只是手上的舊了，也一樣。
         foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {
-            $away = static function (): void {
-                $GLOBALS['unanswered'] = 1;
-            };
-            expect_same( [ false, [ 'the jobs of every plugin' ], 'https://store.example.test', 'gone' ], $full( $does, $away ), 'Without an answer the options stay as they were: ' . $does );
+            $GLOBALS['redis'] = [];
+            $GLOBALS['db']['cron'] = [ serialize( [ 'the jobs of every plugin' ] ), true ];
+            $web( static function () use ( $web, $does ): void {
+                wp_load_alloptions();
+                $GLOBALS['wpdb']->meanwhile = static fn () => $web( static fn (): bool => update_option( 'cron', [ 'the jobs of every plugin', 'an article' ], true ) );
+                $does === 'reload' ? YSCacheOptions::reload( 'cron' ) : YSCacheCatchUp::reloadSchedule();
+                $GLOBALS['wpdb']->meanwhile = null;
+            } );
+            if ( $does === 'reload' ) {
+                expect_same( [ 'the jobs of every plugin', 'an article' ], unserialize( $GLOBALS['redis']['alloptions']['cron'] ), 'The shared copy is not replaced with the older one' );
+            }
+        }
+        // 整批的查詢沒有送出：拿到的是別的查詢的結果，當成讀不到，不能放進共用的地方。
+        $GLOBALS['wpdb']->unsent = true;
+        foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {
+            expect_same( [ false, [ 'the jobs of every plugin' ], 'https://store.example.test', 'gone' ], $full( $does ), 'The rows of another query are not the options: ' . $does );
+        }
+        $GLOBALS['wpdb']->unsent = false;
+        // 讀整批時沒有回應：當成讀不到，手上的不動，也不放回共用的地方。
+        foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {
+            expect_same( [ false, [ 'the jobs of every plugin' ], 'https://store.example.test', 'gone' ], $full( $does, null, null, 99 ), 'Without an answer the options stay as they were: ' . $does );
         }
         // 清單沒有自動載入，第一次讀時沒有回應而記成「沒有這個選項」，接著那份清單也被擠掉了：說讀到了，就要真的讀得到。
         foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {

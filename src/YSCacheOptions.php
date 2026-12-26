@@ -15,14 +15,7 @@ final class YSCacheOptions {
      */
     public static function reload( string $option ): bool {
         global $wpdb;
-        $quiet = $wpdb->suppress_errors();
-        $found = $wpdb->query( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", $option ) );
-        $value = $found ? (string) $wpdb->get_var() : null;
-        $wpdb->suppress_errors( $quiet );
-        if ( $found === false ) {
-            return false;
-        }
-        // 自動載入的在整批選項裡，改之前先拿大家共用的那一份（同 update_option()）；其他的單獨存一份。
+        // 自動載入的在整批選項裡，其他的單獨存一份。先看大家共用的整批，再查資料庫：反過來的話，別的請求在兩次之間剛存好的會被當成舊的而換掉。
         $all = wp_cache_get( 'alloptions', 'options', true );
         // 共用的那一份被擠掉了，一般的讀取拿到的卻還是手上舊的（手上也沒有時，WordPress 自己會重讀）。
         if ( ! is_array( $all ) && is_array( wp_cache_get( 'alloptions', 'options' ) ) ) {
@@ -35,6 +28,13 @@ final class YSCacheOptions {
                 return true;
             }
         }
+        $quiet = $wpdb->suppress_errors();
+        $found = $wpdb->query( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s LIMIT 1", $option ) );
+        $value = $found ? (string) $wpdb->get_var() : null;
+        $wpdb->suppress_errors( $quiet );
+        if ( $found === false ) {
+            return false;
+        }
         $loaded = isset( $all[ $option ] );
         if ( $found && ! $loaded ) {
             self::known( $option );
@@ -43,6 +43,8 @@ final class YSCacheOptions {
         }
         wp_cache_delete( $option, 'options' );
         if ( $loaded && $all[ $option ] !== $value ) {
+            // 只換這一項：其他的用這時共用的（同 update_option()），別的請求可能剛存好。
+            $all = wp_cache_get( 'alloptions', 'options', true ) ?: $all;
             unset( $all[ $option ] );
             wp_cache_set( 'alloptions', $all + ( $found ? [ $option => $value ] : [] ), 'options' );
         }
@@ -61,8 +63,8 @@ final class YSCacheOptions {
         $rows = $wpdb->get_results( $wpdb->prepare( "SELECT option_name, option_value FROM {$wpdb->options} WHERE autoload IN (" .
             implode( ', ', array_fill( 0, count( $autoload ), '%s' ) ) . ')', $autoload ), ARRAY_A );
         $wpdb->suppress_errors( $quiet );
-        // 每個 WordPress 網站都有自動載入的選項：一筆都沒有就是讀不到。
-        if ( ! $rows ) {
+        // 每個 WordPress 網站都有自動載入的選項：一筆都沒有就是讀不到。查詢沒有送出時，拿到的是上一次查詢的結果。
+        if ( ! isset( $rows[0]['option_name'] ) ) {
             return null;
         }
         $all = (array) apply_filters( 'pre_cache_alloptions', array_column( $rows, 'option_value', 'option_name' ) );

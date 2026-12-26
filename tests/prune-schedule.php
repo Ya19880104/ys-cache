@@ -28,6 +28,13 @@ namespace YangSheep\Cache {
         }
     }
 
+    /** 重新讀取排程清單（tests/cron-list.php 驗證）。 */
+    final class YSCacheCatchUp {
+        public static function reloadSchedule(): bool {
+            return true;
+        }
+    }
+
     final class YSCacheEarly {
         public static function wanted( array $settings ): bool {
             return ! empty( $settings['early'] ) && YSCache::usesLocalHtml( $settings );

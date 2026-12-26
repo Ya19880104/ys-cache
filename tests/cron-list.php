@@ -4,7 +4,7 @@
 // - WP-Cron 或 WP-CLI 執行 YS CACHE 的工作期間（預載一輪最多 40 秒），之後同一個程序還有別的外掛的工作要處理。
 // - 補作業的端點依序執行自己的工作期間；別的程序先接手的工作不再執行一次。
 // - 開始預載的端點等待與執行期間，之後這個請求又寫了排程清單。
-// - 請求開始之後、YS CACHE 排入自己的清除工作之前。
+// - 請求開始之後、YS CACHE 排入自己的清除工作之前，以及它取消自己的工作（停用外掛、關閉自動清除）之前。
 // 重新讀取時資料庫剛好沒有回應，寫的那一刻又好了：WordPress 把讀不到當成沒有任何排程，那一次寫入不能讓整個網站的排程只剩一項。
 
 namespace YangSheep\Cache\Migration {
@@ -44,14 +44,21 @@ namespace YangSheep\Cache {
             return [ 'enabled' => true, 'auto_purge' => true, 'preload' => true ];
         }
 
+        public static bool $local = true;
+
         public static function usesLocalHtml( array $settings ): bool {
-            return true;
+            return self::$local;
         }
 
         public static function delegatesToCloud( array $settings ): bool {
             return false;
         }
     }
+    /** 資料庫沒有回應時，核心每一個查詢都等好幾秒（$GLOBALS['wait']）：時鐘往前走，測試不必真的等。 */
+    function microtime( bool $float = false ): float {
+        return \microtime( true ) + $GLOBALS['clock'];
+    }
+
     final class YSCacheStorage {
         public static string $directory = '';
 
@@ -65,6 +72,10 @@ namespace YangSheep\Cache\Database {
     final class YSCacheSettingsRepo {
         public static function readPurgeRecord( string $name ): array {
             return [ 'change' => 'fixture', 'next_run' => time() + 45 ];
+        }
+
+        public static function changePurgeRecord( string $name, array $from, ?array $to ): bool {
+            return true;
         }
     }
 }
@@ -90,10 +101,21 @@ namespace {
     $GLOBALS['hooks'] = [];
     // 接下來幾次查詢資料庫沒有回應（寫入時已經恢復）。
     $GLOBALS['unanswered'] = 0;
+    // 接下來幾次寫入沒有寫進去。
+    $GLOBALS['unwritten'] = 0;
+    // 問過、寫過幾次沒有得到回應，每一次等幾秒，總共等了多久；問了幾次。
+    $GLOBALS['misses'] = $GLOBALS['wait'] = $GLOBALS['clock'] = $GLOBALS['asked'] = 0;
 
     /** 這一次查詢有沒有得到回應。 */
-    function database_answers(): bool {
-        return $GLOBALS['unanswered'] <= 0 || $GLOBALS['unanswered']-- <= 0;
+    function database_answers( string $kind = 'unanswered' ): bool {
+        $GLOBALS['asked']++;
+        if ( $GLOBALS[ $kind ] <= 0 ) {
+            return true;
+        }
+        $GLOBALS[ $kind ]--;
+        $GLOBALS['misses']++;
+        $GLOBALS['clock'] += $GLOBALS['wait'];
+        return false;
     }
 
     /** 別的請求：從空的程序快取開始，結束後回到原本的程序。$GLOBALS['evicts'] 時，外部物件快取接著因為滿了而擠掉共用的選項。 */
@@ -173,6 +195,10 @@ namespace {
         if ( get_option( $name ) === $value ) {
             return false;
         }
+        // 同核心：沒有寫進去時，物件快取裡的都不動。
+        if ( ! database_answers( 'unwritten' ) ) {
+            return false;
+        }
         $missing = wp_cache_get( 'notoptions', 'options' );
         if ( isset( $missing[ $name ] ) ) {
             unset( $missing[ $name ] );
@@ -243,6 +269,13 @@ namespace {
         while ( $time = wp_next_scheduled( $hook, $args ) ) {
             wp_unschedule_event( $time, $hook, $args );
         }
+    }
+    function wp_unschedule_hook( string $hook ): bool {
+        $cron = _get_cron_array();
+        foreach ( $cron as $time => $events ) {
+            unset( $cron[ $time ][ $hook ] );
+        }
+        return _set_cron_array( array_filter( $cron ) );
     }
     function is_wp_error( $value ): bool {
         return false;
@@ -318,9 +351,11 @@ namespace {
     require dirname( __DIR__ ) . '/src/YSCacheCatchUp.php';
     require dirname( __DIR__ ) . '/src/YSCacheOptions.php';
 
+    use YangSheep\Cache\YSCache;
     use YangSheep\Cache\YSCacheCatchUp as CatchUp;
     use YangSheep\Cache\YSCacheEnhancePurge;
     use YangSheep\Cache\YSCachePreload;
+    use YangSheep\Cache\YSCachePrune;
     use YangSheep\Cache\YSCacheStorage;
     use YangSheep\Cache\YSCacheTagIndex;
 
@@ -367,6 +402,8 @@ namespace {
         $GLOBALS['persistent'] = $persistent;
         $GLOBALS['database'] = [ 'cron' => [ serialize( [] ), $autoload ], 'blogname' => [ 'Fixture', true ] ];
         $GLOBALS['shared'] = $GLOBALS['local'] = $GLOBALS['hooks'] = $GLOBALS['ran'] = [];
+        // 新的請求還沒有記過「排不進去」。
+        ( new ReflectionProperty( YSCacheEnhancePurge::class, 'unread' ) )->setValue( null, false );
         another_request( static function () use ( $events ): void {
             foreach ( $events as [ $late, $recurrence, $hook ] ) {
                 wp_schedule_event( time() - $late, $recurrence, $hook );
@@ -466,9 +503,41 @@ namespace {
             sort( $jobs );
             expect_same( [ false, 'ys_cache_purge_recovery' ], $jobs, 'One retry and one recovery job are scheduled: ' . $before . ', ' . $site );
         }
+
+        // 停用外掛、關閉自動清除、每頁開始時補排或取消每小時的清理：這個請求開始之後編輯者改過排程，寫回去的不能是那時的清單。
+        foreach ( [
+            'automatic purging is turned off' => [ 'ys_cache_retry_enhance_purge', static fn () => YSCacheEnhancePurge::cancel(), true, false ],
+            'deactivating, pages that show an item' => [ YSCacheTagIndex::HOOK, static fn () => YSCacheTagIndex::cancel(), true, false ],
+            'deactivating, the cleanup' => [ 'ys_cache_prune', static fn () => YSCachePrune::cancel(), true, false ],
+            'the cache is off, so is the cleanup' => [ 'ys_cache_prune', static fn () => YSCachePrune::maintainSchedule(), false, false ],
+            'the cleanup is not scheduled yet' => [ 'other_plugin_job', static fn () => YSCachePrune::maintainSchedule(), true, true ],
+        ] as $when => [ $hook, $does, $local, $after ] ) {
+            YSCache::$local = $local;
+            $start( $persistent, $autoload, [ [ -300, '', $hook ] ] );
+            wp_next_scheduled( 'anything' );
+            $editor();
+            $does();
+            expect_same( [ [ true, false ], $after ], [ $articles(), $scheduled( $after ? 'ys_cache_prune' : $hook ) ], 'The articles stay as they are: ' . $when . ', ' . $site );
+        }
+        // 另一個請求已經排好了：不再排一次。
+        $start( $persistent, $autoload, [] );
+        wp_next_scheduled( 'anything' );
+        another_request( static fn (): bool => wp_schedule_event( time() + 120, 'hourly', 'ys_cache_prune' ) );
+        YSCachePrune::maintainSchedule();
+        expect_same( 1, count( array_filter( array_column( unserialize( $GLOBALS['database']['cron'][0] ), 'ys_cache_prune' ) ) ), 'The cleanup is scheduled once: ' . $site );
+        // 已經是對的：不多一次查詢，也不寫。
+        wp_next_scheduled( 'anything' );
+        $GLOBALS['asked'] = 0;
+        YSCachePrune::maintainSchedule();
+        expect_same( 0, $GLOBALS['asked'], 'Nothing is asked when the schedule is as it should be: ' . $site );
     }
 
     $GLOBALS['evicts'] = false;
+    // 排不進去時會寫一行紀錄，下面會看。
+    $log = tempnam( sys_get_temp_dir(), 'ys-cache-log-' );
+    register_shutdown_function( 'unlink', $log );
+    ini_set( 'error_log', $log );
+    ini_set( 'log_errors', '1' );
 
     // 重新讀取排程清單時資料庫沒有回應，之後任何一刻又好了：別人的工作一件都不能少。逐一試每一個恢復的時間點。
     $others = [ 'publish_future_post' => [ 72 ], 'other_plugin_job' => [], 'other_plugin_once' => [] ];
@@ -486,6 +555,7 @@ namespace {
             YSCacheStorage::$directory = $folder;
             YSCacheTagIndex::recover();
         }, YSCacheTagIndex::HOOK, [] ],
+        'the hourly cleanup' => [ static fn () => YSCachePrune::maintainSchedule(), 'ys_cache_prune', [] ],
         // 自己的工作做完、預載等待過之後：接著寫清單的是別的外掛。
         'another plugin after one of our jobs' => [ static function (): void {
             CatchUp::reloadSchedule();
@@ -538,6 +608,14 @@ namespace {
         expect_same( 0, $ran, 'The catch-up does not run without the list: ' . $site );
     }
 
+    // 每小時的清理要補排，重讀清單時資料庫卻漏了一次：這次不寫，手上的是請求開始時的，寫回去就少了這段時間排的。下一個請求再補。
+    $start( false, true, [ [ -900, 'hourly', 'other_plugin_job' ] ] );
+    wp_next_scheduled( 'anything' );
+    another_request( static fn (): bool => wp_schedule_single_event( time() + 800, 'other_plugin_once' ) );
+    $GLOBALS['unanswered'] = 1;
+    YSCachePrune::maintainSchedule();
+    expect_same( [ [], false ], [ $lost(), $scheduled( 'ys_cache_prune' ) ], 'The cleanup is not scheduled with an old list' );
+
     // 清單沒有自動載入，這個請求第一次讀它時資料庫漏了一次：WordPress 記成沒有這個選項，之後不再查。資料庫馬上好了，工作照樣排得進去。
     foreach ( [ 'no object cache' => false, 'an object cache' => true ] as $site => $persistent ) {
         $start( $persistent, false, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
@@ -560,26 +638,42 @@ namespace {
     }
 
     // 讀不到排程清單就不能排，留一行紀錄：這一次清除之後不會有人做。讀得到時不記。
-    $log = tempnam( sys_get_temp_dir(), 'ys-cache-log-' );
-    $settings = [ 'error_log' => ini_set( 'error_log', $log ), 'log_errors' => ini_set( 'log_errors', '1' ) ];
+    file_put_contents( $log, '' );
     $start( false, true, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
     wp_next_scheduled( 'anything' );
     YSCacheEnhancePurge::owe();
     $quiet = (string) file_get_contents( $log );
     $start( false, true, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
     wp_next_scheduled( 'anything' );
-    // 前面讀不到的那幾次已經記過，這裡當成新的請求。
-    ( new ReflectionProperty( YSCacheEnhancePurge::class, 'unread' ) )->setValue( null, false );
     $GLOBALS['unanswered'] = 99;
     YSCacheEnhancePurge::owe();
     YSCacheEnhancePurge::owe();
-    foreach ( $settings as $name => $value ) {
-        ini_set( $name, (string) $value );
-    }
     $lines = (string) file_get_contents( $log );
-    unlink( $log );
     expect_same( [ [], false ], [ $lost(), $scheduled( ...$owed ) ], 'Nothing is written while the list cannot be read' );
     expect_same( [ '', 1 ], [ $quiet, substr_count( $lines, 'YS CACHE: ' ) ], 'The purge that could not be scheduled is in the PHP error log, once per request' );
+
+    // 寫不進去也一樣要留一行：有外部物件快取時，資料庫斷線了清單還是讀得到。只漏一次的話，再試一次就排進去了。資料庫整個斷線時每一個查詢
+    // 都等好幾秒：不再試第二次，不多佔住一個 PHP 行程。
+    foreach ( [
+        'an object cache, the database is away' => [ true, 99, 99, 0, false, 1, 3 ],
+        'an object cache, the database is away and slow' => [ true, 99, 99, 5, false, 1, 2 ],
+        'no object cache, the database is away' => [ false, 99, 99, 0, false, 1, 3 ],
+        'no object cache, the database is away and slow' => [ false, 99, 99, 5, false, 1, 2 ],
+        'no object cache, away when the list is written' => [ false, 0, 99, 0, false, 1, 3 ],
+        'an object cache, one write failed' => [ true, 0, 1, 0, true, 0, 1 ],
+        'no object cache, one write failed' => [ false, 0, 1, 0, true, 0, 1 ],
+        'no object cache, one query failed' => [ false, 1, 0, 0, true, 0, 1 ],
+    ] as $site => [ $cache, $reads, $writes, $seconds, $done, $lines, $tries ] ) {
+        file_put_contents( $log, '' );
+        $start( $cache, true, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
+        wp_next_scheduled( 'anything' );
+        [ $GLOBALS['unanswered'], $GLOBALS['unwritten'], $GLOBALS['wait'], $GLOBALS['misses'] ] = [ $reads, $writes, $seconds, 0 ];
+        YSCacheEnhancePurge::owe();
+        YSCacheEnhancePurge::owe();
+        $missed = $GLOBALS['misses'];
+        $GLOBALS['unwritten'] = $GLOBALS['wait'] = $GLOBALS['clock'] = 0;
+        expect_same( [ [], $done, $lines, $tries ], [ $lost(), $scheduled( ...$owed ), substr_count( (string) file_get_contents( $log ), 'YS CACHE: ' ), $missed ], 'Nothing is lost, and what was not scheduled is in the error log: ' . $site );
+    }
 
     // 有外部物件快取，這個請求很久以前問過另一個外掛的選項，那時還沒有。期間它存好了；這個請求手上的「沒有這個選項」不能寫回大家共用的那一份。
     $start( true, false, [] );

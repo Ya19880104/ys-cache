@@ -161,15 +161,16 @@ final class YSCachePreload {
         if ( is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ) {
             return;
         }
-        $next = wp_next_scheduled( self::HOOK );
-        if ( empty( $settings['preload'] ) || ! YSCacheEarly::wanted( $settings ) ) {
-            if ( $next ) {
-                wp_clear_scheduled_hook( self::HOOK );
-            }
+        $wanted = ! empty( $settings['preload'] ) && YSCacheEarly::wanted( $settings );
+        // 平常已經是對的，到這裡就結束。要改清單之前先重新讀取、再看一次：手上的是請求開始時的，別的請求可能已經排好，也可能剛排了別的工作。
+        if ( $wanted === (bool) wp_next_scheduled( self::HOOK ) || ( $wanted && ! YSCacheEarly::active( $settings ) )
+            || YSCacheCatchUp::reloadSchedule() === false || $wanted === (bool) wp_next_scheduled( self::HOOK ) ) {
             return;
         }
-        if ( ! $next && YSCacheEarly::active( $settings ) ) {
+        if ( $wanted ) {
             wp_schedule_event( time(), self::SCHEDULE, self::HOOK );
+        } else {
+            wp_clear_scheduled_hook( self::HOOK );
         }
     }
 
@@ -177,6 +178,7 @@ final class YSCachePreload {
         self::$queued = [];
         self::$queuedAll = false;
         self::$checkpointed = [ 0, false ];
+        YSCacheCatchUp::reloadSchedule();
         wp_clear_scheduled_hook( self::HOOK );
         YSCacheSitemaps::forget();
     }

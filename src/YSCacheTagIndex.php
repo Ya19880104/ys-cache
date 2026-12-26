@@ -192,6 +192,7 @@ final class YSCacheTagIndex {
 
     /** 停用外掛：取消排程。 */
     public static function cancel(): void {
+        YSCacheCatchUp::reloadSchedule();
         wp_clear_scheduled_hook( self::HOOK );
     }
 

@@ -38,12 +38,14 @@ final class YSCachePrune {
         if ( is_callable( [ YSCacheSettingsRepo::class, 'readable' ] ) && ! YSCacheSettingsRepo::readable() ) {
             return;
         }
-        $next = wp_next_scheduled( self::HOOK );
-        if ( YSCache::usesLocalHtml( $settings ) ) {
-            if ( ! $next ) {
-                wp_schedule_event( time() + 300, 'hourly', self::HOOK );
-            }
-        } elseif ( $next ) {
+        $wanted = YSCache::usesLocalHtml( $settings );
+        // 平常已經是對的，到這裡就結束。要改清單之前先重新讀取、再看一次：手上的是請求開始時的，別的請求可能已經排好，也可能剛排了別的工作。
+        if ( $wanted === (bool) wp_next_scheduled( self::HOOK ) || YSCacheCatchUp::reloadSchedule() === false || $wanted === (bool) wp_next_scheduled( self::HOOK ) ) {
+            return;
+        }
+        if ( $wanted ) {
+            wp_schedule_event( time() + 300, 'hourly', self::HOOK );
+        } else {
             wp_clear_scheduled_hook( self::HOOK );
         }
     }
@@ -51,6 +53,7 @@ final class YSCachePrune {
     /** 停用外掛：取消排程。觀察模式的紀錄這時也要刪，之後沒有人會清。 */
     public static function cancel(): void {
         self::removeObservation( true );
+        YSCacheCatchUp::reloadSchedule();
         wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
         wp_clear_scheduled_hook( self::HOOK );
     }

@@ -25,7 +25,7 @@ final class YSCacheEnhancePurge {
     private static array $off = [];
     /** 正在執行欠著的那一次清除（runOwed()）：又沒有做成了沒有；其他時候是 null。 */
     private static ?bool $again = null;
-    /** 這個請求已經記過一次：排程清單讀不到，欠的清除排不進去（owe()）。 */
+    /** 這個請求已經記過一次：排程清單讀不到或寫不進去，欠的清除排不進去（owe()）。 */
     private static bool $unread = false;
 
     public static function register(): void {
@@ -54,15 +54,25 @@ final class YSCacheEnhancePurge {
         }
         if ( self::$again !== null ) {
             self::$again = true;
-        } elseif ( YSCacheCatchUp::reloadSchedule() === false && YSCacheCatchUp::reloadSchedule() === false ) {
-            // 再問一次還是讀不到：沒有別的地方記得這一次清除了。
-            if ( ! self::$unread ) {
-                self::$unread = true;
-                error_log( 'YS CACHE: the scheduled tasks could not be read, so a purge of the whole site was not scheduled. Use "Purge entire site" if visitors see old pages.' );
-            }
-        } elseif ( ! wp_next_scheduled( self::HOOK, [ self::OWED ] ) ) {
-            wp_schedule_single_event( time() + $wait, self::HOOK, [ self::OWED ] );
+            return;
         }
+        $start = microtime( true );
+        if ( self::owed( $wait ) || self::$unread ) {
+            return;
+        }
+        // 只漏了一次的話，再試一次就好。資料庫整個斷線時 WordPress 每一個查詢都等好幾秒：不再試，不多佔住一個 PHP 行程。
+        if ( microtime( true ) - $start < 2 && self::owed( $wait ) ) {
+            return;
+        }
+        // 沒有別的地方記得這一次清除了。
+        self::$unread = true;
+        error_log( 'YS CACHE: the scheduled tasks could not be read or saved, so a purge of the whole site was not scheduled. Use "Purge entire site" if visitors see old pages.' );
+    }
+
+    /** 已經排著，或現在排進去了。有外部物件快取時，資料庫斷線了清單還是讀得到，所以寫入的結果也要看。 */
+    private static function owed( int $wait ): bool {
+        return YSCacheCatchUp::reloadSchedule() !== false
+            && ( wp_next_scheduled( self::HOOK, [ self::OWED ] ) || wp_schedule_single_event( time() + $wait, self::HOOK, [ self::OWED ] ) );
     }
 
     public static function onStockChange( array $settings, array $urls ): void {
@@ -202,6 +212,8 @@ final class YSCacheEnhancePurge {
                 }
             }
         }
+        // 所有外掛的排程在同一份清單裡：改之前先重新讀取（YSCacheCatchUp::reloadSchedule()）。
+        YSCacheCatchUp::reloadSchedule();
         wp_unschedule_hook( self::HOOK );
     }
 

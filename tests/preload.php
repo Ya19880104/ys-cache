@@ -33,6 +33,13 @@ namespace YangSheep\Cache {
         public static function relay(): void {
             self::$relays++;
         }
+
+        /** 重新讀取排程清單（tests/cron-list.php 驗證）：$GLOBALS['schedule_read'] 是這時別的請求改過的。 */
+        public static function reloadSchedule(): bool {
+            $GLOBALS['schedule_asked'] = ( $GLOBALS['schedule_asked'] ?? 0 ) + 1;
+            $GLOBALS['scheduled'] = $GLOBALS['schedule_read'] ?? $GLOBALS['scheduled'] ?? [];
+            return empty( $GLOBALS['schedule_unread'] );
+        }
     }
 
     final class YSCacheEarly {
@@ -1745,6 +1752,24 @@ namespace {
         $GLOBALS['scheduled']['ys_cache_preload'] = time();
         Preload::cancel();
         expect_same( false, isset( $GLOBALS['scheduled']['ys_cache_preload'] ), 'Cancel clears the schedule' );
+        // 所有外掛的排程在同一份清單裡：改之前先重新讀取，再看一次。已經是對的就不讀，讀不到就不寫。
+        $schedule = static function ( array $before, array $read, bool $preload, callable $does, bool $unread = false ): array {
+            [ $GLOBALS['scheduled'], $GLOBALS['schedule_read'], $GLOBALS['schedule_unread'], $GLOBALS['schedule_asked'], $GLOBALS['recurrence'] ] = [ $before, $read, $unread, 0, [] ];
+            YSCache::$settings['preload'] = $preload;
+            $does();
+            return [ array_keys( $GLOBALS['scheduled'] ), $GLOBALS['schedule_asked'], $GLOBALS['recurrence'] !== [] ];
+        };
+        $keep = static fn () => Preload::maintainSchedule();
+        [ $ours, $article ] = [ [ 'ys_cache_preload' => 5 ], [ 'publish_future_post' => 9 ] ];
+        expect_same( [ [ 'publish_future_post', 'ys_cache_preload' ], 1, true ], $schedule( [], $article, true, $keep ), 'What another request has scheduled stays when preloading is scheduled' );
+        expect_same( [ [ 'ys_cache_preload' ], 1, false ], $schedule( [], $ours, true, $keep ), 'Another request has already scheduled it' );
+        expect_same( [ [ 'publish_future_post' ], 1, false ], $schedule( $ours, $ours + $article, false, $keep ), 'and when it is cancelled' );
+        expect_same( [ [ 'publish_future_post' ], 1, false ], $schedule( $ours, $ours + $article, true, static fn () => Preload::cancel() ), 'and when the plugin is deactivated' );
+        expect_same( [ [ 'ys_cache_preload' ], 0, false ], $schedule( $ours, [], true, $keep ), 'Nothing is read when it is scheduled already' );
+        expect_same( [ [], 0, false ], $schedule( [], $ours, false, $keep ), 'or when it is off and not scheduled' );
+        expect_same( [ [], 1, false ], $schedule( [], [], true, $keep, true ), 'Nothing is written when the list cannot be read' );
+        unset( $GLOBALS['schedule_read'], $GLOBALS['schedule_unread'] );
+        YSCache::$settings['preload'] = true;
 
         // run()：只在 cron 執行；第一次展開全部網址並以兩種身分渲染，之後只處理清除過的頁面。
         @unlink( $directory . '/preload.json' );
