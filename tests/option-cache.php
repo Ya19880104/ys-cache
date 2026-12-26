@@ -508,6 +508,16 @@ namespace {
             $GLOBALS['error_page'] = '';
         } );
         expect_same( 'https://moved.example.test', $GLOBALS['redis']['alloptions']['siteurl'] ?? null, 'A newer copy that another request has stored is not replaced' );
+        // 另一個請求在這個請求讀過之後改了選項：手上的是舊的，放回大家共用的那裡的要是丟掉的那一份，不是手上的。
+        $GLOBALS['redis'] = [];
+        $web( static function () use ( $ends, $web ): void {
+            wp_load_alloptions();
+            $web( static fn (): bool => update_option( 'cron', [ 'the jobs of every plugin', 'one more' ], true ) );
+            $GLOBALS['error_page'] = 'wp_die_handler';
+            $ends();
+            $GLOBALS['error_page'] = '';
+        } );
+        expect_same( [ 'the jobs of every plugin', 'one more' ], maybe_unserialize( $GLOBALS['redis']['alloptions']['cron'] ?? null ), 'What another request has saved since then is still in the cache' );
         $GLOBALS['db']['siteurl'][0] = 'https://store.example.test';
 
         echo "Option cache checks passed.\n";

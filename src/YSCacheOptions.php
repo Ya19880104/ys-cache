@@ -23,9 +23,10 @@ final class YSCacheOptions {
         if ( ! function_exists( 'wp_cache_delete' ) || ! function_exists( 'wp_load_alloptions' ) ) {
             return false;
         }
+        // 留下的是丟掉的那一份：有外部物件快取時，手上的可能比大家共用的舊。
         $kept = [];
         foreach ( [ 'alloptions', $option ] as $key ) {
-            $kept[ $key ] = wp_cache_get( $key, 'options' );
+            $kept[ $key ] = wp_cache_get( $key, 'options', true );
             wp_cache_delete( $key, 'options' );
         }
         if ( self::load( $kept['alloptions'] ) && ( ! $exists || self::found( $option ) ) ) {
