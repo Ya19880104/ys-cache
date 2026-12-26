@@ -477,6 +477,25 @@ namespace {
     $GLOBALS['unanswered'] = 3;
     expect_same( [ false, true ], [ CatchUp::reloadSchedule(), CatchUp::reloadSchedule() ], 'reloadSchedule() says whether the list was read' );
 
+    // 清單沒有自動載入，這個請求第一次讀它時資料庫漏了一次：WordPress 記成沒有這個選項，之後不再查。資料庫馬上好了，工作照樣排得進去。
+    foreach ( [ 'no object cache' => false, 'an object cache' => true ] as $site => $persistent ) {
+        $start( $persistent, false, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
+        $GLOBALS['shared'] = [];
+        wp_load_alloptions();
+        $GLOBALS['unanswered'] = 1;
+        YSCacheEnhancePurge::owe();
+        expect_same( [ [], true ], [ $lost(), $scheduled( 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ) ], 'One query that failed does not keep the job from being scheduled: ' . $site );
+    }
+    // 有外部物件快取，這個請求很久以前問過另一個外掛的選項，那時還沒有。期間它存好了；這個請求手上的「沒有這個選項」不能寫回大家共用的那一份。
+    $start( true, false, [] );
+    get_option( 'other_plugin_settings' );
+    another_request( static fn (): bool => update_option( 'other_plugin_settings', 'saved' ) );
+    unset( $GLOBALS['shared']['cron'] );
+    $GLOBALS['unanswered'] = 1;
+    CatchUp::reloadSchedule();
+    $GLOBALS['unanswered'] = 0;
+    another_request( static fn () => expect_same( 'saved', get_option( 'other_plugin_settings' ), 'An option that another plugin has just added stays readable' ) );
+
     // 外部物件快取裡是大家共用的一份：重新讀取時不刪除，否則每個請求都要再向資料庫讀一次。
     $start( true, true, [] );
     wp_load_alloptions();

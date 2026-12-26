@@ -78,6 +78,7 @@ namespace {
     function wp_load_alloptions( $force = false ): array {
         $all = wp_cache_get( 'alloptions', 'options', $force );
         if ( ! $all ) {
+            $GLOBALS['asked'] = ( $GLOBALS['asked'] ?? 0 ) + 1;
             $all = database_answers() || database_answers()
                 ? array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['db'], static fn ( array $row ): bool => $row[1] ) ) : [];
             wp_cache_add( 'alloptions', $all, 'options' );
@@ -335,12 +336,22 @@ namespace {
 
         // 排程清單不一定自動載入（有些優化外掛會改）：整批的讀得到、清單自己讀不到，一樣是讀不到。手上的要和原來一模一樣，也不能記成沒有這個選項。
         $GLOBALS['db']['cron'][1] = false;
-        foreach ( [ 'the options answer, the schedule does not' => 1, 'nothing answers' => 0 ] as $what => $answered ) {
+        $GLOBALS['db']['an_empty_option'] = [ '0', false ];
+        foreach ( [ 'the options answer, the schedule does not' => 1, 'nothing answers' => 0 ] as $what => $replies ) {
             $GLOBALS['redis'] = [];
-            $web( static function () use ( $answered, $what ): void {
+            $web( static function () use ( $replies, $what ): void {
+                get_option( 'an_empty_option' );
+                $GLOBALS['answered'] = $replies;
+                $GLOBALS['unanswered'] = 2;
+                YSCacheOptions::reload( 'an_empty_option', true );
+                $GLOBALS['unanswered'] = 0;
+                expect_same( '0', $GLOBALS['memory']['an_empty_option'] ?? 'gone', 'An option with an empty value is put back as well: ' . $what );
+            } );
+            $GLOBALS['redis'] = [];
+            $web( static function () use ( $replies, $what ): void {
                 get_option( 'cron' );
                 $before = $GLOBALS['memory'];
-                $GLOBALS['answered'] = $answered;
+                $GLOBALS['answered'] = $replies;
                 $GLOBALS['unanswered'] = 2;
                 $read = YSCacheCatchUp::reloadSchedule();
                 $GLOBALS['unanswered'] = 0;
@@ -372,6 +383,24 @@ namespace {
             expect_same( false, $read, 'With Redis the options cannot be read either' );
         } );
         expect_same( false, str_contains( serialize( $GLOBALS['redis'] ), 'outdated' ), 'An old copy does not go back into the cache that every request shares' );
+        // WordPress 讀不到時存了一份空的。它佔著位置，之後讀到的存不進去，每個訪客每讀一個選項就查一次資料庫：不能留下。
+        foreach ( [ 'with Redis, the next visitor' => true, 'without, the same request' => false ] as $who => $shared ) {
+            $GLOBALS['external'] = $shared;
+            $GLOBALS['redis'] = [];
+            $fails = static function (): void {
+                $GLOBALS['unanswered'] = 2;
+                expect_same( false, YSCacheOptions::reload( YSCacheStorage::WEB_OPTION ), 'The first options of this request cannot be read' );
+                $GLOBALS['unanswered'] = 0;
+            };
+            $reads = static function () use ( $who ): void {
+                $GLOBALS['asked'] = 0;
+                foreach ( range( 1, 5 ) as $time ) {
+                    expect_same( 'https://store.example.test', get_option( 'siteurl' ), 'The options are read again: ' . $who );
+                }
+                expect_same( 1, $GLOBALS['asked'], 'All options are read once, not for every option: ' . $who );
+            };
+            $shared ? [ $web( $fails ), $web( $reads ) ] : $web( static fn () => [ $fails(), $reads() ] );
+        }
 
         echo "Option cache checks passed.\n";
     } finally {
