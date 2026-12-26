@@ -218,9 +218,38 @@ namespace {
         }
     }
 
-    function wp_cache_get( string $key, string $group = '' ) {
-        return $group === 'options' ? ( $GLOBALS['option_cache'][ $key ] ?? false ) : false;
+    function wp_cache_get( string $key, string $group = '', bool $force = false ) {
+        return $group === 'options' ? ( $key === 'alloptions' ? $GLOBALS['alloptions'] ?? false : $GLOBALS['option_cache'][ $key ] ?? false ) : false;
     }
+    function wp_cache_set( string $key, $value, string $group = '' ): bool {
+        if ( $key === 'alloptions' ) {
+            $GLOBALS['alloptions'] = $value;
+        } else {
+            $GLOBALS['option_cache'][ $key ] = $value;
+        }
+        return true;
+    }
+
+    $GLOBALS['wpdb'] = new class {
+        public string $options = 'wp_options';
+        /** 直接用 get_var() 問了幾次。 */
+        public int $asked = 0;
+        private ?string $value = null;
+        public function suppress_errors( bool $quiet = true ): bool { return false; }
+        public function prepare( string $query, string $name ): array { return [ $query, $name ]; }
+        public function query( array $query ): int {
+            $value = str_starts_with( $query[0], 'SELECT option_value FROM wp_options WHERE option_name = %s' ) ? $GLOBALS['options'][ $query[1] ] ?? null : null;
+            $this->value = $value === null ? null : (string) $value;
+            return (int) ( $value !== null );
+        }
+        public function get_var( ?array $query = null ): ?string {
+            if ( $query !== null ) {
+                $this->asked++;
+                $this->query( $query );
+            }
+            return $this->value;
+        }
+    };
 
     /**
      * 與 WordPress 相同：舊值取自這個程序的選項快取（自動載入的在 wp_load_alloptions()）；相同就不寫入，
@@ -239,19 +268,12 @@ namespace {
         return true;
     }
 
-    /** 清掉選項快取：alloptions 改從「資料庫」（$GLOBALS['options']）重新讀取，資料庫已沒有的列不再留著。 */
     function wp_cache_delete( string $key, string $group = '' ): bool {
         if ( $group === 'options' ) {
-            unset( $GLOBALS['option_cache'][ $key ] );
-        }
-        if ( $group === 'options' && $key === 'alloptions' ) {
-            foreach ( array_keys( $GLOBALS['alloptions'] ?? [] ) as $name ) {
-                if ( array_key_exists( $name, $GLOBALS['options'] ?? [] ) ) {
-                    $GLOBALS['alloptions'][ $name ] = $GLOBALS['options'][ $name ];
-                } else {
-                    unset( $GLOBALS['alloptions'][ $name ] );
-                }
+            if ( $key === 'alloptions' ) {
+                throw new RuntimeException( 'The options of the whole site are never dropped' );
             }
+            unset( $GLOBALS['option_cache'][ $key ] );
         }
         return true;
     }
@@ -274,9 +296,9 @@ namespace {
         return $GLOBALS['page_uris'][ (int) $page ] ?? false;
     }
 
-    /** 未經篩選的自動載入選項（逐頁停用外掛的工具只篩選 get_option() 的結果）。真的網站一定有內容。 */
+    /** 未經篩選的自動載入選項（逐頁停用外掛的工具只篩選 get_option() 的結果）。 */
     function wp_load_alloptions(): array {
-        return ( $GLOBALS['alloptions'] ?? [] ) + [ 'blogname' => 'Fixture' ];
+        return $GLOBALS['alloptions'] ?? [];
     }
 
     function wp_using_ext_object_cache(): bool {
@@ -298,9 +320,6 @@ namespace {
         $root = defined( 'WP_PLUGIN_DIR' ) ? rtrim( str_replace( '\\', '/', WP_PLUGIN_DIR ), '/' ) . '/' : null;
         return trim( $root !== null && str_starts_with( $file, $root ) ? substr( $file, strlen( $root ) ) : $file, '/' );
     }
-
-    function add_filter( string $hook, $callback, int $priority = 10, int $accepted = 1 ): bool { return true; }
-    function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
 
     /** 記下註冊的動作，測試直接呼叫。 */
     function add_action( string $hook, $callback, int $priority = 10, int $accepted = 1 ): bool {
@@ -752,16 +771,6 @@ namespace {
         expect_same( [ true, false ], [ Early::owned(), isset( $GLOBALS['alloptions'][ Early::REATTACH_OPTION ] ) ], 'A record from the future does not hold the reader back' );
         // 卸下 drop-in 的命令列用不到網頁的物件快取（Redis）：接回紀錄只寫進了資料庫，網頁讀的整批選項裡沒有。drop-in 該在卻不在時向資料庫確認，
         // 才不會一直停在沒有提前快取的狀態。沒有物件快取時整批選項就是從資料庫讀的，不必多查。
-        $GLOBALS['wpdb'] = new class {
-            public string $options = 'wp_options';
-            public int $asked = 0;
-            public function prepare( string $query, string $name ): array { return [ $query, $name ]; }
-            public function get_var( array $query ): ?string {
-                $this->asked++;
-                $value = $query === [ 'SELECT option_value FROM wp_options WHERE option_name = %s', Early::REATTACH_OPTION ] ? $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null : null;
-                return $value === null ? null : (string) $value;
-            }
-        };
         $missed = static function ( int $time ) use ( $settings ): array {
             Early::remove();
             $GLOBALS['options'][ Early::REATTACH_OPTION ] = $time;
@@ -800,7 +809,7 @@ namespace {
             'An administrator keeps the wait that only the database knows' );
         unset( $GLOBALS['options'][ Early::REATTACH_OPTION ] );
         expect_same( [ true, 0 ], [ Early::attachIfDetached( $settings ), $GLOBALS['options'][ Early::REATTACH_OPTION ] ?? null ], 'and without a record the next request may attach' );
-        unset( $GLOBALS['options'][ Early::REATTACH_OPTION ], $GLOBALS['alloptions'][ Early::REATTACH_OPTION ], $GLOBALS['external_cache'], $GLOBALS['wpdb'] );
+        unset( $GLOBALS['options'][ Early::REATTACH_OPTION ], $GLOBALS['alloptions'][ Early::REATTACH_OPTION ], $GLOBALS['external_cache'] );
         expect_same( true, Early::sync( $settings ), 'Attach for the following checks' );
         expect_same( true, Early::remove(), 'Detach again' );
         update_option( Early::REATTACH_OPTION, 0, true );

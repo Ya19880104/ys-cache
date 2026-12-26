@@ -108,7 +108,7 @@ final class YSCacheCatchUp {
             wp_cache_get( 'cron', 'options', true );
             return YSCacheOptions::found( 'cron' );
         }
-        return YSCacheOptions::reload( 'cron', true );
+        return YSCacheOptions::reload( 'cron' );
     }
 
     /** 這次請求是補作業或開始預載的端點本身。 */

@@ -122,7 +122,6 @@ namespace {
     function current_user_can( $capability ) { return true; }
     function check_ajax_referer( $action, $field, $stop = true ) { return true; }
     function add_action( $hook, $callback, $priority = 10, $args = 1 ) { $GLOBALS['actions'][ $hook ][ $priority ][] = $callback; }
-    function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
     function add_filter( $hook, $callback, $priority = 10, $args = 1 ) {}
     function apply_filters( $hook, $value, ...$args ) { return $value; }
     function do_action( $hook, ...$args ) {
@@ -146,12 +145,12 @@ namespace {
     function wp_send_json_success( $data ) { throw new JsonResponse( true, (array) $data ); }
     function wp_send_json_error( $data, $status = 400 ) { throw new JsonResponse( false, (array) $data ); }
     function get_option( $name, $default = false ) {
-        return [ 'home' => 'https://store.example.test', 'active_plugins' => [], 'cron' => [] ][ $name ] ?? $GLOBALS['options'][ $name ] ?? $default;
+        return [ 'home' => 'https://store.example.test', 'active_plugins' => [] ][ $name ] ?? $GLOBALS['options'][ $name ] ?? $default;
     }
     function get_site_option( $name, $default = false ) { return $default; }
     function update_option( $name, $value, $autoload = null ) { $GLOBALS['options'][ $name ] = $value; return true; }
     function delete_option( $name ) { unset( $GLOBALS['options'][ $name ] ); return true; }
-    function wp_load_alloptions() { return $GLOBALS['options'] + [ 'home' => 'https://store.example.test' ]; }
+    function wp_load_alloptions() { return $GLOBALS['options']; }
     function maybe_unserialize( $value ) { return $value; }
     /** WP-Cron 的清單：[ 掛鉤, 參數 ]。 */
     function wp_next_scheduled( $hook, $args = [] ) { return in_array( [ $hook, $args ], $GLOBALS['cron'], true ) ? time() + 60 : false; }
@@ -160,6 +159,7 @@ namespace {
     function wp_cache_delete( ...$args ) { return true; }
     function wp_cache_get( ...$args ) { return false; }
     function wp_cache_add( ...$args ) { return true; }
+    function wp_cache_set( ...$args ) { return true; }
     function wp_schedule_event( $time, $recurrence, $hook, $args = [] ) { return wp_schedule_single_event( $time, $hook, $args ); }
     function wp_get_schedule( $hook ) { return false; }
     function wp_installing() { return false; }
@@ -217,12 +217,18 @@ namespace {
                 $this->found = $this->rows[ $match[1] ] ?? null;
                 return $this->found === null ? 0 : 1;
             }
+            // WordPress 的選項（YSCacheOptions::reload()）：讀得到排程清單。
+            if ( str_starts_with( (string) $query, 'SELECT option_value FROM wp_options' ) ) {
+                $this->found = 'a:0:{}';
+                return 1;
+            }
             if ( preg_match( "/\AINSERT IGNORE INTO wp_ys_cache_settings .*? VALUES \('(\w+)', '(.*)'\)\z/s", $query, $match ) !== 1 || isset( $this->rows[ $match[1] ] ) ) {
                 return 0;
             }
             $this->rows[ $match[1] ] = $match[2];
             return 1;
         }
+        public function suppress_errors( $quiet = true ) { return false; }
         public function get_results( $query ) { return []; }
         public function get_col( $query ) { return []; }
         public function esc_like( $text ) { return $text; }

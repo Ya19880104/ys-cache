@@ -58,7 +58,7 @@ namespace {
         }
         return $reflection->invoke( null, ...$args );
     };
-    $call( 'YSCacheStorage', 'forgetCachedRecord' );
+    $call( 'YSCacheStorage', 'rereadRecord' );
     $call( 'YSCacheEarly', 'recordReattach', 1234 );
     \YangSheep\Cache\YSCacheEnhancePurge::owe();
     $call( 'YSCacheTagIndex', 'schedule', 60 );

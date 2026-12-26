@@ -139,10 +139,14 @@ namespace {
         }
         return $all;
     }
+    /** 資料庫與物件快取裡存的是字串。 */
+    function maybe_unserialize( $value ) {
+        return is_string( $value ) && str_starts_with( $value, 'a:' ) ? unserialize( $value ) : $value;
+    }
     function get_option( string $name, $default = false ) {
         $all = wp_load_alloptions();
         if ( isset( $all[ $name ] ) ) {
-            return $all[ $name ];
+            return maybe_unserialize( $all[ $name ] );
         }
         $missing = wp_cache_get( 'notoptions', 'options' ) ?: [];
         if ( isset( $missing[ $name ] ) ) {
@@ -158,7 +162,7 @@ namespace {
             $value = $GLOBALS['database'][ $name ][0];
             wp_cache_set( $name, $value, 'options' );
         }
-        return $value;
+        return maybe_unserialize( $value );
     }
     function update_option( string $name, $value, $autoload = null ): bool {
         if ( get_option( $name ) === $value ) {
@@ -169,6 +173,7 @@ namespace {
             unset( $missing[ $name ] );
             wp_cache_set( 'notoptions', $missing, 'options' );
         }
+        $value = is_array( $value ) ? serialize( $value ) : $value;
         $loaded = $GLOBALS['database'][ $name ][1] ?? false;
         $GLOBALS['database'][ $name ] = [ $value, $loaded ];
         if ( $loaded ) {
@@ -244,7 +249,6 @@ namespace {
     function add_action( string $hook, $callback, int $priority = 10, int $args = 1 ): void {
         $GLOBALS['hooks'][ $hook ][ $priority ][] = $callback;
     }
-    function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
     function add_filter( string $hook, $callback, int $priority = 10, int $args = 1 ): void {
         add_action( $hook, $callback, $priority, $args );
     }
@@ -272,13 +276,27 @@ namespace {
     /** 補作業直接讀資料庫裡 WP-Cron 的鎖。 */
     final class FakeWpdb {
         public string $options = 'wp_options';
+        private $value = null;
 
         public function prepare( string $query, ...$args ): string {
             return (string) end( $args );
         }
 
-        public function get_var( string $name ) {
-            return $GLOBALS['database'][ $name ][0] ?? null;
+        public function suppress_errors( bool $quiet = true ): bool {
+            return false;
+        }
+
+        public function query( string $name ) {
+            $this->value = null;
+            if ( ! database_answers() ) {
+                return false;
+            }
+            $this->value = $GLOBALS['database'][ $name ][0] ?? null;
+            return (int) ( $this->value !== null );
+        }
+
+        public function get_var( ?string $name = null ) {
+            return $name === null ? $this->value : $GLOBALS['database'][ $name ][0] ?? null;
         }
     }
     $GLOBALS['wpdb'] = new FakeWpdb();
@@ -334,7 +352,7 @@ namespace {
     };
     $start = static function ( bool $persistent, bool $autoload, array $events ): void {
         $GLOBALS['persistent'] = $persistent;
-        $GLOBALS['database'] = [ 'cron' => [ [], $autoload ], 'blogname' => [ 'Fixture', true ] ];
+        $GLOBALS['database'] = [ 'cron' => [ serialize( [] ), $autoload ], 'blogname' => [ 'Fixture', true ] ];
         $GLOBALS['shared'] = $GLOBALS['local'] = $GLOBALS['hooks'] = $GLOBALS['ran'] = [];
         another_request( static function () use ( $events ): void {
             foreach ( $events as [ $late, $recurrence, $hook ] ) {
@@ -416,7 +434,7 @@ namespace {
             YSCacheEnhancePurge::recoverSchedule();
             expect_same( [ true, false ], $articles(), 'Scheduling a purge retry leaves the articles as they are: ' . $before . ', ' . $site );
             $jobs = [];
-            foreach ( $GLOBALS['database']['cron'][0] as $events ) {
+            foreach ( unserialize( $GLOBALS['database']['cron'][0] ) as $events ) {
                 array_push( $jobs, ...array_column( $events['ys_cache_retry_enhance_purge'] ?? [], 'schedule' ) );
             }
             sort( $jobs );
@@ -475,7 +493,7 @@ namespace {
     // 讀不到時告訴呼叫的人，讀得到時也是。
     $start( false, true, [] );
     wp_next_scheduled( 'anything' );
-    $GLOBALS['unanswered'] = 3;
+    $GLOBALS['unanswered'] = 1;
     expect_same( [ false, true ], [ CatchUp::reloadSchedule(), CatchUp::reloadSchedule() ], 'reloadSchedule() says whether the list was read' );
 
     // 清單沒有自動載入，這個請求第一次讀它時資料庫漏了一次：WordPress 記成沒有這個選項，之後不再查。資料庫馬上好了，工作照樣排得進去。

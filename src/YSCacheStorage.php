@@ -353,7 +353,7 @@ final class YSCacheStorage {
         $record = self::cachedRecord();
         if ( ! self::$recordChecked && self::commandLine() && ! self::seesRoot( $record ) ) {
             self::$recordChecked = true;
-            self::forgetCachedRecord();
+            self::rereadRecord();
             $record = self::cachedRecord();
         }
         return $record;
@@ -365,11 +365,11 @@ final class YSCacheStorage {
     }
 
     /**
-     * 丟掉物件快取裡這筆紀錄的副本：整批自動載入的選項（alloptions），以及兩個請求重疊時 get_option() 另外存下的那一份。
+     * 向資料庫重讀這筆紀錄，換掉物件快取裡的副本：整批自動載入的選項（alloptions）裡的，以及兩個請求重疊時 get_option() 另外存下的那一份。
      * 「沒有這個選項」的清單（notoptions）不能刪：其他外掛刪掉的選項也可能留著一份舊值，沒有清單擋著就又被讀到。自動載入的選項
      * 先看整批的，清單是舊的也不影響。
      */
-    private static function forgetCachedRecord(): void {
+    private static function rereadRecord(): void {
         // class_exists()：更新外掛的那幾秒，新舊檔案可能混著用。
         if ( class_exists( YSCacheOptions::class ) ) {
             YSCacheOptions::reload( self::WEB_OPTION );
@@ -427,8 +427,8 @@ final class YSCacheStorage {
         self::$webChecked = true;
         $record = [ 'user' => function_exists( 'posix_geteuid' ) ? posix_geteuid() : null, 'root' => self::rootIdentity() ];
         if ( self::webRecord() !== $record && ! update_option( self::WEB_OPTION, $record, true ) ) {
-            // 沒有存成：讀到的可能是物件快取裡的舊副本，資料庫其實沒有這一列，update_option() 以為還在而只做 UPDATE。丟掉副本再寫一次。
-            self::forgetCachedRecord();
+            // 沒有存成：讀到的可能是物件快取裡的舊副本，資料庫其實沒有這一列，update_option() 以為還在而只做 UPDATE。重讀之後再寫一次。
+            self::rereadRecord();
             update_option( self::WEB_OPTION, $record, true );
         }
     }

@@ -303,13 +303,18 @@ namespace {
 
         $wpdb = new class {
             public string $prefix = 'wp_';
+            public string $options = 'wp_options';
+            public function suppress_errors( bool $quiet = true ): bool { return false; }
             private function file(): string { return (string) getenv( 'YS_EARLY_WRITER_ROOT' ) . '/db.json'; }
             private function rows(): array {
                 $rows = is_file( $this->file() ) ? json_decode( (string) file_get_contents( $this->file() ), true ) : null;
                 return is_array( $rows ) ? $rows : [];
             }
             public function prepare( string $query, ...$values ): string { return vsprintf( str_replace( '%s', "'%s'", $query ), $values ); }
-            public function get_var( string $query ) {
+            public function get_var( ?string $query = null ) {
+                if ( $query === null ) {
+                    return 'a:0:{}';
+                }
                 if ( ! preg_match( "/setting_name = '([^']+)'/", $query, $match ) ) {
                     return null;
                 }
@@ -341,6 +346,10 @@ namespace {
             /** 找過期頁面世代的次數（YSCacheSettingsRepo::invalidatePage()）；其他寫入當成沒有改到資料。 */
             public int $searches = 0;
             public function query( string $query ): int {
+                // WordPress 的選項（YSCacheOptions::reload()）：讀得到排程清單。
+                if ( str_starts_with( $query, 'SELECT option_value FROM wp_options' ) ) {
+                    return 1;
+                }
                 if ( ! preg_match( "/\ADELETE FROM wp_ys_cache_settings WHERE setting_name LIKE 'page:%' AND setting_value < '(\d{10}:)' LIMIT (\d+)\z/", trim( $query ), $match ) ) {
                     return 0;
                 }
@@ -520,10 +529,8 @@ namespace {
         }
         if ( str_starts_with( $path, '/__tags-' ) ) {
             // 快取標籤：/__tags-changed/ 記下內容變更，/__tags-run/ 執行排程的工作（主機排程以純 http 呼叫 wp-cron.php，網站位址是 http）。
-            $GLOBALS['fixture_options']['cron'] = [ 'version' => 2 ];
-            function wp_cache_get( string $key, string $group = '' ) { return false; }
-            function wp_cache_delete( string $key, string $group ) { return true; }
-            function wp_load_alloptions(): array { return $GLOBALS['fixture_options']; }
+            function wp_cache_get( string $key, string $group = '', bool $force = false ) { return false; }
+            function wp_cache_set( string $key, $value, string $group = '' ): bool { return true; }
             function wp_next_scheduled( string $hook ) { return false; }
             function wp_schedule_single_event( int $time, string $hook ) { fixture_log( 'schedule ' . $hook . ' ' . ( $time - time() ) ); }
             if ( $path === '/__tags-changed/' ) {

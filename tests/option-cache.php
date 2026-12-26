@@ -6,7 +6,7 @@
 // 這裡確認：
 // - 網頁請求記下的儲存環境（ys_cache_web_store）存得進資料庫；命令列看到舊的紀錄時先向資料庫確認，不把網頁的儲存區當成別人的。
 // - 寫接回紀錄時不刪 notoptions：那會讓其他外掛刪掉的選項又出現。
-// - 重新讀取整批選項時資料庫沒有回應：這個請求原來讀到的要留著，之後別的外掛排工作時，整個網站的排程才不會只剩那一項。
+// - 重新讀取選項時資料庫沒有回應：物件快取裡的一樣都不動，之後別的外掛排工作時，整個網站的排程才不會只剩那一項，WordPress 的錯誤頁也讀得到選項。
 // 選項函式的替身與 WordPress 7.1 的 option.php 相同（讀取順序、寫入哪一份、刪除哪一份）。
 
 namespace {
@@ -42,21 +42,13 @@ namespace {
     $GLOBALS['dropped'] = [];
     $GLOBALS['written'] = [];
     $GLOBALS['external'] = true;
-    // 資料庫先回應幾次，接下來幾次沒有回應。
-    $GLOBALS['answered'] = 0;
+    // 接下來幾次查詢資料庫沒有回應。
     $GLOBALS['unanswered'] = 0;
 
     function database_answers(): bool {
-        if ( $GLOBALS['answered'] > 0 ) {
-            $GLOBALS['answered']--;
-            return true;
-        }
         return $GLOBALS['unanswered'] <= 0 || $GLOBALS['unanswered']-- <= 0;
     }
     function wp_using_ext_object_cache(): bool {
-        // 'meanwhile'：這時另一個請求做的事，只做一次。
-        [ $meanwhile, $GLOBALS['meanwhile'] ] = [ $GLOBALS['meanwhile'] ?? null, null ];
-        $meanwhile && $meanwhile();
         return $GLOBALS['external'];
     }
     function wp_cache_get( $key, $group = '', $force = false ) {
@@ -66,6 +58,7 @@ namespace {
         return array_key_exists( $key, $GLOBALS['redis'] ) ? $GLOBALS['memory'][ $key ] = $GLOBALS['redis'][ $key ] : false;
     }
     function wp_cache_set( $key, $value, $group = '' ): bool {
+        $GLOBALS['stored'] = ( $GLOBALS['stored'] ?? 0 ) + 1;
         $GLOBALS['memory'][ $key ] = $GLOBALS['redis'][ $key ] = $value;
         return true;
     }
@@ -78,42 +71,64 @@ namespace {
         return true;
     }
 
-    $GLOBALS['filters'] = [];
-    function add_filter( string $hook, callable $callback, int $priority = 10, int $accepted = 1 ): bool {
-        $GLOBALS['filters'][ $hook ][] = $callback;
-        return true;
-    }
-    function remove_filter( string $hook, callable $callback, int $priority = 10 ): bool {
-        $GLOBALS['filters'][ $hook ] = array_filter( $GLOBALS['filters'][ $hook ], static fn ( callable $one ): bool => $one !== $callback );
-        return true;
-    }
-
-    // 'error_page'：後台、REST 或 WP-Cron 的請求，值是 wp_die() 用的篩選器。連不上資料庫時，WordPress 送出錯誤頁就結束；錯誤頁自己也要讀選項。
-    $GLOBALS['error_page'] = '';
+    // 後台、REST 或 WP-Cron 的請求（'admin'）：連不上資料庫時，WordPress 送出錯誤頁就結束；錯誤頁自己也要讀選項。
+    $GLOBALS['admin'] = false;
     $GLOBALS['error_pages'] = 0;
 
-    /** WordPress 送出錯誤頁。 */
-    function error_page(): void {
+    /** 這一次查詢沒有得到回應。 */
+    function database_gone(): void {
+        if ( ! $GLOBALS['admin'] ) {
+            return;
+        }
         if ( ++$GLOBALS['error_pages'] > 3 ) {
             throw new RuntimeException( 'The error page of WordPress asks the database for the options, and shows another error page, and another' );
-        }
-        foreach ( $GLOBALS['filters'][ $GLOBALS['error_page'] ] ?? [] as $callback ) {
-            $callback( '_default_wp_die_handler' );
         }
         get_option( 'siteurl' );
         throw new LogicException( 'WordPress has ended the request with its error page' );
     }
 
+    $GLOBALS['wpdb'] = new class {
+        public string $options = 'wp_options';
+        private ?string $value = null;
+        /** 問過的選項。 */
+        public array $asked = [];
+        public bool $quiet = false;
+        /** 查詢送出、還沒有換掉物件快取的這時，另一個請求做的事。 */
+        public ?Closure $meanwhile = null;
+
+        public function suppress_errors( bool $quiet = true ): bool {
+            [ $before, $this->quiet ] = [ $this->quiet, $quiet ];
+            return $before;
+        }
+        public function prepare( string $sql, string $name ): string {
+            expect_same( 'SELECT option_value FROM wp_options WHERE option_name = %s LIMIT 1', $sql, 'One row is read' );
+            return $name;
+        }
+        public function query( string $name ) {
+            $this->asked[] = $name;
+            $this->value = null;
+            expect_same( true, $this->quiet, 'A failed query is not shown on the page' );
+            if ( ! database_answers() ) {
+                database_gone();
+                return false;
+            }
+            $this->value = $GLOBALS['db'][ $name ][0] ?? null;
+            $rows = (int) ( $this->value !== null );
+            [ $meanwhile, $this->meanwhile ] = [ $this->meanwhile, null ];
+            $meanwhile && $meanwhile();
+            return $rows;
+        }
+        /** 同核心：不給查詢時是上一次 query() 的結果，空字串也回傳 null。 */
+        public function get_var(): ?string {
+            return $this->value === '' ? null : $this->value;
+        }
+    };
+
     function wp_load_alloptions( $force = false ): array {
         $all = wp_cache_get( 'alloptions', 'options', $force );
         if ( ! $all ) {
-            $GLOBALS['asked'] = ( $GLOBALS['asked'] ?? 0 ) + 1;
             $answers = database_answers() || database_answers();
-            if ( ! $answers && $GLOBALS['error_page'] !== '' ) {
-                [ $meanwhile, $GLOBALS['meanwhile'] ] = [ $GLOBALS['meanwhile'] ?? null, null ];
-                $meanwhile && $meanwhile();
-                error_page();
-            }
+            $answers || database_gone();
             $all = $answers
                 ? array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['db'], static fn ( array $row ): bool => $row[1] ) ) : [];
             wp_cache_add( 'alloptions', $all, 'options' );
@@ -236,6 +251,7 @@ namespace {
         $GLOBALS['memory'] = [];
         $GLOBALS['dropped'] = [];
         $GLOBALS['written'] = [];
+        $GLOBALS['wpdb']->asked = [];
         try {
             return $work();
         } finally {
@@ -317,16 +333,17 @@ namespace {
         expect_same( [ $right, true ], [ $web( static fn () => get_option( YSCacheStorage::WEB_OPTION ) ), $gone() ], 'A web request repairs that copy as well' );
         // 「沒有這個選項」的清單是舊的，整批的副本裡也沒有：命令列不能當成還沒有紀錄。
         unset( $GLOBALS['redis']['alloptions'][ YSCacheStorage::WEB_OPTION ] );
-        $GLOBALS['redis']['notoptions'] = [ YSCacheStorage::WEB_OPTION => true ];
+        $GLOBALS['redis']['notoptions'] = [ YSCacheStorage::WEB_OPTION => true, 'other_plugin' => true ];
         $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ][0] = serialize( [ 'user' => posix_geteuid(), 'root' => 'another:root' ] );
         expect_same( [ '', true ], [ $cli( [ YSCacheStorage::class, 'directory' ] ), $noted() ], 'A record missing from the object cache still tells a foreign command line' );
+        expect_same( [ 'other_plugin' => true ], array_intersect_key( $GLOBALS['redis']['notoptions'], [ YSCacheStorage::WEB_OPTION => 1, 'other_plugin' => 1 ] ), 'Only this option leaves the list of missing options' );
 
         // 真的是另一個儲存根目錄：照舊不用，每個程序只向資料庫確認一次。
         $cli( static function (): void {
             foreach ( [ 1, 2, 3 ] as $call ) {
                 expect_same( [ '', false ], [ YSCacheStorage::directory(), YSCacheStorage::missing() ], 'Another storage root is still another one, call ' . $call );
             }
-            expect_same( 1, count( array_keys( $GLOBALS['dropped'], 'alloptions', true ) ), 'The database is asked once per process' );
+            expect_same( [ YSCacheStorage::WEB_OPTION ], $GLOBALS['wpdb']->asked, 'The database is asked once per process' );
         } );
 
         // 寫接回紀錄時也一樣。
@@ -350,7 +367,7 @@ namespace {
         expect_same( [ '0', 0 ], [ $GLOBALS['db'][ YSCacheEarly::REATTACH_OPTION ][0], $web( static fn () => (int) ( wp_load_alloptions()[ YSCacheEarly::REATTACH_OPTION ] ?? 99 ) ) ],
             'and replaces a note that the object cache does not know about' );
 
-        // 沒有 Redis 的網站，重讀整批選項時資料庫沒有回應，之後又好了。這個請求原來讀到的留著：之後別的外掛排一個工作，別人的都還在。
+        // 沒有 Redis 的網站，重讀選項時資料庫沒有回應，之後又好了。這個請求原來讀到的留著：之後別的外掛排一個工作，別人的都還在。
         $GLOBALS['external'] = false;
         $GLOBALS['db']['cron'] = [ serialize( [ 'the jobs of every plugin' ] ), true ];
         $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ] = [ serialize( [ 'user' => 0, 'root' => 'another:root' ] ), true ];
@@ -369,156 +386,83 @@ namespace {
             }
         }
 
-        // 排程清單不一定自動載入（有些優化外掛會改）：整批的讀得到、清單自己讀不到，一樣是讀不到。手上的要和原來一模一樣，也不能記成沒有這個選項。
-        $GLOBALS['db']['cron'][1] = false;
+        // 讀不到：回傳 false，物件快取裡的一樣都不動，也不能記成沒有這個選項。排程清單不一定自動載入（有些優化外掛會改）。
         $GLOBALS['db']['an_empty_option'] = [ '0', false ];
-        foreach ( [ 'the options answer, the schedule does not' => 1, 'nothing answers' => 0 ] as $what => $replies ) {
-            $GLOBALS['redis'] = [];
-            $web( static function () use ( $replies, $what ): void {
-                get_option( 'an_empty_option' );
-                $GLOBALS['answered'] = $replies;
-                $GLOBALS['unanswered'] = 2;
-                YSCacheOptions::reload( 'an_empty_option', true );
-                $GLOBALS['unanswered'] = 0;
-                expect_same( '0', $GLOBALS['memory']['an_empty_option'] ?? 'gone', 'An option with an empty value is put back as well: ' . $what );
-            } );
-            $GLOBALS['redis'] = [];
-            $web( static function () use ( $replies, $what ): void {
-                get_option( 'cron' );
-                $before = $GLOBALS['memory'];
-                $GLOBALS['answered'] = $replies;
-                $GLOBALS['unanswered'] = 2;
-                $read = YSCacheCatchUp::reloadSchedule();
-                $GLOBALS['unanswered'] = 0;
-                expect_same( false, $read, 'A schedule that cannot be read is not taken for an empty one: ' . $what );
-                foreach ( [ 'alloptions', 'cron', 'notoptions' ] as $key ) {
-                    expect_same( $before[ $key ] ?? 'none', $GLOBALS['memory'][ $key ] ?? 'none', 'What the request had is back as it was, ' . $key . ': ' . $what );
-                }
-                expect_same( [ 'the jobs of every plugin' ], get_option( 'cron' ), 'and the schedule is read as before: ' . $what );
-            } );
-        }
-        // 清單自動載入時沒有單獨的一份，也不會多出一份。
-        $GLOBALS['db']['cron'][1] = true;
-        $GLOBALS['redis'] = [];
-        $web( static function (): void {
-            get_option( 'cron' );
-            $GLOBALS['unanswered'] = 2;
-            $read = YSCacheCatchUp::reloadSchedule();
-            $GLOBALS['unanswered'] = 0;
-            expect_same( false, $read, 'An autoloaded schedule cannot be read either' );
-            expect_same( [ true, false ], [ isset( $GLOBALS['memory']['alloptions']['cron'] ), array_key_exists( 'cron', $GLOBALS['memory'] ) ], 'Its copy stays where it was' );
-        } );
-        // 有 Redis 的網站：那裡是大家共用的一份，丟掉的正是可能過期的，資料庫沒有回應時不放回去。
-        $GLOBALS['external'] = true;
-        $GLOBALS['redis'] = [ 'alloptions' => [ YSCacheStorage::WEB_OPTION => 'outdated' ], YSCacheStorage::WEB_OPTION => 'outdated' ];
-        $web( static function (): void {
-            $GLOBALS['unanswered'] = 2;
-            $read = YSCacheOptions::reload( YSCacheStorage::WEB_OPTION );
-            $GLOBALS['unanswered'] = 0;
-            expect_same( false, $read, 'With Redis the options cannot be read either' );
-        } );
-        expect_same( false, str_contains( serialize( $GLOBALS['redis'] ), 'outdated' ), 'An old copy does not go back into the cache that every request shares' );
-        // 這個請求手上是空的，另一個請求這時已經把整批存好了：那一份是好的，不能刪。
-        $GLOBALS['redis'] = [];
-        $web( static function () use ( $web ): void {
-            $GLOBALS['unanswered'] = 2;
-            $GLOBALS['meanwhile'] = static function () use ( $web ): void {
-                unset( $GLOBALS['redis']['alloptions'] );
-                $web( static fn (): array => wp_load_alloptions() );
-            };
-            expect_same( false, YSCacheOptions::reload( YSCacheStorage::WEB_OPTION ), 'The database misses the queries of one request only' );
-        } );
-        expect_same( 'https://store.example.test', $GLOBALS['redis']['alloptions']['siteurl'] ?? 'gone', 'The options that another request has just stored stay in the cache' );
-        // WordPress 讀不到時存了一份空的。它佔著位置，之後讀到的存不進去，每個訪客每讀一個選項就查一次資料庫：不能留下。
-        foreach ( [ 'with Redis, the next visitor' => true, 'without, the same request' => false ] as $who => $shared ) {
-            $GLOBALS['external'] = $shared;
-            $GLOBALS['redis'] = [];
-            $fails = static function (): void {
-                $GLOBALS['unanswered'] = 2;
-                expect_same( false, YSCacheOptions::reload( YSCacheStorage::WEB_OPTION ), 'The first options of this request cannot be read' );
-                $GLOBALS['unanswered'] = 0;
-            };
-            $reads = static function () use ( $who ): void {
-                $GLOBALS['asked'] = 0;
-                foreach ( range( 1, 5 ) as $time ) {
-                    expect_same( 'https://store.example.test', get_option( 'siteurl' ), 'The options are read again: ' . $who );
-                }
-                expect_same( 1, $GLOBALS['asked'], 'All options are read once, not for every option: ' . $who );
-            };
-            $shared ? [ $web( $fails ), $web( $reads ) ] : $web( static fn () => [ $fails(), $reads() ] );
-        }
-
-        // 後台、REST 與 WP-Cron 的請求：重讀時資料庫不見了，WordPress 送出錯誤頁就結束。錯誤頁要讀選項，整批的剛好被丟掉：先放回原來那一份，
-        // 不然它又去查資料庫、又送錯誤頁，直到資料庫恢復都佔著一個 PHP 行程。
-        $pages = [ 'wp_die_handler', 'wp_die_ajax_handler', 'wp_die_json_handler', 'wp_die_jsonp_handler', 'wp_die_xmlrpc_handler', 'wp_die_xml_handler' ];
-        $ends = static function (): void {
-            $GLOBALS['unanswered'] = 9;
-            try {
-                YSCacheOptions::reload( YSCacheStorage::WEB_OPTION );
-                throw new RuntimeException( 'Fixture: the database is away' );
-            } catch ( LogicException $error ) {
-                expect_same( 1, $GLOBALS['error_pages'], 'One error page is enough: ' . $GLOBALS['error_page'] );
-            }
-            $GLOBALS['unanswered'] = $GLOBALS['error_pages'] = 0;
-        };
-        foreach ( [ 'with Redis' => true, 'without' => false ] as $site => $shared ) {
-            foreach ( $pages as $page ) {
-                $GLOBALS['external'] = $shared;
+        foreach ( [ 'with Redis' => true, 'without' => false ] as $site => $external ) {
+            foreach ( [ 'autoloaded' => true, 'not autoloaded' => false ] as $kind => $autoload ) {
+                $GLOBALS['external'] = $external;
+                $GLOBALS['db']['cron'][1] = $autoload;
                 $GLOBALS['redis'] = [];
-                $web( static function () use ( $ends, $page, $site ): void {
-                    wp_load_alloptions();
-                    $GLOBALS['error_page'] = $page;
-                    $ends();
-                    // 送出錯誤頁之後還會執行 shutdown。資料庫這時好了，別的外掛存的都要在，後存的看得到先存的。
-                    update_option( 'other_plugin_list', 'one', true );
-                    update_option( 'other_plugin_list', get_option( 'other_plugin_list' ) . ' two', true );
-                    expect_same( 'one two', get_option( 'other_plugin_list' ), 'Another plugin sees what it has just saved: ' . $site );
-                    // 之後重讀，拿到的是資料庫裡的。
-                    $GLOBALS['db']['siteurl'][0] = 'https://moved.example.test';
-                    expect_same( [ true, 'https://moved.example.test' ], [ YSCacheOptions::reload( YSCacheStorage::WEB_OPTION ), get_option( 'siteurl' ) ], 'The options come from the database again: ' . $site );
-                    $GLOBALS['db']['siteurl'][0] = 'https://store.example.test';
-                    unset( $GLOBALS['db']['other_plugin_list'] );
-                    $GLOBALS['error_page'] = '';
+                $web( static function () use ( $site, $kind ): void {
+                    get_option( 'cron' );
+                    get_option( 'an_empty_option' );
+                    get_option( 'not_there' );
+                    $before = [ $GLOBALS['memory'], $GLOBALS['redis'] ];
+                    foreach ( [ 'cron', 'an_empty_option', 'not_there' ] as $option ) {
+                        $GLOBALS['unanswered'] = 1;
+                        expect_same( false, YSCacheOptions::reload( $option ), 'An option that cannot be read is not taken for a missing one, ' . $option . ': ' . $site . ', ' . $kind );
+                        expect_same( 0, $GLOBALS['unanswered'], 'Fixture: the database was asked' );
+                    }
+                    expect_same( $before, [ $GLOBALS['memory'], $GLOBALS['redis'] ], 'What was read before stays as it was: ' . $site . ', ' . $kind );
+                    // 後台、REST 與 WP-Cron 的請求：WordPress 送出錯誤頁就結束，錯誤頁讀得到選項。
+                    [ $GLOBALS['admin'], $GLOBALS['unanswered'] ] = [ true, 99 ];
+                    try {
+                        YSCacheOptions::reload( 'cron' );
+                        throw new RuntimeException( 'Fixture: the database is away' );
+                    } catch ( LogicException $error ) {
+                        expect_same( 1, $GLOBALS['error_pages'], 'One error page is enough: ' . $site . ', ' . $kind );
+                    }
+                    [ $GLOBALS['admin'], $GLOBALS['unanswered'], $GLOBALS['error_pages'] ] = [ false, 0, 0 ];
+                    expect_same( $before, [ $GLOBALS['memory'], $GLOBALS['redis'] ], 'and what was read before is there for the functions that run at shutdown: ' . $site . ', ' . $kind );
+                    $GLOBALS['wpdb']->quiet = false;
                 } );
             }
         }
-        expect_same( [], array_filter( $GLOBALS['filters'] ), 'Nothing stays behind in the error page of WordPress' );
-        // 這個請求還沒有讀過選項：沒有東西可以放回去，也不能留下空的，之後讀到的會存不進去。
-        $web( static function (): void {
-            [ $GLOBALS['redis'], $GLOBALS['unanswered'], $GLOBALS['error_page'] ] = [ [], 99, 'wp_die_handler' ];
-            try {
-                YSCacheOptions::reload( YSCacheStorage::WEB_OPTION );
-            } catch ( RuntimeException $error ) {
-                [ $GLOBALS['unanswered'], $GLOBALS['error_page'], $GLOBALS['error_pages'] ] = [ 0, '', 0 ];
-            }
-            expect_same( false, array_key_exists( 'alloptions', $GLOBALS['redis'] ), 'Nothing empty is left in the cache' );
-        } );
-        // 有 Redis，另一個請求這時已經存好新的：這個請求手上那一份可能是舊的，不能蓋掉它。
+
+        // 讀到了：換成資料庫裡的，之後讀選項不必再查；資料庫裡沒有這一列時，哪裡都不留。
         $GLOBALS['external'] = true;
-        $GLOBALS['redis'] = [];
-        $web( static function () use ( $ends, $web ): void {
-            wp_load_alloptions();
-            $GLOBALS['meanwhile'] = static function () use ( $web ): void {
+        foreach ( [ 'autoloaded' => true, 'not autoloaded' => false ] as $kind => $autoload ) {
+            $GLOBALS['redis'] = [];
+            $GLOBALS['db']['cron'] = [ serialize( [ 'the jobs of every plugin' ] ), $autoload ];
+            $web( static fn () => [ get_option( 'cron' ), get_option( 'an_empty_option' ) ] );
+            $GLOBALS['db']['cron'][0] = serialize( [ 'the jobs of every plugin', 'one more' ] );
+            $GLOBALS['db']['an_empty_option'][0] = '';
+            $web( static function () use ( $kind ): void {
+                expect_same( [ true, true ], [ YSCacheOptions::reload( 'cron' ), YSCacheOptions::reload( 'an_empty_option' ) ], 'The options are read again: ' . $kind );
+                $GLOBALS['unanswered'] = 99;
+                expect_same( [ [ 'the jobs of every plugin', 'one more' ], '' ], [ get_option( 'cron' ), get_option( 'an_empty_option' ) ], 'and are there without asking the database once more: ' . $kind );
                 $GLOBALS['unanswered'] = 0;
-                $GLOBALS['db']['siteurl'][0] = 'https://moved.example.test';
-                $web( static fn (): array => wp_load_alloptions() );
-            };
-            $GLOBALS['error_page'] = 'wp_die_handler';
-            $ends();
-            $GLOBALS['error_page'] = '';
-        } );
-        expect_same( 'https://moved.example.test', $GLOBALS['redis']['alloptions']['siteurl'] ?? null, 'A newer copy that another request has stored is not replaced' );
-        // 另一個請求在這個請求讀過之後改了選項：手上的是舊的，放回大家共用的那裡的要是丟掉的那一份，不是手上的。
+                expect_same( false, $GLOBALS['wpdb']->quiet, 'Other queries report their errors as before' );
+            } );
+            expect_same( [ 'the jobs of every plugin', 'one more' ], $web( static fn () => get_option( 'cron' ) ), 'The next request reads the same: ' . $kind );
+            $GLOBALS['db']['an_empty_option'][0] = '0';
+            $copy = $GLOBALS['db']['cron'];
+            unset( $GLOBALS['db']['cron'] );
+            $web( static function () use ( $kind ): void {
+                expect_same( [ true, false, 'gone' ], [ YSCacheOptions::reload( 'cron' ), array_key_exists( 'cron', wp_load_alloptions() ), get_option( 'cron', 'gone' ) ], 'An option without a row leaves no copy behind: ' . $kind );
+            } );
+            expect_same( 'https://store.example.test', $GLOBALS['redis']['alloptions']['siteurl'] ?? 'gone', 'The other options stay in the cache' );
+            $GLOBALS['db']['cron'] = $copy;
+        }
+        // 只換這一項：這時別的請求剛存好的不能蓋掉。沒有改變時連寫都不必寫。
+        $GLOBALS['db']['cron'][1] = true;
         $GLOBALS['redis'] = [];
-        $web( static function () use ( $ends, $web ): void {
+        $web( static function () use ( $web ): void {
             wp_load_alloptions();
-            $web( static fn (): bool => update_option( 'cron', [ 'the jobs of every plugin', 'one more' ], true ) );
-            $GLOBALS['error_page'] = 'wp_die_handler';
-            $ends();
-            $GLOBALS['error_page'] = '';
+            $GLOBALS['db'][ YSCacheStorage::WEB_OPTION ][0] = 'changed';
+            $GLOBALS['wpdb']->meanwhile = static fn () => $web( static fn (): bool => update_option( 'siteurl', 'https://moved.example.test', true ) );
+            YSCacheOptions::reload( YSCacheStorage::WEB_OPTION );
+            expect_same( 'changed', get_option( YSCacheStorage::WEB_OPTION ), 'This option is the one of the database' );
         } );
-        expect_same( [ 'the jobs of every plugin', 'one more' ], maybe_unserialize( $GLOBALS['redis']['alloptions']['cron'] ?? null ), 'What another request has saved since then is still in the cache' );
+        expect_same( 'https://moved.example.test', $GLOBALS['redis']['alloptions']['siteurl'], 'What another request has just saved is not replaced' );
         $GLOBALS['db']['siteurl'][0] = 'https://store.example.test';
+        $GLOBALS['redis'] = [];
+        $web( static function (): void {
+            wp_load_alloptions();
+            $GLOBALS['stored'] = 0;
+            YSCacheOptions::reload( 'cron' );
+            expect_same( 0, $GLOBALS['stored'], 'Nothing is written when the option has not changed' );
+        } );
 
         echo "Option cache checks passed.\n";
     } finally {
