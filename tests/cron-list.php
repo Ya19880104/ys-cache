@@ -74,6 +74,7 @@ namespace {
         exit;
     }
     define( 'ABSPATH', sys_get_temp_dir() . '/' );
+    define( 'ARRAY_A', 'ARRAY_A' );
 
     function expect_same( $expected, $actual, string $message ): void {
         if ( $expected !== $actual ) {
@@ -85,7 +86,7 @@ namespace {
     $GLOBALS['database'] = [];
     $GLOBALS['shared'] = [];
     $GLOBALS['local'] = [];
-    $GLOBALS['persistent'] = false;
+    $GLOBALS['persistent'] = $GLOBALS['evicts'] = false;
     $GLOBALS['hooks'] = [];
     // 接下來幾次查詢資料庫沒有回應（寫入時已經恢復）。
     $GLOBALS['unanswered'] = 0;
@@ -95,12 +96,15 @@ namespace {
         return $GLOBALS['unanswered'] <= 0 || $GLOBALS['unanswered']-- <= 0;
     }
 
-    /** 別的請求：從空的程序快取開始，結束後回到原本的程序。 */
+    /** 別的請求：從空的程序快取開始，結束後回到原本的程序。$GLOBALS['evicts'] 時，外部物件快取接著因為滿了而擠掉共用的選項。 */
     function another_request( callable $does ): void {
         $mine = $GLOBALS['local'];
         $GLOBALS['local'] = [];
         $does();
         $GLOBALS['local'] = $mine;
+        if ( $GLOBALS['evicts'] ) {
+            unset( $GLOBALS['shared']['alloptions'], $GLOBALS['shared']['notoptions'], $GLOBALS['shared']['cron'] );
+        }
     }
 
     function wp_using_ext_object_cache(): bool {
@@ -108,10 +112,11 @@ namespace {
     }
     function wp_cache_get( string $key, string $group = '', bool $force = false ) {
         if ( $GLOBALS['persistent'] && ( $force || ! isset( $GLOBALS['local'][ $key ] ) ) ) {
-            unset( $GLOBALS['local'][ $key ] );
-            if ( isset( $GLOBALS['shared'][ $key ] ) ) {
-                $GLOBALS['local'][ $key ] = $GLOBALS['shared'][ $key ];
+            // 同 Redis Object Cache：共用的那一份不在時回傳 false，但手上原有的不丟掉，下一次一般讀取拿到的還是它。
+            if ( ! isset( $GLOBALS['shared'][ $key ] ) ) {
+                return false;
             }
+            $GLOBALS['local'][ $key ] = $GLOBALS['shared'][ $key ];
         }
         return $GLOBALS['local'][ $key ] ?? false;
     }
@@ -279,7 +284,7 @@ namespace {
         private $value = null;
 
         public function prepare( string $query, ...$args ): string {
-            return (string) end( $args );
+            return is_array( $args[0] ) ? 'autoload ' . implode( ' ', $args[0] ) : (string) end( $args );
         }
 
         public function suppress_errors( bool $quiet = true ): bool {
@@ -293,6 +298,12 @@ namespace {
             }
             $this->value = $GLOBALS['database'][ $name ][0] ?? null;
             return (int) ( $this->value !== null );
+        }
+
+        /** 整批自動載入的選項。 */
+        public function get_results( string $query, $output ): array {
+            return ! database_answers() ? [] : array_map( static fn ( string $name ): array => [ 'option_name' => $name, 'option_value' => $GLOBALS['database'][ $name ][0] ],
+                array_keys( array_filter( $GLOBALS['database'], static fn ( array $row ): bool => $row[1] ) ) );
         }
 
         public function get_var( ?string $name = null ) {
@@ -327,17 +338,19 @@ namespace {
             }
         }
     };
-    /** 編輯者排程一篇文章，並取消另一篇的排程。 */
+    /** 編輯者排程一篇文章、取消另一篇的排程，也改了網站名稱。 */
     $editor = static function (): void {
         another_request( static function (): void {
+            update_option( 'blogname', 'Renamed ' . bin2hex( random_bytes( 4 ) ) );
             wp_schedule_single_event( time() + 900, 'publish_future_post', [ 71 ] );
             wp_clear_scheduled_hook( 'publish_future_post', [ 72 ] );
         } );
     };
-    /** 新的請求看到的排程：兩篇文章的工作還在不在。 */
+    /** 新的請求看到的排程：兩篇文章的工作還在不在。別人改過的其他設定也要是新的：手上舊的整批選項不能放回共用的地方。 */
     $articles = static function (): array {
         $found = [];
         another_request( static function () use ( &$found ): void {
+            expect_same( $GLOBALS['database']['blogname'][0], get_option( 'blogname' ), 'The site name that another request saved is what everyone reads' );
             $found = [ wp_next_scheduled( 'publish_future_post', [ 71 ] ) !== false, wp_next_scheduled( 'publish_future_post', [ 72 ] ) !== false ];
         } );
         return $found;
@@ -362,8 +375,10 @@ namespace {
         } );
     };
 
-    foreach ( [ 'no object cache' => [ false, true ], 'an object cache' => [ true, true ], 'no object cache, list not autoloaded' => [ false, false ],
-        'an object cache, list not autoloaded' => [ true, false ] ] as $site => [ $persistent, $autoload ] ) {
+    foreach ( [ 'no object cache' => [ false, true, false ], 'an object cache' => [ true, true, false ], 'no object cache, list not autoloaded' => [ false, false, false ],
+        'an object cache, list not autoloaded' => [ true, false, false ], 'an object cache that is full' => [ true, true, true ],
+        'an object cache that is full, list not autoloaded' => [ true, false, true ] ] as $site => [ $persistent, $autoload, $evicts ] ) {
+        $GLOBALS['evicts'] = $evicts;
         // 工作執行期間編輯者改了排程，之後同一個程序處理別的外掛的工作。
         foreach ( CatchUp::hooks() as $hook ) {
             $start( $persistent, $autoload, [ [ 60, 'hourly', $hook ], [ 30, 'hourly', 'other_plugin_job' ] ] );
@@ -452,6 +467,8 @@ namespace {
             expect_same( [ false, 'ys_cache_purge_recovery' ], $jobs, 'One retry and one recovery job are scheduled: ' . $before . ', ' . $site );
         }
     }
+
+    $GLOBALS['evicts'] = false;
 
     // 重新讀取排程清單時資料庫沒有回應，之後任何一刻又好了：別人的工作一件都不能少。逐一試每一個恢復的時間點。
     $others = [ 'publish_future_post' => [ 72 ], 'other_plugin_job' => [], 'other_plugin_once' => [] ];

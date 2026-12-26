@@ -104,9 +104,11 @@ final class YSCacheCatchUp {
         }
         if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
             // 外部物件快取由寫入清單的程序更新：只換掉這個程序手上的，不刪大家共用的那一份（同核心讀 WP-Cron 的鎖）。
-            wp_cache_get( 'alloptions', 'options', true );
-            wp_cache_get( 'cron', 'options', true );
-            return YSCacheOptions::found( 'cron' );
+            $all = wp_cache_get( 'alloptions', 'options', true );
+            if ( is_array( $all ) && ( isset( $all['cron'] ) || wp_cache_get( 'cron', 'options', true ) !== false ) ) {
+                return YSCacheOptions::found( 'cron' );
+            }
+            // 物件快取滿了，把共用的那一份擠掉了：手上的還是舊的，向資料庫讀。
         }
         return YSCacheOptions::reload( 'cron' );
     }

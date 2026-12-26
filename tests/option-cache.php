@@ -29,6 +29,7 @@ namespace {
         // Windows 的 fileowner() 一律是 0。
         function posix_geteuid(): int { return 0; }
     }
+    define( 'ARRAY_A', 'ARRAY_A' );
     function wp_normalize_path( string $path ): string { return str_replace( '\\', '/', $path ); }
     function get_current_blog_id(): int { return 1; }
     function wp_salt( string $scope ): string { return 'option-cache-fixture-' . $scope; }
@@ -62,9 +63,13 @@ namespace {
         $GLOBALS['memory'][ $key ] = $GLOBALS['redis'][ $key ] = $value;
         return true;
     }
+    /** Redis Object Cache 只看共用的那一份在不在；有的物件快取（'strict'）手上有舊的就不放。 */
     function wp_cache_add( $key, $value, $group = '' ): bool {
-        return ! array_key_exists( $key, $GLOBALS['redis'] ) && wp_cache_set( $key, $value, $group );
+        return ! array_key_exists( $key, $GLOBALS['redis'] ) && ( empty( $GLOBALS['strict'] ) || ! array_key_exists( $key, $GLOBALS['memory'] ) ) &&
+            wp_cache_set( $key, $value, $group );
     }
+    function wp_autoload_values_to_autoload(): array { return [ 'yes', 'on', 'auto-on', 'auto' ]; }
+    function apply_filters( $hook, $value ) { return $value; }
     function wp_cache_delete( $key, $group = '' ): bool {
         $GLOBALS['dropped'][] = $key;
         unset( $GLOBALS['memory'][ $key ], $GLOBALS['redis'][ $key ] );
@@ -100,9 +105,30 @@ namespace {
             [ $before, $this->quiet ] = [ $this->quiet, $quiet ];
             return $before;
         }
-        public function prepare( string $sql, string $name ): string {
+        public function prepare( string $sql, $name ): string {
+            if ( is_array( $name ) ) {
+                expect_same( [ 'SELECT option_name, option_value FROM wp_options WHERE autoload IN (%s, %s, %s, %s)', [ 'yes', 'on', 'auto-on', 'auto' ] ], [ $sql, $name ], 'All the autoloaded rows are read' );
+                return 'autoloaded';
+            }
             expect_same( 'SELECT option_value FROM wp_options WHERE option_name = %s LIMIT 1', $sql, 'One row is read' );
             return $name;
+        }
+        public function get_results( string $query, string $output ): array {
+            $this->asked[] = $query;
+            expect_same( [ 'autoloaded', 'ARRAY_A', true ], [ $query, $output, $this->quiet ], 'The rows are read as arrays, and a failed query is not shown on the page' );
+            if ( ! database_answers() ) {
+                database_gone();
+                return [];
+            }
+            $rows = [];
+            foreach ( $GLOBALS['db'] as $name => [ $value, $autoload ] ) {
+                if ( $autoload ) {
+                    $rows[] = [ 'option_name' => $name, 'option_value' => $value ];
+                }
+            }
+            [ $meanwhile, $this->meanwhile ] = [ $this->meanwhile, null ];
+            $meanwhile && $meanwhile();
+            return $rows;
         }
         public function query( string $name ) {
             $this->asked[] = $name;
@@ -463,6 +489,60 @@ namespace {
             YSCacheOptions::reload( 'cron' );
             expect_same( 0, $GLOBALS['stored'], 'Nothing is written when the option has not changed' );
         } );
+
+        // Redis 滿了，把共用的那一份擠掉了：手上的是請求開始時的，這段時間別的請求改過排程，也改過別的設定。
+        // $one、$all 是讀到這個選項、讀到整批選項之後馬上發生的事。
+        $full = static function ( string $does, ?Closure $one = null, ?Closure $all = null ) use ( $web ): array {
+            $GLOBALS['redis'] = [];
+            $GLOBALS['db']['cron'] = [ serialize( [ 'the jobs of every plugin' ] ), true ];
+            $GLOBALS['db']['siteurl'][0] = 'https://store.example.test';
+            return $web( static function () use ( $web, $does, $one, $all ): array {
+                wp_load_alloptions();
+                $web( static function (): void {
+                    update_option( 'cron', [ 'the jobs of every plugin', 'an article' ], true );
+                    update_option( 'siteurl', 'https://moved.example.test', true );
+                } );
+                $GLOBALS['redis'] = [];
+                $GLOBALS['wpdb']->meanwhile = static function () use ( $one, $all ): void {
+                    $one && $one();
+                    $GLOBALS['wpdb']->meanwhile = $all;
+                };
+                $read = $does === 'reload' ? YSCacheOptions::reload( 'cron' ) : YSCacheCatchUp::reloadSchedule();
+                $GLOBALS['unanswered'] = 0;
+                $GLOBALS['wpdb']->meanwhile = null;
+                return [ $read, get_option( 'cron' ), get_option( 'siteurl' ), $GLOBALS['redis']['alloptions']['siteurl'] ?? 'gone' ];
+            } );
+        };
+        $fresh = [ true, [ 'the jobs of every plugin', 'an article' ], 'https://moved.example.test', 'https://moved.example.test' ];
+        foreach ( [ false, true ] as $GLOBALS['strict'] ) {
+            foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {
+                expect_same( $fresh, $full( $does ), 'A full object cache does not leave the options of a moment ago in use: ' . $does );
+            }
+            // 讀整批的時候，別的請求又改了設定並放回去：那一份比較新。
+            $newer = static fn () => $web( static fn (): bool => update_option( 'siteurl', 'https://again.example.test', true ) );
+            expect_same( [ true, $fresh[1], 'https://again.example.test', 'https://again.example.test' ], $full( 'reload', null, $newer ), 'The newer copy that another request has put there stays' );
+        }
+        $GLOBALS['strict'] = false;
+        // 選項讀到了，讀整批時卻沒有回應：當成讀不到，手上的不動，也不放回共用的地方。
+        foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {
+            $away = static function (): void {
+                $GLOBALS['unanswered'] = 1;
+            };
+            expect_same( [ false, [ 'the jobs of every plugin' ], 'https://store.example.test', 'gone' ], $full( $does, $away ), 'Without an answer the options stay as they were: ' . $does );
+        }
+        // 清單沒有自動載入，第一次讀時沒有回應而記成「沒有這個選項」，接著那份清單也被擠掉了：說讀到了，就要真的讀得到。
+        foreach ( [ 'reload', 'reloadSchedule' ] as $does ) {
+            $GLOBALS['redis'] = [];
+            $GLOBALS['db']['cron'] = [ serialize( [ 'the jobs of every plugin' ] ), false ];
+            $web( static function () use ( $does ): void {
+                wp_load_alloptions();
+                $GLOBALS['unanswered'] = 1;
+                expect_same( 'gone', get_option( 'cron', 'gone' ), 'Fixture: the schedule is noted as missing' );
+                unset( $GLOBALS['redis']['notoptions'] );
+                $read = $does === 'reload' ? YSCacheOptions::reload( 'cron' ) : YSCacheCatchUp::reloadSchedule();
+                expect_same( [ true, [ 'the jobs of every plugin' ] ], [ $read, get_option( 'cron', 'gone' ) ], 'The schedule is there once the database answers: ' . $does );
+            } );
+        }
 
         echo "Option cache checks passed.\n";
     } finally {
