@@ -116,12 +116,18 @@ function get_site_option( $name, $default = false ) { return $default; }
 function update_option( $name, $val, $auto = null ) { return true; }
 function delete_option( $name ) { return true; }
 function wp_load_alloptions() { return [ 'active_plugins' => serialize( [] ) ]; }
+function wp_cache_get( ...$args ) { return false; }
+function wp_cache_delete( ...$args ) { return true; }
 function maybe_unserialize( $v ) { return is_string( $v ) ? @unserialize( $v ) : $v; }
 function wp_next_scheduled( $hook ) { return false; }
 function _get_cron_array() { return []; }
 
 $wpdb = new class {
     public string $prefix = 'wp_';
+    public string $options = 'wp_options';
+    public function suppress_errors( $quiet = true ) { return false; }
+    public function prepare( $query, ...$values ) { return $query; }
+    public function query( $query ) { return 0; }
     public function get_var( $query ) {
         if ( str_contains( (string) $query, "setting_name = 'settings'" ) ) {
             return json_encode( $GLOBALS['fixture_settings'] );
@@ -365,6 +371,8 @@ function get_site_option( $name, $default = false ) { return $default; }
 function update_option( $name, $val, $auto = null ) { return true; }
 function delete_option( $name ) { return true; }
 function wp_load_alloptions() { return [ 'active_plugins' => serialize( [] ) ]; }
+function wp_cache_get( ...$args ) { return false; }
+function wp_cache_delete( ...$args ) { return true; }
 function maybe_unserialize( $v ) { return is_string( $v ) ? @unserialize( $v ) : $v; }
 function apply_filters( $h, $v, ...$a ) { return $v; }
 function do_action( $h, ...$a ) {}
@@ -387,6 +395,10 @@ function wp_die( $msg, $title = '', $args = [] ) {
 
 $wpdb = new class {
     public string $prefix = 'wp_';
+    public string $options = 'wp_options';
+    public function suppress_errors( $quiet = true ) { return false; }
+    public function prepare( $query, ...$values ) { return $query; }
+    public function query( $query ) { return 0; }
     public function get_var( $query ) {
         if ( str_contains( (string) $query, "setting_name = 'settings'" ) ) {
             return json_encode( [ 'enabled' => true, 'early' => true, 'preload' => true, 'ttl_seconds' => 3600 ] );
