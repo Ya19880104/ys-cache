@@ -11,7 +11,8 @@ namespace YangSheep\Cache {
 
     /** 重新讀取排程清單（tests/cron-list.php 驗證）。 */
     final class YSCacheCatchUp {
-        public static function reloadSchedule(): void {}
+        /** $GLOBALS['schedule_unread']：讀不到排程清單。 */
+        public static function reloadSchedule(): bool { return empty( $GLOBALS['schedule_unread'] ); }
     }
 
     final class YSCacheLiteSpeed {
@@ -48,11 +49,17 @@ namespace YangSheep\Cache {
         /** 'site_purge_fails'：清不掉、寫不進去，真的 invalidateOnChange() 這時再欠一次。 */
         public function invalidateOnChange( string $reason = '' ): void {
             $GLOBALS['site_purges'][] = $reason;
+            if ( $GLOBALS['database_goes'] ?? false ) {
+                $GLOBALS['schedule_unread'] = true;
+            }
             if ( $GLOBALS['site_purge_breaks'] ?? false ) {
                 throw new \RuntimeException( 'Another plugin failed' );
             }
             if ( $GLOBALS['site_purge_fails'] ) {
                 YSCacheEnhancePurge::owe();
+            }
+            if ( $GLOBALS['database_returns'] ?? false ) {
+                $GLOBALS['schedule_unread'] = false;
             }
         }
 
@@ -213,6 +220,10 @@ namespace {
         $schedule = ( $GLOBALS['filters']['cron_schedules'] )( [] );
         $GLOBALS['scheduled'][ event_key( $hook, $args ) ] = [ 'when' => $when, 'recurs' => $schedule[ $recurrence ]['interval'] ];
         return true;
+    }
+
+    function wp_clear_scheduled_hook( string $hook, array $args = [] ): void {
+        unset( $GLOBALS['scheduled'][ event_key( $hook, $args ) ] );
     }
 
     function wp_unschedule_hook( string $hook ): bool {
@@ -445,8 +456,37 @@ namespace {
     } catch ( RuntimeException $error ) {
         $site_purge_breaks = false;
     }
+    verify( owed() === $now + 300, 'the purge that broke off is tried again in five minutes' );
     YSCacheEnhancePurge::owe();
     verify( owed() === $now + 60 && array_pop( $site_purges ) === 'owed', 'an error in between does not delay later purges' );
+    YSCacheEnhancePurge::cancel();
+    // 做到一半資料庫斷線：WP-Cron 執行之前就已經移掉這個工作，下一次要先排好，不能等做完才排。
+    foreach ( [ 'the purge fails' => true, 'the purge works' => false ] as $what => $fails ) {
+        prepare_fixture();
+        $site_purge_fails = $fails;
+        YSCacheEnhancePurge::owe();
+        $database_goes = true;
+        run_event();
+        $database_goes = $schedule_unread = false;
+        verify( owed() === $now + 300 && count( $scheduled ) === 1, 'the database goes away during the purge, it is tried again in five minutes: ' . $what );
+        $site_purge_fails = false;
+        run_event();
+        verify( $scheduled === [] && $site_purges === [ 'owed', 'owed' ], 'and done once the database is back: ' . $what );
+    }
+    // 開始時讀不到排程清單、做完時又讀得到了：沒有做成就在這時排。
+    prepare_fixture();
+    YSCacheEnhancePurge::owe();
+    $unreadable = $schedule_unread = true;
+    run_event();
+    verify( $scheduled === [], 'nothing is written while the schedule cannot be read' );
+    $schedule_unread = false;
+    prepare_fixture();
+    YSCacheEnhancePurge::owe();
+    $site_purge_fails = $schedule_unread = true;
+    $database_returns = true;
+    run_event();
+    $database_returns = $schedule_unread = $site_purge_fails = false;
+    verify( owed() === $now + 300, 'the database is back when the purge has failed: tried again in five minutes' );
     YSCacheEnhancePurge::cancel();
     // 一直做不成（設定的資料表壞了，只能讀）：每 5 分鐘一次，至少試一天，最多兩天，然後停止。每一次都清掉自己的整站，不能沒完沒了。
     foreach ( [ 'the settings can be read, the purge fails' => false, 'the settings cannot be read' => true ] as $what => $unread ) {

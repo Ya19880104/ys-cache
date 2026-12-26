@@ -23,8 +23,8 @@ final class YSCacheEnhancePurge {
     private const WRITE_ATTEMPTS = 8;
     /** 這個請求停用了外掛的站（deactivate()；多站網路可以在一個請求裡逐站停用）=> 已經當場清過了沒有。 */
     private static array $off = [];
-    /** 正在執行欠著的那一次清除（run()）：再試到什麼時候為止，第一次還沒有期限時是 0；其他時候是 null。 */
-    private static ?int $until = null;
+    /** 正在執行欠著的那一次清除（runOwed()）：又沒有做成了沒有；其他時候是 null。 */
+    private static ?bool $again = null;
 
     public static function register(): void {
         add_action( self::HOOK, [ self::class, 'run' ], 10, 2 );
@@ -40,8 +40,7 @@ final class YSCacheEnhancePurge {
      * 內容改變了，現在卻清不了：讀不到設定（YSCache::invalidateUnread()），不知道要清哪些服務；自己的頁面沒有清成；或是佇列寫不進去。排一個工作，
      * 之後再清一次整站。記在 WP-Cron，不記在 PENDING：那一筆要有服務的身分，而且和設定在同一張資料表，多半也寫不進去。
      *
-     * 做的時候又沒有做成（還是讀不到設定、清不掉、寫不進去）就隔五分鐘再試，至少一天，最多兩天：每一次都清掉自己的整站，一直壞著的網站不能
-     * 沒完沒了。期限跟著工作走，對齊到整天：同一天裡每次改變的期限相同，只排一個。
+     * 又沒有做成時由 runOwed() 接著試。
      *
      * @param int $wait 幾秒之後做第一次。
      */
@@ -49,15 +48,10 @@ final class YSCacheEnhancePurge {
         if ( isset( self::$off[ get_current_blog_id() ] ) ) {
             return;
         }
-        $args = [ self::OWED ];
-        if ( self::$until !== null ) {
-            $args[] = self::$until ?: ( intdiv( time(), self::RETRY_WINDOW ) + 2 ) * self::RETRY_WINDOW;
-            if ( time() >= $args[1] ) {
-                return;
-            }
-        }
-        if ( self::missing( $args ) ) {
-            wp_schedule_single_event( time() + ( self::$until === null ? $wait : self::RECOVERY_SECONDS ), self::HOOK, $args );
+        if ( self::$again !== null ) {
+            self::$again = true;
+        } elseif ( self::missing( [ self::OWED ] ) ) {
+            wp_schedule_single_event( time() + $wait, self::HOOK, [ self::OWED ] );
         }
     }
 
@@ -240,26 +234,12 @@ final class YSCacheEnhancePurge {
 
     /**
      * @param mixed $job   WP-Cron 給的參數：OWED，或這個工作的時間、RECOVERY（這兩種不必分）。
-     * @param mixed $until OWED 再試到什麼時候為止（owe()）；第一次沒有。
+     * @param mixed $until OWED 再試到什麼時候為止（runOwed()）；第一次沒有。
      */
     public static function run( $job = null, $until = 0 ): void {
         global $wpdb;
         if ( $job === self::OWED ) {
-            $until = (int) $until;
-            if ( $until > 0 && wp_next_scheduled( self::HOOK, [ self::OWED, $until + self::RETRY_WINDOW ] ) ) {
-                // 隔天又有改變沒有清成，它的期限比較晚：由那一個接著試。
-                return;
-            }
-            self::$until = $until;
-            try {
-                if ( self::current() === null ) {
-                    self::owe();
-                } else {
-                    YSCache::instance()->invalidateOnChange( 'owed' );
-                }
-            } finally {
-                self::$until = null;
-            }
+            self::runOwed( (int) $until );
             return;
         }
         $lock = 'ys_cache_enhance_' . substr( hash( 'sha256', DB_NAME . '/' . $wpdb->options ), 0, 44 );
@@ -272,6 +252,45 @@ final class YSCacheEnhancePurge {
             self::runJob( self::STOCK_PENDING );
         } finally {
             $wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $lock ) );
+        }
+    }
+
+    /**
+     * 清除欠著的整站。又沒有做成（還是讀不到設定、清不掉、寫不進去）就隔五分鐘再試，至少一天，最多兩天：每一次都清掉自己的整站，一直壞著的
+     * 網站不能沒完沒了。期限跟著工作走，對齊到整天：同一天裡每次改變的期限相同，只排一個。
+     *
+     * 先排好下一次才做，做成了再取消：WP-Cron 執行之前就已經移掉這個工作，做到一半出錯或資料庫斷線時，還有下一次接著試。
+     */
+    private static function runOwed( int $until ): void {
+        if ( $until > 0 && wp_next_scheduled( self::HOOK, [ self::OWED, $until + self::RETRY_WINDOW ] ) ) {
+            // 隔天又有改變沒有清成，它的期限比較晚：由那一個接著試。
+            return;
+        }
+        $next = [ self::OWED, $until ?: ( intdiv( time(), self::RETRY_WINDOW ) + 2 ) * self::RETRY_WINDOW ];
+        self::scheduleRetry( $next );
+        self::$again = false;
+        try {
+            if ( self::current() === null ) {
+                self::$again = true;
+            } else {
+                YSCache::instance()->invalidateOnChange( 'owed' );
+            }
+            $again = self::$again;
+        } finally {
+            self::$again = null;
+        }
+        if ( $again ) {
+            // 開始時讀不到排程清單的話，下一次還沒有排。
+            self::scheduleRetry( $next );
+        } elseif ( YSCacheCatchUp::reloadSchedule() !== false ) {
+            wp_clear_scheduled_hook( self::HOOK, $next );
+        }
+    }
+
+    /** @param array $next OWED 與期限。 */
+    private static function scheduleRetry( array $next ): void {
+        if ( time() < $next[1] && self::missing( $next ) ) {
+            wp_schedule_single_event( time() + self::RECOVERY_SECONDS, self::HOOK, $next );
         }
     }
 
