@@ -122,6 +122,7 @@ namespace {
     function current_user_can( $capability ) { return true; }
     function check_ajax_referer( $action, $field, $stop = true ) { return true; }
     function add_action( $hook, $callback, $priority = 10, $args = 1 ) { $GLOBALS['actions'][ $hook ][ $priority ][] = $callback; }
+    function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
     function add_filter( $hook, $callback, $priority = 10, $args = 1 ) {}
     function apply_filters( $hook, $value, ...$args ) { return $value; }
     function do_action( $hook, ...$args ) {

@@ -78,11 +78,43 @@ namespace {
         return true;
     }
 
+    $GLOBALS['filters'] = [];
+    function add_filter( string $hook, callable $callback, int $priority = 10, int $accepted = 1 ): bool {
+        $GLOBALS['filters'][ $hook ][] = $callback;
+        return true;
+    }
+    function remove_filter( string $hook, callable $callback, int $priority = 10 ): bool {
+        $GLOBALS['filters'][ $hook ] = array_filter( $GLOBALS['filters'][ $hook ], static fn ( callable $one ): bool => $one !== $callback );
+        return true;
+    }
+
+    // 'error_page'：後台、REST 或 WP-Cron 的請求，值是 wp_die() 用的篩選器。連不上資料庫時，WordPress 送出錯誤頁就結束；錯誤頁自己也要讀選項。
+    $GLOBALS['error_page'] = '';
+    $GLOBALS['error_pages'] = 0;
+
+    /** WordPress 送出錯誤頁。 */
+    function error_page(): void {
+        if ( ++$GLOBALS['error_pages'] > 3 ) {
+            throw new RuntimeException( 'The error page of WordPress asks the database for the options, and shows another error page, and another' );
+        }
+        foreach ( $GLOBALS['filters'][ $GLOBALS['error_page'] ] ?? [] as $callback ) {
+            $callback( '_default_wp_die_handler' );
+        }
+        get_option( 'siteurl' );
+        throw new LogicException( 'WordPress has ended the request with its error page' );
+    }
+
     function wp_load_alloptions( $force = false ): array {
         $all = wp_cache_get( 'alloptions', 'options', $force );
         if ( ! $all ) {
             $GLOBALS['asked'] = ( $GLOBALS['asked'] ?? 0 ) + 1;
-            $all = database_answers() || database_answers()
+            $answers = database_answers() || database_answers();
+            if ( ! $answers && $GLOBALS['error_page'] !== '' ) {
+                [ $meanwhile, $GLOBALS['meanwhile'] ] = [ $GLOBALS['meanwhile'] ?? null, null ];
+                $meanwhile && $meanwhile();
+                error_page();
+            }
+            $all = $answers
                 ? array_map( static fn ( array $row ) => $row[0], array_filter( $GLOBALS['db'], static fn ( array $row ): bool => $row[1] ) ) : [];
             wp_cache_add( 'alloptions', $all, 'options' );
         }
@@ -415,6 +447,68 @@ namespace {
             };
             $shared ? [ $web( $fails ), $web( $reads ) ] : $web( static fn () => [ $fails(), $reads() ] );
         }
+
+        // 後台、REST 與 WP-Cron 的請求：重讀時資料庫不見了，WordPress 送出錯誤頁就結束。錯誤頁要讀選項，整批的剛好被丟掉：先放回原來那一份，
+        // 不然它又去查資料庫、又送錯誤頁，直到資料庫恢復都佔著一個 PHP 行程。
+        $pages = [ 'wp_die_handler', 'wp_die_ajax_handler', 'wp_die_json_handler', 'wp_die_jsonp_handler', 'wp_die_xmlrpc_handler', 'wp_die_xml_handler' ];
+        $ends = static function (): void {
+            $GLOBALS['unanswered'] = 9;
+            try {
+                YSCacheOptions::reload( YSCacheStorage::WEB_OPTION );
+                throw new RuntimeException( 'Fixture: the database is away' );
+            } catch ( LogicException $error ) {
+                expect_same( 1, $GLOBALS['error_pages'], 'One error page is enough: ' . $GLOBALS['error_page'] );
+            }
+            $GLOBALS['unanswered'] = $GLOBALS['error_pages'] = 0;
+        };
+        foreach ( [ 'with Redis' => true, 'without' => false ] as $site => $shared ) {
+            foreach ( $pages as $page ) {
+                $GLOBALS['external'] = $shared;
+                $GLOBALS['redis'] = [];
+                $web( static function () use ( $ends, $page, $site ): void {
+                    wp_load_alloptions();
+                    $GLOBALS['error_page'] = $page;
+                    $ends();
+                    // 送出錯誤頁之後還會執行 shutdown。資料庫這時好了，別的外掛存的都要在，後存的看得到先存的。
+                    update_option( 'other_plugin_list', 'one', true );
+                    update_option( 'other_plugin_list', get_option( 'other_plugin_list' ) . ' two', true );
+                    expect_same( 'one two', get_option( 'other_plugin_list' ), 'Another plugin sees what it has just saved: ' . $site );
+                    // 之後重讀，拿到的是資料庫裡的。
+                    $GLOBALS['db']['siteurl'][0] = 'https://moved.example.test';
+                    expect_same( [ true, 'https://moved.example.test' ], [ YSCacheOptions::reload( YSCacheStorage::WEB_OPTION ), get_option( 'siteurl' ) ], 'The options come from the database again: ' . $site );
+                    $GLOBALS['db']['siteurl'][0] = 'https://store.example.test';
+                    unset( $GLOBALS['db']['other_plugin_list'] );
+                    $GLOBALS['error_page'] = '';
+                } );
+            }
+        }
+        expect_same( [], array_filter( $GLOBALS['filters'] ), 'Nothing stays behind in the error page of WordPress' );
+        // 這個請求還沒有讀過選項：沒有東西可以放回去，也不能留下空的，之後讀到的會存不進去。
+        $web( static function (): void {
+            [ $GLOBALS['redis'], $GLOBALS['unanswered'], $GLOBALS['error_page'] ] = [ [], 99, 'wp_die_handler' ];
+            try {
+                YSCacheOptions::reload( YSCacheStorage::WEB_OPTION );
+            } catch ( RuntimeException $error ) {
+                [ $GLOBALS['unanswered'], $GLOBALS['error_page'], $GLOBALS['error_pages'] ] = [ 0, '', 0 ];
+            }
+            expect_same( false, array_key_exists( 'alloptions', $GLOBALS['redis'] ), 'Nothing empty is left in the cache' );
+        } );
+        // 有 Redis，另一個請求這時已經存好新的：這個請求手上那一份可能是舊的，不能蓋掉它。
+        $GLOBALS['external'] = true;
+        $GLOBALS['redis'] = [];
+        $web( static function () use ( $ends, $web ): void {
+            wp_load_alloptions();
+            $GLOBALS['meanwhile'] = static function () use ( $web ): void {
+                $GLOBALS['unanswered'] = 0;
+                $GLOBALS['db']['siteurl'][0] = 'https://moved.example.test';
+                $web( static fn (): array => wp_load_alloptions() );
+            };
+            $GLOBALS['error_page'] = 'wp_die_handler';
+            $ends();
+            $GLOBALS['error_page'] = '';
+        } );
+        expect_same( 'https://moved.example.test', $GLOBALS['redis']['alloptions']['siteurl'] ?? null, 'A newer copy that another request has stored is not replaced' );
+        $GLOBALS['db']['siteurl'][0] = 'https://store.example.test';
 
         echo "Option cache checks passed.\n";
     } finally {

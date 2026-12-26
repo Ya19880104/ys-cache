@@ -244,6 +244,7 @@ namespace {
     function add_action( string $hook, $callback, int $priority = 10, int $args = 1 ): void {
         $GLOBALS['hooks'][ $hook ][ $priority ][] = $callback;
     }
+    function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
     function add_filter( string $hook, $callback, int $priority = 10, int $args = 1 ): void {
         add_action( $hook, $callback, $priority, $args );
     }

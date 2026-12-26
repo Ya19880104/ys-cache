@@ -6,6 +6,9 @@ defined( 'ABSPATH' ) || exit;
 
 /** 手上的 WordPress 選項可能是舊的時，向資料庫重新讀取。 */
 final class YSCacheOptions {
+    /** wp_die() 決定由誰送出錯誤頁的篩選器。 */
+    private const ERROR_PAGES = [ 'wp_die_handler', 'wp_die_ajax_handler', 'wp_die_json_handler', 'wp_die_jsonp_handler', 'wp_die_xmlrpc_handler', 'wp_die_xml_handler' ];
+
     /**
      * 丟掉物件快取裡整批自動載入的選項（alloptions）與這個選項自己的副本，當場重讀。整批裡有每個外掛的選項，也有整個網站的 WP-Cron 排程。
      *
@@ -25,7 +28,7 @@ final class YSCacheOptions {
             $kept[ $key ] = wp_cache_get( $key, 'options' );
             wp_cache_delete( $key, 'options' );
         }
-        if ( wp_load_alloptions() && ( ! $exists || self::found( $option ) ) ) {
+        if ( self::load( $kept['alloptions'] ) && ( ! $exists || self::found( $option ) ) ) {
             return true;
         }
         if ( ! function_exists( 'wp_using_ext_object_cache' ) || ! wp_using_ext_object_cache() ) {
@@ -37,6 +40,33 @@ final class YSCacheOptions {
         }
         self::forgetFailure();
         return false;
+    }
+
+    /**
+     * 向資料庫讀整批選項。
+     *
+     * 後台、REST 與 WP-Cron 的請求連不上資料庫時，WordPress 送出錯誤頁就結束。錯誤頁要讀選項，整批的剛好丟掉了：它又去查資料庫，又送出錯誤頁，
+     * 一層接一層，直到資料庫恢復都佔著一個 PHP 行程。所以送出之前先放回原來的那一份；別的請求已經存了新的就不動。
+     *
+     * @param mixed $kept 原來的那一份。
+     */
+    private static function load( $kept ): bool {
+        $restore = static function ( $handler ) use ( $kept ) {
+            if ( $kept ) {
+                wp_cache_add( 'alloptions', $kept, 'options' );
+            }
+            return $handler;
+        };
+        foreach ( self::ERROR_PAGES as $hook ) {
+            add_filter( $hook, $restore );
+        }
+        try {
+            return (bool) wp_load_alloptions();
+        } finally {
+            foreach ( self::ERROR_PAGES as $hook ) {
+                remove_filter( $hook, $restore );
+            }
+        }
     }
 
     /** 讀得到這個一定存在的選項。之前讀不到而記成「沒有這個選項」的不算，再查一次；又讀不到時也不留下那一筆。 */

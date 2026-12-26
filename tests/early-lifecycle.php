@@ -299,6 +299,9 @@ namespace {
         return trim( $root !== null && str_starts_with( $file, $root ) ? substr( $file, strlen( $root ) ) : $file, '/' );
     }
 
+    function add_filter( string $hook, $callback, int $priority = 10, int $accepted = 1 ): bool { return true; }
+    function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
+
     /** 記下註冊的動作，測試直接呼叫。 */
     function add_action( string $hook, $callback, int $priority = 10, int $accepted = 1 ): bool {
         $GLOBALS['hooks'][ $hook ][] = [ $callback, $accepted ];
