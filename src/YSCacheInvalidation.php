@@ -587,8 +587,10 @@ final class YSCacheInvalidation {
     public function avadaReset(): void {
         if ( ( doing_action( 'wp_ajax_nopriv_fusion_reset_all_caches' ) || doing_action( 'wp_ajax_fusion_reset_all_caches' ) ) && ! self::editing()
             && class_exists( YSCacheClears::class ) && is_callable( [ YSCacheEnhancePurge::class, 'owe' ] ) ) {
-            $wait = max( [ 0, ...array_column( YSCacheClears::recent(), 'last' ) ] ) + self::RESET_SECONDS - time();
-            if ( $wait > 0 && $wait <= self::RESET_SECONDS ) {
+            // 時鐘往回調過時，紀錄裡有「未來」的時間：不算。
+            $cleared = array_filter( array_column( YSCacheClears::recent(), 'last' ), static fn ( $at ): bool => $at <= time() );
+            $wait = max( [ 0, ...$cleared ] ) + self::RESET_SECONDS - time();
+            if ( $wait > 0 ) {
                 YSCacheEnhancePurge::owe( $wait );
                 return;
             }

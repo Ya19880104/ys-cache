@@ -1073,6 +1073,23 @@ foreach ( [ 'wp_ajax_nopriv_fusion_reset_all_caches', 'wp_ajax_fusion_reset_all_
         }
     }
 }
+// 時鐘往回調之後又清過一次：紀錄裡同時有「未來」的一筆，照最近真的那一次算。
+request();
+$GLOBALS['did_actions'] = [ 'init' => 1 ];
+$GLOBALS['can_edit'] = false;
+$GLOBALS['owed'] = [];
+$GLOBALS['options'][ YSCacheClears::OPTION ] = [];
+foreach ( [ -1, 4000 ] as $offset ) {
+    $GLOBALS['options'][ YSCacheClears::OPTION ][] = [ 'first' => time() + $offset, 'last' => time() + $offset, 'count' => 1, 'reason' => 'manual', 'source' => 'user' ];
+}
+add_action( 'wp_ajax_nopriv_fusion_reset_all_caches', static fn () => fire( 'fusion_cache_reset_after' ), 10, 0 );
+fire( 'wp_ajax_nopriv_fusion_reset_all_caches' );
+fire( 'shutdown' );
+$GLOBALS['did_actions'] = [];
+unset( $GLOBALS['options'][ YSCacheClears::OPTION ] );
+if ( $GLOBALS['purges'] !== 0 || count( $GLOBALS['owed'] ) !== 1 || abs( $GLOBALS['owed'][0] - 299 ) > 2 ) {
+    throw new RuntimeException( 'The clock went back and the site was cleared since: ' . $GLOBALS['purges'] . ' clears, owed ' . json_encode( $GLOBALS['owed'] ) );
+}
 if ( $reset( 'wp_ajax_fusion_reset_all_caches', true, 1 ) !== [ 1, [] ] ) {
     throw new RuntimeException( 'Somebody who edits the site resets the caches of Avada: cleared at once' );
 }
@@ -2518,7 +2535,7 @@ if ( count( $GLOBALS['scoped_purges'] ) !== 2 || count( $GLOBALS['scoped_purges'
 }
 
 // A15 本身的網址名額：剛好 300 個時照樣逐頁清除，前後篇另送一批；301 個時改為清除全站，不查詢。
-foreach ( [ 295 => [ 0, 4 ], 296 => [ 1, 0 ] ] as $count => [ $purges, $lookups ] ) {
+foreach ( [ 295 => [ 0, 4 ], 296 => [ 1, 0 ] ] as $count => [ $whole, $lookups ] ) {
     $adjacentReset();
     request();
     for ( $i = 0; $i < $count; $i++ ) {
@@ -2528,9 +2545,9 @@ foreach ( [ 295 => [ 0, 4 ], 296 => [ 1, 0 ] ] as $count => [ $purges, $lookups 
     }
     $retitle( $soaps[603], $soapTitled );
     fire( 'shutdown' );
-    assert_count( $purges, $count . ' pages and a product title change' );
+    assert_count( $whole, $count . ' pages and a product title change' );
     $got = $GLOBALS['scoped_purges'];
-    if ( $purges === 0 ? ( count( $got ) !== 2 || count( $got[0] ) !== 300 || $got[1] !== urls( '/product/soap-b/', '/product/soap-d/', '/product/soap-a/', '/product/soap-e/' ) ) : $got !== [] ) {
+    if ( $whole === 0 ? ( count( $got ) !== 2 || count( $got[0] ) !== 300 || $got[1] !== urls( '/product/soap-b/', '/product/soap-d/', '/product/soap-a/', '/product/soap-e/' ) ) : $got !== [] ) {
         throw new RuntimeException( $count . ' pages: unexpected targeted URLs ' . json_encode( array_map( 'count', $got ) ) );
     }
     assert_lookups( $lookups, $count . ' pages: adjacent lookups' );
