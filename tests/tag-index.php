@@ -1126,7 +1126,7 @@ namespace {
     // 掛鉤與停用外掛。
     $GLOBALS['actions'] = [];
     Index::register();
-    expect_same( [ [ HOOK, [ Index::class, 'run' ], 10, 0 ], [ 'ys_cache_retry_enhance_purge', [ Index::class, 'recover' ], 10, 0 ] ], $GLOBALS['actions'], 'the scheduled hooks' );
+    expect_same( [ [ HOOK, [ Index::class, 'run' ], 10, 0 ], [ 'ys_cache_retry_enhance_purge', [ Index::class, 'recover' ], 10, 0 ], [ 'ys_cache_prune', [ Index::class, 'recover' ], 10, 0 ] ], $GLOBALS['actions'], 'the scheduled hooks' );
     $GLOBALS['scheduled'] = [ HOOK => 5 ];
     Index::cancel();
     expect_same( [], $GLOBALS['scheduled'], 'deactivation removes the event' );

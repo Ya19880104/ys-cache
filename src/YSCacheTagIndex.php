@@ -65,8 +65,9 @@ final class YSCacheTagIndex {
 
     public static function register(): void {
         add_action( self::HOOK, [ self::class, 'run' ], 10, 0 );
-        // 清除佇列每五分鐘的復原工作。
+        // 清除佇列每五分鐘的復原工作；沒有 CDN 的網站沒有這個工作，由每小時的清理（YSCachePrune::HOOK）補排。
         add_action( 'ys_cache_retry_enhance_purge', [ self::class, 'recover' ], 10, 0 );
+        add_action( 'ys_cache_prune', [ self::class, 'recover' ], 10, 0 );
     }
 
     /** 這個網站用不用標籤：YS_CACHE_TAGS 設為 false、關閉自動清除、YS CLOUD（只能清除全站）或沒有頁面快取時不用。 */
