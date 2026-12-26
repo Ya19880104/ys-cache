@@ -1908,6 +1908,8 @@ namespace {
         ];
         $GLOBALS['url_ids'] = [ 'https://store.example.test/cart/' => 5, 'https://store.example.test/2026/11/hello/' => 30 ];
         $GLOBALS['post_types'] = [ 5 => 'page', 30 => 'post' ];
+        // 比的是兩輪做了哪些頁：真的時間不走，否則機器忙到上一輪最後卡住十幾秒時，平均回應時間變長，下一輪會依設計少做幾頁。
+        $GLOBALS['stopped_clock'] = \microtime( true );
         foreach ( [ [ false, '' ], [ true, '' ], [ true, 'exclude' ], [ true, 'include' ] ] as [ $prefix, $mode ] ) {
             $GLOBALS['trp_default_prefix'] = $prefix;
             $GLOBALS['trp_extra'] = $prefix ? [ 'add-subdirectory-to-default-language' => 'yes', 'url-slugs' => [ 'zh_HK' => 'zh', 'en_US' => 'en' ] ] : [];
@@ -1927,6 +1929,7 @@ namespace {
                 'Keep private pages and unchecked groups out: ' . $label );
             expect_same( 'https://store.example.test/en/', home_url( '/' ), 'TranslatePress adds its language again after the run: ' . $label );
         }
+        unset( $GLOBALS['stopped_clock'] );
         // sitemap 列出的是預設語言子目錄的網址（例如作者頁）：不翻譯的頁面也改排入沒有前綴的網址，子目錄的網址只會轉址。
         $GLOBALS['home_prefix'] = '';
         $GLOBALS['trp_advanced'] = [ 'translateable_content' => [ 'option' => 'exclude', 'paths' => '/author/alice/' ] ];
