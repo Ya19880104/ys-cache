@@ -5,6 +5,7 @@ namespace YangSheep\Cache\Migration;
 use Throwable;
 use WP_Error;
 use YangSheep\Cache\YSCache;
+use YangSheep\Cache\YSCacheCatchUp;
 use YangSheep\Cache\YSCacheCdnDiscovery;
 use YangSheep\Cache\YSCacheWpConfig;
 
@@ -98,8 +99,8 @@ final class YSCacheImport
         // Only a recorded, previously authorized switch can be rolled back.
         if (!self::$sourceTouched && !is_multisite() && self::pending()) {
             $result = self::recover();
-            if (is_wp_error($result) && in_array($result->get_error_code(), ['lock', 'unreadable'], true) && !wp_next_scheduled(self::RECOVERY_EVENT)) {
-                wp_schedule_single_event(time() + 60, self::RECOVERY_EVENT);
+            if (is_wp_error($result) && in_array($result->get_error_code(), ['lock', 'unreadable'], true)) {
+                self::scheduleRecovery();
             }
         }
     }
@@ -399,7 +400,7 @@ final class YSCacheImport
         if (!YSCacheMigrationState::write('restore', $record)) {
             return self::stateError();
         }
-        if (!wp_next_scheduled(self::RECOVERY_EVENT) && !wp_schedule_single_event(time() + 60, self::RECOVERY_EVENT)) {
+        if (!self::scheduleRecovery()) {
             YSCacheMigrationState::delete('restore');
             return new WP_Error('schedule', __('Could not schedule automatic rollback. Plugin states were kept unchanged.', 'ys-cache'));
         }
@@ -515,10 +516,22 @@ final class YSCacheImport
         return $text;
     }
 
+    /** 一分鐘後復原。切換要好幾秒，這段時間別的請求可能排入了工作：改清單之前都先重新讀取，讀不到就不寫（見 YSCacheCatchUp::reloadSchedule()）。 */
+    private static function scheduleRecovery(): bool
+    {
+        if (!YSCacheCatchUp::reloadSchedule() && !YSCacheCatchUp::reloadSchedule()) {
+            return false;
+        }
+        return wp_next_scheduled(self::RECOVERY_EVENT) || wp_schedule_single_event(time() + 60, self::RECOVERY_EVENT);
+    }
+
     private static function clearRecovery(): void
     {
         YSCacheMigrationState::delete('restore');
-        wp_clear_scheduled_hook(self::RECOVERY_EVENT);
+        // 讀不到就把排程留著：時間到了沒有要復原的東西，什麼都不會做。
+        if (YSCacheCatchUp::reloadSchedule()) {
+            wp_clear_scheduled_hook(self::RECOVERY_EVENT);
+        }
     }
 
     private static function reactivate(): array|WP_Error

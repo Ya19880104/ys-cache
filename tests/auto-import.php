@@ -70,6 +70,19 @@ namespace YangSheep\Cache {
         }
     }
 
+    /** 測試替身：重新讀取排程清單。$GLOBALS['saved_cron'] 是這個請求開始之後別的請求存進去的工作；$GLOBALS['cron_reads'] 是接下來幾次讀不讀得到，沒有列的都讀得到。 */
+    final class YSCacheCatchUp
+    {
+        public static function reloadSchedule(): bool
+        {
+            if (!empty($GLOBALS['cron_reads']) && !array_shift($GLOBALS['cron_reads'])) {
+                return false;
+            }
+            $GLOBALS['cron'] += $GLOBALS['saved_cron'] ?? [];
+            return true;
+        }
+    }
+
     /** 測試替身：Bunny API 查詢拉取區（$GLOBALS['bunny_zone'] 是 API 回傳的拉取區：id 與網域）。 */
     final class YSCacheCdnDiscovery
     {
@@ -423,6 +436,19 @@ namespace {
     $result = YSCacheImport::migrate();
     verify(is_wp_error($result) && $result->code === 'schedule' && !$events && !YSCacheImport::pending() && is_plugin_active(SOURCE_PLUGIN_FILE), 'unavailable recovery scheduling prevents deactivation');
 
+    // 排入復原之前也先重新讀取清單：別的請求排入的工作不能被蓋掉。只有一次讀不到就再讀一次；都讀不到就不切換。
+    fixture();
+    $can_enable = false;
+    $saved_cron = ['publish_future_post' => 123];
+    $cron_reads = [false, true];
+    YSCacheImport::migrate();
+    verify(isset($cron['publish_future_post'], $cron[RECOVERY_EVENT]), 'scheduling the recovery keeps the jobs that other requests scheduled meanwhile');
+    $saved_cron = [];
+    fixture();
+    $cron_reads = [false, false];
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'schedule' && !$events && !$cron && !YSCacheImport::pending() && is_plugin_active(SOURCE_PLUGIN_FILE), 'a schedule that cannot be read prevents the switch');
+
     fixture(false);
     $can_enable = false;
     activate_plugin(CORE_FILE);
@@ -439,6 +465,23 @@ namespace {
     $events = [];
     do_action(RECOVERY_EVENT);
     verify(!$events, 'repeated recovery cannot mutate after clearing the record');
+
+    // 切換要停用舊外掛、存設定、改寫檔案，要好幾秒：這段時間別的請求排入的工作（例如預約發布的文章）不能被蓋掉。
+    fixture(false);
+    $saved_cron = ['publish_future_post' => 123];
+    activate_plugin(CORE_FILE);
+    verify($cron === $saved_cron && !YSCacheImport::pending(), 'clearing the recovery event keeps the jobs that other requests scheduled meanwhile');
+    $saved_cron = [];
+
+    // 讀不到排程清單就不寫：那一次復原排程留著，時間到了沒有要復原的東西，什麼都不改。
+    fixture(false);
+    $cron_reads = [true, false];
+    activate_plugin(CORE_FILE);
+    verify(wp_next_scheduled(RECOVERY_EVENT) && !YSCacheImport::pending(), 'the recovery event stays when the schedule cannot be read');
+    $events = [];
+    fresh_request();
+    do_action(RECOVERY_EVENT);
+    verify(!$events && is_plugin_active(CORE_FILE) && !is_plugin_active(SOURCE_PLUGIN_FILE) && $cache_settings['enabled'], 'a recovery event without a record changes nothing');
 
     fixture();
     $can_enable = false;

@@ -61,6 +61,14 @@ namespace YangSheep\Cache {
     final class YSCacheTagIndex {
         public const HOOK = 'ys_cache_tagged_pages';
     }
+    /** 重讀排程清單：這裡的清單只有一份，只看讀不讀得到（真的類別由 tests/cron-list.php 驗證）。 */
+    final class YSCacheOptions {
+        public static bool $answers = true;
+
+        public static function reload( string $option ): bool {
+            return self::$answers;
+        }
+    }
 }
 
 namespace {
@@ -493,6 +501,12 @@ namespace {
     $GLOBALS['wpdb']->rows['_transient_doing_cron'] = sprintf( '%.22F', microtime( true ) - 61 );
     expect_same( 1, CatchUp::execute( $now ), 'An expired lock of WP-Cron is taken over' );
     expect_same( false, isset( $GLOBALS['wpdb']->rows['_transient_doing_cron'] ), 'The catch-up removes its own lock when done' );
+    // 拿到鎖之後讀不到排程清單：這次不做，鎖也放掉，下一次再來。
+    $reset();
+    $GLOBALS['cron'] = [ $past => $event( 'ys_cache_tagged_pages' ) ];
+    \YangSheep\Cache\YSCacheOptions::$answers = false;
+    expect_same( [ 0, [], [] ], [ CatchUp::execute( $now ), $GLOBALS['events'], $GLOBALS['wpdb']->rows ], 'Nothing runs while the list cannot be read, and no lock is left' );
+    \YangSheep\Cache\YSCacheOptions::$answers = true;
     // 執行中鎖被別人接手（這一輪跑太久）：停下，不再改排程清單，也不刪別人的鎖。
     $reset();
     $GLOBALS['cron'] = [ $past => $event( 'ys_cache_tagged_pages' ) + $event( 'ys_cache_prune', 'hourly' ) ];

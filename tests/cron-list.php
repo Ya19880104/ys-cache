@@ -389,6 +389,17 @@ namespace {
         expect_same( [ 'ys_cache_tagged_pages', 'ys_cache_retry_enhance_purge' ], $GLOBALS['ran'], 'It runs the others: ' . $site );
         expect_same( [ [ true, false ], true ], [ $articles(), $scheduled( 'ys_cache_prune' ) ], 'The changes made while the catch-up ran stay: ' . $site );
 
+        // 補作業的請求載入 WordPress 的一兩秒裡，編輯者改了排程，另一個程序也做完了第一項：不重做，也不把載入時的清單寫回去。
+        $start( $persistent, $autoload, [ [ 300, '', 'ys_cache_tagged_pages' ], [ 100, '', 'ys_cache_retry_enhance_purge' ] ] );
+        wp_next_scheduled( 'anything' );
+        $editor();
+        another_request( static function (): void {
+            wp_unschedule_event( time() - 300, 'ys_cache_tagged_pages' );
+        } );
+        CatchUp::register();
+        expect_same( [ 1, [ 'ys_cache_retry_enhance_purge' ] ], [ CatchUp::execute( time() ), $GLOBALS['ran'] ], 'The catch-up does not repeat a job that was finished while WordPress loaded: ' . $site );
+        expect_same( [ true, false ], $articles(), 'The changes made while WordPress loaded stay: ' . $site );
+
         // 開始預載的端點：等待期間與這一輪期間都有人改排程；結束時別的外掛又寫了清單。
         foreach ( [ 'the wait' => 'waiting', 'the round' => 'running', 'a wait without a turn' => 'refused' ] as $when => $case ) {
             $start( $persistent, $autoload, [ [ 60, 'hourly', 'ys_cache_preload' ] ] );
@@ -495,6 +506,20 @@ namespace {
     wp_next_scheduled( 'anything' );
     $GLOBALS['unanswered'] = 1;
     expect_same( [ false, true ], [ CatchUp::reloadSchedule(), CatchUp::reloadSchedule() ], 'reloadSchedule() says whether the list was read' );
+
+    // 補作業拿到鎖之後重讀清單時資料庫沒有回應：這次不做，留給下一次；鎖也放掉。別人的工作一件都不能少。
+    foreach ( [ 'no object cache' => [ false, true ], 'no object cache, list not autoloaded' => [ false, false ] ] as $site => [ $persistent, $autoload ] ) {
+        foreach ( range( 0, 12 ) as $silent ) {
+            $start( $persistent, $autoload, [ [ 100, '', 'ys_cache_retry_enhance_purge' ], [ -900, 'hourly', 'other_plugin_job' ] ] );
+            wp_next_scheduled( 'anything' );
+            another_request( static fn (): bool => wp_schedule_single_event( time() + 800, 'other_plugin_once' ) );
+            $GLOBALS['unanswered'] = $silent;
+            $ran = CatchUp::execute( time() );
+            expect_same( [], $lost(), 'Nothing of the other plugins is lost when the database misses ' . $silent . ' queries during the catch-up: ' . $site );
+            expect_same( $ran === 0, $scheduled( 'ys_cache_retry_enhance_purge' ), 'A job that was not run stays scheduled, ' . $silent . ' queries missed: ' . $site );
+        }
+        expect_same( 0, $ran, 'The catch-up does not run without the list: ' . $site );
+    }
 
     // 清單沒有自動載入，這個請求第一次讀它時資料庫漏了一次：WordPress 記成沒有這個選項，之後不再查。資料庫馬上好了，工作照樣排得進去。
     foreach ( [ 'no object cache' => false, 'an object cache' => true ] as $site => $persistent ) {

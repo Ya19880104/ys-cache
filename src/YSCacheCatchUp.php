@@ -438,7 +438,8 @@ final class YSCacheCatchUp {
         $started = microtime( true );
         $ran = 0;
         $ours = array_flip( self::hooks() );
-        $cron = _get_cron_array();
+        // 手上的清單是這個請求開始時讀的，載入 WordPress 要一兩秒：這段時間別的程序可能做完了我們的工作，也可能排入了新的。讀不到就這次不做。
+        $cron = self::reloadSchedule() ? _get_cron_array() : false;
         try {
             if ( is_array( $cron ) ) {
                 ksort( $cron, SORT_NUMERIC );
