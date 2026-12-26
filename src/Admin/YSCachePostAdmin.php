@@ -146,7 +146,7 @@ final class YSCachePostAdmin {
         }
         // 自動清除關著時那條路不動作：這裡直接清除一次，不重試。YS CLOUD 與換算不出網址的翻譯頁只能清除整站：網站自己的副本照樣當場清掉，
         // 其他的留到請求結束（在所有外掛之後），不論勾了幾頁都只清一次。
-        $whole = self::$siteReason !== null || YSCache::purgesWholeSite( $settings );
+        $whole = self::$siteReason !== null || ( is_callable( [ YSCache::class, 'purgesWholeSite' ] ) && YSCache::purgesWholeSite( $settings ) );
         $translated = class_exists( YSCacheIntegrations::class ) ? ( YSCacheIntegrations::translatedUrls( [ $url ] )[ $url ] ?? [] ) : [];
         foreach ( array_values( array_unique( [ $url, ...$translated ] ) ) as $address ) {
             foreach ( YSCache::purgePage( $address, ! $whole ) as $result ) {
