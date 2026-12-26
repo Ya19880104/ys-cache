@@ -54,6 +54,9 @@ namespace {
         return $GLOBALS['unanswered'] <= 0 || $GLOBALS['unanswered']-- <= 0;
     }
     function wp_using_ext_object_cache(): bool {
+        // 'meanwhile'：這時另一個請求做的事，只做一次。
+        [ $meanwhile, $GLOBALS['meanwhile'] ] = [ $GLOBALS['meanwhile'] ?? null, null ];
+        $meanwhile && $meanwhile();
         return $GLOBALS['external'];
     }
     function wp_cache_get( $key, $group = '', $force = false ) {
@@ -383,6 +386,17 @@ namespace {
             expect_same( false, $read, 'With Redis the options cannot be read either' );
         } );
         expect_same( false, str_contains( serialize( $GLOBALS['redis'] ), 'outdated' ), 'An old copy does not go back into the cache that every request shares' );
+        // 這個請求手上是空的，另一個請求這時已經把整批存好了：那一份是好的，不能刪。
+        $GLOBALS['redis'] = [];
+        $web( static function () use ( $web ): void {
+            $GLOBALS['unanswered'] = 2;
+            $GLOBALS['meanwhile'] = static function () use ( $web ): void {
+                unset( $GLOBALS['redis']['alloptions'] );
+                $web( static fn (): array => wp_load_alloptions() );
+            };
+            expect_same( false, YSCacheOptions::reload( YSCacheStorage::WEB_OPTION ), 'The database misses the queries of one request only' );
+        } );
+        expect_same( 'https://store.example.test', $GLOBALS['redis']['alloptions']['siteurl'] ?? 'gone', 'The options that another request has just stored stay in the cache' );
         // WordPress 讀不到時存了一份空的。它佔著位置，之後讀到的存不進去，每個訪客每讀一個選項就查一次資料庫：不能留下。
         foreach ( [ 'with Redis, the next visitor' => true, 'without, the same request' => false ] as $who => $shared ) {
             $GLOBALS['external'] = $shared;

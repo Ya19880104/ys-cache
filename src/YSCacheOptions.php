@@ -52,10 +52,12 @@ final class YSCacheOptions {
     /**
      * 拿掉 WordPress 讀不到資料庫時留在物件快取裡的（有外部物件快取時，每個請求都看得到）：
      * - 空的整批選項：有這一份，之後讀到的就存不進去（wp_cache_add()），每讀一個選項都要向資料庫讀一次全部。
-     * - 記進 notoptions 的這個選項：之後都當成沒有，不再查。向共用的那一份重讀才改：手上的可能是舊的，整份寫回去，別的外掛剛新增的選項就讀不到了。
+     * - 記進 notoptions 的這個選項：之後都當成沒有，不再查。
+     *
+     * 都向共用的那一份重讀才改，手上的可能是舊的：整批選項別的請求可能剛存好；把舊的 notoptions 整份寫回去，別的外掛剛新增的選項就讀不到了。
      */
     private static function forgetFailure( string $option = '' ): void {
-        if ( wp_cache_get( 'alloptions', 'options' ) === [] ) {
+        if ( wp_cache_get( 'alloptions', 'options' ) === [] && wp_cache_get( 'alloptions', 'options', true ) === [] ) {
             wp_cache_delete( 'alloptions', 'options' );
         }
         $missing = $option === '' ? [] : wp_cache_get( 'notoptions', 'options', true );
