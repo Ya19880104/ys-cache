@@ -505,6 +505,40 @@ namespace {
         YSCacheEnhancePurge::owe();
         expect_same( [ [], true ], [ $lost(), $scheduled( 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ) ], 'One query that failed does not keep the job from being scheduled: ' . $site );
     }
+    // 這個請求開始時已經欠著一次整站清除，中途 WP-Cron 把它做完了。之後才又有要清的（例如 Avada 剛刪掉樣式檔）：手上的清單還有那一件，
+    // 不能當成已經排過。
+    $owed = [ 'ys_cache_retry_enhance_purge', [ 'ys_cache_purge_owed' ] ];
+    foreach ( [ 'no object cache' => false, 'an object cache' => true ] as $site => $persistent ) {
+        $start( $persistent, true, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
+        another_request( static fn () => YSCacheEnhancePurge::owe() );
+        expect_same( true, wp_next_scheduled( ...$owed ) !== false, 'The purge is owed when this request starts: ' . $site );
+        another_request( static fn () => wp_clear_scheduled_hook( ...$owed ) );
+        YSCacheEnhancePurge::owe();
+        expect_same( [ [], true ], [ $lost(), $scheduled( ...$owed ) ], 'A purge that WP-Cron has done since is owed again: ' . $site );
+    }
+
+    // 讀不到排程清單就不能排，留一行紀錄：這一次清除之後不會有人做。讀得到時不記。
+    $log = tempnam( sys_get_temp_dir(), 'ys-cache-log-' );
+    $settings = [ 'error_log' => ini_set( 'error_log', $log ), 'log_errors' => ini_set( 'log_errors', '1' ) ];
+    $start( false, true, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
+    wp_next_scheduled( 'anything' );
+    YSCacheEnhancePurge::owe();
+    $quiet = (string) file_get_contents( $log );
+    $start( false, true, [ [ -900, 'hourly', 'other_plugin_job' ], [ -800, '', 'other_plugin_once' ] ] );
+    wp_next_scheduled( 'anything' );
+    // 前面讀不到的那幾次已經記過，這裡當成新的請求。
+    ( new ReflectionProperty( YSCacheEnhancePurge::class, 'unread' ) )->setValue( null, false );
+    $GLOBALS['unanswered'] = 99;
+    YSCacheEnhancePurge::owe();
+    YSCacheEnhancePurge::owe();
+    foreach ( $settings as $name => $value ) {
+        ini_set( $name, (string) $value );
+    }
+    $lines = (string) file_get_contents( $log );
+    unlink( $log );
+    expect_same( [ [], false ], [ $lost(), $scheduled( ...$owed ) ], 'Nothing is written while the list cannot be read' );
+    expect_same( [ '', 1 ], [ $quiet, substr_count( $lines, 'YS CACHE: ' ) ], 'The purge that could not be scheduled is in the PHP error log, once per request' );
+
     // 有外部物件快取，這個請求很久以前問過另一個外掛的選項，那時還沒有。期間它存好了；這個請求手上的「沒有這個選項」不能寫回大家共用的那一份。
     $start( true, false, [] );
     get_option( 'other_plugin_settings' );

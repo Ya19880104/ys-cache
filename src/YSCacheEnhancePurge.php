@@ -25,6 +25,8 @@ final class YSCacheEnhancePurge {
     private static array $off = [];
     /** 正在執行欠著的那一次清除（runOwed()）：又沒有做成了沒有；其他時候是 null。 */
     private static ?bool $again = null;
+    /** 這個請求已經記過一次：排程清單讀不到，欠的清除排不進去（owe()）。 */
+    private static bool $unread = false;
 
     public static function register(): void {
         add_action( self::HOOK, [ self::class, 'run' ], 10, 2 );
@@ -42,6 +44,8 @@ final class YSCacheEnhancePurge {
      *
      * 又沒有做成時由 runOwed() 接著試。
      *
+     * 先重讀排程清單才看有沒有排過：手上的是請求開始時的，欠著的那一次可能剛被 WP-Cron 做掉，這次的改變在它之後，要再做一次。
+     *
      * @param int $wait 幾秒之後做第一次。
      */
     public static function owe( int $wait = self::STOCK_COALESCE_SECONDS ): void {
@@ -50,7 +54,13 @@ final class YSCacheEnhancePurge {
         }
         if ( self::$again !== null ) {
             self::$again = true;
-        } elseif ( self::missing( [ self::OWED ] ) ) {
+        } elseif ( YSCacheCatchUp::reloadSchedule() === false && YSCacheCatchUp::reloadSchedule() === false ) {
+            // 再問一次還是讀不到：沒有別的地方記得這一次清除了。
+            if ( ! self::$unread ) {
+                self::$unread = true;
+                error_log( 'YS CACHE: the scheduled tasks could not be read, so a purge of the whole site was not scheduled. Use "Purge entire site" if visitors see old pages.' );
+            }
+        } elseif ( ! wp_next_scheduled( self::HOOK, [ self::OWED ] ) ) {
             wp_schedule_single_event( time() + $wait, self::HOOK, [ self::OWED ] );
         }
     }
