@@ -53,7 +53,10 @@ namespace {
         return $GLOBALS['hero_srcset'];
     }
 
-    function plugins_url( string $file, string $plugin ): string {
+    function plugins_url( string $file, string $plugin ): ?string {
+        if ( ! empty( $GLOBALS['carousel_asset_lost'] ) ) { // 別的外掛的 plugins_url 篩選器忘了回傳。
+            return null;
+        }
         return ( $GLOBALS['carousel_asset_host'] ?? home_url() ) . '/wp-content/plugins/ys-cache/' . $file;
     }
 
@@ -158,6 +161,9 @@ namespace {
     $GLOBALS['carousel_asset_host'] = 'https://unverified.example.test';
     expect( YSCacheCarousel::rewriteHtml( $markup ) === $markup, 'Helpers must use the same origin' );
     unset( $GLOBALS['carousel_headers'], $GLOBALS['carousel_asset_host'] );
+    $GLOBALS['carousel_asset_lost'] = true;
+    expect( YSCacheCarousel::rewriteHtml( $markup ) === $markup, 'A page goes on when the address of the helpers is missing' );
+    unset( $GLOBALS['carousel_asset_lost'] );
 
     if ( isset( $argv[2] ) ) {
         $input = file_get_contents( $argv[2] );

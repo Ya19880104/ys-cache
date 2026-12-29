@@ -246,9 +246,9 @@ REGEX;
         return self::sameOrigin( $url ) ? add_query_arg( 'ver', str_ends_with( $file, '.js' ) ? YS_CACHE_VERSION . '.2' : YS_CACHE_VERSION, $url ) : '';
     }
 
-    /** 網址與網站同一來源（協定、主機、連接埠）。不比對路徑：翻譯頁的 home_url() 帶語言目錄（/de/），上傳資料夾與外掛的網址沒有。 */
-    private static function sameOrigin( string $url ): bool {
-        $target = wp_parse_url( $url );
+    /** 網址與網站同一來源（協定、主機、連接埠）。不比對路徑：翻譯頁的 home_url() 帶語言目錄（/de/），上傳資料夾與外掛的網址沒有。別的外掛的篩選器忘了回傳時 $url 是 null。 */
+    private static function sameOrigin( $url ): bool {
+        $target = is_string( $url ) ? wp_parse_url( $url ) : [];
         $home = wp_parse_url( home_url() );
         return isset( $target['scheme'], $target['host'], $home['scheme'], $home['host'] ) &&
             $target['scheme'] === $home['scheme'] && strcasecmp( $target['host'], $home['host'] ) === 0 &&

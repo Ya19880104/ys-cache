@@ -236,8 +236,9 @@ final class YSCacheAssetOptimization {
         return $site ??= self::parseUrl( home_url( '/' ) ) ?? [];
     }
 
-    private static function parseUrl( string $url, array $site = [] ): ?array {
-        if ( $url === '' || strlen( $url ) > 2300 || preg_match( '/[\x00-\x20\x7f\\\\]/', $url ) ) {
+    /** @param mixed $url 別的外掛的 home_url、content_url 等篩選器忘了回傳時是 null：當成不認得的網址。 */
+    private static function parseUrl( $url, array $site = [] ): ?array {
+        if ( ! is_string( $url ) || $url === '' || strlen( $url ) > 2300 || preg_match( '/[\x00-\x20\x7f\\\\]/', $url ) ) {
             return null;
         }
         if ( $site !== [] && str_starts_with( $url, '//' ) ) {

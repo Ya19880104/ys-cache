@@ -38,6 +38,8 @@ namespace {
     define( 'YS_CACHE_DIR', dirname( __DIR__ ) . '/' );
     define( 'PRIVATE_REQUEST', ( $argv[2] ?? '' ) === '--private' );
     define( 'EMPTY_DEFER_LIST', ( $argv[2] ?? '' ) === '--defer-empty' );
+    // 另一個行程：別的外掛的網址篩選器忘了回傳，這個函式就回 null。
+    define( 'LOST_ADDRESS', ( $argv[2] ?? '' ) === '--lost' ? (string) ( $argv[3] ?? '' ) : '' );
 
     foreach ( [ 'class-wp-token-map.php', 'utf8.php', 'html-api/html5-named-character-references.php',
         'html-api/class-wp-html-span.php', 'html-api/class-wp-html-attribute-token.php',
@@ -64,10 +66,11 @@ namespace {
     function is_404() { return false; }
     function is_customize_preview() { return false; }
     function is_singular() { return false; }
-    function home_url( $path ) { return 'https://example.test' . $path; }
-    function plugins_url( $path ) { return home_url( '/wp-content/plugins' . $path ); }
-    function content_url( $path ) { return home_url( '/wp-content' . $path ); }
-    function includes_url() { return home_url( '/wp-includes/' ); }
+    function test_url( string $function, string $path ): ?string { return $function === LOST_ADDRESS ? null : 'https://example.test' . $path; }
+    function home_url( $path ) { return test_url( 'home_url', $path ); }
+    function plugins_url( $path ) { return test_url( 'plugins_url', '/wp-content/plugins' . $path ); }
+    function content_url( $path ) { return test_url( 'content_url', '/wp-content' . $path ); }
+    function includes_url() { return test_url( 'includes_url', '/wp-includes/' ); }
     function wp_get_upload_dir() { return [ 'baseurl' => content_url( '/uploads' ), 'basedir' => WP_CONTENT_DIR . '/uploads' ]; }
     function wp_parse_url( $url ) { return parse_url( $url ); }
     function wp_normalize_path( $path ) { return str_replace( '\\', '/', $path ); }
@@ -125,6 +128,12 @@ namespace {
         $style = '<link rel="stylesheet" href="' . $styleUrl . '">';
         $optimizedStyle = Optimizer::minifyStyle( $style, 'example-style', $styleUrl );
         verify( Optimizer::minifyStyle( $style, 123, $styleUrl ) === $optimizedStyle, 'A stylesheet whose name is a number is optimized the same way.' );
+        if ( LOST_ADDRESS !== '' ) {
+            $script = '<script src="' . $styleUrl . '"></script>';
+            verify( Optimizer::minifyScript( $script, 'example', $styleUrl ) === $script, 'A script stays as it is when an address is missing.' );
+            echo $optimizedStyle === $style ? 'original' : 'optimized';
+            return;
+        }
         // 別的外掛忘了回傳，或自己呼叫這兩個篩選器時少給值：原樣交回去。
         foreach ( [ null, false, [ 'x' ], new stdClass() ] as $lost ) {
             foreach ( [ 'minifyStyle', 'minifyScript' ] as $minify ) {
@@ -139,6 +148,12 @@ namespace {
             verify( $optimizedStyle === $style && ! is_dir( WP_CONTENT_DIR . '/uploads/ys-cache-assets' ), 'Stateful visitors keep original assets.' );
             echo "Stateful asset request checks passed.\n";
             return;
+        }
+        // 網站的網址有一種拿不到：不出錯；只有判斷得了的檔案才最佳化。
+        foreach ( EMPTY_DEFER_LIST ? [] : [ 'home_url' => 'original', 'content_url' => 'original', 'plugins_url' => 'optimized', 'includes_url' => 'optimized' ] as $function => $expected ) {
+            $output = [];
+            exec( implode( ' ', array_map( 'escapeshellarg', [ PHP_BINARY, __FILE__, $argv[1], '--lost', $function ] ) ) . ' 2>&1', $output, $code );
+            verify( $code === 0 && implode( "\n", $output ) === $expected, "A page goes on when $function() returns nothing: " . implode( ' ', array_slice( $output, 0, 3 ) ) );
         }
         preg_match( '~/ys-cache-assets/([a-f0-9]+\.css)~', $optimizedStyle, $output );
         verify( ! empty( $output[1] ), 'Eligible CSS is emitted at its immutable asset URL.' );
