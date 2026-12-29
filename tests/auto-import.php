@@ -70,12 +70,13 @@ namespace YangSheep\Cache {
         }
     }
 
-    /** 測試替身：重新讀取排程清單。$GLOBALS['saved_cron'] 是這個請求開始之後別的請求存進去的工作；$GLOBALS['cron_reads'] 是接下來幾次讀不讀得到，沒有列的都讀得到。 */
+    /** 測試替身：重新讀取排程清單。$GLOBALS['saved_cron'] 是這個請求開始之後別的請求存進去的工作；$GLOBALS['cron_reads'] 是接下來幾次讀不讀得到，沒有列的都讀得到；和真的一樣，漏了一次會自己再讀一次。 */
     final class YSCacheCatchUp
     {
         public static function reloadSchedule(): bool
         {
-            if (!empty($GLOBALS['cron_reads']) && !array_shift($GLOBALS['cron_reads'])) {
+            $read = static fn (): bool => empty($GLOBALS['cron_reads']) || array_shift($GLOBALS['cron_reads']);
+            if (!$read() && !$read()) {
                 return false;
             }
             $GLOBALS['cron'] += $GLOBALS['saved_cron'] ?? [];
@@ -475,7 +476,7 @@ namespace {
 
     // 讀不到排程清單就不寫：那一次復原排程留著，時間到了沒有要復原的東西，什麼都不改。
     fixture(false);
-    $cron_reads = [true, false];
+    $cron_reads = [true, false, false];
     activate_plugin(CORE_FILE);
     verify(wp_next_scheduled(RECOVERY_EVENT) && !YSCacheImport::pending(), 'the recovery event stays when the schedule cannot be read');
     $events = [];
