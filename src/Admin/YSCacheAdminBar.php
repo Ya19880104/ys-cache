@@ -24,8 +24,8 @@ final class YSCacheAdminBar {
         return is_admin_bar_showing() && current_user_can( 'manage_options' );
     }
 
-    public static function menu( \WP_Admin_Bar $bar ): void {
-        if ( ! self::canShow() ) {
+    public static function menu( $bar ): void {
+        if ( ! $bar instanceof \WP_Admin_Bar || ! self::canShow() ) {
             return;
         }
         $bar->add_node( [

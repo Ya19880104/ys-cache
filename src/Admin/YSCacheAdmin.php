@@ -35,8 +35,9 @@ final class YSCacheAdmin {
         add_action( 'wp_ajax_ys_cache_cdn_discover', [ self::class, 'discoverCdn' ] );
         add_action( 'wp_ajax_ys_cache_preload_status', [ self::class, 'preloadStatus' ] );
         add_action( 'admin_post_' . self::PRELOAD_NOW, [ self::class, 'handlePreloadNow' ] );
-        add_filter( 'removable_query_args', static fn ( array $names ): array => array_merge( $names, [ self::PRELOAD_RESULT ] ) );
-        add_filter( 'plugin_action_links_' . plugin_basename( YS_CACHE_FILE ), static function ( array $links ): array {
+        add_filter( 'removable_query_args', static fn ( $names ): array => array_merge( is_array( $names ) ? $names : [], [ self::PRELOAD_RESULT ] ) );
+        add_filter( 'plugin_action_links_' . plugin_basename( YS_CACHE_FILE ), static function ( $links ): array {
+            $links = is_array( $links ) ? $links : [];
             array_unshift( $links, '<a href="' . esc_url( self::url() ) . '">' . esc_html__( 'Settings', 'ys-cache' ) . '</a>' );
             return $links;
         } );

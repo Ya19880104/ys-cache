@@ -13,7 +13,8 @@ final class YSCacheImportAdmin
 
     public static function register(string $plugin): void
     {
-        add_filter('plugin_action_links_' . plugin_basename($plugin), static function (array $links): array {
+        add_filter('plugin_action_links_' . plugin_basename($plugin), static function ($links): array {
+            $links = is_array($links) ? $links : [];
             $links[] = '<a href="' . esc_url(admin_url('tools.php?page=' . self::PAGE)) . '">'
                 . esc_html__('Import results', 'ys-cache') . '</a>';
             return $links;
@@ -28,7 +29,7 @@ final class YSCacheImportAdmin
                 [self::class, 'render']
             );
 
-            add_action('admin_enqueue_scripts', static function (string $currentHook) use ($hook, $plugin): void {
+            add_action('admin_enqueue_scripts', static function ($currentHook) use ($hook, $plugin): void {
                 if ($currentHook === $hook) {
                     wp_enqueue_script(self::PAGE, plugins_url('assets/js/ys-cache-import.js', $plugin), [], YS_CACHE_VERSION, true);
                     wp_localize_script(self::PAGE, 'ysCacheImport', [

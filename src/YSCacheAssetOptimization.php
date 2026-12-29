@@ -91,14 +91,15 @@ final class YSCacheAssetOptimization {
         return $parts !== null && $parts['strip'] === [];
     }
 
-    public static function minifyStyle( string $tag, string $handle, string $source ): string {
-        return self::options()['css_minify'] && self::allowsOptimization()
-            ? self::replaceTagSource( $tag, $handle, $source, 'css' ) : $tag;
+    /** 有的外掛自己呼叫這兩個篩選器時少給參數，或忘了回傳標籤：不是文字就原樣交回去。 */
+    public static function minifyStyle( $tag, $handle = '', $source = '' ) {
+        return is_string( $tag ) && is_scalar( $handle ) && is_string( $source ) && self::options()['css_minify'] && self::allowsOptimization()
+            ? self::replaceTagSource( $tag, (string) $handle, $source, 'css' ) : $tag;
     }
 
-    public static function minifyScript( string $tag, string $handle, string $source ): string {
-        return self::options()['js_minify'] && self::allowsOptimization()
-            ? self::replaceTagSource( $tag, $handle, $source, 'js' ) : $tag;
+    public static function minifyScript( $tag, $handle = '', $source = '' ) {
+        return is_string( $tag ) && is_scalar( $handle ) && is_string( $source ) && self::options()['js_minify'] && self::allowsOptimization()
+            ? self::replaceTagSource( $tag, (string) $handle, $source, 'js' ) : $tag;
     }
 
     public static function deferScripts(): void {

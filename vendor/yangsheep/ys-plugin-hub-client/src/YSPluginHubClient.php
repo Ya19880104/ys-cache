@@ -175,11 +175,14 @@ final class YSPluginHubClient {
     /**
      * WP admin footer 加入 YANGSHEEP CLOUD 標示
      *
-     * @param string $text 原始 footer 文字
+     * 有的外掛把頁尾文字直接印出來、沒有回傳，這裡收到的就是 null：不寫死型別，否則那個後台頁面會停在頁尾（TypeError）。
+     *
+     * @param mixed $text 原始 footer 文字
      * @return string
      */
-    public function admin_footer_text( string $text ): string {
-        return $text . ' | ' . self::developer_credit_html( 'footer' );
+    public function admin_footer_text( $text ): string {
+        $credit = self::developer_credit_html( 'footer' );
+        return is_string( $text ) && '' !== $text ? $text . ' | ' . $credit : $credit;
     }
 
     /**

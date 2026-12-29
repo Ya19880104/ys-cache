@@ -41,7 +41,8 @@ final class YSCacheEarly {
 
     public static function observeChanges(): void {
         foreach ( [ 'added_option', 'updated_option', 'deleted_option' ] as $hook ) {
-            add_action( $hook, static function ( string $option ): void {
+            add_action( $hook, static function ( $option ): void {
+                $option = is_scalar( $option ) ? (string) $option : '';
                 // permalink_structure：副本記著另一種結尾斜線要轉到哪裡（YSCacheIntegrations::redirectsOtherSlash()）。
                 if ( in_array( $option, YSCacheInvalidation::CLOSED_SITE_OPTIONS, true ) || preg_match( '/^(?:active_plugins$|template$|stylesheet$|home$|siteurl$|blog_public$|permalink_structure$|'
                     . 'pys_(?:core|facebook|ga|google_ads|consent|pbid_secret)$|xoo-el-|cpfence|'

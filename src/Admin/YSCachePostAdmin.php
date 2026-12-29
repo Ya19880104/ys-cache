@@ -31,7 +31,7 @@ final class YSCachePostAdmin {
         add_action( 'admin_init', [ self::class, 'registerTaxonomyRowActions' ] );
         add_action( 'admin_post_' . self::ROW_ACTION, [ self::class, 'handleRowPurge' ] );
         add_action( 'admin_notices', [ self::class, 'renderNotice' ] );
-        add_filter( 'removable_query_args', static fn ( array $names ): array => array_merge( $names, [ self::RESULT ] ) );
+        add_filter( 'removable_query_args', static fn ( $names ): array => array_merge( is_array( $names ) ? $names : [], [ self::RESULT ] ) );
     }
 
     /** 只對公開、可瀏覽且非媒體附件的文章類型顯示中繼方塊與列動作。 */
@@ -57,8 +57,8 @@ final class YSCachePostAdmin {
         }
     }
 
-    public static function addMetaBox( string $postType, $post = null ): void {
-        if ( ! current_user_can( 'manage_options' ) || ! self::isPublicPostType( $postType ) ) {
+    public static function addMetaBox( $postType, $post = null ): void {
+        if ( ! is_string( $postType ) || ! current_user_can( 'manage_options' ) || ! self::isPublicPostType( $postType ) ) {
             return;
         }
         add_meta_box( self::METABOX_ID, 'YS CACHE', [ self::class, 'renderMetaBox' ], $postType, 'side', 'default' );
@@ -82,7 +82,8 @@ final class YSCachePostAdmin {
      * 只在表單送出有效 nonce（避免快速編輯或批次編輯誤刪既有設定）、非自動儲存／修訂版且具備權限時處理；
      * 數值真的改變才寫入或刪除 meta，寫入時由 marked() 清除這一頁的快取。
      */
-    public static function saveMetaBox( int $postId, $post = null ): void {
+    public static function saveMetaBox( $postId, $post = null ): void {
+        $postId = is_numeric( $postId ) ? (int) $postId : 0;
         if ( $postId <= 0 || ( defined( 'DOING_AUTOSAVE' ) && DOING_AUTOSAVE ) ||
             ( function_exists( 'wp_is_post_revision' ) && wp_is_post_revision( $postId ) ) ||
             ( function_exists( 'wp_is_post_autosave' ) && wp_is_post_autosave( $postId ) ) ) {
@@ -171,7 +172,8 @@ final class YSCachePostAdmin {
     }
 
     /** 文章、頁面與公開 CPT 列表列動作：僅對已發布的公開內容加上「清除快取」。 */
-    public static function postRowAction( array $actions, $post ): array {
+    public static function postRowAction( $actions, $post = null ): array {
+        $actions = is_array( $actions ) ? $actions : [];
         if ( ! current_user_can( 'manage_options' ) || ! $post instanceof \WP_Post ||
             $post->post_status !== 'publish' || ! self::isPublicPostType( (string) $post->post_type ) ||
             ( function_exists( 'is_post_publicly_viewable' ) && ! is_post_publicly_viewable( $post ) ) ) {
@@ -188,7 +190,8 @@ final class YSCachePostAdmin {
     }
 
     /** 公開分類法列表列動作：加上「清除快取」。 */
-    public static function termRowAction( array $actions, $term ): array {
+    public static function termRowAction( $actions, $term = null ): array {
+        $actions = is_array( $actions ) ? $actions : [];
         if ( ! current_user_can( 'manage_options' ) || ! $term instanceof \WP_Term ||
             ( function_exists( 'is_taxonomy_viewable' ) && ! is_taxonomy_viewable( $term->taxonomy ) ) ) {
             return $actions;

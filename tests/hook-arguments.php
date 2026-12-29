@@ -1,0 +1,246 @@
+<?php
+// 別的外掛掛在同一個篩選器上卻忘了回傳時，下一個函式收到的是 null；自己觸發 WordPress 動作的外掛也可能少給參數。函式的參數寫死型別時，
+// PHP 會丟 TypeError，整個畫面就停在那裡（0.2.0-beta.21 以前，某個外掛的設定頁因此在頁尾出錯，網站主收到錯誤通知信）。
+// 一、掛到 WordPress 上的每一個函式，參數都不寫型別。二、真的拿 null、false、陣列、物件呼叫，不出錯，而且原來的值照樣交回去。
+
+namespace {
+    if ( PHP_SAPI !== 'cli' ) {
+        exit;
+    }
+    error_reporting( E_ALL );
+    set_error_handler( static function ( int $level, string $message, string $file, int $line ): bool {
+        throw new ErrorException( $message, 0, $level, $file, $line );
+    } );
+
+    function expect_same( $expected, $actual, string $message ): void {
+        if ( $expected !== $actual ) {
+            throw new RuntimeException( $message . ': ' . var_export( $actual, true ) . ' (expected ' . var_export( $expected, true ) . ')' );
+        }
+    }
+
+    $root = dirname( __DIR__ );
+
+    /* 一、原始碼 */
+
+    /** 括號裡的文字：$open 是左括號的位置。字串裡的括號不算。 */
+    function inside( string $source, int $open ): string {
+        $depth = 0;
+        for ( $i = $open, $end = strlen( $source ); $i < $end; $i++ ) {
+            $char = $source[ $i ];
+            if ( $char === "'" || $char === '"' ) {
+                for ( $i++; $i < $end && $source[ $i ] !== $char; $i++ ) {
+                    $i += $source[ $i ] === '\\' ? 1 : 0;
+                }
+            } elseif ( $char === '(' || $char === '[' || $char === '{' ) {
+                $depth++;
+            } elseif ( ( $char === ')' || $char === ']' || $char === '}' ) && --$depth === 0 ) {
+                return substr( $source, $open + 1, $i - $open - 1 );
+            }
+        }
+        throw new RuntimeException( 'No closing bracket: ' . substr( $source, $open, 80 ) );
+    }
+
+    /** 以最外層的逗號分開。 */
+    function pieces( string $list ): array {
+        $pieces = [ '' ];
+        for ( $i = 0, $end = strlen( $list ); $i < $end; $i++ ) {
+            $char = $list[ $i ];
+            if ( strpbrk( $char, '([{' ) !== false ) {
+                $body = inside( $list, $i );
+                $pieces[ count( $pieces ) - 1 ] .= $char . $body . $list[ $i + strlen( $body ) + 1 ];
+                $i += strlen( $body ) + 1;
+            } elseif ( $char === "'" || $char === '"' ) {
+                $from = $i;
+                for ( $i++; $list[ $i ] !== $char; $i++ ) {
+                    $i += $list[ $i ] === '\\' ? 1 : 0;
+                }
+                $pieces[ count( $pieces ) - 1 ] .= substr( $list, $from, $i - $from + 1 );
+            } elseif ( $char === ',' ) {
+                $pieces[] = '';
+            } else {
+                $pieces[ count( $pieces ) - 1 ] .= $char;
+            }
+        }
+        return array_values( array_filter( array_map( 'trim', $pieces ), 'strlen' ) );
+    }
+
+    /** 去掉註解：註解裡的括號與引號不成對。行數不變。 */
+    function without_comments( string $source ): string {
+        $code = '';
+        foreach ( token_get_all( $source ) as $token ) {
+            $code .= ! is_array( $token ) ? $token : ( in_array( $token[0], [ T_COMMENT, T_DOC_COMMENT ], true )
+                ? str_repeat( "\n", substr_count( $token[1], "\n" ) ) : $token[1] );
+        }
+        return $code;
+    }
+
+    $sources = [ $root . '/ys-cache.php' => '' ];
+    foreach ( [ 'src', 'vendor/yangsheep' ] as $folder ) {
+        foreach ( new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root . '/' . $folder, FilesystemIterator::SKIP_DOTS ) ) as $file ) {
+            if ( $file->getExtension() === 'php' ) {
+                $sources[ $file->getPathname() ] = '';
+            }
+        }
+    }
+    foreach ( $sources as $path => $_ ) {
+        $sources[ $path ] = without_comments( file_get_contents( $path ) );
+    }
+    $classes = [];
+    foreach ( $sources as $path => $source ) {
+        $classes[ basename( $path, '.php' ) ] = $source;
+    }
+
+    $found = 0;
+    $typed = [];
+    foreach ( $sources as $path => $source ) {
+        preg_match_all( '/\badd_(?:filter|action)\s*(\()/', $source, $calls, PREG_OFFSET_CAPTURE );
+        foreach ( $calls[1] as [ , $open ] ) {
+            $arguments = pieces( inside( $source, $open ) );
+            if ( count( $arguments ) < 2 || ( $arguments[3] ?? '1' ) === '0' ) {
+                continue; // add_filter( ...$hook )：清單裡的函式是匿名函式，下面另外看；accepted_args 為 0 時不會收到參數。
+            }
+            $callback = $arguments[1];
+            $where = basename( $path ) . ':' . ( substr_count( $source, "\n", 0, $open ) + 1 );
+            if ( preg_match( "/^(?:\[|array\s*\()\s*(self::class|\\\$this|__CLASS__|\\\$\w+|[\\\\\w]+::class)\s*,\s*'(\w+)'/", $callback, $method ) ) {
+                $class = in_array( $method[1], [ 'self::class', '$this', '__CLASS__' ], true ) ? basename( $path, '.php' )
+                    : basename( str_replace( [ '::class', '\\' ], [ '', '/' ], $method[1] ) );
+                if ( ! isset( $classes[ $class ] ) ) {
+                    continue; // WordPress 自己的函式（$upgrader 的 check_package）。
+                }
+                expect_same( 1, preg_match( '/\bfunction\s+' . $method[2] . '\s*(\()/', $classes[ $class ], $name, PREG_OFFSET_CAPTURE ), "$where: $class::{$method[2]}() exists" );
+                $parameters = inside( $classes[ $class ], $name[1][1] );
+                $what = $class . '::' . $method[2] . '()';
+            } elseif ( preg_match( '/^(?:static\s+)?(?:function|fn)\s*(\()/', $callback, $closure, PREG_OFFSET_CAPTURE ) ) {
+                $parameters = inside( $callback, $closure[1][1] );
+                $what = 'the closure on ' . $arguments[0];
+            } elseif ( preg_match( '/^\$\w+$/', $callback ) && preg_match( '/' . preg_quote( $callback, '/' ) . '\s*=\s*(?:static\s+)?(?:function|fn)\s*(\()/', $source, $closure, PREG_OFFSET_CAPTURE ) ) {
+                $parameters = inside( $source, $closure[1][1] );
+                $what = $callback;
+            } else {
+                expect_same( 1, preg_match( "/^'__return_\w+'$|^\[ \\\$this, \\\$\w+ \]$|^\[ self::class, \\\$\w+ \]$/", $callback ), "$where: this test can read the callback $callback" );
+                continue;
+            }
+            $found++;
+            foreach ( array_slice( pieces( $parameters ), 0, (int) ( $arguments[3] ?? 1 ) ) as $parameter ) {
+                if ( ! preg_match( '/^&?\$\w+/', $parameter ) ) {
+                    $typed[] = "$where $what: $parameter";
+                }
+            }
+        }
+    }
+    if ( $found < 100 ) {
+        throw new RuntimeException( "Only $found callbacks were read" );
+    }
+    expect_same( [], $typed, 'Functions that WordPress calls accept whatever the other plugins pass on' );
+}
+
+/* 二、真的呼叫 */
+
+namespace YangSheep\Cache\Database {
+    final class YSCacheSettingsRepo {
+        public static function get( bool $fresh = false ): array { return [ 'providers' => [], 'auto_detect' => false ]; }
+        public static function readable( bool $fresh = false ): bool { return true; }
+    }
+}
+
+namespace {
+    define( 'ABSPATH', __DIR__ . '/' );
+    define( 'YS_CACHE_FILE', $root . '/ys-cache.php' );
+    define( 'YS_CACHE_VERSION', 'test' );
+    spl_autoload_register( static function ( string $class ) use ( $root ): void {
+        foreach ( [ 'YangSheep\\Cache\\' => '/src/', 'YangSheep\\PluginHubClient\\' => '/vendor/yangsheep/ys-plugin-hub-client/src/' ] as $prefix => $folder ) {
+            $path = $root . $folder . str_replace( '\\', '/', substr( $class, strlen( $prefix ) ) ) . '.php';
+            if ( str_starts_with( $class, $prefix ) && is_file( $path ) ) {
+                require_once $path;
+            }
+        }
+    } );
+    $GLOBALS['hooks'] = [];
+    function add_filter( string $hook, $callback, int $priority = 10, int $arguments = 1 ): bool {
+        $GLOBALS['hooks'][ $hook ][] = $callback;
+        return true;
+    }
+    function add_action( string $hook, $callback, int $priority = 10, int $arguments = 1 ): bool {
+        return add_filter( $hook, $callback, $priority, $arguments );
+    }
+    function remove_action( string $hook, $callback, int $priority = 10 ): bool {
+        $GLOBALS['removed'][] = $hook;
+        return true;
+    }
+    function esc_url( string $url ): string { return $url; }
+    function esc_html( string $text ): string { return $text; }
+    function esc_html__( string $text, string $domain = '' ): string { return $text; }
+    function plugin_basename( string $file ): string { return 'ys-cache/' . basename( $file ); }
+    function admin_url( string $path = '' ): string { return 'https://example.test/wp-admin/' . $path; }
+    function current_user_can( string $capability ): bool { return true; }
+    function get_post_type_object( string $type ): ?object { return null; }
+    function get_taxonomies( array $arguments = [], string $output = 'names' ): array { return []; }
+    function is_admin_bar_showing(): bool { return true; }
+    function is_feed(): bool { return true; }
+    function in_the_loop(): bool { return true; }
+    function get_the_ID(): int { return 7; }
+    function get_queried_object_id(): int { return 7; }
+    function doing_filter( string $hook = '' ): bool { return true; }
+    function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
+
+    $strange = [ 'null' => null, 'false' => false, 'an array' => [ 'x' ], 'an object' => new stdClass() ];
+
+    // 外掛中心元件的後台頁尾：前一個外掛把文字直接印出來、沒有回傳。
+    $client = ( new ReflectionClass( \YangSheep\PluginHubClient\YSPluginHubClient::class ) )->newInstanceWithoutConstructor();
+    $credit = \YangSheep\PluginHubClient\YSPluginHubClient::developer_credit_html( 'footer' );
+    foreach ( $strange + [ 'an empty text' => '' ] as $name => $value ) {
+        expect_same( $credit, $client->admin_footer_text( $value ), "The admin footer after another plugin returned $name" );
+    }
+    expect_same( 'Thank you | ' . $credit, $client->admin_footer_text( 'Thank you' ), 'The admin footer keeps the text of WordPress' );
+
+    // 網頁：值不是文字時原樣交回去，不擷取、也不改寫。
+    $cache = ( new ReflectionClass( \YangSheep\Cache\YSCache::class ) )->newInstanceWithoutConstructor();
+    foreach ( $strange as $name => $value ) {
+        expect_same( $value, $cache->serveOrCapture( $value ), "template_include with $name" );
+        expect_same( $value, $cache->rewriteTranslatedHtml( $value, null, null, null ), "trp_translated_html with $name" );
+        expect_same( $value, $cache->protectLiteSpeedBody( $value ), "litespeed_buffer_finalize with $name" );
+        expect_same( $value, \YangSheep\Cache\YSCacheAssetOptimization::minifyStyle( $value, 'theme', 'https://example.test/a.css' ), "style_loader_tag with $name" );
+        expect_same( $value, \YangSheep\Cache\YSCacheAssetOptimization::minifyScript( $value, 'theme', 'https://example.test/a.js' ), "script_loader_tag with $name" );
+        expect_same( $value, \YangSheep\Cache\YSCachePublicForms::reviewContent( $value ), "the_content with $name" );
+        $GLOBALS['removed'] = [];
+        expect_same( $value, \YangSheep\Cache\YSCachePublicForms::remember( $value, 'fluentform', [ 'id' => '1' ] ), "do_shortcode_tag with $name" );
+        expect_same( [ 'all' ], $GLOBALS['removed'], "The hook that watches a form is taken off with $name" );
+    }
+    // 可以當文字用的樣板物件：WordPress 照樣載入，這裡也照文字處理。
+    $template = new class() {
+        public function __toString(): string { return 'template.php'; }
+    };
+    expect_same( 'template.php', $cache->serveOrCapture( $template ), 'A template object that can be used as text' );
+    // 有的外掛自己呼叫 style_loader_tag 與 script_loader_tag 時不給網址，或給 null（WordPress 沒有來源的項目是 false）。
+    foreach ( [ null, false ] as $source ) {
+        expect_same( '<link>', \YangSheep\Cache\YSCacheAssetOptimization::minifyStyle( '<link>', 'theme', $source ), 'A style without an address' );
+        expect_same( '<script>', \YangSheep\Cache\YSCacheAssetOptimization::minifyScript( '<script>', 'theme', $source ), 'A script without an address' );
+    }
+    expect_same( '<link>', \YangSheep\Cache\YSCacheAssetOptimization::minifyStyle( '<link>' ), 'A style with nothing else' );
+    expect_same( '<script>', \YangSheep\Cache\YSCacheAssetOptimization::minifyScript( '<script>' ), 'A script with nothing else' );
+
+    // 清單：別的外掛弄丟了清單時從空的開始，WordPress 接著用才不會出錯。
+    \YangSheep\Cache\Admin\YSCacheAdmin::register(); // 也註冊文章列表的那一支。
+    \YangSheep\Cache\Admin\YSCacheImportAdmin::register( YS_CACHE_FILE );
+    foreach ( [ null, false, 'text' ] as $value ) {
+        expect_same( [ 'recovery' ], array_map( static fn ( $schedule ): string => 'recovery', array_values( \YangSheep\Cache\YSCacheEnhancePurge::cronSchedules( $value ) ) ), 'cron_schedules' );
+        expect_same( [], \YangSheep\Cache\Admin\YSCachePostAdmin::postRowAction( $value, null ), 'post_row_actions' );
+        expect_same( [], \YangSheep\Cache\Admin\YSCachePostAdmin::termRowAction( $value, null ), 'tag_row_actions' );
+        foreach ( [ 'removable_query_args' => 2, 'plugin_action_links_ys-cache/ys-cache.php' => 2 ] as $hook => $count ) {
+            expect_same( $count, count( $GLOBALS['hooks'][ $hook ] ), "$hook is used" );
+            foreach ( $GLOBALS['hooks'][ $hook ] as $callback ) {
+                expect_same( 1, count( $callback( $value ) ), $hook );
+            }
+        }
+    }
+    expect_same( [ 'edit' => 'x' ], \YangSheep\Cache\Admin\YSCachePostAdmin::postRowAction( [ 'edit' => 'x' ], null ), 'The other row actions stay' );
+    expect_same( 2, count( $GLOBALS['hooks']['removable_query_args'][0]( [ 'other' ] ) ), 'The other query arguments stay' );
+
+    // 動作：有的外掛觸發時不給值，或給還沒有值的變數。
+    foreach ( [ null, '', false, [ 'x' ] ] as $value ) {
+        \YangSheep\Cache\Admin\YSCachePostAdmin::addMetaBox( $value );
+        \YangSheep\Cache\Admin\YSCachePostAdmin::saveMetaBox( $value );
+        \YangSheep\Cache\Admin\YSCacheAdminBar::menu( $value );
+    }
+    echo "Functions called by WordPress: $found callbacks read, passed.\n";
+}

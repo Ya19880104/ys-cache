@@ -124,6 +124,7 @@ namespace {
         $styleUrl = 'https://example.test/wp-content/themes/example/styles/raw.css?ver=1.2';
         $style = '<link rel="stylesheet" href="' . $styleUrl . '">';
         $optimizedStyle = Optimizer::minifyStyle( $style, 'example-style', $styleUrl );
+        verify( Optimizer::minifyStyle( $style, 123, $styleUrl ) === $optimizedStyle, 'A stylesheet whose name is a number is optimized the same way.' );
         if ( PRIVATE_REQUEST ) {
             verify( $optimizedStyle === $style && ! is_dir( WP_CONTENT_DIR . '/uploads/ys-cache-assets' ), 'Stateful visitors keep original assets.' );
             echo "Stateful asset request checks passed.\n";

@@ -27,7 +27,7 @@ final class YSCacheImport
     {
         self::$plugin = plugin_basename($file);
         // The activated_plugin hook runs after WordPress has saved its active plugin list.
-        add_action('activated_plugin', static function (string $plugin, bool $network): void {
+        add_action('activated_plugin', static function ($plugin, $network = false): void {
             if ($plugin !== self::$plugin || $network || !self::authorized() || is_multisite() || self::pending()) {
                 return;
             }

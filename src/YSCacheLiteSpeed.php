@@ -127,8 +127,8 @@ final class YSCacheLiteSpeed {
         $requestSeen = false;
         $wordpressResponse = false;
         $http = 0;
-        $requestFilter = static function ( array $args, string $url ) use ( $endpoint, $option, $queued, &$requestSeen ): array {
-            if ( $url === $endpoint ) {
+        $requestFilter = static function ( $args, $url = '' ) use ( $endpoint, $option, $queued, &$requestSeen ) {
+            if ( is_array( $args ) && $url === $endpoint ) {
                 $requestSeen = self::readQueue( $option ) === $queued;
                 $args['redirection'] = 0;
                 $args['timeout'] = 3;
@@ -138,8 +138,8 @@ final class YSCacheLiteSpeed {
             }
             return $args;
         };
-        $responseFilter = static function ( array $response, array $args, string $url ) use ( $endpoint, &$wordpressResponse, &$http ): array {
-            if ( $url === $endpoint ) {
+        $responseFilter = static function ( $response, $args = [], $url = '' ) use ( $endpoint, &$wordpressResponse, &$http ) {
+            if ( is_array( $response ) && $url === $endpoint ) {
                 $http = (int) wp_remote_retrieve_response_code( $response );
                 // 沒有 action 的 admin-ajax.php 送出 X-Robots-Tag: noindex 後以 wp_die( '0', 400 ) 結束。WordPress 的 HTTP 函式庫
                 // （Requests 的 empty() 判斷）把剛好是「0」的本體丟成空字串，所以空本體要再看 admin-ajax 的標頭。

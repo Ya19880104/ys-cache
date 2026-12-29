@@ -1848,8 +1848,8 @@ final class YSCache {
         }
     }
 
-    public function protectLiteSpeedBody( string $html ): string {
-        if ( ! $this->liteSpeedHtml ) {
+    public function protectLiteSpeedBody( $html ) {
+        if ( ! is_string( $html ) || ! $this->liteSpeedHtml ) {
             return $html;
         }
         $status = http_response_code();
@@ -2102,8 +2102,14 @@ final class YSCache {
             preg_match( '~</html\s*>~i', substr( $html, -8192 ) ) === 1;
     }
 
-    public function serveOrCapture( string $template ): string {
-        $template = $this->chooseTemplate( $template );
+    /** 別的外掛可能忘了回傳樣板（null）：不寫死型別，原樣交回去，這一頁不寫入。 */
+    public function serveOrCapture( $template ) {
+        if ( is_string( $template ) || $template instanceof \Stringable ) {
+            $template = $this->chooseTemplate( (string) $template );
+        } else {
+            $this->excludeLiteSpeedResponse();
+            $this->releaseEarlyHold();
+        }
         // 到這裡才確定不寫入的頁面（例如別的外掛在 template_redirect 設了 DONOTCACHEPAGE）：樣板照常依訪客的裝置輸出。
         if ( ! $this->earlyCapture && ! $this->htmlCapture && ! $this->liteSpeedCandidate ) {
             self::endSharedRender();
@@ -2797,8 +2803,8 @@ final class YSCache {
         return str_contains( $html, 'ysslide-swiper' ) ? YSCacheCarousel::rewriteHtml( $html ) : $html;
     }
 
-    public function rewriteTranslatedHtml( string $html, $language, $source, $preview ): string {
-        if ( ! $this->frontendTemplate || ! empty( $preview ) || ! self::translatesPage() ) {
+    public function rewriteTranslatedHtml( $html, $language = null, $source = null, $preview = null ) {
+        if ( ! is_string( $html ) || ! $this->frontendTemplate || ! empty( $preview ) || ! self::translatesPage() ) {
             return $html;
         }
         if ( $this->earlyCapture ) {

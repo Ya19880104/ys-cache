@@ -209,7 +209,8 @@ final class YSCacheEnhancePurge {
         unset( self::$off[ get_current_blog_id() ] );
     }
 
-    public static function cronSchedules( array $schedules ): array {
+    public static function cronSchedules( $schedules ): array {
+        $schedules = is_array( $schedules ) ? $schedules : [];
         $schedules[self::RECOVERY] = [ 'interval' => self::RECOVERY_SECONDS, 'display' => 'YS CACHE' ];
         return $schedules;
     }

@@ -199,8 +199,8 @@ final class YSCachePublicForms {
         return preg_match( '~\A\[(?:contact-form-7|contact-form)(?=[\s/\]])[^\[\]<>]*\]\z~D', self::sourceShortcode( $content ) ) === 1;
     }
 
-    public static function reviewContent( string $output ): string {
-        if ( ! in_the_loop() || get_the_ID() !== get_queried_object_id() || count( self::$captured ) !== 1 ) {
+    public static function reviewContent( $output ) {
+        if ( ! is_string( $output ) || ! in_the_loop() || get_the_ID() !== get_queried_object_id() || count( self::$captured ) !== 1 ) {
             return $output;
         }
         $form = self::$captured[0];
@@ -210,11 +210,11 @@ final class YSCachePublicForms {
         return $output;
     }
 
-    public static function remember( string $output, string $tag, $attrs ): string {
+    public static function remember( $output, $tag = '', $attrs = [] ) {
         if ( $tag === 'fluentform' ) {
             remove_action( 'all', [ self::class, 'observeHook' ] );
         }
-        if ( ! is_array( $attrs ) || $output === '' || ! doing_filter( 'the_content' ) ||
+        if ( ! is_string( $output ) || ! is_string( $tag ) || ! is_array( $attrs ) || $output === '' || ! doing_filter( 'the_content' ) ||
             ! in_the_loop() || get_the_ID() !== get_queried_object_id() ) {
             return $output;
         }
