@@ -167,6 +167,7 @@ namespace {
         $GLOBALS['removed'][] = $hook;
         return true;
     }
+    function translate_page( callable $filter ) { return $filter(); }
     function esc_url( string $url ): string { return $url; }
     function esc_html( string $text ): string { return $text; }
     function esc_html__( string $text, string $domain = '' ): string { return $text; }
@@ -205,6 +206,15 @@ namespace {
         $GLOBALS['removed'] = [];
         expect_same( $value, \YangSheep\Cache\YSCachePublicForms::remember( $value, 'fluentform', [ 'id' => '1' ] ), "do_shortcode_tag with $name" );
         expect_same( [ 'all' ], $GLOBALS['removed'], "The hook that watches a form is taken off with $name" );
+    }
+    // 這一頁正由 LiteSpeed 處理、正在輸出前台樣板時也一樣：沒有這兩個狀態，上面兩支函式一開始就回去了。
+    // translate_page()：翻譯外掛的函式名稱，rewriteTranslatedHtml() 從呼叫堆疊認出它。
+    foreach ( [ 'liteSpeedHtml' => 'protectLiteSpeedBody', 'frontendTemplate' => 'rewriteTranslatedHtml' ] as $state => $method ) {
+        $busy = ( new ReflectionClass( \YangSheep\Cache\YSCache::class ) )->newInstanceWithoutConstructor();
+        ( new ReflectionProperty( $busy, $state ) )->setValue( $busy, true );
+        foreach ( $strange as $name => $value ) {
+            expect_same( $value, translate_page( static fn () => $busy->$method( $value ) ), "$method() at work, with $name" );
+        }
     }
     // 可以當文字用的樣板物件：WordPress 照樣載入，這裡也照文字處理。
     $template = new class() {
