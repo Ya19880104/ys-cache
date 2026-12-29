@@ -45,7 +45,7 @@ function sanitize_email($text) { return filter_var($text, FILTER_VALIDATE_EMAIL)
 function wp_parse_url($url, $component = -1) { return parse_url($url, $component); }
 function wp_get_upload_dir() { return ['baseurl' => 'https://dev.example.com/wp-content/uploads']; }
 // home_url() 依這次請求改寫（TranslatePress Multiple Domains 換成語言網域），get_option('home') 是存下的網站位址。
-function home_url($path) { return ($GLOBALS['home_url'] ?? 'https://dev.example.com') . $path; }
+function home_url($path) { return !empty($GLOBALS['home_lost']) ? null : ($GLOBALS['home_url'] ?? 'https://dev.example.com') . $path; }
 function get_option($name, $default = false) { return $name === 'home' ? ($GLOBALS['home_option'] ?? 'https://dev.example.com') : $default; }
 function content_url($path) { return 'https://dev.example.com/wp-content' . $path; }
 function includes_url() { return 'https://dev.example.com/wp-includes/'; }
@@ -106,6 +106,10 @@ $settings = Providers::sanitize([
         ['provider' => 'cloudflare', 'enabled' => true, 'zone_id' => '0123456789abcdef0123456789abcdef', 'token_constant' => 'WP_ROCKET_CF_API_KEY'],
     ],
 ]);
+// 別的外掛掛在 home_url 上卻忘了回傳：頁面原樣送出，不停在輸出的最後一步。
+$GLOBALS['home_lost'] = true;
+check(Providers::rewriteHtml('<img src="/wp-content/uploads/a.jpg">', $settings), '<img src="/wp-content/uploads/a.jpg">', 'A page without the address of the site');
+$GLOBALS['home_lost'] = false;
 if ($core !== '') {
     $rendered = Providers::rewriteHtml(
         '<html><img src="/wp-content/uploads/2026/11/img.jpg" srcset="/wp-content/uploads/2026/11/img.jpg 1x, https://dev.example.com/wp-content/uploads/2026/11/img-big.webp 2x">' .

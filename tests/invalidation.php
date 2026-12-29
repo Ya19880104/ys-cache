@@ -410,7 +410,10 @@ function home_url( string $path ): string {
 
 /** 與 WordPress 相同：看 $wp_rewrite->use_trailing_slashes，物件還不存在時會出現警告（這裡的錯誤處理器會讓測試失敗）。 */
 $GLOBALS['wp_rewrite'] = (object) [ 'use_trailing_slashes' => true ];
-function user_trailingslashit( string $url ): string {
+function user_trailingslashit( string $url ): ?string {
+    if ( ! empty( $GLOBALS['slash_lost'] ) ) {
+        return null; // 別的外掛掛在這個篩選器上，忘了回傳。
+    }
     $url = rtrim( $url, '/\\' );
     return $GLOBALS['wp_rewrite']->use_trailing_slashes ? $url . '/' : $url;
 }
@@ -972,6 +975,10 @@ foreach ( [ 'trp_taxonomy_slug_translation', 'trp_post_type_base_slug_translatio
     expect_global( 'update_option_' . $option, $baseSlugs( tag: 'schlagwort' ), $GLOBALS['options'][ $option ], $option );
     expect_global( 'update_option_' . $option, $baseSlugs( tag: 'tags', category: 'kategorie' ), $GLOBALS['options'][ $option ], $option );
     expect_global( 'add_option_' . $option, $option, $GLOBALS['options'][ $option ] );
+    // 少給選項的名稱，或名稱不是文字：不知道改了哪一個，不清除全站。
+    foreach ( [ [], [ [] ], [ [], null ], [ [], '' ], [ [], [ $option ] ], [ [], new stdClass() ] ] as $given ) {
+        expect_nothing( 'update_option_' . $option, $GLOBALS['options'][ $option ], ...$given );
+    }
     unset( $GLOBALS['options'][ $option ] );
 }
 // 清空 slug 翻譯時 SEO Pack 刪掉資料後就略過 trp_update_*_slug，刪除鈕也沒有掛鉤：從它的 AJAX 請求判斷，
@@ -1223,6 +1230,16 @@ expect_global( 'edited_term', 71, 71, 'pa_color' );
 expect_nothing( 'created_term', 71, 71, 'pa_color' );
 expect_nothing( 'delete_term', 71, 71, 'pa_color' );
 expect_nothing( 'edited_term', 16, 16, 'product_shipping_class' );
+// 自己改了分類的外掛補觸發動作時只給編號：分類法從編號查；查不到的不清除。
+$GLOBALS['terms'][71] = new WP_Term( 'pa_color', 71 );
+foreach ( [ [ 9 ], [ 9, 9 ], [ 9, 9, null ], [ '9', 9, '' ], [ 9, 9, [ 'product_cat' ] ] ] as $given ) {
+    expect_global( 'edited_term', ...$given );
+    expect_global( 'created_term', ...$given );
+}
+expect_global( 'edited_term', 71 );
+expect_nothing( 'created_term', 71 );
+expect_nothing( 'edited_term', 404 );
+unset( $GLOBALS['terms'][71] );
 // WoodMart 的投影片（一組投影片是一個沒有彙整頁的詞彙）：改它的設定就刪掉它的 CSS 檔，任何頁面都可能放著它。
 expect_global( 'edited_term', 40, 40, 'woodmart_slider' );
 expect_global( 'delete_term', 40, 40, 'woodmart_slider' );
@@ -1443,6 +1460,17 @@ if ( ! in_array( $oldNewsUrl, $GLOBALS['scoped_purges'][0] ?? [], true ) || ! in
 }
 expect_scoped( urls( '/product_cat/9/', '/product_cat/11/', '/', '/shop/' ), 'updated_term_meta', 3, 9, 'thumbnail_id' );
 expect_scoped( $pageUrls, 'wp_insert_comment', 1, $GLOBALS['comments'][1] );
+// 自己寫入留言的外掛補觸發動作時只給編號：留言從編號查。還沒核准的與查不到的不清除。
+expect_scoped( $pageUrls, 'wp_insert_comment', 1 );
+expect_scoped( $pageUrls, 'wp_insert_comment', 1, null );
+expect_nothing( 'wp_insert_comment', 2 );
+expect_nothing( 'wp_insert_comment', 404 );
+// 欄位名稱不是文字時不出錯，也不清除。
+foreach ( [ new stdClass(), [ '_thumbnail_id' ], null ] as $given ) {
+    expect_nothing( 'updated_post_meta', 1, $page->ID, $given );
+    expect_nothing( 'updated_post_meta', 1, 0, $given );
+    expect_nothing( 'updated_term_meta', 3, 9, $given );
+}
 expect_scoped( $pageUrls, 'edit_comment', 1 );
 expect_scoped( $pageUrls, 'transition_comment_status', 'unapproved', 'approved', $GLOBALS['comments'][1] );
 expect_scoped( $pageUrls, 'deleted_comment', 1, $GLOBALS['comments'][1] );
@@ -4312,6 +4340,10 @@ $purge( urls( '/models/', '/models/a100/', '/models/list.html', '/models/v1.2/' 
 $GLOBALS['wp_rewrite']->use_trailing_slashes = false;
 $purge( urls( '/models', '/models/a100/' ), 'permalinks without a trailing slash', [ '/models', '/models/a100/' ] );
 $GLOBALS['wp_rewrite']->use_trailing_slashes = true;
+// 別的外掛掛在 user_trailingslashit 上卻忘了回傳：照給的寫法清除，不出錯。
+$GLOBALS['slash_lost'] = true;
+$purge( urls( '/models', '/models/a100/' ), 'no answer about the trailing slash', [ '/models', '/models/a100/' ] );
+$GLOBALS['slash_lost'] = false;
 // WordPress 還沒有建立固定網址物件時（外掛一載入就清除）：照給的寫法，不出現警告。
 $rewrite = $GLOBALS['wp_rewrite'];
 unset( $GLOBALS['wp_rewrite'] );

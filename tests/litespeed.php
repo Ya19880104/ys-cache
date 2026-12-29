@@ -55,6 +55,14 @@ namespace LiteSpeed {
             if ( $fixture['race'] ) {
                 $GLOBALS['queue'] = 'X-LiteSpeed-Purge: public,abc_unrelated';
             }
+            // 別的外掛掛在同一個篩選器上卻忘了回傳：原樣交回去。
+            foreach ( [ null, false, 'text', new \stdClass() ] as $lost ) {
+                foreach ( [ 'http_request_args' => [ $url ], 'http_response' => [ [], $url ] ] as $hook => $more ) {
+                    if ( \apply_filters( $hook, $lost, ...$more ) !== $lost ) {
+                        throw new \LogicException( $hook . ' changed a value that is not a list' );
+                    }
+                }
+            }
             $GLOBALS['http_args'] = \apply_filters( 'http_request_args', [ 'method' => 'GET', 'redirection' => 5 ], $url );
             if ( $fixture['transport_throws'] ) {
                 throw new \RuntimeException( 'Simulated vendor transport error' );

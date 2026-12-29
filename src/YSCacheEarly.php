@@ -318,8 +318,8 @@ final class YSCacheEarly {
      * active_plugins 寫入之後：有外掛被移除（停用、靜默停用）時清掉語言建議紀錄。單純啟用或調整載入順序時保留，
      * 紀錄裡的外掛仍然啟用，清掉只會讓部分頁面不載入翻譯外掛的網站多改寫兩次 drop-in、多清兩次全站。
      */
-    public static function activePluginsChanged( $old, $new = [] ): void {
-        if ( array_diff( array_filter( (array) $old, 'is_string' ), array_filter( (array) $new, 'is_string' ) ) !== [] ) {
+    public static function activePluginsChanged( $old, $new = null ): void {
+        if ( $new !== null && array_diff( array_filter( (array) $old, 'is_string' ), array_filter( (array) $new, 'is_string' ) ) !== [] ) {
             delete_option( self::LANGUAGES_OPTION );
         }
     }

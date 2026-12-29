@@ -959,9 +959,10 @@ final class YSCacheProviders
         return str_starts_with($query, 'ver=') && (bool) preg_match('/\A[A-Za-z0-9._~+-]{1,128}\z/D', rawurldecode(substr($query, 4)));
     }
 
-    private static function urlParts(string $url, array $site): array
+    /** $url 多半來自 home_url()、content_url() 這類函式：掛在它們上面的外掛忘了回傳時不是文字，當成看不懂的網址。 */
+    private static function urlParts($url, array $site): array
     {
-        if ($url === '' || preg_match('/[\x00-\x20\x7f\\\\]/', $url)) {
+        if (!is_string($url) || $url === '' || preg_match('/[\x00-\x20\x7f\\\\]/', $url)) {
             return [];
         }
 

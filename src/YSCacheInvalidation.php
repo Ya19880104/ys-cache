@@ -757,7 +757,8 @@ final class YSCacheInvalidation {
             if ( is_string( $url ) && preg_match( '~\A(?|(https?://[^/?#]+)((?:/[^?#]*)?)|()(/(?!/)[^?#]*))~i', trim( $url ), $part ) === 1 ) {
                 $path = (string) preg_replace( '~/{2,}~', '/', $part[2] === '' ? '/' : $part[2] );
                 if ( preg_match( '~/[^/.]+\z~', $path ) === 1 && isset( $GLOBALS['wp_rewrite'] ) ) {
-                    $path = user_trailingslashit( $path );
+                    $slashed = user_trailingslashit( $path );
+                    $path = is_string( $slashed ) ? $slashed : $path; // 掛在這個篩選器上的外掛可能忘了回傳。
                 }
                 $urls[] = $part[1] . self::encodedPath( $path );
             }
@@ -1986,7 +1987,7 @@ final class YSCacheInvalidation {
 
     public function postMetaChanged( $metaId, $postId = 0, $key = '', $value = null, bool $added = false ): void {
         $postId = (int) $postId;
-        $key = (string) $key;
+        $key = is_scalar( $key ) ? (string) $key : '';
         if ( $postId <= 0 ) {
             // 刪除圖片時核心一次移除所有文章的精選圖片（object_id 為 0，$value 為圖片 ID）。delete_attachment 已查出
             // 引用的文章時只清那些文章；否則無法得知是哪些文章，清除全站。
@@ -2259,15 +2260,25 @@ final class YSCacheInvalidation {
         }
     }
 
+    /** 自己改了分類的外掛補觸發 WordPress 的動作時，常常只給編號：從編號查出是哪個分類法。 */
+    private static function givenTaxonomy( $termId, $taxonomy ): string {
+        if ( is_string( $taxonomy ) && $taxonomy !== '' ) {
+            return $taxonomy;
+        }
+        $term = get_term( (int) $termId );
+        return $term instanceof \WP_Term ? $term->taxonomy : '';
+    }
+
     /** 分類名稱會出現在選單、麵包屑與篩選器，新增、編輯或刪除時清除全站。 */
     public function termChanged( $termId, $taxonomyId = 0, $taxonomy = '' ): void {
+        $taxonomy = self::givenTaxonomy( $termId, $taxonomy );
         // woodmart_slider、slide-page：WoodMart 與 Avada 的一組投影片，寬高、箭頭等設定存在詞彙裡，任何頁面都可能放著它。
-        if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || in_array( $taxonomy, [ 'product_visibility', 'woodmart_slider', 'slide-page' ], true ) ) ) {
+        if ( $taxonomy !== '' && ( is_taxonomy_viewable( $taxonomy ) || in_array( $taxonomy, [ 'product_visibility', 'woodmart_slider', 'slide-page' ], true ) ) ) {
             $this->mark( $taxonomy . ' ' . (int) $termId );
             return;
         }
         // 沒有自己頁面的內容的分組（常見問題的分類）：名稱印在列出它們的頁面上。
-        $object = is_string( $taxonomy ) ? get_taxonomy( $taxonomy ) : false;
+        $object = $taxonomy !== '' ? get_taxonomy( $taxonomy ) : false;
         foreach ( $object ? (array) $object->object_type : [] as $type ) {
             $this->embeddedTypeChanged( (string) $type );
         }
@@ -2278,7 +2289,8 @@ final class YSCacheInvalidation {
      *（其他資訊、變化選單）與商店、分類頁的屬性篩選。新增的值還沒有商品，刪除時由分類關係清除用到它的商品，所以只有編輯要這樣做。
      */
     public function termEdited( $termId, $taxonomyId = 0, $taxonomy = '' ): void {
-        if ( is_string( $taxonomy ) && str_starts_with( $taxonomy, 'pa_' ) ) {
+        $taxonomy = self::givenTaxonomy( $termId, $taxonomy );
+        if ( str_starts_with( $taxonomy, 'pa_' ) ) {
             $this->mark( $taxonomy . ' ' . (int) $termId );
             return;
         }
@@ -2423,6 +2435,7 @@ final class YSCacheInvalidation {
      * （含上層）。Polylang 的字串翻譯與 WooCommerce 商品分類、品牌、屬性詞彙的排序出現在每一頁：清除全站。
      */
     public function termMetaChanged( $metaId, $termId = 0, $key = '' ): void {
+        $key = is_scalar( $key ) ? (string) $key : '';
         if ( $key === self::POLYLANG_STRINGS ) {
             $this->mark( $key );
             return;
@@ -2444,7 +2457,7 @@ final class YSCacheInvalidation {
         if ( ! is_taxonomy_viewable( $term->taxonomy ) ) {
             return;
         }
-        $seo = self::seoMeta( (string) $key );
+        $seo = self::seoMeta( $key );
         // display_type：WooCommerce 商品分類頁列出商品或子分類（只用 REST 或 WP-CLI 改時只寫 term meta）。product_count_* 是訂單與
         // 庫存重算時寫的。
         if ( apply_filters( 'ys_cache_rendered_term_meta', in_array( $key, [ 'thumbnail_id', 'display_type' ], true ) || $seo, $key, $term ) ) {
@@ -2466,6 +2479,7 @@ final class YSCacheInvalidation {
     }
 
     public function commentSaved( $id, $comment = null ): void {
+        $comment ??= get_comment( (int) $id ); // 自己寫入留言的外掛補觸發動作時，常常只給編號。
         if ( $comment instanceof \WP_Comment && (string) $comment->comment_approved === '1' ) {
             $this->publicCommentChanged( $comment );
         }
@@ -2684,7 +2698,7 @@ final class YSCacheInvalidation {
      * 網站讀到的值（$old 也是這樣讀到的）沒有變就不清除，否則每次有人開這些頁面都會清掉全站。
      */
     public function baseSlugsSaved( $old, $new = null, $option = '' ): void {
-        if ( get_option( $option ) !== $old ) {
+        if ( is_string( $option ) && $option !== '' && get_option( $option ) !== $old ) {
             $this->mark();
         }
     }

@@ -76,7 +76,7 @@ namespace {
     }
 
     $sources = [ $root . '/ys-cache.php' => '' ];
-    foreach ( [ 'src', 'vendor/yangsheep' ] as $folder ) {
+    foreach ( [ 'src', 'templates', 'vendor/yangsheep' ] as $folder ) {
         foreach ( new RecursiveIteratorIterator( new RecursiveDirectoryIterator( $root . '/' . $folder, FilesystemIterator::SKIP_DOTS ) ) as $file ) {
             if ( $file->getExtension() === 'php' ) {
                 $sources[ $file->getPathname() ] = '';
@@ -94,15 +94,29 @@ namespace {
     $found = 0;
     $typed = [];
     $needed = [];
+    $listed = 0;
     foreach ( $sources as $path => $source ) {
         preg_match_all( '/\b(add_filter|add_action|add_meta_box|register_(?:de)?activation_hook)\s*(\()/', $source, $calls, PREG_OFFSET_CAPTURE );
+        $registered = [];
         foreach ( $calls[2] as $index => [ , $open ] ) {
             $arguments = pieces( inside( $source, $open ) );
-            if ( $calls[1][ $index ][0] === 'add_meta_box' ) {
+            if ( $arguments !== [ '...$hook' ] ) {
+                $registered[] = [ $calls[1][ $index ][0], $open, $arguments ];
+                continue;
+            }
+            // foreach ( $hooks as $hook ) { add_filter( ...$hook ); }：往前找最近的 $hooks 清單，一列就是一次註冊。
+            expect_same( 1, preg_match( '/.*\$hooks\s*=\s*(\[)/s', substr( $source, 0, $open ), $list, PREG_OFFSET_CAPTURE ), 'The list of hooks is found' );
+            foreach ( pieces( inside( $source, $list[1][1] ) ) as $row ) {
+                $registered[] = [ 'add_filter', $open, pieces( inside( $row, 0 ) ) ];
+                $listed++;
+            }
+        }
+        foreach ( $registered as [ $function, $open, $arguments ] ) {
+            if ( $function === 'add_meta_box' ) {
                 $arguments = [ $arguments[0], $arguments[2], '10', '2' ]; // 文章與這個方塊的資料。
             }
             if ( count( $arguments ) < 2 || ( $arguments[3] ?? '1' ) === '0' ) {
-                continue; // add_filter( ...$hook )：清單裡的函式是匿名函式，下面另外看；accepted_args 為 0 時不會收到參數。
+                continue; // accepted_args 為 0 時不會收到參數。
             }
             $callback = $arguments[1];
             $where = basename( $path ) . ':' . ( substr_count( $source, "\n", 0, $open ) + 1 );
@@ -136,8 +150,8 @@ namespace {
             }
         }
     }
-    if ( $found < 100 ) {
-        throw new RuntimeException( "Only $found callbacks were read" );
+    if ( $found < 100 || $listed < 3 ) {
+        throw new RuntimeException( "Only $found callbacks were read, $listed of them from a list" );
     }
     expect_same( [], $typed, 'Functions that WordPress calls accept whatever the other plugins pass on' );
     expect_same( [], $needed, 'Functions that WordPress calls do without the values that another plugin leaves out' );
@@ -147,7 +161,8 @@ namespace {
 
 namespace YangSheep\Cache\Database {
     final class YSCacheSettingsRepo {
-        public static function get( bool $fresh = false ): array { return [ 'providers' => [], 'auto_detect' => false ]; }
+        public static array $more = [];
+        public static function get( bool $fresh = false ): array { return self::$more + [ 'providers' => [], 'auto_detect' => false ]; }
         public static function readable( bool $fresh = false ): bool { return true; }
     }
 }
@@ -194,6 +209,8 @@ namespace {
     function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
     function get_post( $post = null ) { return null; }
     function get_term( $term ) { return null; }
+    function get_comment( $comment ) { return null; }
+    function sanitize_title( string $title ): string { return $title; }
     function get_taxonomy( $taxonomy ) { return false; }
     function is_taxonomy_viewable( $taxonomy ): bool { return false; }
     function get_option( string $option, $default = false ) { return $default; }
@@ -226,6 +243,20 @@ namespace {
         $GLOBALS['removed'] = [];
         expect_same( $value, \YangSheep\Cache\YSCachePublicForms::remember( $value, 'fluentform', [ 'id' => '1' ] ), "do_shortcode_tag with $name" );
         expect_same( [ 'all' ], $GLOBALS['removed'], "The hook that watches a form is taken off with $name" );
+    }
+    // 表單外掛交回來的不是文字：不記下這張表單。記下一張表單之後，文章內容不是文字時也原樣交回去。
+    foreach ( $strange as $name => $value ) {
+        expect_same( $value, \YangSheep\Cache\YSCachePublicForms::remember( $value, 'contact-form-7' ), "The output of a form with $name" );
+    }
+    $captured = new ReflectionProperty( \YangSheep\Cache\YSCachePublicForms::class, 'captured' );
+    if ( PHP_VERSION_ID < 80100 ) {
+        $captured->setAccessible( true );
+    }
+    expect_same( [], $captured->getValue(), 'A form without text is not remembered' );
+    expect_same( '<form></form>', \YangSheep\Cache\YSCachePublicForms::remember( '<form></form>', 'contact-form-7' ), 'The output of a form' );
+    expect_same( 1, count( $captured->getValue() ), 'A form with text is remembered' );
+    foreach ( $strange as $name => $value ) {
+        expect_same( $value, \YangSheep\Cache\YSCachePublicForms::reviewContent( $value ), "the_content with $name after a form" );
     }
     // 這一頁正由 LiteSpeed 處理、正在輸出前台樣板時也一樣：沒有這兩個狀態，上面兩支函式一開始就回去了。
     // translate_page()：翻譯外掛的函式名稱，rewriteTranslatedHtml() 從呼叫堆疊認出它。
@@ -287,7 +318,7 @@ namespace {
         \YangSheep\Cache\Admin\YSCachePostAdmin::renderMetaBox( $value );
         expect_same( '', ob_get_clean(), "The box on the edit screen with $name" );
     }
-    // 自己改了文章、分類或留言的外掛，補觸發 WordPress 的動作時常常只給編號。
+    // 自己改了文章、分類或留言的外掛，補觸發 WordPress 的動作時常常只給編號；後面的值也可能是別的東西。
     $invalidation = new \YangSheep\Cache\YSCacheInvalidation( static function (): void {} );
     foreach ( [
         'postUpdating', 'postSaved', 'postStatusChanged', 'postDeleting', 'attachmentDeleting', 'attachmentUpdated', 'postMetaDeleting', 'postMetaAdded',
@@ -295,6 +326,16 @@ namespace {
         'termMetaChanged', 'commentSaved', 'commentStatusChanged', 'baseSlugsSaved', 'ysCartProductSaved',
     ] as $method ) {
         $invalidation->$method( 7 );
+        foreach ( $strange as $value ) {
+            if ( ! is_object( $value ) ) { // 第二個值多半是編號，物件換成數字時 PHP 只留一行警告。
+                $invalidation->$method( 7, $value );
+            }
+            $invalidation->$method( 7, 7, $value );
+        }
+    }
+    foreach ( $strange as $value ) {
+        $cache->slugsTranslated( $value, $value );
+        $cache->slugsTranslated( [ 'nodes' => [ [ 'type' => 'post_slug' ] ] ], is_array( $value ) ? [] : $value );
     }
     foreach ( $strange as $name => $value ) {
         expect_same( $value, $invalidation->fluentFormsRequest( $value ), "rest_request_after_callbacks with $name and nothing else" );

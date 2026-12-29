@@ -2106,13 +2106,15 @@ final class YSCache {
             preg_match( '~</html\s*>~i', substr( $html, -8192 ) ) === 1;
     }
 
-    /** 別的外掛可能忘了回傳樣板（null）：不寫死型別，原樣交回去，這一頁不寫入。 */
+    /**
+     * 別的外掛可能忘了回傳樣板（null），或自己印完整頁再交回 false，不讓佈景載入樣板：不寫死型別，也照常擷取。什麼都沒印的頁面不是完整的
+     * HTML，不會寫入。
+     */
     public function serveOrCapture( $template ) {
-        if ( is_string( $template ) || $template instanceof \Stringable ) {
-            $template = $this->chooseTemplate( (string) $template );
-        } else {
-            $this->excludeLiteSpeedResponse();
-            $this->releaseEarlyHold();
+        $usable = is_string( $template ) || $template instanceof \Stringable;
+        $chosen = $this->chooseTemplate( $usable ? (string) $template : '' );
+        if ( $usable || $chosen !== '' ) { // 本機快取命中時，換成送出副本的樣板。
+            $template = $chosen;
         }
         // 到這裡才確定不寫入的頁面（例如別的外掛在 template_redirect 設了 DONOTCACHEPAGE）：樣板照常依訪客的裝置輸出。
         if ( ! $this->earlyCapture && ! $this->htmlCapture && ! $this->liteSpeedCandidate ) {

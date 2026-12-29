@@ -125,6 +125,16 @@ namespace {
         $style = '<link rel="stylesheet" href="' . $styleUrl . '">';
         $optimizedStyle = Optimizer::minifyStyle( $style, 'example-style', $styleUrl );
         verify( Optimizer::minifyStyle( $style, 123, $styleUrl ) === $optimizedStyle, 'A stylesheet whose name is a number is optimized the same way.' );
+        // 別的外掛忘了回傳，或自己呼叫這兩個篩選器時少給值：原樣交回去。
+        foreach ( [ null, false, [ 'x' ], new stdClass() ] as $lost ) {
+            foreach ( [ 'minifyStyle', 'minifyScript' ] as $minify ) {
+                verify( Optimizer::$minify( $lost, 'example', $styleUrl ) === $lost, $minify . ' passes on a tag that is not text.' );
+                verify( Optimizer::$minify( $style, 'example', $lost ) === $style, $minify . ' leaves a tag without an address alone.' );
+            }
+        }
+        foreach ( [ [ 'x' ], new stdClass() ] as $lost ) {
+            verify( Optimizer::minifyStyle( $style, $lost, $styleUrl ) === $style && Optimizer::minifyScript( $style, $lost, $styleUrl ) === $style, 'A tag whose name is not text is left alone.' );
+        }
         if ( PRIVATE_REQUEST ) {
             verify( $optimizedStyle === $style && ! is_dir( WP_CONTENT_DIR . '/uploads/ys-cache-assets' ), 'Stateful visitors keep original assets.' );
             echo "Stateful asset request checks passed.\n";

@@ -881,6 +881,9 @@ final class YSCacheIntegrations {
 	 * （tax_base_slug、post_type_base_slug）不算：翻譯後的標籤與商品分類彙整頁每次渲染都有，真的改變時由 YSCacheInvalidation 清除全站。
 	 */
 	public static function addressTranslated( $information, $translated ): bool {
+		if ( ! is_array( $information ) || ! is_array( $translated ) ) {
+			return false;
+		}
 		foreach ( (array) ( $information['nodes'] ?? [] ) as $key => $node ) {
 			if ( ( ! isset( $node['original_slug_name'] ) && ! in_array( $node['type'] ?? '', [ 'post_slug', 'term_slug' ], true ) ) ||
 				sanitize_title( (string) ( $translated[ $key ] ?? '' ) ) === '' ) {

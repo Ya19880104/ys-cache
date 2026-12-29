@@ -1050,6 +1050,9 @@ namespace {
         // 單純啟用或調整外掛順序時保留紀錄；有外掛被移除才清掉，讓下一個請求重新判斷。
         Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ], [ 'b/b.php', 'a/a.php', 'c/c.php' ] );
         expect_same( true, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Keep the record when plugins are only added or reordered' );
+        Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ] );
+        Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ], null );
+        expect_same( true, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Keep the record when the new list is not given' );
         Early::activePluginsChanged( [ 'a/a.php', 'b/b.php' ], [ 'b/b.php' ] );
         expect_same( false, isset( $GLOBALS['options'][ Early::LANGUAGES_OPTION ] ), 'Clear the record when a plugin is removed' );
 
@@ -1069,6 +1072,11 @@ namespace {
             run_hook( 'updated_option', [ $option ] );
             expect_same( $purges, $beforeOption !== Store::snapshot( $directory, $path ), 'Saving ' . $option );
             expect_same( $purges ? [ 'hook ' . $option ] : [], \YangSheep\Cache\YSCacheClears::$records, 'The reason names the option ' . $option );
+        }
+        foreach ( [ null, false, [ 'permalink_structure' ], new stdClass() ] as $lost ) {
+            $beforeOption = Store::snapshot( $directory, $path );
+            run_hook( 'updated_option', [ $lost ] );
+            expect_same( $beforeOption, Store::snapshot( $directory, $path ), 'An option name that is not text clears nothing' );
         }
         // Polylang 的設定與語言（language 分類）：讀取器依副本裡記下的預設語言與語言清單送出首頁，改了就清除提前快取（關閉自動清除時也一樣）。
         // 新增語言時 polylang 選項不一定改變。一般分類照「自動清除」設定處理。

@@ -1291,6 +1291,17 @@ namespace {
                 $callback();
             }
         }
+        if ( preg_match( '~\A/(printed|lost)-template-(\w+)/\z~', $path, $given ) === 1 ) {
+            // 外掛在 template_include 自己印完整頁，交回沒有樣板的值；lost- 是什麼都沒印、樣板弄丟了。
+            if ( $given[1] === 'printed' ) {
+                echo fixture_page( '<p>外掛自己印的頁面</p>' );
+            }
+            $lost = [ 'false' => false, 'null' => null, 'empty' => '', 'array' => [ 'x' ] ][ $given[2] ];
+            if ( $cache->serveOrCapture( $lost ) !== $lost ) {
+                echo 'The template was changed';
+            }
+            return;
+        }
         $cache->serveOrCapture( 'fixture-template.php' );
         if ( $path === '/slash-late-redirect/' ) {
             wp_redirect( home_url( '/somewhere-else/' ) ); // 佈景的樣板自己轉址。
@@ -2387,6 +2398,15 @@ namespace {
         foreach ( [ '/pys-cleanup/' => 'A PixelYourSite list cookie deletion', '/consent-cookie/' => 'A filter-approved cookie' ] as $path => $label ) {
             expect_same( 'MISS', $header( $fetch( $path ), 'x-ys-cache' ), $label . ' renders as a candidate' );
             expect_same( true, is_array( $stored( $path ) ), $label . ' does not block the write' );
+        }
+        // 外掛在 template_include 自己印完整頁，再交回 false 或 null，不讓佈景載入樣板：照常快取。樣板弄丟、什麼都沒印的不寫入。
+        foreach ( [ 'false', 'null', 'empty', 'array' ] as $kind ) {
+            $printed = $fetch( '/printed-template-' . $kind . '/' );
+            expect_same( fixture_page( '<p>外掛自己印的頁面</p>' ), $printed['body'], 'The visitor gets the page that a plugin printed, template ' . $kind );
+            expect_same( [ 'MISS', 'HIT' ], [ $header( $printed, 'x-ys-cache' ), $header( $fetch( '/printed-template-' . $kind . '/' ), 'x-ys-cache' ) ],
+                'A page that a plugin printed itself is stored, template ' . $kind );
+            $lost = $fetch( '/lost-template-' . $kind . '/' );
+            expect_same( [ '', null ], [ $lost['body'], $stored( '/lost-template-' . $kind . '/' ) ], 'An empty page is never stored, template ' . $kind );
         }
         // 先快取：渲染時才開的工作階段不影響頁面，cookie 只給觸發渲染的訪客，不存入共用副本。
         $sessionCookie = $fetch( '/session-cookie/' );
