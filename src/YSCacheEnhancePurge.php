@@ -56,23 +56,30 @@ final class YSCacheEnhancePurge {
             self::$again = true;
             return;
         }
-        $start = microtime( true );
-        if ( self::owed( $wait ) || self::$unread ) {
-            return;
+        if ( ! self::add( $wait, [ self::OWED ] ) ) {
+            self::lost();
         }
-        // 只漏了一次的話，再試一次就好。資料庫整個斷線時 WordPress 每一個查詢都等好幾秒：不再試，不多佔住一個 PHP 行程。
-        if ( microtime( true ) - $start < 2 && self::owed( $wait ) ) {
-            return;
-        }
-        // 沒有別的地方記得這一次清除了。
-        self::$unread = true;
-        error_log( 'YS CACHE: the scheduled tasks could not be read or saved, so a purge of the whole site was not scheduled. Use "Purge entire site" if visitors see old pages.' );
     }
 
-    /** 已經排著，或現在排進去了。有外部物件快取時，資料庫斷線了清單還是讀得到，所以寫入的結果也要看。 */
-    private static function owed( int $wait ): bool {
-        return YSCacheCatchUp::reloadSchedule() !== false
-            && ( wp_next_scheduled( self::HOOK, [ self::OWED ] ) || wp_schedule_single_event( time() + $wait, self::HOOK, [ self::OWED ] ) );
+    /**
+     * 已經排著，或現在排進去了。有外部物件快取時，資料庫斷線了清單還是讀得到，所以寫入的結果也要看。只有一次沒寫進去的話，再寫一次就好；資料庫整個
+     * 斷線時每一個查詢都等好幾秒，不再試（同 YSCacheCatchUp::reloadSchedule()）。
+     */
+    private static function add( int $wait, array $args ): bool {
+        $start = microtime( true );
+        if ( YSCacheCatchUp::reloadSchedule() === false ) {
+            return false;
+        }
+        return wp_next_scheduled( self::HOOK, $args ) || wp_schedule_single_event( time() + $wait, self::HOOK, $args )
+            || ( microtime( true ) - $start < 2 && wp_schedule_single_event( time() + $wait, self::HOOK, $args ) );
+    }
+
+    /** 整站的清除排不進去，沒有別的地方記得它了：留一行紀錄，一個請求一行。 */
+    private static function lost(): void {
+        if ( ! self::$unread ) {
+            self::$unread = true;
+            error_log( 'YS CACHE: the scheduled tasks could not be read or saved, so a purge of the whole site was not scheduled. Use "Purge entire site" if visitors see old pages.' );
+        }
     }
 
     public static function onStockChange( array $settings, array $urls ): void {
@@ -212,9 +219,11 @@ final class YSCacheEnhancePurge {
                 }
             }
         }
-        // 所有外掛的排程在同一份清單裡：改之前先重新讀取（YSCacheCatchUp::reloadSchedule()）。
-        YSCacheCatchUp::reloadSchedule();
-        wp_unschedule_hook( self::HOOK );
+        // 所有外掛的排程在同一份清單裡：改之前先重新讀取，讀不到就留著（YSCacheCatchUp::reloadSchedule()）：
+        // 佇列已經空了，時間到了沒有東西要送，欠著的整站也只是多清一次。
+        if ( YSCacheCatchUp::reloadSchedule() !== false ) {
+            wp_unschedule_hook( self::HOOK );
+        }
     }
 
     /**
@@ -304,17 +313,21 @@ final class YSCacheEnhancePurge {
         }
         if ( $again ) {
             // 開始時讀不到排程清單的話，下一次還沒有排。
-            self::scheduleRetry( $next );
+            if ( ! self::scheduleRetry( $next ) ) {
+                self::lost();
+            }
         } elseif ( YSCacheCatchUp::reloadSchedule() !== false ) {
             wp_clear_scheduled_hook( self::HOOK, $next );
         }
     }
 
-    /** @param array $next OWED 與期限。 */
-    private static function scheduleRetry( array $next ): void {
-        if ( time() < $next[1] && self::missing( $next ) ) {
-            wp_schedule_single_event( time() + self::RECOVERY_SECONDS, self::HOOK, $next );
-        }
+    /**
+     * 排好了，或已經過了期限、不必再試。
+     *
+     * @param array $next OWED 與期限。
+     */
+    private static function scheduleRetry( array $next ): bool {
+        return time() >= $next[1] || wp_next_scheduled( self::HOOK, $next ) || self::add( self::RECOVERY_SECONDS, $next );
     }
 
     private static function runJob( string $name ): void {

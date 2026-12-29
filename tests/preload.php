@@ -2,11 +2,13 @@
 
 namespace YangSheep\Cache {
     /**
-     * 測試用的時鐘：比真的時間快 $GLOBALS['clock'] 秒（模擬頁面要好幾秒才回應，不必真的等）。$GLOBALS['stopped_clock'] 有值時真的時間不走：
-     * 檢查一輪做得完幾頁時只算模擬的秒數，機器忙的時候結果才不會少一頁。
+     * 測試用的時鐘：真的時間不走，只加上 $GLOBALS['clock'] 秒（模擬頁面要好幾秒才回應，不必真的等）。一輪做得完幾頁依經過的時間決定，
+     * 機器忙的時候結果才不會少幾頁。
      */
     function microtime( bool $float = false ) {
-        return $float ? ( $GLOBALS['stopped_clock'] ?? \microtime( true ) ) + ( $GLOBALS['clock'] ?? 0.0 ) : \microtime();
+        static $start = null;
+        $start ??= \microtime( true );
+        return $float ? $start + ( $GLOBALS['clock'] ?? 0.0 ) : \microtime();
     }
 
     final class YSCache {
@@ -1908,8 +1910,6 @@ namespace {
         ];
         $GLOBALS['url_ids'] = [ 'https://store.example.test/cart/' => 5, 'https://store.example.test/2026/11/hello/' => 30 ];
         $GLOBALS['post_types'] = [ 5 => 'page', 30 => 'post' ];
-        // 比的是兩輪做了哪些頁：真的時間不走，否則機器忙到上一輪最後卡住十幾秒時，平均回應時間變長，下一輪會依設計少做幾頁。
-        $GLOBALS['stopped_clock'] = \microtime( true );
         foreach ( [ [ false, '' ], [ true, '' ], [ true, 'exclude' ], [ true, 'include' ] ] as [ $prefix, $mode ] ) {
             $GLOBALS['trp_default_prefix'] = $prefix;
             $GLOBALS['trp_extra'] = $prefix ? [ 'add-subdirectory-to-default-language' => 'yes', 'url-slugs' => [ 'zh_HK' => 'zh', 'en_US' => 'en' ] ] : [];
@@ -1929,7 +1929,6 @@ namespace {
                 'Keep private pages and unchecked groups out: ' . $label );
             expect_same( 'https://store.example.test/en/', home_url( '/' ), 'TranslatePress adds its language again after the run: ' . $label );
         }
-        unset( $GLOBALS['stopped_clock'] );
         // sitemap 列出的是預設語言子目錄的網址（例如作者頁）：不翻譯的頁面也改排入沒有前綴的網址，子目錄的網址只會轉址。
         $GLOBALS['home_prefix'] = '';
         $GLOBALS['trp_advanced'] = [ 'translateable_content' => [ 'option' => 'exclude', 'paths' => '/author/alice/' ] ];
@@ -2541,13 +2540,12 @@ namespace {
             file_put_contents( $directory . '/preload.json', json_encode( $state ) );
             $GLOBALS['remote'] = [];
             $GLOBALS['page_seconds'] = $seconds;
-            $GLOBALS['stopped_clock'] = \microtime( true );
             YSCacheCatchUp::$relays = 0;
             if ( $loopback ) {
                 Preload::startedByLoopback();
             }
             Preload::run();
-            unset( $GLOBALS['page_seconds'], $GLOBALS['clock'], $GLOBALS['stopped_clock'] );
+            unset( $GLOBALS['page_seconds'], $GLOBALS['clock'] );
             return [ count( $GLOBALS['remote'] ), YSCacheCatchUp::$relays ];
         };
         expect_same( [ [ 14, 1 ], [ 14, 1 ], [ 27, 1 ], [ 27, 1 ], [ 5, 1 ], [ 5, 1 ] ],

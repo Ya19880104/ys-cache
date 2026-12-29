@@ -96,12 +96,20 @@ final class YSCacheCatchUp {
      * 排入的工作（例如編輯者排程的文章）不在手上那一份裡；wp-cron.php 或 wp cron event run 接著處理下一項時會把它蓋掉，文章就一直不上線。
      *
      * 回傳 false 表示讀不到，這時不能寫清單：WordPress 把讀不到當成沒有任何排程，寫的那一刻資料庫又好了，別的外掛的工作就都不見。
+     *
+     * 只漏了一次的話再讀一次：自己的工作做完之後，WP-Cron 接著處理別的外掛的工作，讀不到也攔不住它寫。資料庫整個斷線時 WordPress 每一個查詢
+     * 都等好幾秒：不再讀，不多佔住一個 PHP 行程。
      */
     public static function reloadSchedule(): bool {
         // 更新外掛的那幾秒，新舊檔案可能混著用。
         if ( ! class_exists( YSCacheOptions::class ) ) {
             return false;
         }
+        $start = microtime( true );
+        return self::readSchedule() || ( microtime( true ) - $start < 2 && self::readSchedule() );
+    }
+
+    private static function readSchedule(): bool {
         if ( function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache() ) {
             // 外部物件快取由寫入清單的程序更新：只換掉這個程序手上的，不刪大家共用的那一份（同核心讀 WP-Cron 的鎖）。
             $all = wp_cache_get( 'alloptions', 'options', true );
@@ -459,6 +467,10 @@ final class YSCacheCatchUp {
                             $schedule = $event['schedule'] ?? false;
                             if ( $singleOnly && is_string( $schedule ) && $schedule !== '' ) {
                                 continue;
+                            }
+                            // 上一項執行了好幾秒，做完重讀清單時可能讀不到（register()）：手上是舊的，不能寫回去。剩下的留給下一次。
+                            if ( $ran > 0 && ! self::reloadSchedule() ) {
+                                break 3;
                             }
                             if ( is_string( $schedule ) && $schedule !== '' ) {
                                 wp_reschedule_event( $timestamp, $schedule, $hook, $args, true );

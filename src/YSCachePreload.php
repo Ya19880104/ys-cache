@@ -178,8 +178,10 @@ final class YSCachePreload {
         self::$queued = [];
         self::$queuedAll = false;
         self::$checkpointed = [ 0, false ];
-        YSCacheCatchUp::reloadSchedule();
-        wp_clear_scheduled_hook( self::HOOK );
+        // 讀不到清單就留著（見 YSCacheCatchUp::reloadSchedule()）：預載關著時，run() 自己會取消。
+        if ( YSCacheCatchUp::reloadSchedule() !== false ) {
+            wp_clear_scheduled_hook( self::HOOK );
+        }
         YSCacheSitemaps::forget();
     }
 

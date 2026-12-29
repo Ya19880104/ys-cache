@@ -477,8 +477,14 @@ namespace {
     prepare_fixture();
     YSCacheEnhancePurge::owe();
     $unreadable = $schedule_unread = true;
+    $log = tempnam( sys_get_temp_dir(), 'ys-cache-log-' );
+    register_shutdown_function( 'unlink', $log );
+    $logs = [ ini_set( 'error_log', $log ), ini_set( 'log_errors', '1' ) ];
     run_event();
+    ini_set( 'error_log', (string) $logs[0] );
+    ini_set( 'log_errors', (string) $logs[1] );
     verify( $scheduled === [], 'nothing is written while the schedule cannot be read' );
+    verify( substr_count( (string) file_get_contents( $log ), 'YS CACHE: ' ) === 1, 'the purge that is on no list any more is in the PHP error log' );
     $schedule_unread = false;
     prepare_fixture();
     YSCacheEnhancePurge::owe();

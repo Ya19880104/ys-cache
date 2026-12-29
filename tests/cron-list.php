@@ -65,6 +65,10 @@ namespace YangSheep\Cache {
         public static function location(): string {
             return self::$directory;
         }
+
+        public static function commandLine(): bool {
+            return false;
+        }
     }
 }
 
@@ -217,6 +221,7 @@ namespace {
         return true;
     }
     function delete_option( string $name ): bool {
+        $GLOBALS['deleted'][] = $name;
         return true;
     }
     /** WP-Cron 的鎖：有外部物件快取時存在那裡，沒有時在資料庫。 */
@@ -588,11 +593,81 @@ namespace {
     array_map( 'unlink', glob( $folder . '*' ) );
     rmdir( $folder );
 
-    // 讀不到時告訴呼叫的人，讀得到時也是。
+    // 讀不到時告訴呼叫的人，讀得到時也是。只漏一次的話再讀一次就好；資料庫整個斷線、每個查詢都等好幾秒時不再試。
     $start( false, true, [] );
     wp_next_scheduled( 'anything' );
-    $GLOBALS['unanswered'] = 1;
-    expect_same( [ false, true ], [ CatchUp::reloadSchedule(), CatchUp::reloadSchedule() ], 'reloadSchedule() says whether the list was read' );
+    foreach ( [ 'one missed query' => [ 1, 0, true, 1 ], 'two missed queries' => [ 2, 0, false, 2 ], 'a slow database' => [ 9, 5, false, 1 ] ] as $when => [ $misses, $seconds, $read, $tries ] ) {
+        [ $GLOBALS['unanswered'], $GLOBALS['wait'], $GLOBALS['misses'] ] = [ $misses, $seconds, 0 ];
+        expect_same( [ $read, $tries ], [ CatchUp::reloadSchedule(), $GLOBALS['misses'] ], 'reloadSchedule() says whether the list was read: ' . $when );
+        $GLOBALS['unanswered'] = $GLOBALS['wait'] = $GLOBALS['clock'] = 0;
+        expect_same( true, CatchUp::reloadSchedule(), 'The database answers again: ' . $when );
+    }
+
+    // 自己的工作執行期間編輯者改了排程，做完重讀時資料庫漏了一次。之後處理別的外掛的工作（WP-Cron），或自己的下一項（補作業）：都不能把手上舊的
+    // 清單寫回去。補作業看得到讀不讀得到，漏幾次都一樣：讀不到就停，剩下的留給下一次。
+    foreach ( [ 'no object cache' => [ false, true ], 'no object cache, list not autoloaded' => [ false, false ], 'an object cache that is full' => [ true, true ],
+        'an object cache that is full, list not autoloaded' => [ true, false ] ] as $site => [ $persistent, $autoload ] ) {
+        $GLOBALS['evicts'] = $persistent;
+        $missed = static fn ( int $silent ): \Closure => static function () use ( $editor, $silent ): void {
+            $editor();
+            $GLOBALS['unanswered'] = $silent;
+        };
+        $start( $persistent, $autoload, [ [ 60, 'hourly', 'ys_cache_preload' ], [ 30, 'hourly', 'other_plugin_job' ] ] );
+        add_action( 'ys_cache_preload', $missed( 1 ) );
+        CatchUp::register();
+        $cron();
+        $GLOBALS['unanswered'] = 0;
+        expect_same( [ true, false ], $articles(), 'WP-Cron goes on with the job of another plugin after one missed query: ' . $site );
+        foreach ( range( 0, 9 ) as $silent ) {
+            $start( $persistent, $autoload, [ [ 300, '', 'ys_cache_tagged_pages' ], [ 100, 'hourly', 'ys_cache_prune' ] ] );
+            add_action( 'ys_cache_tagged_pages', $missed( $silent ) );
+            CatchUp::register();
+            $ran = CatchUp::execute( time() );
+            $GLOBALS['unanswered'] = 0;
+            expect_same( [ true, false ], $articles(), 'The catch-up goes on, or stops, after ' . $silent . ' missed queries: ' . $site );
+            expect_same( [ true, false ], [ $scheduled( 'ys_cache_prune' ), $scheduled( 'ys_cache_tagged_pages' ) ], 'Its other job stays on the list: ' . $site );
+            if ( $silent < 2 ) {
+                expect_same( 2, $ran, 'One missed query does not end the catch-up: ' . $site );
+            }
+        }
+    }
+    $GLOBALS['evicts'] = false;
+
+    // 停用外掛、關閉自動清除、刪除舊的觀察模式：這個請求開始之後編輯者改過排程，重讀時又讀不到。寧可留下自己的工作，也不能把舊的清單寫回去。
+    foreach ( [ 'no object cache' => [ false, true ], 'no object cache, list not autoloaded' => [ false, false ] ] as $site => [ $persistent, $autoload ] ) {
+        foreach ( [
+            'automatic purging is turned off' => static fn () => YSCacheEnhancePurge::cancel(),
+            'deactivating, pages that show an item' => static fn () => YSCacheTagIndex::cancel(),
+            'deactivating, the cleanup' => static fn () => YSCachePrune::cancel(),
+            'every request, the old observation mode is there' => static fn () => YSCachePrune::maintainSchedule(),
+        ] as $when => $does ) {
+            foreach ( range( 0, 4 ) as $silent ) {
+                $start( $persistent, $autoload, [ [ -300, 'hourly', 'ys_cache_guard_hourly' ], [ -300, 'hourly', 'ys_cache_prune' ] ] );
+                $GLOBALS['database']['ys_cache_guard'] = [ '1', true ];
+                $GLOBALS['local'] = $GLOBALS['shared'] = [];
+                wp_next_scheduled( 'anything' );
+                $editor();
+                $GLOBALS['unanswered'] = $silent;
+                $does();
+                $GLOBALS['unanswered'] = 0;
+                expect_same( [ true, false ], $articles(), 'The articles stay as they are, ' . $silent . ' queries missed: ' . $when . ', ' . $site );
+                if ( $silent === 0 && str_contains( $when, 'clean' ) ) {
+                    expect_same( [ false, false ], [ $scheduled( 'ys_cache_guard_hourly' ), $scheduled( 'ys_cache_prune' ) ], 'Our own jobs are gone: ' . $when );
+                }
+            }
+        }
+    }
+    // 觀察模式的排程這次清不掉：選項留著，下一個請求再清一次。
+    $start( false, true, [ [ -300, 'hourly', 'ys_cache_guard_hourly' ], [ -300, 'hourly', 'ys_cache_prune' ] ] );
+    $GLOBALS['database']['ys_cache_guard'] = [ '1', true ];
+    foreach ( [ [ 9, [], true ], [ 0, [ 'ys_cache_guard_rev', 'ys_cache_guard_state', 'ys_cache_guard_secret', 'ys_cache_guard_runtime', 'ys_cache_guard_learned', 'ys_cache_guard_stats', 'ys_cache_guard' ], false ] ] as [ $silent, $deleted, $left ] ) {
+        $GLOBALS['local'] = $GLOBALS['deleted'] = [];
+        wp_next_scheduled( 'anything' );
+        $GLOBALS['unanswered'] = $silent;
+        YSCachePrune::maintainSchedule();
+        $GLOBALS['unanswered'] = 0;
+        expect_same( [ $deleted, $left ], [ $GLOBALS['deleted'], $scheduled( 'ys_cache_guard_hourly' ) ], 'The old observation mode is removed when the list can be read, ' . $silent . ' queries missed' );
+    }
 
     // 補作業拿到鎖之後重讀清單時資料庫沒有回應：這次不做，留給下一次；鎖也放掉。別人的工作一件都不能少。
     foreach ( [ 'no object cache' => [ false, true ], 'no object cache, list not autoloaded' => [ false, false ] ] as $site => [ $persistent, $autoload ] ) {
@@ -608,11 +683,11 @@ namespace {
         expect_same( 0, $ran, 'The catch-up does not run without the list: ' . $site );
     }
 
-    // 每小時的清理要補排，重讀清單時資料庫卻漏了一次：這次不寫，手上的是請求開始時的，寫回去就少了這段時間排的。下一個請求再補。
+    // 每小時的清理要補排，重讀清單時資料庫卻連漏兩次：這次不寫，手上的是請求開始時的，寫回去就少了這段時間排的。下一個請求再補。
     $start( false, true, [ [ -900, 'hourly', 'other_plugin_job' ] ] );
     wp_next_scheduled( 'anything' );
     another_request( static fn (): bool => wp_schedule_single_event( time() + 800, 'other_plugin_once' ) );
-    $GLOBALS['unanswered'] = 1;
+    $GLOBALS['unanswered'] = 2;
     YSCachePrune::maintainSchedule();
     expect_same( [ [], false ], [ $lost(), $scheduled( 'ys_cache_prune' ) ], 'The cleanup is not scheduled with an old list' );
 
@@ -653,13 +728,13 @@ namespace {
     expect_same( [ '', 1 ], [ $quiet, substr_count( $lines, 'YS CACHE: ' ) ], 'The purge that could not be scheduled is in the PHP error log, once per request' );
 
     // 寫不進去也一樣要留一行：有外部物件快取時，資料庫斷線了清單還是讀得到。只漏一次的話，再試一次就排進去了。資料庫整個斷線時每一個查詢
-    // 都等好幾秒：不再試第二次，不多佔住一個 PHP 行程。
+    // 都等好幾秒：不再試第二次，不多佔住一個 PHP 行程。下面各欠兩次，問的次數是兩次加起來的。
     foreach ( [
-        'an object cache, the database is away' => [ true, 99, 99, 0, false, 1, 3 ],
+        'an object cache, the database is away' => [ true, 99, 99, 0, false, 1, 4 ],
         'an object cache, the database is away and slow' => [ true, 99, 99, 5, false, 1, 2 ],
-        'no object cache, the database is away' => [ false, 99, 99, 0, false, 1, 3 ],
+        'no object cache, the database is away' => [ false, 99, 99, 0, false, 1, 4 ],
         'no object cache, the database is away and slow' => [ false, 99, 99, 5, false, 1, 2 ],
-        'no object cache, away when the list is written' => [ false, 0, 99, 0, false, 1, 3 ],
+        'no object cache, away when the list is written' => [ false, 0, 99, 0, false, 1, 4 ],
         'an object cache, one write failed' => [ true, 0, 1, 0, true, 0, 1 ],
         'no object cache, one write failed' => [ false, 0, 1, 0, true, 0, 1 ],
         'no object cache, one query failed' => [ false, 1, 0, 0, true, 0, 1 ],

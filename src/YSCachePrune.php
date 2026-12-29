@@ -53,9 +53,11 @@ final class YSCachePrune {
     /** 停用外掛：取消排程。觀察模式的紀錄這時也要刪，之後沒有人會清。 */
     public static function cancel(): void {
         self::removeObservation( true );
-        YSCacheCatchUp::reloadSchedule();
-        wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
-        wp_clear_scheduled_hook( self::HOOK );
+        // 讀不到清單就留著（見 YSCacheCatchUp::reloadSchedule()）：外掛停用之後，時間到了什麼都不會做。
+        if ( YSCacheCatchUp::reloadSchedule() !== false ) {
+            wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
+            wp_clear_scheduled_hook( self::HOOK );
+        }
     }
 
     /**
@@ -99,7 +101,13 @@ final class YSCachePrune {
         if ( $store !== '' && is_dir( $folder ) && ( ! function_exists( 'posix_geteuid' ) || fileowner( $folder ) === posix_geteuid() ) ) {
             self::removeTree( $folder );
         }
-        wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
+        // 讀不到排程清單：選項也留著，下一個請求再清一次。停用外掛時沒有下一次，排程由 cancel() 處理。
+        if ( ! $leaving ) {
+            if ( YSCacheCatchUp::reloadSchedule() === false ) {
+                return;
+            }
+            wp_clear_scheduled_hook( self::OBSERVATION_HOOK );
+        }
         foreach ( [ '_rev', '_state', '_secret', '_runtime', '_learned', '_stats', '' ] as $suffix ) {
             delete_option( 'ys_cache_guard' . $suffix );
         }

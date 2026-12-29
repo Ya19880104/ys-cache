@@ -190,10 +190,11 @@ final class YSCacheTagIndex {
         }
     }
 
-    /** 停用外掛：取消排程。 */
+    /** 停用外掛：取消排程。讀不到清單就留著（見 YSCacheCatchUp::reloadSchedule()）：外掛停用之後，時間到了什麼都不會做。 */
     public static function cancel(): void {
-        YSCacheCatchUp::reloadSchedule();
-        wp_clear_scheduled_hook( self::HOOK );
+        if ( YSCacheCatchUp::reloadSchedule() !== false ) {
+            wp_clear_scheduled_hook( self::HOOK );
+        }
     }
 
     /**

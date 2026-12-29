@@ -519,7 +519,7 @@ final class YSCacheImport
     /** 一分鐘後復原。切換要好幾秒，這段時間別的請求可能排入了工作：改清單之前都先重新讀取，讀不到就不寫（見 YSCacheCatchUp::reloadSchedule()）。 */
     private static function scheduleRecovery(): bool
     {
-        if (!YSCacheCatchUp::reloadSchedule() && !YSCacheCatchUp::reloadSchedule()) {
+        if (!YSCacheCatchUp::reloadSchedule()) {
             return false;
         }
         return wp_next_scheduled(self::RECOVERY_EVENT) || wp_schedule_single_event(time() + 60, self::RECOVERY_EVENT);
