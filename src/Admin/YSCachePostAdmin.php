@@ -64,7 +64,11 @@ final class YSCachePostAdmin {
         add_meta_box( self::METABOX_ID, 'YS CACHE', [ self::class, 'renderMetaBox' ], $postType, 'side', 'default' );
     }
 
-    public static function renderMetaBox( \WP_Post $post ): void {
+    /** 別的外掛可能把編輯畫面的 $post 換成別的東西：不是文章就不印。沒有印就沒有 nonce，存檔時原來的設定不變。 */
+    public static function renderMetaBox( $post, $box = null ): void {
+        if ( ! $post instanceof \WP_Post ) {
+            return;
+        }
         $checked = get_post_meta( (int) $post->ID, self::META_KEY, true ) === '1';
         wp_nonce_field( self::METABOX_NONCE . '_' . (int) $post->ID, self::METABOX_NONCE_FIELD );
         ?>

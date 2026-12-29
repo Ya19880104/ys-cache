@@ -57,7 +57,7 @@ final class YSCacheEarly {
         }
         // Polylang 的語言（language 分類）新增、修改或刪除時 polylang 選項不一定改變：副本裡記下的語言清單同樣過時，一樣清除。
         foreach ( [ 'created_term', 'edited_term', 'delete_term' ] as $hook ) {
-            add_action( $hook, static function ( $term, $termTaxonomy, $taxonomy ): void {
+            add_action( $hook, static function ( $term, $termTaxonomy = 0, $taxonomy = '' ): void {
                 if ( $taxonomy === 'language' ) {
                     self::invalidateSite( 'language ' . (int) $term );
                 }
@@ -93,7 +93,7 @@ final class YSCacheEarly {
                 self::$hiding[ (int) $id ] = self::translatedTargets( get_permalink( $post ) );
             }
         }, 10, 1 );
-        add_action( 'post_updated', static function ( $id, $after, $before ): void {
+        add_action( 'post_updated', static function ( $id, $after = null, $before = null ): void {
             if ( self::hasPage( $before ) && $after instanceof \WP_Post && $before->post_status === 'publish' &&
                 ( $after->post_status !== 'publish' || $after->post_password !== $before->post_password ) ) {
                 self::invalidateTranslatedUrl( get_permalink( $before ), self::$hiding[ (int) $id ] ?? null );
@@ -318,7 +318,7 @@ final class YSCacheEarly {
      * active_plugins 寫入之後：有外掛被移除（停用、靜默停用）時清掉語言建議紀錄。單純啟用或調整載入順序時保留，
      * 紀錄裡的外掛仍然啟用，清掉只會讓部分頁面不載入翻譯外掛的網站多改寫兩次 drop-in、多清兩次全站。
      */
-    public static function activePluginsChanged( $old, $new ): void {
+    public static function activePluginsChanged( $old, $new = [] ): void {
         if ( array_diff( array_filter( (array) $old, 'is_string' ), array_filter( (array) $new, 'is_string' ) ) !== [] ) {
             delete_option( self::LANGUAGES_OPTION );
         }

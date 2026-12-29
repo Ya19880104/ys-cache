@@ -159,7 +159,7 @@ final class YSCachePublicForms {
     }
 
     /** Fluent Forms 的短代碼要渲染了（其他外掛沒有代為輸出）：記下渲染期間觸發的掛鉤，到 remember() 為止。 */
-    public static function observeForm( $output, $tag ) {
+    public static function observeForm( $output, $tag = '' ) {
         if ( $output === false && $tag === 'fluentform' ) {
             add_action( 'all', [ self::class, 'observeHook' ] );
         }

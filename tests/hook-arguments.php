@@ -1,7 +1,8 @@
 <?php
 // 別的外掛掛在同一個篩選器上卻忘了回傳時，下一個函式收到的是 null；自己觸發 WordPress 動作的外掛也可能少給參數。函式的參數寫死型別時，
 // PHP 會丟 TypeError，整個畫面就停在那裡（0.2.0-beta.21 以前，某個外掛的設定頁因此在頁尾出錯，網站主收到錯誤通知信）。
-// 一、掛到 WordPress 上的每一個函式，參數都不寫型別。二、真的拿 null、false、陣列、物件呼叫，不出錯，而且原來的值照樣交回去。
+// 一、WordPress 會呼叫的每一個函式，參數都不寫型別，第二個以後都有預設值。二、真的拿 null、false、陣列、物件呼叫，不出錯，而且原來的值照樣
+// 交回去。
 
 namespace {
     if ( PHP_SAPI !== 'cli' ) {
@@ -92,10 +93,14 @@ namespace {
 
     $found = 0;
     $typed = [];
+    $needed = [];
     foreach ( $sources as $path => $source ) {
-        preg_match_all( '/\badd_(?:filter|action)\s*(\()/', $source, $calls, PREG_OFFSET_CAPTURE );
-        foreach ( $calls[1] as [ , $open ] ) {
+        preg_match_all( '/\b(add_filter|add_action|add_meta_box|register_(?:de)?activation_hook)\s*(\()/', $source, $calls, PREG_OFFSET_CAPTURE );
+        foreach ( $calls[2] as $index => [ , $open ] ) {
             $arguments = pieces( inside( $source, $open ) );
+            if ( $calls[1][ $index ][0] === 'add_meta_box' ) {
+                $arguments = [ $arguments[0], $arguments[2], '10', '2' ]; // 文章與這個方塊的資料。
+            }
             if ( count( $arguments ) < 2 || ( $arguments[3] ?? '1' ) === '0' ) {
                 continue; // add_filter( ...$hook )：清單裡的函式是匿名函式，下面另外看；accepted_args 為 0 時不會收到參數。
             }
@@ -121,9 +126,12 @@ namespace {
                 continue;
             }
             $found++;
-            foreach ( array_slice( pieces( $parameters ), 0, (int) ( $arguments[3] ?? 1 ) ) as $parameter ) {
+            foreach ( array_slice( pieces( $parameters ), 0, (int) ( $arguments[3] ?? 1 ) ) as $position => $parameter ) {
                 if ( ! preg_match( '/^&?\$\w+/', $parameter ) ) {
                     $typed[] = "$where $what: $parameter";
+                }
+                if ( $position > 0 && strpos( $parameter, '=' ) === false ) {
+                    $needed[] = "$where $what: $parameter";
                 }
             }
         }
@@ -132,6 +140,7 @@ namespace {
         throw new RuntimeException( "Only $found callbacks were read" );
     }
     expect_same( [], $typed, 'Functions that WordPress calls accept whatever the other plugins pass on' );
+    expect_same( [], $needed, 'Functions that WordPress calls do without the values that another plugin leaves out' );
 }
 
 /* 二、真的呼叫 */
@@ -183,6 +192,12 @@ namespace {
     function get_queried_object_id(): int { return 7; }
     function doing_filter( string $hook = '' ): bool { return true; }
     function remove_filter( string $hook, $callback, int $priority = 10 ): bool { return true; }
+    function get_post( $post = null ) { return null; }
+    function get_term( $term ) { return null; }
+    function get_taxonomy( $taxonomy ) { return false; }
+    function is_taxonomy_viewable( $taxonomy ): bool { return false; }
+    function get_option( string $option, $default = false ) { return $default; }
+    function is_wp_error( $value ): bool { return false; }
 
     $strange = [ 'null' => null, 'false' => false, 'an array' => [ 'x' ], 'an object' => new stdClass() ];
 
@@ -193,6 +208,11 @@ namespace {
         expect_same( $credit, $client->admin_footer_text( $value ), "The admin footer after another plugin returned $name" );
     }
     expect_same( 'Thank you | ' . $credit, $client->admin_footer_text( 'Thank you' ), 'The admin footer keeps the text of WordPress' );
+    $footer = new class() {
+        public function __toString(): string { return 'Shop footer'; }
+    };
+    expect_same( '2026 | ' . $credit, $client->admin_footer_text( 2026 ), 'The admin footer keeps a number' );
+    expect_same( 'Shop footer | ' . $credit, $client->admin_footer_text( $footer ), 'The admin footer keeps an object that can be used as text' );
 
     // 網頁：值不是文字時原樣交回去，不擷取、也不改寫。
     $cache = ( new ReflectionClass( \YangSheep\Cache\YSCache::class ) )->newInstanceWithoutConstructor();
@@ -215,6 +235,15 @@ namespace {
         foreach ( $strange as $name => $value ) {
             expect_same( $value, translate_page( static fn () => $busy->$method( $value ) ), "$method() at work, with $name" );
         }
+    }
+    // LiteSpeed 原本要存這一頁，但內容已經不是文字：除了原樣交回去，這一頁也不能讓 LiteSpeed 存起來。
+    foreach ( $strange + [ 'an object that can be used as text' => $footer ] as $name => $value ) {
+        $busy = ( new ReflectionClass( \YangSheep\Cache\YSCache::class ) )->newInstanceWithoutConstructor();
+        foreach ( [ 'liteSpeedHtml', 'liteSpeedCandidate' ] as $state ) {
+            ( new ReflectionProperty( $busy, $state ) )->setValue( $busy, true );
+        }
+        expect_same( $value, $busy->protectLiteSpeedBody( $value ), "A page for LiteSpeed with $name" );
+        expect_same( false, ( new ReflectionProperty( $busy, 'liteSpeedCandidate' ) )->getValue( $busy ), "LiteSpeed does not store a page with $name" );
     }
     // 可以當文字用的樣板物件：WordPress 照樣載入，這裡也照文字處理。
     $template = new class() {
@@ -251,6 +280,24 @@ namespace {
         \YangSheep\Cache\Admin\YSCachePostAdmin::addMetaBox( $value );
         \YangSheep\Cache\Admin\YSCachePostAdmin::saveMetaBox( $value );
         \YangSheep\Cache\Admin\YSCacheAdminBar::menu( $value );
+    }
+    // 傳統編輯畫面：別的外掛把 $post 換成資料庫的一列或弄丟了，這個方塊就不印，編輯畫面照樣開得起來。
+    foreach ( $strange as $name => $value ) {
+        ob_start();
+        \YangSheep\Cache\Admin\YSCachePostAdmin::renderMetaBox( $value );
+        expect_same( '', ob_get_clean(), "The box on the edit screen with $name" );
+    }
+    // 自己改了文章、分類或留言的外掛，補觸發 WordPress 的動作時常常只給編號。
+    $invalidation = new \YangSheep\Cache\YSCacheInvalidation( static function (): void {} );
+    foreach ( [
+        'postUpdating', 'postSaved', 'postStatusChanged', 'postDeleting', 'attachmentDeleting', 'attachmentUpdated', 'postMetaDeleting', 'postMetaAdded',
+        'postMetaChanged', 'termChanged', 'termEdited', 'termCreating', 'termRelationshipChanging', 'termDeleting', 'termRelationshipChanged',
+        'termMetaChanged', 'commentSaved', 'commentStatusChanged', 'baseSlugsSaved', 'ysCartProductSaved',
+    ] as $method ) {
+        $invalidation->$method( 7 );
+    }
+    foreach ( $strange as $name => $value ) {
+        expect_same( $value, $invalidation->fluentFormsRequest( $value ), "rest_request_after_callbacks with $name and nothing else" );
     }
     echo "Functions called by WordPress: $found callbacks read, passed.\n";
 }

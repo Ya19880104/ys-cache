@@ -847,7 +847,7 @@ namespace {
     $installed = $active = [];
     verify(!YSCacheImport::sourceActive(), 'no cache plugin to switch from');
     $main = (string) file_get_contents(dirname(__DIR__) . '/ys-cache.php');
-    verify(preg_match('~register_activation_hook\( __FILE__, static function \( bool \$network \): void \{[^}]*\}\s*[^}]*\\\\YangSheep\\\\Cache\\\\YSCache::activate\(\);\s*\} \);~', $main) === 1,
+    verify(preg_match('~register_activation_hook\( __FILE__, static function \( \$network = false \): void \{[^}]*\}\s*[^}]*\\\\YangSheep\\\\Cache\\\\YSCache::activate\(\);\s*\} \);~', $main) === 1,
         'the activation hook calls YSCache::activate() (tests/activation.php)');
 
     // 以 WP-CLI 啟用（沒有登入的使用者）：命令列本來就能停用外掛，照樣自動移轉。放在最後：WP_CLI 常數定義後無法取消。

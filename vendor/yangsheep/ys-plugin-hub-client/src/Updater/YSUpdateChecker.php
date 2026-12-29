@@ -127,7 +127,7 @@ class YSUpdateChecker {
      * @param object             $args   查詢參數
      * @return false|object
      */
-    public static function plugins_api_filter( $result, $action, $args ) {
+    public static function plugins_api_filter( $result, $action = '', $args = null ) {
         if ( 'plugin_information' !== $action ) {
             return $result;
         }

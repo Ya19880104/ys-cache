@@ -181,8 +181,9 @@ final class YSPluginHubClient {
      * @return string
      */
     public function admin_footer_text( $text ): string {
+        $text   = is_scalar( $text ) || $text instanceof \Stringable ? (string) $text : '';
         $credit = self::developer_credit_html( 'footer' );
-        return is_string( $text ) && '' !== $text ? $text . ' | ' . $credit : $credit;
+        return '' !== $text ? $text . ' | ' . $credit : $credit;
     }
 
     /**

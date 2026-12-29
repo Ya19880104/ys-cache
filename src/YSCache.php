@@ -142,7 +142,7 @@ final class YSCache {
         ( new YSCacheInvalidation( [ $this, 'invalidateOnChange' ], [ $this, 'invalidateStockOnChange' ], [ YSCacheTagIndex::class, 'changed' ], [ self::class, 'alwaysPurgePaths' ], [ self::class, 'ownAddress' ] ) )->register();
         // 「不要快取這個頁面」可能在後台以外勾選（YS MCP、命令列、其他外掛）：每個請求都要清掉那一頁。別的欄位不載入後台的類別。
         foreach ( [ 'added_post_meta', 'updated_post_meta' ] as $hook ) {
-            add_action( $hook, static function ( $metaId, $postId, $key, $value = null ): void {
+            add_action( $hook, static function ( $metaId, $postId = 0, $key = '', $value = null ): void {
                 // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCachePostAdmin，網站的存檔不能因此中斷。
                 if ( $key === self::NEVER_CACHE_META && is_callable( [ YSCachePostAdmin::class, 'marked' ] ) ) {
                     YSCachePostAdmin::marked( $metaId, $postId, $key, $value );
@@ -1849,7 +1849,11 @@ final class YSCache {
     }
 
     public function protectLiteSpeedBody( $html ) {
-        if ( ! is_string( $html ) || ! $this->liteSpeedHtml ) {
+        if ( ! $this->liteSpeedHtml ) {
+            return $html;
+        }
+        if ( ! is_string( $html ) ) { // 別的外掛把整頁內容換掉了：這一頁不存。
+            $this->excludeLiteSpeedResponse();
             return $html;
         }
         $status = http_response_code();
@@ -2827,7 +2831,7 @@ final class YSCache {
      * 清除這個網址：渲染期間清除過的頁面不會寫入，也不會交給外層快取（requestGenerationUnchanged()），先前寫入的副本（翻譯服務故障時、
      * 另一種裝置）一起清掉。與內容變更無關，不受「自動清除」設定影響，也不通知預載：這個網址之後只會轉址。
      */
-    public function slugsTranslated( $information, $translated ): void {
+    public function slugsTranslated( $information, $translated = null ): void {
         if ( YSCacheIntegrations::addressTranslated( $information, $translated ) ) {
             YSCacheSettingsRepo::invalidatePage( self::requestPath(), false );
         }

@@ -1691,7 +1691,7 @@ final class YSCacheInvalidation {
      * 更新寫入資料庫前：網址即將改變、改日期或作者，或文章即將下架時，記下變更前的網址與所屬分類；也記下上一篇／下一篇的位置
      * （adjacentCapture()）。
      */
-    public function postUpdating( $postId, $data ): void {
+    public function postUpdating( $postId, $data = null ): void {
         $before = get_post( (int) $postId );
         if ( ! $before instanceof \WP_Post || ! is_array( $data ) || ! $this->publicPost( $before ) || ! $this->ownAddress( $before ) ) {
             return;
@@ -1730,7 +1730,7 @@ final class YSCacheInvalidation {
         return get_permalink( $changed ) !== get_permalink( $post );
     }
 
-    public function postSaved( $id, $post, $update = false, $before = null ): void {
+    public function postSaved( $id, $post = null, $update = false, $before = null ): void {
         if ( ! $post instanceof \WP_Post ) {
             return;
         }
@@ -1775,7 +1775,7 @@ final class YSCacheInvalidation {
         $this->postChanged( $post, $what );
     }
 
-    public function postStatusChanged( $new, $old, $post ): void {
+    public function postStatusChanged( $new, $old = '', $post = null ): void {
         if ( ! $post instanceof \WP_Post || $new === $old ) {
             return;
         }
@@ -1938,7 +1938,7 @@ final class YSCacheInvalidation {
      * 新增的 meta。WooCommerce 第一次儲存缺少某些欄位的商品或變體時會補寫空值（例如 11.3 以前，每個沒有自己圖片的變體第一次因訂單
      * 扣庫存時補寫 _thumbnail_id = 0）：有沒有這一列，頁面都相同，不清除。價格的 0 是免費，不算空值。把圖片拿掉是更新或刪除。
      */
-    public function postMetaAdded( $metaId, $postId, $key, $value = null ): void {
+    public function postMetaAdded( $metaId, $postId = 0, $key = '', $value = null ): void {
         $empty = $value === '' || $value === [] || ( is_numeric( $value ) && (float) $value === 0.0 && ! in_array( $key, self::PRODUCT_PRICES, true ) );
         if ( ! $empty || ! ( in_array( $key, self::RENDERED_POST_META, true ) || self::seoMeta( (string) $key ) ) ) {
             $this->postMetaChanged( $metaId, $postId, $key, $value, true );
@@ -1949,7 +1949,7 @@ final class YSCacheInvalidation {
      * WooCommerce 同步可變與組合商品的價格時，先刪除全部 _price 再逐筆加回，每次儲存商品或它的變體都做一次：記下原本的，changedTags() 再看
      * 有沒有不同。
      */
-    public function postMetaDeleting( $metaIds, $postId, $key ): void {
+    public function postMetaDeleting( $metaIds, $postId = 0, $key = '' ): void {
         $post = $key === '_price' ? get_post( (int) $postId ) : null;
         if ( $post instanceof \WP_Post && $post->post_type === 'product' ) {
             $this->pricesBefore[ (int) $post->ID ] ??= self::prices( (int) $post->ID );
@@ -1984,7 +1984,7 @@ final class YSCacheInvalidation {
         return $key === '_product_attributes' ? self::CONTENT : self::SHOWN;
     }
 
-    public function postMetaChanged( $metaId, $postId, $key, $value = null, bool $added = false ): void {
+    public function postMetaChanged( $metaId, $postId = 0, $key = '', $value = null, bool $added = false ): void {
         $postId = (int) $postId;
         $key = (string) $key;
         if ( $postId <= 0 ) {
@@ -2182,7 +2182,7 @@ final class YSCacheInvalidation {
      * - 其他欄位：清整站，商品卡片、組合與嵌入的按鈕都可能印著它。沒有列出欄位時也一樣：匯入檔改了規格的價格、庫存或啟用，
      *   YS CART 補發一次存檔，只說是哪件商品。
      */
-    public function ysCartProductSaved( $productId, $changes, $update ): void {
+    public function ysCartProductSaved( $productId, $changes = [], $update = false ): void {
         $fields = is_array( $changes ) ? array_diff( array_keys( $changes ), [ 'updated_at' ] ) : [];
         if ( ! $update || $fields === [] || array_diff( $fields, [ 'stock_qty', 'stock_reserved', 'low_stock_threshold' ] ) ) {
             $this->mark( (string) (int) $productId );
@@ -2260,7 +2260,7 @@ final class YSCacheInvalidation {
     }
 
     /** 分類名稱會出現在選單、麵包屑與篩選器，新增、編輯或刪除時清除全站。 */
-    public function termChanged( $termId, $taxonomyId, $taxonomy ): void {
+    public function termChanged( $termId, $taxonomyId = 0, $taxonomy = '' ): void {
         // woodmart_slider、slide-page：WoodMart 與 Avada 的一組投影片，寬高、箭頭等設定存在詞彙裡，任何頁面都可能放著它。
         if ( is_string( $taxonomy ) && ( is_taxonomy_viewable( $taxonomy ) || in_array( $taxonomy, [ 'product_visibility', 'woodmart_slider', 'slide-page' ], true ) ) ) {
             $this->mark( $taxonomy . ' ' . (int) $termId );
@@ -2277,7 +2277,7 @@ final class YSCacheInvalidation {
      * 詞彙改名、改代稱或說明：與新增、刪除相同，另外 WooCommerce 屬性詞彙沒有彙整頁時也清除全站——它的名稱出現在用到它的商品頁
      *（其他資訊、變化選單）與商店、分類頁的屬性篩選。新增的值還沒有商品，刪除時由分類關係清除用到它的商品，所以只有編輯要這樣做。
      */
-    public function termEdited( $termId, $taxonomyId, $taxonomy ): void {
+    public function termEdited( $termId, $taxonomyId = 0, $taxonomy = '' ): void {
         if ( is_string( $taxonomy ) && str_starts_with( $taxonomy, 'pa_' ) ) {
             $this->mark( $taxonomy . ' ' . (int) $termId );
             return;
@@ -2298,7 +2298,7 @@ final class YSCacheInvalidation {
      *（缺貨、補貨時改變）兩者皆否，照舊只當庫存變更處理。只記公開而且有自己網址的內容：清空回收桶、自動刪除回收桶、
      * 大量建立草稿不會因此清除全站。這次請求已確定清除全站時不再計算；超過 MAX_URLS 篇（批次編輯、匯入）時改為清除全站。
      */
-    public function termRelationshipChanging( $postId, $taxonomyIds, $taxonomy ): void {
+    public function termRelationshipChanging( $postId, $taxonomyIds = [], $taxonomy = '' ): void {
         $id = (int) $postId;
         if ( $taxonomy === 'language' ) {
             $this->languageChanging( $id );
@@ -2361,7 +2361,7 @@ final class YSCacheInvalidation {
      * 刪除可公開瀏覽的分類（delete_term 會清除全站）：在 WordPress 逐篇改指派分類之前就標記。每種分類法都記下 ID：
      * wp_delete_term() 接著逐筆刪除它的 term meta，刪掉的 order 不是排序改變（見 termMetaChanged()）。
      */
-    public function termDeleting( $term, $taxonomy ): void {
+    public function termDeleting( $term, $taxonomy = '' ): void {
         $this->orderSkip[ (int) $term ] = true;
         if ( is_string( $taxonomy ) && is_taxonomy_viewable( $taxonomy ) ) {
             $this->mark( $taxonomy . ' ' . (int) $term );
@@ -2369,7 +2369,7 @@ final class YSCacheInvalidation {
     }
 
     /** 文章加入或移出分類：清除文章本身的相關網址，加上異動的分類彙整。 */
-    public function termRelationshipChanged( $postId, $taxonomyIds, $taxonomy ): void {
+    public function termRelationshipChanged( $postId, $taxonomyIds = [], $taxonomy = '' ): void {
         $post = get_post( (int) $postId );
         $type = is_string( $taxonomy ) ? get_taxonomy( $taxonomy ) : false;
         if ( ! ( $post instanceof \WP_Post ) || ! $type || ! in_array( $post->post_type, (array) $type->object_type, true ) ) {
@@ -2422,7 +2422,7 @@ final class YSCacheInvalidation {
      * 分類縮圖等會顯示的 term meta：清除該分類（含上層）、首頁與商店頁。SEO 外掛的分類欄位只出現在分類頁自己的頁首：只清該分類
      * （含上層）。Polylang 的字串翻譯與 WooCommerce 商品分類、品牌、屬性詞彙的排序出現在每一頁：清除全站。
      */
-    public function termMetaChanged( $metaId, $termId, $key ): void {
+    public function termMetaChanged( $metaId, $termId = 0, $key = '' ): void {
         if ( $key === self::POLYLANG_STRINGS ) {
             $this->mark( $key );
             return;
@@ -2459,13 +2459,13 @@ final class YSCacheInvalidation {
         }
     }
 
-    public function commentStatusChanged( $new, $old, $comment ): void {
+    public function commentStatusChanged( $new, $old = '', $comment = null ): void {
         if ( $comment instanceof \WP_Comment && $new !== $old && in_array( 'approved', [ $new, $old ], true ) ) {
             $this->publicCommentChanged( $comment );
         }
     }
 
-    public function commentSaved( $id, $comment ): void {
+    public function commentSaved( $id, $comment = null ): void {
         if ( $comment instanceof \WP_Comment && (string) $comment->comment_approved === '1' ) {
             $this->publicCommentChanged( $comment );
         }
@@ -2683,15 +2683,15 @@ final class YSCacheInvalidation {
      * 自動翻譯在翻譯後的標籤與商品分類彙整頁每次渲染都再存一次，多存一筆以翻譯後的 slug 為原文的資料，讀取時又被它自己的篩選器濾掉：
      * 網站讀到的值（$old 也是這樣讀到的）沒有變就不清除，否則每次有人開這些頁面都會清掉全站。
      */
-    public function baseSlugsSaved( $old, $new, $option ): void {
+    public function baseSlugsSaved( $old, $new = null, $option = '' ): void {
         if ( get_option( $option ) !== $old ) {
             $this->mark();
         }
     }
 
     /** Fluent Forms 停用表單、改名、存自訂 CSS 時沒有掛鉤，從它的 REST API 請求判斷；權限由它自己檢查，被拒絕的請求不算。 */
-    public function fluentFormsRequest( $response, $handler, $request ) {
-        if ( ! is_wp_error( $response ) && ( ! $response instanceof \WP_HTTP_Response || $response->get_status() < 400 )
+    public function fluentFormsRequest( $response, $handler = null, $request = null ) {
+        if ( $request instanceof \WP_REST_Request && ! is_wp_error( $response ) && ( ! $response instanceof \WP_HTTP_Response || $response->get_status() < 400 )
             && in_array( $request->get_method(), [ 'POST', 'PUT', 'PATCH', 'DELETE' ], true ) && preg_match( self::FLUENT_FORM_ROUTES, $request->get_route() ) ) {
             $this->mark( $request->get_route() );
         }
