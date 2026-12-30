@@ -131,6 +131,9 @@ namespace {
         $found = Dropin::inspect();
         expect_same( [ 'active', $label ], [ $found['status'], $found['plugin'] ], 'In use by an active plugin: ' . $label );
         expect_same( false, Dropin::clearLeftover(), 'and not touched' );
+        // 外掛標頭的名稱改過（白牌）：以資料夾認出來。
+        site( $code, [ $plugin ], [ 'Company speed' ] );
+        expect_same( 'active', Dropin::inspect()['status'], 'A renamed plugin: ' . $label );
         // 資料夾改過名稱：以外掛標頭的名稱認出來。
         site( $code, [ 'renamed-folder/main.php' ], [ $label . ' Pro' ] );
         expect_same( 'active', Dropin::inspect()['status'], 'A renamed plugin folder: ' . $label );
@@ -140,8 +143,12 @@ namespace {
         expect_same( [ false, [ Dropin::REMOVED => $label ], [ [ 'advanced-cache.php', true ] ] ], [ is_file( FILE ), $GLOBALS['transients'], $GLOBALS['invalidated'] ], 'The file is gone and the screen can say so: ' . $label );
     }
 
-    // mu-plugins 裡的快取外掛每個請求都會載入，不在啟用清單。
     [ $breeze ] = $files['Breeze'];
+    // 內容像某個快取外掛的，但載入的是另一個啟用中外掛的程式（從它分出來的外掛）：是那個外掛在用。
+    site( $breeze . "include WP_CONTENT_DIR . '/plugins/company-cache/cache.php';\n", [ 'company-cache/main.php' ] );
+    expect_same( [ 'active', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'A fork that kept the mark of the original' );
+
+    // mu-plugins 裡的快取外掛每個請求都會載入，不在啟用清單。
     site( $breeze );
     $GLOBALS['must_use'] = [ 'loader.php' => [ 'Name' => 'Breeze' ] ];
     expect_same( 'active', Dropin::inspect()['status'], 'A must-use plugin by name' );
