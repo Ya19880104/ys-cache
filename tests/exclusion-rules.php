@@ -107,8 +107,9 @@ foreach ( [ [ 'regex:^/private$', '/private/', true ], [ 'regex:^/private$', '/p
     [ 'regex:^/a$', '/', false ], [ 'regex:^/$', '/', true ], [ 'regex:^/$', '/a/', false ] ] as [ $rule, $path, $expected ] ) {
     expect_same( [ $expected, $expected, $expected ], excludes( $rule, $path ), $rule . ' on ' . $path );
 }
+expect_same( [ false, false ], [ YSCacheEarlyRequest::pathListed( [ 'regex:^$' ], '/' ), YSCachePreload::excluded( 'regex:^$', '/' ) ], 'The front page is never compared as an empty text' );
 // 沒有 * 的規則是文字：不分大小寫，結尾斜線可有可無，中文與編碼過的寫法相同；正規式的符號沒有特別的意思。
-foreach ( [ [ '/about', '/ABOUT/', true ], [ '/about', '/about', true ], [ '/about/', '/about', false ], [ '/about', '/about/team/', false ], [ '/about', '/', false ], [ '/', '/', true ], [ '/a.b', '/axb/', false ],
+foreach ( [ [ '/about', '/ABOUT/', true ], [ '/about', '/about', true ], [ '/about/', '/ABOUT/', true ], [ '/about/', '/about', false ], [ '/about', '/about/team/', false ], [ '/about', '/', false ], [ '/', '/', true ], [ '/a.b', '/axb/', false ],
     [ '/手工皂/', '/%e6%89%8b%e5%b7%a5%e7%9a%82/', true ], [ '/shop/*', '/shop', true ], [ '/shop/*', '/shop/a/b/', true ], [ '*/feed/', '/a/feed/', true ] ] as [ $rule, $path, $expected ] ) {
     expect_same( [ $expected, $expected, $expected ], excludes( $rule, $path ), $rule . ' on ' . $path );
 }

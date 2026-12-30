@@ -433,7 +433,13 @@ namespace {
     fixture();
     $transients = [];
     $keeps_file = true;
+    // 這個請求開始時 WordPress 已經載入它的主程式：停用之後不再算是使用中。
+    mkdir(WP_PLUGIN_DIR . '/wp-rocket-stable');
+    file_put_contents(WP_PLUGIN_DIR . '/' . SOURCE_PLUGIN_FILE, '<?php');
+    include WP_PLUGIN_DIR . '/' . SOURCE_PLUGIN_FILE;
     $result = YSCacheImport::migrate();
+    unlink(WP_PLUGIN_DIR . '/' . SOURCE_PLUGIN_FILE);
+    rmdir(WP_PLUGIN_DIR . '/wp-rocket-stable');
     $keeps_file = false;
     verify(!is_wp_error($result) && !is_file(ABSPATH . 'advanced-cache.php') && $transients === ['ys_cache_removed_dropin' => 'WP Rocket'], 'a source plugin that leaves its own file behind');
 

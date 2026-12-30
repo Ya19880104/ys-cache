@@ -216,7 +216,7 @@ final class YSCacheEarlyRequest {
         if ( $header !== '' && ( $patterns !== [] || preg_grep( '~[.\[ ]~', array_filter( $deny, 'is_string' ) ) ) ) {
             foreach ( explode( ';', $header ) as $pair ) {
                 $name = ltrim( explode( '=', $pair, 2 )[0], " \t\n\r\v\f" );
-                if ( strpbrk( $name, '.[ ' ) !== false && ! isset( $allowed[ self::cookieKey( $name ) ] ) && ( self::matches( $name, $deny ) || self::matchesPattern( $name, $patterns ) ) ) {
+                if ( strpbrk( $name, '.[ ' ) !== false && ( self::matches( $name, $deny ) || self::matchesPattern( $name, $patterns ) ) ) {
                     return 'cookie';
                 }
             }

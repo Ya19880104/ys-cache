@@ -358,6 +358,8 @@ namespace {
     expect_same( [ true, [] ], $maintained( OWN, $new ), 'An unknown file waits for the administrator' );
     expect_same( [ true, [] ], $maintained( LEFT, $new + [ 'active' => [ 'breeze/breeze.php' ] ] ), 'The file of an active plugin stays' );
     expect_same( [ false, [] ], $maintained( null, $new + [ 'blocking' => 'wp-super-cache' ] ), 'Another page cache is not replaced' );
+    expect_same( [ false, [] ], $maintained( LEFT, $new + [ 'blocking' => 'wp-super-cache' ] ), 'also when the file of a third one was in the way' );
+    expect_same( [ false, [] ], $maintained( LEFT, $new + [ 'source' => 'wp-rocket/wp-rocket.php' ] ), 'nor WP Rocket' );
     expect_same( [ false, [] ], $maintained( null, $new + [ 'source' => 'wp-rocket/wp-rocket.php' ] ), 'WP Rocket is switched by the import, not here' );
     expect_same( [ true, [] ], $maintained( LEFT, [ 'settings' => [ 'enabled' => false ] ] ), 'A cache that the administrator turned off needs nothing' );
     expect_same( [ true, [] ], $maintained( LEFT, [ 'settings' => null ] ), 'Settings that cannot be read' );
@@ -384,6 +386,7 @@ namespace {
     Takeover::deactivated( 'breeze/breeze.php' );
     Takeover::maintain();
     expect_same( [ false, [ 'enable' ] ], [ is_file( FILE ), $GLOBALS['log'] ], 'Deactivating it on purpose right after an update does not have to wait' );
+    expect_same( [ false, [ 'enable' ] ], $maintained( LEFT, $new + [ 'active' => [ 'hello/hello.php' ], 'transients' => [ 'ys_cache_updating_plugin' => 'hello/hello.php' ] ] ), 'A plugin that is active again after its update is no reason to wait' );
     foreach ( [ [ true, [ 'plugin' => 'hello/hello.php' ] ], [ true, [ 'theme' => 'x' ] ], [ true, null ], [ new WP_Error( 'x', 'x' ), $plugin ], [ true, [ 'plugin' => [ 'x' ] ] ] ] as [ $answer, $extra ] ) {
         site( null, [ 'active' => [ 'breeze/breeze.php' ] ] );
         expect_same( [ $answer, [] ], [ Takeover::updating( $answer, $extra ), $GLOBALS['transients'] ], 'Not the update of an active plugin' );
@@ -415,6 +418,9 @@ namespace {
     }
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php' ] ), 'WP Rocket is only installed, nobody tried to import it' );
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => 'idle' ] ] ), 'An attempt without a source plugin' );
+    // 在設定頁存成開啟（YSCache::save()）：看過說明、自己加過排除規則，不必再問。
+    expect_same( [ false, [ 'enable' ] ], $maintained( null, [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ], 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => 'error', 'message' => 'x' ] ] ),
+        'An administrator who saved the settings meanwhile has decided' );
 
     // 同時進行的匯入剛存好設定：重新讀一次，不用稍早讀到的舊設定蓋掉它。
     expect_same( [ false, [] ], $maintained( null, $resume + [ 'fresh' => [ 'enabled' => true, 'exclude_paths' => '/member/*' ] ] ), 'An import that just finished in another request' );
