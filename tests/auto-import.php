@@ -1072,7 +1072,7 @@ namespace {
         $installed = [FP_FILE => ['Name' => 'FlyingPress'], SOURCE_PLUGIN_FILE => ['Name' => 'WP Rocket']];
         $settings = $options;
         $options = [];
-        verify(is_wp_error(YSCacheImport::migrate()) && YSCacheImport::lastResult()['state'] === 'error' && YSCacheImport::lastResult()['plugin'] === $source, 'the failed import says which plugin it was about: ' . $source);
+        verify(is_wp_error(YSCacheImport::migrate()) && YSCacheImport::lastResult()['state'] === 'error' && YSCacheImport::lastResult()['plugin'] === $installed[$source]['Name'], 'the failed import says which plugin it was about: ' . $source);
         $options = $settings;
         verify(YSCacheImport::findSourcePlugin() === $source, 'the active one');
         $active = [CORE_FILE];
@@ -1080,13 +1080,34 @@ namespace {
         $active = [CORE_FILE, FP_FILE];
         verify(YSCacheImport::findSourcePlugin() === FP_FILE, 'an active one comes first');
         $active = [CORE_FILE];
+        // 以 FTP 改了資料夾的名稱（停用外掛常用的做法）：還是同一個外掛。
+        $renamed = 'off-' . $source;
+        $installed = [FP_FILE => ['Name' => 'FlyingPress'], SOURCE_PLUGIN_FILE => ['Name' => 'WP Rocket'], $renamed => $installed[$source]];
+        unset($installed[$source]);
+        verify(YSCacheImport::findSourcePlugin() === $renamed, 'its folder was renamed: ' . $source);
+        $installed = [FP_FILE => ['Name' => 'FlyingPress'], SOURCE_PLUGIN_FILE => ['Name' => 'WP Rocket']];
         $old = YSCacheImport::lastResult();
         unset($old['plugin']);
         YSCacheMigrationState::write('result', $old);
         verify(YSCacheImport::findSourcePlugin() === FP_FILE, 'a record of beta.24');
-        YSCacheMigrationState::write('result', ['plugin' => 'gone/gone.php'] + $old);
+        YSCacheMigrationState::write('result', ['plugin' => 'Gone'] + $old);
         verify(YSCacheImport::findSourcePlugin() === FP_FILE, 'a plugin that is gone');
         YSCacheMigrationState::delete('result');
+    }
+
+    // 停用來源外掛之後才失敗的：還原時也記得是它。它的檔案不見了就不寫是哪一個，照樣等網站管理員決定。
+    foreach (['WP Rocket' => true, '' => false] as $name => $there) {
+        fixture();
+        $installed = [FP_FILE => ['Name' => 'FlyingPress'], SOURCE_PLUGIN_FILE => ['Name' => 'WP Rocket']];
+        $can_enable = false;
+        $result = YSCacheImport::migrate();
+        verify(is_wp_error($result) && $result->code === 'restore' && !is_plugin_active(SOURCE_PLUGIN_FILE) && YSCacheImport::lastResult()['state'] === 'restoring' && YSCacheImport::lastResult()['plugin'] === 'WP Rocket', 'the switch failed halfway');
+        fresh_request();
+        if (!$there) {
+            unset($installed[SOURCE_PLUGIN_FILE]);
+        }
+        YSCacheImport::recoverAutomatically();
+        verify(YSCacheImport::lastResult()['plugin'] === $name, 'recovery keeps the name: ' . json_encode(YSCacheImport::lastResult()));
     }
 
     // YS CACHE 用過之後才停用（YSCache::disable()）：先前沒有成功的匯入不再算數。還在還原的、成功的與別的紀錄都留著。

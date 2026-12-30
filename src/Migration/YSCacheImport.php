@@ -62,11 +62,11 @@ final class YSCacheImport
                 if (is_plugin_active($file)) {
                     return $file;
                 }
-                $inactive[] = $file;
+                $inactive[$file] = $headers['Name'];
             }
         }
-        $last = count($inactive) > 1 ? self::lastResult()['plugin'] ?? '' : '';
-        return in_array($last, $inactive, true) ? $last : $inactive[0] ?? '';
+        $last = count($inactive) > 1 ? array_search(self::lastResult()['plugin'] ?? '', $inactive, true) : false;
+        return $last === false ? (string) array_key_first($inactive) : $last;
     }
 
     /** 網站上有啟用中、能自動移轉的快取外掛（WP Rocket 或 FlyingPress）。 */
@@ -254,7 +254,9 @@ final class YSCacheImport
 
     private static function remember(array|WP_Error $result, string $success): bool
     {
-        $plugin = YSCacheMigrationState::read('restore')['plugin'] ?? self::findSourcePlugin();
+        // 記名稱，不記檔案：以 FTP 改了資料夾的名稱（停用外掛常用的做法），還是同一個外掛。
+        $source = self::findSourcePlugin();
+        $plugin = (string) (get_plugins()[YSCacheMigrationState::read('restore')['plugin'] ?? $source]['Name'] ?? '');
         if (is_wp_error($result)) {
             $states = ['source_plugin' => 'idle', 'restore' => 'restoring'];
             return YSCacheMigrationState::write('result', [

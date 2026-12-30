@@ -231,7 +231,7 @@ namespace {
 
     function get_plugins(): array {
         return [ 'wp-rocket/wp-rocket.php' => [ 'Name' => 'WP Rocket' ], 'breeze/breeze.php' => [ 'Name' => 'Breeze' ], 'wp-super-cache/wp-cache.php' => [ 'Name' => 'WP Super Cache' ],
-            'wp-rocket-stable/wp-rocket.php' => [ 'Name' => 'WP Rocket' ] ];
+            'wp-rocket-stable/wp-rocket.php' => [ 'Name' => 'WP Rocket' ], 'wp-rocket-off/wp-rocket.php' => [ 'Name' => 'WP Rocket' ], 'flying-press/flying-press.php' => [ 'Name' => 'FlyingPress' ] ];
     }
 
     function get_mu_plugins(): array {
@@ -665,16 +665,15 @@ namespace {
             }
         }
     }
-    // 裝著兩個可以匯入的，失敗的那一個已經刪除：不提出另一個很久沒用的設定，照沒有得匯入的處理。另一個啟用中的不一樣，它的規則是現在的。
-    $failed = static fn ( string $plugin, array $state = [] ): array => $state + $new + [ 'installed_source' => 'flying-press/flying-press.php', 'last' => [ 'state' => 'error', 'message' => 'x', 'plugin' => $plugin ] ];
-    foreach ( [ 'it is gone' => [ $failed( 'wp-rocket/wp-rocket.php' ), false ], 'it is there' => [ $failed( 'flying-press/flying-press.php' ), true ], 'written by beta.24' => [ $failed( '' ), true ],
-        'the other one is active' => [ $failed( 'wp-rocket/wp-rocket.php', [ 'source' => 'flying-press/flying-press.php', 'active' => [ 'flying-press/flying-press.php' ] ] ), true ] ] as $name => [ $state, $waits ] ) {
-        site( OWN, $state );
-        expect_same( $waits, Takeover::undecided( (array) $GLOBALS['settings'] ), 'The plugin whose import failed: ' . $name );
+    // 只要還裝著可以匯入的就等，不看先前失敗的是哪一個：FlyingPress 匯入失敗後刪除，接著用的 WP Rocket 停用了，它的規則一樣還沒有接手。
+    foreach ( [ 'WP Rocket', 'FlyingPress', '' ] as $failed ) {
+        foreach ( [ 'wp-rocket/wp-rocket.php' => true, 'wp-rocket-off/wp-rocket.php' => true, 'flying-press/flying-press.php' => true, '' => false ] as $installed => $waits ) {
+            $state = $new + [ 'installed_source' => $installed, 'last' => [ 'plugin' => $failed, 'state' => 'error', 'message' => 'x' ] ];
+            site( null, $state );
+            Takeover::maintain();
+            expect_same( [ $waits, $waits ? [] : [ 'enable' ] ], [ Takeover::undecided( (array) $GLOBALS['settings'] ), $GLOBALS['log'] ], 'The import of ' . $failed . ' failed, installed: ' . $installed );
+        }
     }
-    site( OWN, $failed( 'wp-rocket/wp-rocket.php' ) );
-    $html = shown();
-    expect_same( [ false, true, true ], [ str_contains( $html, 'were not imported yet' ), str_contains( $html, 'were never imported' ), str_contains( $html, 'Delete the file and use YS CACHE' ) ], 'The plugin whose import failed is gone' );
     // WP Rocket 還在運作時刪完接著匯入；加過排除規則、外掛已經刪除的直接開始：按鈕照原來的說法。
     foreach ( [ 'WP Rocket is active' => $new + [ 'source' => 'wp-rocket/wp-rocket.php', 'installed_source' => 'wp-rocket/wp-rocket.php' ], 'exclusions added' => [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ], 'installed_source' => 'wp-rocket/wp-rocket.php' ],
         'WP Rocket was deleted' => $new ] as $name => $state ) {

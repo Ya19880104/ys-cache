@@ -140,12 +140,11 @@ final class YSCacheTakeover {
     }
 
     /**
-     * 少了排除規則，那個外掛還裝著：可以再匯入一次，所以不自己開始，由網站管理員決定。沒有匯入成功的那一個已經刪除、只剩另一個停用中的，
-     * 不算：另一個的設定可能很久沒用了。beta.24 或更早的紀錄沒有寫是哪一個（plugin）。
+     * 少了排除規則，那個外掛還裝著：可以再匯入一次，所以不自己開始，由網站管理員決定。WP Rocket 與 FlyingPress 只要還裝著一個就等，不看先前
+     * 失敗的是哪一個：之後用過的可能是另一個，那時沒有紀錄。提出的是哪一個見 YSCacheImport::findSourcePlugin()。
      */
     public static function undecided( array $settings ): bool {
-        $source = self::rulesMissing( $settings ) ? YSCacheImport::findSourcePlugin() : '';
-        return $source !== '' && ( in_array( YSCacheImport::lastResult()['plugin'] ?? '', [ '', $source ], true ) || is_plugin_active( $source ) );
+        return self::rulesMissing( $settings ) && YSCacheImport::findSourcePlugin() !== '';
     }
 
     /** 網站管理員刪除 advanced-cache.php 之後不直接開始，先提出匯入。來源外掛還在運作的，刪完接著就匯入。 */
