@@ -634,10 +634,6 @@ msgstr "清除快取請求無法連線至供應商。"
 msgid "The request failed. Try again."
 msgstr "操作失敗，請重試。"
 
-#: src/Admin/YSCacheAdmin.php:128 templates/admin/settings.php:168
-msgid "A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again."
-msgstr "規則欄位超過 12000 位元組（中文約 4000 字），設定沒有儲存。請縮短後再存檔。"
-
 #: templates/admin/settings.php:353
 msgid "The server cache is disabled."
 msgstr "伺服器快取已停用。"
@@ -1146,12 +1142,6 @@ msgstr "請在獨立的 WordPress 網站執行匯入。"
 msgid "Settings imported. YS CACHE HTML caching is enabled."
 msgstr "設定已匯入，YS CACHE 的 HTML 快取已啟用。"
 
-#. translators: %s is a list of WP Rocket field names.
-#: src/Migration/YSCacheImport.php
-#, php-format
-msgid "Some exclusion rules could not be converted (%s). Use literal values, URL paths, or the (.*) wildcard format and try again."
-msgstr "部分排除規則無法轉換（%s）。請改用字面值、URL 路徑或 (.*) 萬用字元格式後重試。"
-
 #: src/Migration/YSCacheImport.php:314
 msgid "The import did not finish. The previous plugin state has been restored."
 msgstr "匯入未完成，已恢復匯入前的外掛啟用狀態。"
@@ -1659,59 +1649,17 @@ msgstr "不快取的裝置"
 msgid "Nothing was imported. Shorten the longer list, then try again."
 msgstr "沒有匯入任何設定。請縮短較長的那一份清單後重試。"
 
-#: src/Migration/YSCacheImport.php
-msgid "In WP Rocket, (.*) combines path rules. YS CACHE path rules use * instead."
-msgstr "WP Rocket 以 (.*) 合併路徑規則；YS CACHE 的路徑規則改用 *。"
-
-#: src/Migration/YSCacheImport.php
-msgid "YS CACHE cookie rules match name prefixes and User-Agent rules match part of the text, so one shorter rule can replace several."
-msgstr "YS CACHE 的 Cookie 規則比對名稱前綴、User-Agent 規則比對部分文字，一條較短的規則就能涵蓋好幾條。"
-
 #. translators: %s is a list of rules.
 #: src/Admin/YSCacheAdmin.php
 #, php-format
 msgid "Rules in “Do not preload these pages” with a query string were removed, because preload matches paths only and such a rule never matches a page: %s."
 msgstr "「不預載這些頁面」裡含查詢字串的規則已移除，因為預載只比對路徑，這種規則不會符合任何頁面：%s。"
 
-#. translators: %s is a list of rules.
-#: src/Admin/YSCacheAdmin.php
-#, php-format
-msgid "These rules in “Do not preload these pages” use syntax that is not supported, such as regular expressions or an address without https:, so they match no page. Rewrite them as paths with *, for example /blog/* instead of /blog/.+: %s."
-msgstr "「不預載這些頁面」的這些規則使用了不支援的語法（例如正規表示式，或沒有 https: 的網址），不會符合任何頁面。請改寫成含 * 的路徑，例如以 /blog/* 取代 /blog/.+：%s。"
-
 #. translators: 1: a sentence, 2: the sentence that follows it.
 #: src/Admin/YSCacheAdmin.php
 msgctxt "join two sentences"
 msgid "%1$s %2$s"
 msgstr "%1$s%2$s"
-
-#: src/Migration/YSCacheImport.php
-msgid "YS CACHE User-Agent rules match one continuous piece of text, so (.*) can only appear at the start or end."
-msgstr "YS CACHE 的 User-Agent 規則比對一段連續的文字，所以 (.*) 只能出現在開頭或結尾。"
-
-#. translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket, 6: size limit in bytes, 7: about how many Chinese characters fit.
-#: src/Migration/YSCacheImport.php
-#, php-format
-msgid "WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the %6$s-byte limit (about %7$s Chinese characters)."
-msgstr "WP Rocket「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組（YS CACHE 已有 %4$s 位元組，WP Rocket 加入 %5$s 位元組），超過 %6$s 位元組的上限（中文約 %7$s 字）。"
-
-#. translators: 1: number of preload exclusion rules that were not imported, 2: list of those rules (at most five).
-#: src/Migration/YSCacheImportSettings.php
-#, php-format
-msgid "%1$d preload exclusion could not be converted and was skipped: %2$s. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there."
-msgid_plural "%1$d preload exclusions could not be converted and were skipped: %2$s. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there."
-msgstr[0] "有 %1$d 條不預載規則無法轉換，已略過：%2$s。「不預載這些頁面」只比對路徑，以 * 為萬用字元（不支援查詢字串與其他正規表示式）。若仍需要，請照這個寫法改寫後加入該欄位。"
-
-#. translators: %d is the number of preload exclusion rules that did not fit.
-#: src/Migration/YSCacheImportSettings.php
-#, php-format
-msgid "%d preload exclusion did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *."
-msgid_plural "%d preload exclusions did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *."
-msgstr[0] "有 %d 條不預載規則放不進「不預載這些頁面」的 12,000 位元組上限（中文約 4,000 字），沒有匯入。若仍需要，請先縮短該清單（例如用 * 合併路徑）再加入。"
-
-#: templates/admin/settings.php
-msgid "One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: when permalinks end with a slash, /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded."
-msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* 也包括 /path 本身。從 WP Rocket 複製的規則在儲存時轉換：固定網址以斜線結尾時，/path/(.*) 存成 /path/*/，與 WP Rocket 一樣，/path 本身仍會預載。不支援查詢字串與其他正規表示式。訪客開啟這些頁面時仍會照常快取，只是不會提前產生。排除快取的頁面一律不預載。"
 
 #: templates/admin/settings.php
 msgid "While the early cache runs, the browser fetches a page when the pointer rests on its link or the link is pressed, so cached pages open almost instantly on click. Chrome and Edge use WordPress speculative loading; a mode or eagerness that another plugin or custom code sets for it is kept. Other browsers that support <link rel=\"prefetch\">, such as Firefox, and WordPress before 6.8 use a small script instead. Cart, checkout and account pages, the login page, the first 30 path rules under Exclusions, feeds, affiliate redirects such as /go/ and /refer/, and links with a query string are never prefetched. Logged-in users are not affected."
@@ -1971,21 +1919,6 @@ msgstr "Exclude Pages from Cache"
 #: src/Migration/YSCacheImport.php
 msgid "Bypass Cache for Cookies"
 msgstr "Bypass Cache for Cookies"
-
-#: src/Migration/YSCacheImport.php
-#, php-format
-msgid "Some FlyingPress exclusion rules could not be converted (%s). Use plain text without query strings, anchors, wildcards or regular expressions, and do not exclude the whole site. Then try again."
-msgstr "部分 FlyingPress 排除規則無法轉換（%s）。請改用一般文字，不含查詢字串、錨點、萬用字元或正規表示式，也不要排除整個網站，然後重試。"
-
-#: src/Migration/YSCacheImport.php
-#, php-format
-msgid "FlyingPress “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from FlyingPress), over the %6$s-byte limit (about %7$s Chinese characters)."
-msgstr "FlyingPress「%1$s」與 YS CACHE「%2$s」合併後共 %3$s 位元組（YS CACHE 已有 %4$s 位元組，FlyingPress 加入 %5$s 位元組），超過 %6$s 位元組的上限（中文約 %7$s 字）。"
-
-#: src/Migration/YSCacheImportSettings.php
-#, php-format
-msgid "YS CACHE matches cookie names from the start and with the same capital letters, while FlyingPress matched them anywhere in the name and ignored capital letters. Check these cookie rules: %s."
-msgstr "YS CACHE 從開頭比對 cookie 名稱，而且分大小寫；FlyingPress 比對名稱的任何位置，不分大小寫。請檢查這些 cookie 規則：%s。"
 
 #: src/Migration/YSCacheImportSettings.php
 #, php-format
@@ -2330,3 +2263,179 @@ msgstr "%1$s，從 %3$s 起共 %2$s 次"
 #: templates/admin/settings.php:532
 msgid "Latest purges of the whole site. After each one, every page is generated again. The cause is the name of a WordPress hook, followed by the option, post or term that changed."
 msgstr "最近幾次清除全站。每次清除之後，所有頁面都要重新產生。原因是 WordPress 掛鉤的名稱，後面是改變的選項、文章或分類。"
+
+#: src/Admin/YSCacheAdmin.php
+msgid "A rule list is too long, so the settings were not saved. Exclusion lists may have up to 48,000 bytes (about 16,000 Chinese characters), the others 12,000 bytes (about 4,000). Shorten the list and save again."
+msgstr "規則清單太長，設定沒有儲存。排除清單最多 48,000 位元組（約 16,000 個中文字），其他清單 12,000 位元組（約 4,000 個中文字）。請縮短清單後再儲存。"
+
+#. translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “%2$s” (%3$s) matches every visitor, so the settings were not saved. Remove or narrow that rule and save again."
+msgstr "「%2$s」第 %1$d 行（%3$s）符合每一位訪客，設定沒有儲存。請刪除或縮小這條規則後再儲存。"
+
+#. translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "Line %1$d of “%2$s” (%3$s) is not a valid regular expression, so the settings were not saved. Fix or remove that rule and save again."
+msgstr "「%2$s」第 %1$d 行（%3$s）不是有效的正規表示式，設定沒有儲存。請修正或刪除這條規則後再儲存。"
+
+#. translators: %s is a list of rules.
+#: src/Admin/YSCacheAdmin.php
+#, php-format
+msgid "These rules in “Do not preload these pages” use syntax that is not supported, such as an address without https: or a regular expression that does not start with regex:, so they match no page. Rewrite them as paths with *, or put regex: in front: %s."
+msgstr "「不預載這些頁面」裡的這些規則使用了不支援的寫法，例如沒有 https: 的網址，或沒有以 regex: 開頭的正規表示式，因此不符合任何頁面。請改寫成帶 * 的路徑，或在前面加上 regex:：%s。"
+
+#. translators: %s: name of an active plugin that wrote wp-content/advanced-cache.php.
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "wp-content/advanced-cache.php belongs to %s, which is active too, so nothing was changed. Keep only one page cache active, then try again."
+msgstr "wp-content/advanced-cache.php 屬於 %s，它也在啟用中，所以沒有做任何變更。請只保留一個頁面快取，再試一次。"
+
+#: src/Migration/YSCacheImport.php
+msgid "YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php, so nothing was changed. You can look at the file and delete it in the YS CACHE settings."
+msgstr "YS CACHE 認不出 wp-content/advanced-cache.php 是哪個外掛寫的，所以沒有做任何變更。你可以在 YS CACHE 設定頁查看這個檔案並刪除它。"
+
+#. translators: 1: name of the previous cache plugin, 2: field name in that plugin, 3: YS CACHE field name, 4: merged size in bytes, 5: bytes already in YS CACHE, 6: bytes added from the previous plugin, 7: the limit in bytes, 8: the limit in Chinese characters.
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "%1$s “%2$s” and YS CACHE “%3$s” would come to %4$s bytes together (%5$s bytes already in YS CACHE, %6$s bytes from %1$s), over the %7$s-byte limit (about %8$s Chinese characters)."
+msgstr "%1$s 的「%2$s」與 YS CACHE 的「%3$s」合起來會有 %4$s 位元組（YS CACHE 原有 %5$s 位元組，從 %1$s 加入 %6$s 位元組），超過 %7$s 位元組的上限（約 %8$s 個中文字）。"
+
+#. translators: 1: number of preload exclusion rules that were not imported, 2: list of those rules (at most five).
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%1$d preload exclusion was skipped because it matches no page or the whole site: %2$s. “Do not preload these pages” compares paths, without query strings or anchors. If you still need it, add a path rule there."
+msgid_plural "%1$d preload exclusions were skipped because they match no page or the whole site: %2$s. “Do not preload these pages” compares paths, without query strings or anchors. If you still need them, add path rules there."
+msgstr[0] "有 %1$d 條不預載規則不符合任何頁面，或會符合整個網站，已略過：%2$s。「不預載這些頁面」比對的是路徑，不含查詢字串與錨點。若仍需要，請在該欄位加入路徑規則。"
+
+#. translators: %d is the number of preload exclusion rules that did not fit within the size limit.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "%d preload exclusion did not fit within the 48,000-byte limit of “Do not preload these pages” (about 16,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *."
+msgid_plural "%d preload exclusions did not fit within the 48,000-byte limit of “Do not preload these pages” (about 16,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *."
+msgstr[0] "有 %d 條不預載規則超過「不預載這些頁面」48,000 位元組的上限（約 16,000 個中文字），沒有匯入。若仍需要，請先縮短該清單，例如用 * 合併路徑。"
+
+#. translators: %s: list of query parameter names.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "Pages with these parameters in the address are not cached, because FlyingPress excluded them: %s."
+msgstr "網址帶有這些參數的頁面不會快取，因為 FlyingPress 排除了它們：%s。"
+
+#. translators: %s: list of exclusion rules.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "These exclusion rules were not imported because they would keep the whole site, or every visitor, out of the cache: %s."
+msgstr "這些排除規則沒有匯入，因為它們會讓整個網站或每一位訪客都不使用快取：%s。"
+
+#. translators: %s: list of exclusion rules.
+#: src/Migration/YSCacheImportSettings.php
+#, php-format
+msgid "These exclusion rules were not imported because they match no page on this site or are not valid regular expressions: %s."
+msgstr "這些排除規則沒有匯入，因為它們不符合本站的任何頁面，或不是有效的正規表示式：%s。"
+
+#: templates/admin/settings.php
+msgid "One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: when permalinks end with a slash, /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. A line that starts with regex: is a regular expression for the whole path, such as regex:/(tag|author)/.+. Query strings are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded."
+msgstr "每行一個路徑，例如 /author/*。* 代表任意字元，/path/* 也包括 /path 本身。從 WP Rocket 複製的規則會在儲存時轉換：固定網址以斜線結尾時，/path/(.*) 會變成 /path/*/，和 WP Rocket 一樣，/path 本身仍會預載。以 regex: 開頭的一行是比對整個路徑的正規表示式，例如 regex:/(tag|author)/.+。不支援查詢字串。訪客開啟這些頁面時仍會快取，只是預載不再事先產生。排除快取的頁面本來就不會預載。"
+
+#. translators: %s: example rule.
+#: templates/admin/settings.php
+#, php-format
+msgid "A line that starts with regex: is a regular expression, such as %s. For a path it has to match the whole path. For a cookie name or User-Agent it can match any part. Letter case is ignored."
+msgstr "以 regex: 開頭的一行是正規表示式，例如 %s。用在路徑時必須符合整個路徑，用在 Cookie 名稱或 User-Agent 時符合其中一段即可。不分大小寫。"
+
+#. translators: %s: name of the cache plugin that left the file behind.
+#: src/Admin/YSCacheTakeover.php
+#, php-format
+msgid "YS CACHE deleted wp-content/advanced-cache.php, which %s had left behind."
+msgstr "YS CACHE 已刪除 %s 留下的 wp-content/advanced-cache.php。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "No other page cache is active any more, so YS CACHE turned on its HTML cache."
+msgstr "已經沒有其他頁面快取在運作，YS CACHE 已開啟 HTML 快取。"
+
+#. translators: %s: name of a cache plugin that is no longer active.
+#: src/Admin/YSCacheTakeover.php
+#, php-format
+msgid "%s is no longer active but left wp-content/advanced-cache.php behind. WordPress loads that file before every page, so YS CACHE cannot serve cached pages while it is there."
+msgstr "%s 已經停用，但留下了 wp-content/advanced-cache.php。WordPress 會在每個頁面之前先載入這個檔案，它還在的時候 YS CACHE 無法送出快取頁面。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php. WordPress loads that file before every page, so YS CACHE cannot serve cached pages while it is there."
+msgstr "YS CACHE 認不出 wp-content/advanced-cache.php 是哪個外掛寫的。WordPress 會在每個頁面之前先載入這個檔案，它還在的時候 YS CACHE 無法送出快取頁面。"
+
+#. translators: 1: file size, 2: date and time.
+#: src/Admin/YSCacheTakeover.php
+#, php-format
+msgid "Look at the file (%1$s, last changed %2$s)"
+msgstr "查看這個檔案（%1$s，最後修改於 %2$s）"
+
+#. translators: %s: name of the active cache plugin, WP Rocket or FlyingPress.
+#: src/Admin/YSCacheTakeover.php
+#, php-format
+msgid "%s is active, so YS CACHE does not serve or store pages. YS CACHE can import its settings, deactivate it and cache the pages instead. If that does not work, YS CACHE turns it back on."
+msgstr "%s 正在運作，所以 YS CACHE 不送出也不儲存頁面。YS CACHE 可以匯入它的設定、停用它，改由 YS CACHE 快取頁面；沒有成功時會重新啟用它。"
+
+#. translators: %s: why the last import failed.
+#: src/Admin/YSCacheTakeover.php
+#, php-format
+msgid "The last try did not succeed: %s"
+msgstr "上一次沒有成功：%s"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "Working…"
+msgstr "處理中…"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "Could not verify the result. Reload the page and check which plugins are active before you try again."
+msgstr "無法確認結果。請重新載入頁面，確認啟用中的外掛後再試一次。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "Delete wp-content/advanced-cache.php? YS CACHE does not keep a copy."
+msgstr "要刪除 wp-content/advanced-cache.php 嗎？YS CACHE 不會保留副本。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "Delete the file and use YS CACHE"
+msgstr "刪除這個檔案並改用 YS CACHE"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "Import its settings and switch to YS CACHE"
+msgstr "匯入設定並改用 YS CACHE"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "The form has expired. Reload the page and try again."
+msgstr "表單已過期。請重新載入頁面後再試一次。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "Your account does not have permission to do this."
+msgstr "你的帳號沒有執行這個動作的權限。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "YS CACHE is still rolling back an earlier import. Try again in a minute."
+msgstr "YS CACHE 還在還原上一次的匯入。請一分鐘後再試。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "wp-content/advanced-cache.php has changed since this page was loaded. Reload the page and look at the file again."
+msgstr "這個頁面載入之後，wp-content/advanced-cache.php 的內容變了。請重新載入頁面，再看一次檔案。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "The web server is not allowed to delete wp-content/advanced-cache.php. Delete it in your hosting file manager or over FTP, then reload this page."
+msgstr "網頁伺服器沒有權限刪除 wp-content/advanced-cache.php。請用主機的檔案管理員或 FTP 刪除它，再重新載入這個頁面。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "YS CACHE did not delete wp-content/advanced-cache.php, because an active plugin uses it or it is a symbolic link."
+msgstr "YS CACHE 沒有刪除 wp-content/advanced-cache.php，因為有啟用中的外掛在使用它，或它是符號連結。"
+
+#. translators: %s: which other page cache is active.
+#: src/Admin/YSCacheTakeover.php
+#, php-format
+msgid "The file was deleted. %s"
+msgstr "檔案已刪除。%s"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "The file was deleted, but YS CACHE could not turn on its HTML cache. Open the YS CACHE settings to see what is missing."
+msgstr "檔案已刪除，但 YS CACHE 無法開啟 HTML 快取。請開啟 YS CACHE 設定頁查看原因。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "The file was deleted, and YS CACHE turned on its HTML cache."
+msgstr "檔案已刪除，YS CACHE 已開啟 HTML 快取。"
