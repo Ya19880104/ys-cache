@@ -225,7 +225,7 @@ final class YSCacheEarlyRequest {
     }
 
     /** Cookie 標頭裡的名稱在 $_COOKIE 裡的鍵：PHP 換掉空白、「.」與「[」的規則與查詢字串相同，把名稱編碼後交給 parse_str()。 */
-    private static function cookieKey( string $name ): string {
+    public static function cookieKey( string $name ): string {
         parse_str( rawurlencode( $name ) . '=', $parsed );
         return $parsed ? (string) array_key_first( $parsed ) : '';
     }
@@ -642,18 +642,29 @@ final class YSCacheEarlyRequest {
         if ( $source === '' ) {
             return true;
         }
-        $pattern = "\x01" . ( $path ? '\A(?:' . $source . ')/?\z' : $source ) . "\x01iD";
+        $whole = static fn ( string $source ): string => "\x01" . ( $path ? '\A(?:' . $source . ')/?\z' : $source ) . "\x01iD";
         // 中文以文字比對（u）；網址或 User-Agent 裡有無效的 UTF-8 時改照位元組比對。
         foreach ( [ 'u', '' ] as $unicode ) {
-            $found = @preg_match( $pattern . $unicode, $subject );
-            if ( $found === 0 && $path && strlen( $subject ) > 1 && str_ends_with( $subject, '/' ) ) {
-                $found = @preg_match( $pattern . $unicode, substr( $subject, 0, -1 ) );
+            $found = @preg_match( $whole( $source ) . $unicode, $subject );
+            if ( $found === 0 && $path && strlen( $subject ) > 1 && str_ends_with( $subject, '/' ) && ( $relaxed = self::endBeforeSlash( $source ) ) !== $source ) {
+                $found = @preg_match( $whole( $relaxed ) . $unicode, $subject );
             }
             if ( $found !== false ) {
                 return $found === 1;
             }
         }
         return true;
+    }
+
+    /**
+     * 正規式裡的結尾（$、\z、\Z）改成「結尾，或只剩一個斜線」。網址不能先去掉斜線再比對：/shop/(?!sale/).+ 這種「某頁以外」的寫法，
+     * 去掉斜線之後就認不出那一頁了。跳脫的 \$ 與字元類別裡的 [$] 是文字，不動。
+     */
+    private static function endBeforeSlash( string $source ): string {
+        if ( ! str_contains( $source, '$' ) && stripos( $source, '\z' ) === false ) {
+            return $source;
+        }
+        return (string) preg_replace_callback( '~\\\\[^zZ]|\[\^?\]?(?:\\\\.|\[:\^?\w+:\]|[^\]\\\\])*\]|(\$|\\\\[zZ])~s', static fn ( array $found ): string => isset( $found[1] ) ? '(?=/?\z)' : $found[0], $source );
     }
 
     /** User-Agent 含有清單裡的文字（不分大小寫），或符合 regex: 開頭的規則。 */

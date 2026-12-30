@@ -60,11 +60,16 @@ final class YSCacheImportSettings
         // 訊息要分開。匯入後 WP Rocket 已停用，略過的規則列出來（最多五條），使用者才知道要改寫哪幾條。
         $preload = self::lines($current['preload_exclude'] ?? '');
         $unconvertible = [];
+        $slow = [];
         $overflow = 0;
         foreach (self::lines($source['preload_excluded_uri'] ?? []) as $line) {
-            [$converted] = self::exclusion($line, 'preload_exclude');
+            [$converted, $reason] = self::exclusion($line, 'preload_exclude');
             if ($converted === '') {
-                $unconvertible[$line] = true;
+                if ($reason === 'slow') {
+                    $slow[] = $line;
+                } else {
+                    $unconvertible[$line] = true;
+                }
                 continue;
             }
             if (in_array($converted, $preload, true)) {
@@ -77,6 +82,7 @@ final class YSCacheImportSettings
             $preload[] = $converted;
         }
         $current['preload_exclude'] = implode("\n", $preload);
+        array_push($warnings, ...self::skippedWarnings(['slow' => $slow]));
         if ($unconvertible !== []) {
             $ignored = array_map('strval', array_keys($unconvertible));
             $warnings[] = sprintf(
@@ -609,6 +615,13 @@ final class YSCacheImportSettings
     {
         $path = $target === 'exclude_paths' || $target === 'preload_exclude';
         $preload = $target === 'preload_exclude';
+        // 開頭多出來的 |：WP Rocket 的首頁不受影響，補上開頭的斜線之後卻會變成排除首頁。
+        if ($path) {
+            $line = ltrim($line, '|');
+            if ($line === '') {
+                return ['', 'nothing'];
+            }
+        }
         // 少打開頭斜線的路徑（members/(.*)）：WP Rocket 比對不到，照寫的人的意思補上。
         if ($path && preg_match('~^[^/^(*.\\\\\[#?]~', $line) && !preg_match('~^https?://~i', $line)) {
             $line = '/' . $line;

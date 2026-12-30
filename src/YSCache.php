@@ -613,16 +613,33 @@ final class YSCache {
         return null;
     }
 
-    /** 比對一般長度的網址、User-Agent 或 cookie 名稱就到 PCRE 的上限。樣本含全部英文字母與數字：少了規則需要的字母，PCRE 會提早放棄，看不出來。 */
+    /**
+     * 比對一般長度的網址、User-Agent 或 cookie 名稱就到 PCRE 的上限。樣本含全部英文字母與數字：少了規則需要的字母，PCRE 會提早放棄，看不出來。
+     * 規則以固定的文字開頭時（/shop/…），樣本也接在那段文字後面試：不然在第一個資料夾就不符合，比對不到後面慢的部分。
+     */
     private static function regexTooSlow( string $source ): bool {
+        $start = self::regexStart( $source );
         foreach ( [ '/the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789/', '/2026/12/the-quick-brown-fox/jumps-over-the-lazy-dog/page/0123456789/',
             'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1 QuickBrownFoxJumpsOverTheLazyDog/0123456789',
             'the_quick_brown_fox_jumps_over_the_lazy_dog_0123456789' ] as $sample ) {
-            if ( self::regexFinds( $source, $sample ) === null ) {
-                return true;
+            foreach ( $start === '' ? [ $sample ] : [ $sample, $start . $sample, $start . ltrim( $sample, '/' ) ] as $subject ) {
+                if ( self::regexFinds( $source, $subject ) === null ) {
+                    return true;
+                }
             }
         }
         return false;
+    }
+
+    /** 正規式開頭固定的文字，到第一個不固定的地方為止；(en|zh) 這種固定的選擇取第一個。 */
+    private static function regexStart( string $source ): string {
+        $source = (string) preg_replace( '~\A(?:\\\\A\(\?:)?\^?~', '', $source );
+        $text = '';
+        while ( preg_match( '~\A(?:\\\\([^A-Za-z0-9])|([^\\\\^$.|?*+()\[\]{}\x80-\xff]|[\xc0-\xff][\x80-\xbf]++)|\((?:\?:)?([\w-]+)(?:\|[\w-]+)+\))(?![?*+{])~', $source, $next ) ) {
+            $text .= end( $next );
+            $source = substr( $source, strlen( $next[0] ) );
+        }
+        return $text;
     }
 
     /**
@@ -2681,13 +2698,23 @@ final class YSCache {
         if ( ! self::emptyYsCartSession() ) {
             $state[] = 'ys_ec_session';
         }
-        $state = (array) apply_filters( 'ys_cache_personal_response_cookies', array_values( $state ) );
-        return array_values( array_unique( array_filter( $state, static fn ( $name ): bool => is_string( $name ) && $name !== '' ) ) );
+        $listed = array_values( $state );
+        $state = array_filter( (array) apply_filters( 'ys_cache_personal_response_cookies', $listed ), static fn ( $name ): bool => is_string( $name ) && $name !== '' );
+        // 篩選器加入的名稱是明說「送出它的頁面是個人的」，只寫了工作階段名稱的前面一段也算。Cookie 排除設定裡的不是
+        // （YSCacheIntegrations::shareableResponseHeaders()）；兩邊寫了同一個名稱時，清單裡會多出一個。
+        $before = array_count_values( $listed );
+        foreach ( array_count_values( $state ) as $name => $count ) {
+            if ( $count > ( $before[ $name ] ?? 0 ) ) {
+                array_push( $state, ...array_filter( [ 'ys_ec_session', 'wp_woocommerce_session_' ], static fn ( string $session ): bool => str_starts_with( $session, (string) $name ) ) );
+            }
+        }
+        return array_values( array_unique( $state ) );
     }
 
     /**
      * 回應送出的 cookie 裡，名稱符合「Cookie 排除」的正規式的那些：與其他排除的 cookie 相同，代表這次渲染已經個人化。渲染時才建立的 YS CART、
-     * WooCommerce 工作階段不算，購物車有商品時由 earlyStateCookies() 加入。名稱帶「.」時，PHP 換成底線的寫法也比對。
+     * WooCommerce 工作階段不算，購物車有商品時由 earlyStateCookies() 加入。瀏覽器看到的名稱與 $_COOKIE 裡的鍵（my.member 是 my_member，
+     * member[level] 是 member）都比對。
      */
     private static function patternCookies( array $settings, array $headers ): array {
         $patterns = YSCacheEarly::config( $settings )['deny_cookie_patterns'] ?? [];
@@ -2700,8 +2727,10 @@ final class YSCache {
             if ( $name === 'ys_ec_session' || str_starts_with( $name, 'wp_woocommerce_session_' ) ) {
                 continue;
             }
+            // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheEarlyRequest。
+            $key = is_callable( [ YSCacheEarlyRequest::class, 'cookieKey' ] ) ? YSCacheEarlyRequest::cookieKey( $name ) : strtr( $name, '. [', '___' );
             foreach ( $patterns as $pattern ) {
-                if ( YSCacheEarlyRequest::regexMatches( $pattern, $name ) || YSCacheEarlyRequest::regexMatches( $pattern, strtr( $name, '. [', '___' ) ) ) {
+                if ( YSCacheEarlyRequest::regexMatches( $pattern, $name ) || YSCacheEarlyRequest::regexMatches( $pattern, $key ) ) {
                     $names[] = $name;
                     break;
                 }
