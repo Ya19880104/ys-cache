@@ -105,7 +105,7 @@ JS;
      * - 聯盟行銷轉址：抓取會被算成一次點擊。
      * - feed（YS CACHE 不快取 feed）：與 WP Rocket 的預載連結相同。embed 不加：頁面上的連結幾乎不會指向它，slug 剛好是 embed
      *   的快取頁面反而會被排除。
-     * - 永不快取的路徑（設定的前 30 條；每個頁面都帶著這份清單）。
+     * - 永不快取的路徑（設定的前 30 條；每個頁面都帶著這份清單）。regex: 開頭的只有換得成 * 寫法的才加（regexRules()）。
      * - WooCommerce 的購物車、結帳、我的帳戶，YS CART 啟用時的購物車、結帳、會員等頁面，含底下的端點；以及登入頁。
      * 前面的篩選器回傳單一字串時與 WordPress 核心相同（(array) 轉型），當成一條路徑保留。
      */
@@ -121,9 +121,15 @@ JS;
             ? trim( $GLOBALS['wp_rewrite']->feed_base, '/' ) : 'feed';
         array_push( $paths, ...self::rulePatterns( '/' . $feed . '/*' ), ...self::rulePatterns( '/*/' . $feed . '/*' ) );
         // 比對不到任何頁面的規則（含 ? 或 #，見 rulePatterns()）與寫不成這裡的樣式的 regex: 規則不占 30 條的名額。
-        $rules = preg_split( '/\r\n?|\n/', (string) ( $settings['exclude_paths'] ?? '' ), -1, PREG_SPLIT_NO_EMPTY ) ?: [];
-        $rules = array_filter( array_map( 'trim', $rules ), static fn ( string $rule ): bool => $rule !== '' && strpbrk( $rule, '?#' ) === false && stripos( $rule, 'regex:' ) !== 0 );
-        foreach ( array_slice( array_values( $rules ), 0, self::MAX_EXCLUDE_RULES ) as $rule ) {
+        $rules = [];
+        foreach ( array_map( 'trim', preg_split( '/\r\n?|\n/', (string) ( $settings['exclude_paths'] ?? '' ), -1, PREG_SPLIT_NO_EMPTY ) ?: [] ) as $rule ) {
+            if ( stripos( $rule, 'regex:' ) === 0 ) {
+                array_push( $rules, ...self::regexRules( trim( substr( $rule, 6 ) ) ) );
+            } elseif ( $rule !== '' && strpbrk( $rule, '?#' ) === false ) {
+                $rules[] = $rule;
+            }
+        }
+        foreach ( array_slice( $rules, 0, self::MAX_EXCLUDE_RULES ) as $rule ) {
             array_push( $paths, ...self::rulePatterns( $rule ) );
         }
         $links = [];
@@ -156,6 +162,46 @@ JS;
             }
         }
         return array_values( array_unique( array_filter( $paths, 'is_string' ) ) );
+    }
+
+    /**
+     * regex: 規則換成 * 寫法的規則。只換由文字、(a|b) 這種選項（各換成一條）與 .*、.+、[^/]+ 組成的；其他寫法換不成，回傳空清單，
+     * 那些頁面照常不快取，只是連結仍可能預先抓取。正規式絕不原樣交給推測規則：一條無效的樣式會讓瀏覽器丟掉整組規則。只剩 * 與 / 的
+     * 也不要，那會讓整個網站都不預先抓取。
+     *
+     * @return string[]
+     */
+    private static function regexRules( string $source ): array {
+        $source = (string) preg_replace( [ '~\A\^~', '~(?<!\\\\)\$\z~', '~/\?\z~' ], '', $source );
+        $rules = [ '' ];
+        while ( $source !== '' ) {
+            if ( preg_match( '~\A(?:\.[*+]|\[\^/\]\+|\((?:\.[*+]|\[\^/\]\+)\))(?![*+?{])~', $source, $token ) ) {
+                $choices = [ '*' ];
+            } elseif ( preg_match( '~\A\((?:\?:)?([^\\\\()\[\]{}*+?^$|#]+(?:\|[^\\\\()\[\]{}*+?^$|#]+)+)\)(?![*+?{])~', $source, $token ) ) {
+                $choices = explode( '|', $token[1] );
+            } elseif ( preg_match( '~\A(?:\\\\([^a-z0-9?#*])|([^\\\\()\[\]{}*+?^$|#]))(?![*+?{])~i', $source, $token ) ) {
+                $choices = [ $token[1] . ( $token[2] ?? '' ) ];
+            } else {
+                return [];
+            }
+            if ( count( $rules ) * count( $choices ) > self::MAX_EXCLUDE_RULES ) {
+                return [];
+            }
+            $longer = [];
+            foreach ( $rules as $rule ) {
+                foreach ( $choices as $choice ) {
+                    $longer[] = $rule . $choice;
+                }
+            }
+            $rules = $longer;
+            $source = substr( $source, strlen( $token[0] ) );
+        }
+        foreach ( $rules as $rule ) {
+            if ( ! preg_match( '~\A[/*]~', $rule ) || trim( $rule, '/*' ) === '' ) {
+                return [];
+            }
+        }
+        return array_map( static fn ( string $rule ): string => (string) preg_replace( '~\*{2,}~', '*', $rule ), $rules );
     }
 
     /**

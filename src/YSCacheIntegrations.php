@@ -1321,7 +1321,8 @@ final class YSCacheIntegrations {
 	 *
 	 * Set-Cookie 一律不存入共用副本：觸發渲染的訪客照常收到，之後的訪客拿到的副本不帶任何 cookie。
 	 * 只有代表這次渲染已經個人化的 cookie 才讓回應不寫入：
-	 * - 名稱符合 $state 前綴（登入、購物車內容、幣別、語言、願望清單或設定的 cookie 排除），刪除 cookie 的標頭除外；
+	 * - 名稱符合 $state 前綴（登入、購物車內容、幣別、語言、願望清單或設定的 cookie 排除），刪除 cookie 的標頭除外。渲染時才建立的 YS CART、
+	 *   WooCommerce 工作階段只看 $state 有沒有列出它們自己：購物車是空的就不算，設定排除 ys_ec_ 這種較短的前綴時也一樣；
 	 * - cookie 的值（12 個字元以上）出現在 HTML 裡，表示頁面帶著這位訪客的識別碼。
 	 *
 	 * @param array    $headers 回應標頭（headers_list() 格式）。
@@ -1350,8 +1351,10 @@ final class YSCacheIntegrations {
 			if ( self::deletesCookie( $attributes, $now ) ) {
 				continue;
 			}
-			foreach ( $state as $prefix ) {
-				if ( is_string( $prefix ) && $prefix !== '' && str_starts_with( $name, $prefix ) ) {
+			$session = $name === 'ys_ec_session' ? $name : ( str_starts_with( $name, 'wp_woocommerce_session_' ) ? 'wp_woocommerce_session_' : '' );
+			foreach ( $session === '' ? $state : array_intersect( $state, [ $session, $name ] ) as $prefix ) {
+				// 名稱帶「.」時，PHP 換成底線的寫法也比對：排除規則兩種都可能寫。
+				if ( is_string( $prefix ) && $prefix !== '' && ( str_starts_with( $name, $prefix ) || str_starts_with( strtr( $name, '. [', '___' ), $prefix ) ) ) {
 					return null;
 				}
 			}

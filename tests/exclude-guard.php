@@ -56,6 +56,23 @@ function do_action( $hook, ...$args ) {}
 function wp_send_json_success( $data ) { throw new GuardJsonResponse( true, (array) $data, 200 ); }
 function wp_send_json_error( $data, $status = 400 ) { throw new GuardJsonResponse( false, (array) $data, (int) $status ); }
 
+// 同樣的幾秒，設定頁可能已是新版、YSCache 還是看不懂正規式的舊版（older-core）：沒有 regex: 的設定照常往下走，有的請使用者稍後再存。
+if ( ( $argv[1] ?? '' ) === 'older-core' ) {
+    eval( 'namespace YangSheep\\Cache; final class YSCache { public static function oversizedRules( array $input ): bool { return false; }
+        public static function wholeSiteRule( $value, bool $preload = false ): ?array { return [ "line" => 1, "rule" => "older class" ]; } }' );
+    require dirname( __DIR__ ) . '/src/Admin/YSCacheAdmin.php';
+    $_SERVER['REQUEST_METHOD'] = 'POST';
+    foreach ( [ '/a/', "/a/\nregex:/b/.+" ] as $rules ) {
+        $_POST['settings'] = addslashes( (string) json_encode( [ 'exclude_paths' => $rules ] ) );
+        try {
+            YSCacheAdmin::save();
+        } catch ( GuardJsonResponse $sent ) {
+            echo $sent->status, ' ', $sent->data['message'], "\n";
+        }
+    }
+    exit;
+}
+
 $wpdb = new class {
     public string $prefix = 'wp_';
     public array $store = [];
@@ -167,6 +184,10 @@ foreach ( [
     [ 'exclude_cookies', 'regex:.*', 'Line 1 of “Cookie” (regex:.*) matches every visitor' ],
     [ 'exclude_agents', 'regex:.', 'Line 1 of “User-Agent” (regex:.) matches every visitor' ],
     [ 'exclude_agents', 'regex:Mobile|', 'Line 1 of “User-Agent” (regex:Mobile|) matches every visitor' ],
+    [ 'exclude_paths', "/shop/*\nregex:/news/.*|", 'Line 2 of “Paths” (regex:/news/.*|) would also exclude the front page' ],
+    [ 'preload_exclude', 'regex:(/news/.*)?', 'Line 1 of “Do not preload these pages” (regex:(/news/.*)?) would also exclude the front page' ],
+    [ 'exclude_paths', 'regex:/([a-z0-9-]+/?)+\.php', 'Line 1 of “Paths” (regex:/([a-z0-9-]+/?)+\.php) takes too long to compare' ],
+    [ 'exclude_agents', 'regex:^(\w+[ /.;()]*)+!Quick', 'Line 1 of “User-Agent” (regex:^(\w+[ /.;()]*)+!Quick) takes too long to compare' ],
 ] as [ $field, $rules, $message ] ) {
     $refused = save_via_admin( [ $field => $rules ] );
     expect_same( [ false, 400, true ], [ $refused->ok, $refused->status, str_contains( $refused->data['message'] ?? '', $message ) ], 'Refuse ' . $field . ': ' . $rules . ' — ' . ( $refused->data['message'] ?? '' ) );
@@ -202,5 +223,8 @@ foreach ( [ 'WP Rocket' => YangSheep\Cache\Migration\YSCacheImportSettings::conv
 }
 
 expect_same( '[true,true,true,false,null,1,null]', shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __FILE__ ) . ' older' ), 'Rules without regex: do not need the new class right after an update' );
+
+expect_same( "400 Line 1 of “Paths” (older class) matches the entire site, so the settings were not saved. Remove or narrow that rule and save again.\n409 YS CACHE was just updated. Wait a few seconds, then save again.\n",
+    shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __FILE__ ) . ' older-core' ), 'Saving right after an update, while the older class is still in memory' );
 
 echo "Exclusion rule guard checks passed.\n";

@@ -194,14 +194,27 @@ final class YSCacheAdmin {
             'exclude_agents' => [ false, 'User-Agent' ],
             'preload_exclude' => [ true, __( 'Do not preload these pages', 'ys-cache' ) ],
         ] as $field => [ $path, $label ] ) {
-            $broken = YSCache::regexProblem( $settings[ $field ] ?? '', $path );
+            $value = $settings[ $field ] ?? '';
+            if ( ! is_string( $value ) || stripos( $value, 'regex:' ) === false ) {
+                continue;
+            }
+            // 更新外掛的那幾秒，OPcache 裡可能還是看不懂正規式的舊版 YSCache：這時不存，免得規則存進去卻沒有作用。
+            if ( ! method_exists( YSCache::class, 'regexProblem' ) ) {
+                wp_send_json_error( [ 'message' => __( 'YS CACHE was just updated. Wait a few seconds, then save again.', 'ys-cache' ) ], 409 );
+            }
+            $broken = YSCache::regexProblem( $value, $path );
             if ( $broken !== null ) {
                 wp_send_json_error( [ 'message' => sprintf(
-                    $broken['problem'] === 'everyone'
+                    match ( $broken['problem'] ) {
                         /* translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line. */
-                        ? __( 'Line %1$d of “%2$s” (%3$s) matches every visitor, so the settings were not saved. Remove or narrow that rule and save again.', 'ys-cache' )
+                        'everyone' => __( 'Line %1$d of “%2$s” (%3$s) matches every visitor, so the settings were not saved. Remove or narrow that rule and save again.', 'ys-cache' ),
                         /* translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line. */
-                        : __( 'Line %1$d of “%2$s” (%3$s) is not a valid regular expression, so the settings were not saved. Fix or remove that rule and save again.', 'ys-cache' ),
+                        'slow' => __( 'Line %1$d of “%2$s” (%3$s) takes too long to compare with ordinary addresses, so the settings were not saved. A repeated group inside another repeat, such as ([a-z]+/?)+, usually causes this. Simplify that rule and save again.', 'ys-cache' ),
+                        /* translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line. */
+                        'empty' => __( 'Line %1$d of “%2$s” (%3$s) would also exclude the front page, because the whole expression can match nothing. The settings were not saved. Remove the extra | or the ? at the end and save again. To exclude the front page, add a line with only /.', 'ys-cache' ),
+                        /* translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line. */
+                        default => __( 'Line %1$d of “%2$s” (%3$s) is not a valid regular expression, so the settings were not saved. Fix or remove that rule and save again.', 'ys-cache' ),
+                    },
                     $broken['line'],
                     $label,
                     $broken['rule']

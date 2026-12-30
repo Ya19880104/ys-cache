@@ -200,6 +200,7 @@ final class YSCacheEarlyRequest {
     /**
      * 帶有排除清單（加上 $extra）裡的 cookie，或 Cookie 標頭解析不出來時回傳 'cookie'。YS CACHE 確認購物車是空的 YS CART 工作階段，以及
      * $allowed 裡的（markedCarts()）不算。排除清單裡的正規式（regex: 開頭的規則）在 deny_cookie_patterns，有這種規則時才有這一項。
+     * PHP 把名稱裡的「.」、「[」與空白換成底線：排除規則照瀏覽器看到的名稱寫（my.member）時，也以 Cookie 標頭裡原本的名稱比對。
      */
     private static function cookieReason( array $server, array $cookies, array $config, array $extra = [], array $allowed = [] ): ?string {
         $deny = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::LATER_COOKIES, ...$extra ];
@@ -210,7 +211,23 @@ final class YSCacheEarlyRequest {
                 return 'cookie';
             }
         }
-        return ! $cookies && trim( (string) ( $server['HTTP_COOKIE'] ?? '' ) ) !== '' ? 'cookie' : null;
+        $header = (string) ( $server['HTTP_COOKIE'] ?? '' );
+        // 內建的名稱都沒有這三種字元，只有網站自己的規則才需要看原本的名稱。
+        if ( $header !== '' && ( $patterns !== [] || preg_grep( '~[.\[ ]~', array_filter( $deny, 'is_string' ) ) ) ) {
+            foreach ( explode( ';', $header ) as $pair ) {
+                $name = ltrim( explode( '=', $pair, 2 )[0], " \t\n\r\v\f" );
+                if ( strpbrk( $name, '.[ ' ) !== false && ! isset( $allowed[ self::cookieKey( $name ) ] ) && ( self::matches( $name, $deny ) || self::matchesPattern( $name, $patterns ) ) ) {
+                    return 'cookie';
+                }
+            }
+        }
+        return ! $cookies && trim( $header ) !== '' ? 'cookie' : null;
+    }
+
+    /** Cookie 標頭裡的名稱在 $_COOKIE 裡的鍵：PHP 換掉空白、「.」與「[」的規則與查詢字串相同，把名稱編碼後交給 parse_str()。 */
+    private static function cookieKey( string $name ): string {
+        parse_str( rawurlencode( $name ) . '=', $parsed );
+        return $parsed ? (string) array_key_first( $parsed ) : '';
     }
 
     /**
@@ -319,12 +336,11 @@ final class YSCacheEarlyRequest {
      */
     public static function sentCookies( array $cookies, string $header, array $config ): array {
         $sent = [];
-        // PHP 以「;」分段、去掉名稱開頭的空白字元，名稱不解碼；之後換掉空白、「.」與「[」的規則與查詢字串相同：
-        // 把名稱編碼後交給 parse_str()，得到的鍵就是這個名稱在 $_COOKIE 裡的鍵。
+        // PHP 以「;」分段、去掉名稱開頭的空白字元，名稱不解碼。
         foreach ( explode( ';', $header ) as $pair ) {
-            parse_str( rawurlencode( ltrim( explode( '=', $pair, 2 )[0], " \t\n\r\v\f" ) ) . '=', $parsed );
-            if ( $parsed ) {
-                $sent[ array_key_first( $parsed ) ] = true;
+            $key = self::cookieKey( ltrim( explode( '=', $pair, 2 )[0], " \t\n\r\v\f" ) );
+            if ( $key !== '' ) {
+                $sent[ $key ] = true;
             }
         }
         $keep = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::LATER_COOKIES, ...self::CART_COOKIES ];
@@ -618,8 +634,8 @@ final class YSCacheEarlyRequest {
     }
 
     /**
-     * 正規式符合這段文字，不分大小寫。路徑（$path）要整段符合，結尾的斜線可有可無，與其他路徑規則相同；cookie 名稱與 User-Agent 比對
-     * 任何位置。設定頁不收寫錯的正規式（YSCache::regexProblem()），程式直接存進去的，或 PCRE 比對到上限時，都當成符合：寧可不快取，
+     * 正規式符合這段文字，不分大小寫。路徑（$path）要整段符合，結尾的斜線可有可無（寫了 $ 的也一樣：^/shop$ 包括 /shop/），與其他
+     * 路徑規則相同；cookie 名稱與 User-Agent 比對任何位置。設定頁不收寫錯的正規式（YSCache::regexProblem()），程式直接存進去的，或 PCRE 比對到上限時，都當成符合：寧可不快取，
      * 不把該排除的頁面存起來。
      */
     public static function regexMatches( string $source, string $subject, bool $path = false ): bool {
@@ -630,6 +646,9 @@ final class YSCacheEarlyRequest {
         // 中文以文字比對（u）；網址或 User-Agent 裡有無效的 UTF-8 時改照位元組比對。
         foreach ( [ 'u', '' ] as $unicode ) {
             $found = @preg_match( $pattern . $unicode, $subject );
+            if ( $found === 0 && $path && strlen( $subject ) > 1 && str_ends_with( $subject, '/' ) ) {
+                $found = @preg_match( $pattern . $unicode, substr( $subject, 0, -1 ) );
+            }
             if ( $found !== false ) {
                 return $found === 1;
             }
@@ -664,6 +683,15 @@ final class YSCacheEarlyRequest {
             if ( $regex !== null ) {
                 if ( self::regexMatches( $regex, $path, true ) || self::regexMatches( $regex, $decoded, true ) ) {
                     return true;
+                }
+                continue;
+            }
+            if ( ! str_contains( $rule, '*' ) ) {
+                // 沒有 * 的規則直接比對文字：清單可以很長，每條各編譯一次正規式會超過 PHP 留住的數量，每個請求都重新編譯。
+                foreach ( [ $path, $decoded ] as $subject ) {
+                    if ( strcasecmp( $rule, $subject ) === 0 || strcasecmp( $rule . '/', $subject ) === 0 ) {
+                        return true;
+                    }
                 }
                 continue;
             }

@@ -552,9 +552,11 @@ final class YSCache {
     }
 
     /**
-     * 排除規則裡第一條不能用的 regex: 規則：寫錯的正規式（error），或符合每個 cookie 名稱、每個 User-Agent 的（everyone；$path 為 false 時）。
-     * 會排除整個網站的路徑規則由 wholeSiteRule() 檢查。比對失敗時當成符合（YSCacheEarlyRequest::regexMatches()），寫錯的規則存進去，
-     * 整個網站就不快取了。
+     * 排除規則裡第一條不能用的 regex: 規則：
+     * - error：寫錯的正規式。比對失敗時當成符合（YSCacheEarlyRequest::regexMatches()），存進去整個網站就不快取了。
+     * - slow：重複裡面又有重複（例如 ([a-z0-9-]+/?)+），一般長度的網址就讓 PCRE 比對到上限，那些頁面會一直不快取。
+     * - empty：路徑規則也符合空字串（例如多出來的 |）。結尾的斜線可有可無，首頁就跟著被排除；真的要排除首頁的寫法（^/$、/?）不算。
+     * - everyone：符合每個 cookie 名稱、每個 User-Agent。會排除整個網站的路徑規則由 wholeSiteRule() 檢查。
      *
      * @return array{line:int,rule:string,problem:string}|null
      */
@@ -570,6 +572,10 @@ final class YSCache {
             // 單獨一條與包進整段比對的括號都要能用：/a)|(/b 只有包起來才湊成對，(?x) 的 # 註解會吃掉後面的括號。
             if ( $source === '' || ! self::regexCompiles( $source ) || ( $path && ! self::regexCompiles( '\A(?:' . $source . ')/?\z' ) ) ) {
                 $problem = 'error';
+            } elseif ( self::regexTooSlow( $path ? '\A(?:' . $source . ')/?\z' : $source ) ) {
+                $problem = 'slow';
+            } elseif ( $path && self::regexFinds( '\A(?:' . $source . ')\z', '' ) && ! self::regexFinds( '\A(?:' . $source . ')\z', '/' ) ) {
+                $problem = 'empty';
             } elseif ( ! $path && ( YSCacheEarlyRequest::regexMatches( $source, '' ) ||
                 ( YSCacheEarlyRequest::regexMatches( $source, 'ys-cache-probe' ) && YSCacheEarlyRequest::regexMatches( $source, '_ZQ=81' ) ) ) ) {
                 $problem = 'everyone';
@@ -583,7 +589,30 @@ final class YSCache {
 
     /** 正規式寫法正確（與 YSCacheEarlyRequest::regexMatches() 相同的界定符號與修飾符）。 */
     private static function regexCompiles( string $source ): bool {
-        return @preg_match( "\x01" . $source . "\x01iDu", '' ) !== false || @preg_match( "\x01" . $source . "\x01iD", '' ) !== false;
+        return self::regexFinds( $source, '' ) !== null;
+    }
+
+    /** 正規式符合這段文字嗎；寫法錯誤或 PCRE 比對到上限時是 null（YSCacheEarlyRequest::regexMatches() 會當成符合）。 */
+    private static function regexFinds( string $source, string $subject ): ?bool {
+        foreach ( [ 'u', '' ] as $unicode ) {
+            $found = @preg_match( "\x01" . $source . "\x01iD" . $unicode, $subject );
+            if ( $found !== false ) {
+                return $found === 1;
+            }
+        }
+        return null;
+    }
+
+    /** 比對一般長度的網址、User-Agent 或 cookie 名稱就到 PCRE 的上限。樣本含全部英文字母與數字：少了規則需要的字母，PCRE 會提早放棄，看不出來。 */
+    private static function regexTooSlow( string $source ): bool {
+        foreach ( [ '/the-quick-brown-fox-jumps-over-the-lazy-dog-0123456789/', '/2026/12/the-quick-brown-fox/jumps-over-the-lazy-dog/page/0123456789/',
+            'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.7 Mobile/15E148 Safari/604.1 QuickBrownFoxJumpsOverTheLazyDog/0123456789',
+            'the_quick_brown_fox_jumps_over_the_lazy_dog_0123456789' ] as $sample ) {
+            if ( self::regexFinds( $source, $sample ) === null ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -732,7 +761,8 @@ final class YSCache {
 
     /**
      * 檢查「不快取的路徑」（exclude_paths）或「不預載的路徑」（preload_exclude）是否含符合整個網站的規則。
-     * 同時符合 /、/ys-cache-probe/、/a/b/c/ 三個探測路徑即視為涵蓋全站，回傳第一條違規規則的 1-based 行號與原文。
+     * 同時符合 /、/ys-cache-probe/、/a/b/c/ 三個探測路徑即視為涵蓋全站，回傳第一條違規規則的 1-based 行號與原文。網站裝在子資料夾時，
+     * 探測路徑接在存下的網站位址（home 選項，不是會被多語外掛改寫的 home_url()）後面的也算。
      *
      * @return array{line:int,rule:string}|null
      */
@@ -743,6 +773,9 @@ final class YSCache {
         if ( ! is_string( $value ) ) {
             return null;
         }
+        $home = get_option( 'home' );
+        $home = rtrim( is_string( $home ) ? (string) parse_url( $home, PHP_URL_PATH ) : '', '/' );
+        $folders = array_unique( [ '', $home ] );
         foreach ( preg_split( '/\r\n?|\n/', $value ) ?: [] as $index => $raw ) {
             $line = self::lines( $raw, self::EXCLUSION_BYTES );
             if ( $line === '' ) {
@@ -756,15 +789,17 @@ final class YSCache {
                 }
                 $candidate = $rule;
             }
-            $allMatched = true;
-            foreach ( self::WHOLE_SITE_PROBES as $probe ) {
-                if ( ! self::pathRuleMatches( $candidate, $probe, $preload ) ) {
-                    $allMatched = false;
-                    break;
+            foreach ( $folders as $folder ) {
+                $allMatched = true;
+                foreach ( self::WHOLE_SITE_PROBES as $probe ) {
+                    if ( ! self::pathRuleMatches( $candidate, $folder . $probe, $preload ) ) {
+                        $allMatched = false;
+                        break;
+                    }
                 }
-            }
-            if ( $allMatched ) {
-                return [ 'line' => $index + 1, 'rule' => trim( $raw ) ];
+                if ( $allMatched ) {
+                    return [ 'line' => $index + 1, 'rule' => trim( $raw ) ];
+                }
             }
         }
         return null;
@@ -2009,6 +2044,12 @@ final class YSCache {
             if ( $mode === 'prefix' && ( $item === '*' || stripos( $subject, rtrim( $item, '*' ) ) === 0 ) ) {
                 return true;
             }
+            if ( $mode === 'path' && ! str_contains( $item, '*' ) ) {
+                if ( strcasecmp( $item, $subject ) === 0 || strcasecmp( $item . '/', $subject ) === 0 ) {
+                    return true;
+                }
+                continue;
+            }
             if ( $mode === 'path' ) {
                 if ( str_ends_with( $item, '/*' ) && strcasecmp( substr( $item, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) {
                     return true;
@@ -2634,7 +2675,10 @@ final class YSCache {
         return array_values( array_unique( array_filter( $state, static fn ( $name ): bool => is_string( $name ) && $name !== '' ) ) );
     }
 
-    /** 回應送出的 cookie 裡，名稱符合「Cookie 排除」的正規式的那些：與其他排除的 cookie 相同，代表這次渲染已經個人化。 */
+    /**
+     * 回應送出的 cookie 裡，名稱符合「Cookie 排除」的正規式的那些：與其他排除的 cookie 相同，代表這次渲染已經個人化。渲染時才建立的 YS CART、
+     * WooCommerce 工作階段不算，購物車有商品時由 earlyStateCookies() 加入。名稱帶「.」時，PHP 換成底線的寫法也比對。
+     */
     private static function patternCookies( array $settings, array $headers ): array {
         $patterns = YSCacheEarly::config( $settings )['deny_cookie_patterns'] ?? [];
         $names = [];
@@ -2642,9 +2686,13 @@ final class YSCache {
             if ( ! is_string( $header ) || ! preg_match( '~\ASet-Cookie\s*:\s*([^=;]+)=~i', $header, $cookie ) ) {
                 continue;
             }
+            $name = trim( $cookie[1] );
+            if ( $name === 'ys_ec_session' || str_starts_with( $name, 'wp_woocommerce_session_' ) ) {
+                continue;
+            }
             foreach ( $patterns as $pattern ) {
-                if ( YSCacheEarlyRequest::regexMatches( $pattern, trim( $cookie[1] ) ) ) {
-                    $names[] = trim( $cookie[1] );
+                if ( YSCacheEarlyRequest::regexMatches( $pattern, $name ) || YSCacheEarlyRequest::regexMatches( $pattern, strtr( $name, '. [', '___' ) ) ) {
+                    $names[] = $name;
                     break;
                 }
             }

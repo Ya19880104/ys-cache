@@ -430,7 +430,7 @@ final class YSCacheImportSettings
     }
 
     /**
-     * 與設定頁存檔相同的檢查：寫錯的正規式不收（nothing），會排除整個網站或每位訪客的也不收（everything）。
+     * 與設定頁存檔相同的檢查：寫錯的正規式不收（nothing），比對太久的不收（slow），會排除整個網站或每位訪客的也不收（everything）。
      *
      * @return array{0:string,1:string} [ 規則（不收時是空字串）, 原因 ]
      */
@@ -438,7 +438,7 @@ final class YSCacheImportSettings
     {
         $problem = YSCache::regexProblem($rule, $path);
         if ($problem !== null) {
-            return ['', $problem['problem'] === 'everyone' ? 'everything' : 'nothing'];
+            return ['', ['everyone' => 'everything', 'slow' => 'slow'][$problem['problem']] ?? 'nothing'];
         }
         return $path && YSCache::wholeSiteRule($rule, $preload) !== null ? ['', 'everything'] : [$rule, ''];
     }
@@ -459,6 +459,13 @@ final class YSCacheImportSettings
                 /* translators: %s: list of exclusion rules. */
                 __('These exclusion rules were not imported because they match no page on this site or are not valid regular expressions: %s.', 'ys-cache'),
                 self::listed($skipped['nothing'])
+            );
+        }
+        if (!empty($skipped['slow'])) {
+            $warnings[] = sprintf(
+                /* translators: %s: list of exclusion rules. */
+                __('These exclusion rules were not imported because comparing them with ordinary addresses takes too long: %s.', 'ys-cache'),
+                self::listed($skipped['slow'])
             );
         }
         return $warnings;
@@ -595,7 +602,8 @@ final class YSCacheImportSettings
      * WP Rocket 把整個欄位的規則以 | 接起來比對：網址是 #^(規則)$#i，對沒有查詢字串的路徑；cookie 名稱與 User-Agent 是 #規則#，比對
      * 任何位置。YS CACHE 的 regex: 規則相同，另外也比對解碼後的路徑、不分大小寫，結尾的斜線可有可無（所以這裡去掉它）。
      *
-     * @return array{0:string,1:string} [ 規則（略過時是空字串）, 略過的原因：nothing 比對不到頁面，everything 會排除整個網站或每位訪客 ]
+     * @return array{0:string,1:string} [ 規則（略過時是空字串）, 略過的原因：nothing 比對不到頁面，everything 會排除整個網站或每位訪客，
+     *                                    slow 比對太久 ]
      */
     private static function exclusion(string $line, string $target): array
     {
@@ -611,9 +619,21 @@ final class YSCacheImportSettings
             if (str_contains($line, '#') || ($path && YSCachePreloadRules::convert($line)[0] === 'query')) {
                 return ['', 'nothing'];
             }
-            $source = $path ? (string) preg_replace(['~^\^?https?://[^/]*~i', '~(?<!\\\\)/$~D'], '', $line) : $line;
-            if (!preg_match('~[\\\\\[\]{}()|^$+*?]~', $source) || str_starts_with($source, '//')) {
+            $slashed = $path ? (string) preg_replace('~^\^?https?://[^/]*~i', '', $line) : $line;
+            $source = $path ? (string) preg_replace('~(?<!\\\\)/$~D', '', $slashed) : $line;
+            if (str_starts_with($source, '//')) {
                 return ['', 'nothing'];
+            }
+            if (!preg_match('~[\\\\\[\]{}()|^$+*?]~', $source)) {
+                // 編碼過的 + ( ) [ ]（/c%2B%2B/）是網址的一部分：rule() 解碼後認不得，改用照字面比對的正規式。解碼後有 # ? 反斜線或空白的
+                // 網址，YS CACHE 本來就不快取。
+                if (!$path || !preg_match('~%[0-9a-f]{2}~i', $source) || preg_match('~[\x00-\x20\x7f?#\\\\]~', rawurldecode($source))) {
+                    return ['', 'nothing'];
+                }
+                $source = preg_quote($source);
+            } elseif ($path && (YSCache::regexProblem('regex:' . $source, true)['problem'] ?? '') === 'empty') {
+                // 也符合空字串的寫法：結尾的斜線可有可無，去掉它就連首頁都排除。(/en)?/ 留著斜線，/foo/(.*)| 指明不含首頁。
+                $source = $slashed !== $source ? $slashed : '(?!/?\z)(?:' . $source . ')';
             }
             $rule = 'regex:' . $source;
         }

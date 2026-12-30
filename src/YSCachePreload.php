@@ -1951,8 +1951,17 @@ final class YSCachePreload {
                 }
                 continue;
             }
+            if ( ! str_contains( $item, '*' ) ) {
+                // 直接比對文字，理由與 YSCacheEarlyRequest::pathListed() 相同：預載一次要比對兩千個網址。
+                foreach ( [ $path, $decoded ] as $subject ) {
+                    if ( strcasecmp( $item, $subject ) === 0 || strcasecmp( $item . '/', $subject ) === 0 ) {
+                        return true;
+                    }
+                }
+                continue;
+            }
             $pattern = '~\A' . str_replace( '\*', '.*', preg_quote( $item, '~' ) ) . '/?\z~iD';
-            $slashed = str_ends_with( $item, '/' ) && str_contains( $item, '*' );
+            $slashed = str_ends_with( $item, '/' );
             foreach ( [ $path, $decoded ] as $subject ) {
                 if ( ( str_ends_with( $item, '/*' ) && strcasecmp( substr( $item, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) ||
                     preg_match( $pattern, $subject ) || ( $slashed && ! str_ends_with( $subject, '/' ) && preg_match( $pattern, $subject . '/' ) ) ) {
