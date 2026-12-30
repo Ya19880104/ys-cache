@@ -116,7 +116,9 @@ foreach ( [ [ '/shop/(?!sale/).+', '/shop/sale/', '/shop/hats/' ], [ '/blog/(?!p
     [ '^/a[$]b$', '/a/', '/a$b/' ], [ '^/a\$', '/a/', '/a$/' ], [ '^/a[]$]$', '/a/', '/a]/' ], [ '/shop/(?!sale/?$).+', '/shop/sale/', '/shop/sale/hats/' ],
     // $ 在註解、\Q…\E、\c$、(*MARK) 與 (?C) 裡不是結尾：改了它，整個網站都會被當成符合。
     [ '/private/(?#ends with $).*$', '/about/', '/private/x/' ], [ '^/private(?#costs $5)/.+', '/about/', '/private/x/' ], [ '^\Q/a$b\E$', '/a/', '/a$b/' ], [ '/a\c$.*', '/about/', '/ad/x/' ],
-    [ '/private(*MARK:$)/.*', '/about/', '/private/x/' ], [ '/private/(?C$a$).*', '/about/', '/private/x/' ] ] as [ $source, $kept, $listed ] ) {
+    [ '/private(*MARK:$)/.*', '/about/', '/private/x/' ], [ '/private/(?C$a$).*', '/about/', '/private/x/' ],
+    // 後面真正的結尾照樣算。
+    [ '^/private(?#costs $5)$', '/about/', '/private/' ], [ '^/a\c$b$', '/a/', '/adb/' ], [ '^/private(*MARK:$)$', '/about/', '/private/' ] ] as [ $source, $kept, $listed ] ) {
     expect_same( [ [ false, false, false ], [ true, true, true ] ], [ excludes( 'regex:' . $source, $kept ), excludes( 'regex:' . $source, $listed ) ], $source . ' on ' . $kept . ' and ' . $listed );
 }
 // 例外寫成 (?!sale$)、網址以斜線結尾時，那一頁仍然排除，和 WP Rocket 相同：說明書寫明例外的斜線要寫成可有可無。
@@ -153,7 +155,7 @@ foreach ( [ [ '/([a-z0-9-]+/?)+\.php', true ], [ '(/?[\w-]+)*/feed', true ], [ '
     [ '/(en|zh)/([a-z0-9-]+/?)+\.php', true ], [ '/(?:en|zh-tw)/a\.b/([a-z0-9-]+/?)+\.php', true ], [ '^wordpress_([a-z0-9]+_?)+x$', false ], [ 'My Reader/([a-z0-9_]+;?)+x$', false ],
     // 整條包在括號裡，或開頭是 \A、(?i)。
     [ '^(/shop/([a-z0-9-]+/?)+\.php)$', true ], [ '(/shop|/store)/([a-z0-9-]+/?)+\.php', true ], [ '(?i)/shop/([a-z0-9-]+/?)+\.php', true ], [ '\A/shop/([a-z0-9-]+/?)+\.php\z', true ],
-    [ '(?:(?:/shop)/([a-z0-9-]+/?)+\.php)', true ] ] as [ $source, $path ] ) {
+    [ '(?:(?:/shop)/([a-z0-9-]+/?)+\.php)', true ], [ '(my|our)_([a-z0-9]+_?)+x$', false ] ] as [ $source, $path ] ) {
     expect_same( 'slow', YSCache::regexProblem( 'regex:' . $source, $path )['problem'] ?? null, 'Refuse a rule that takes too long: ' . $source );
 }
 foreach ( [ '(.*)/(.*)/(.*)/feed/(.*)', '/(.+/)*private/.*', '/([a-z]+/)*feed', '/[a-z0-9-]+/(a|b)/.+', '/shop/(.+/)*private/.*', '/shop/([a-z-]+/)*feed', '/(news|event)/.+', '/shop/(?!sale/).+', '/shops?/.*', '/手工皂/.+/x', '/手工皂?/.+/x',
@@ -230,6 +232,7 @@ foreach ( [ [ '/c%2B%2B/', '/c%2b%2b/', '/c%2b%2b/a/' ], [ '/foo%28bar%29/', '/f
     [ $rule, $warnings ] = $rocket( $line );
     expect_same( [ 0, [ true, true, true ], [ false, false, false ] ], [ $warnings, excludes( $rule, $listed ), excludes( $rule, $other ) ], 'Take over ' . $line . ' as ' . $rule );
 }
+expect_same( [ true, true, true ], excludes( $rocket( '(/en)?/' )[0], '/' ), 'An optional folder: WP Rocket keeps the front page out of the cache, too' );
 expect_same( [ [ '/|/foo', 0 ], [ true, true, true ] ], [ [ substr( $rocket( '/|/foo/' )[0], 6 ), $rocket( '/|/foo/' )[1] ], excludes( $rocket( '/|/foo/' )[0], '/' ) ], 'WP Rocket keeps the front page out of the cache with this one, too' );
 foreach ( [ '|', '||', '//cdn.example/c%2B%2B/', '/c%2B%2B/?a=1', '/c%2B%2B/#team', '/a%23b', '/a%3Fb', '/a%20b/' ] as $line ) {
     expect_same( [ '', 1 ], $rocket( $line ), 'Still matches no page: ' . $line );
