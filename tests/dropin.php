@@ -3,6 +3,7 @@
 // - 已知快取外掛留下、外掛已經停用或刪除的檔案（leftover）可以自動刪除；外掛還在用（active）、認不得的（unknown）、YS CACHE 自己的、
 //   符號連結都不自動刪。
 // - 啟用中的外掛以資料夾、外掛標頭的名稱，或檔案內容裡的路徑認出來：資料夾改過名稱、放在 mu-plugins 也算還在用。
+// - 除錯工具只在這位管理員的請求裡藏起來的外掛、不在啟用清單但由 mu-plugins 載入的外掛，也都還在用。
 // - 網站管理員按下刪除時，檔案要和他看到的是同一份；刪不掉時改成清空。
 
 namespace YangSheep\Cache {
@@ -32,15 +33,25 @@ namespace {
     define( 'ABSPATH', sys_get_temp_dir() . '/ys-cache-dropin-' . bin2hex( random_bytes( 6 ) ) . '/' );
     define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
     define( 'WPMU_PLUGIN_DIR', WP_CONTENT_DIR . '/mu-plugins' );
+    define( 'WP_PLUGIN_DIR', WP_CONTENT_DIR . '/plugins' );
     define( 'DAY_IN_SECONDS', 86400 );
     const FILE = WP_CONTENT_DIR . '/advanced-cache.php';
     mkdir( ABSPATH . 'wp-admin/includes', 0700, true );
     mkdir( WPMU_PLUGIN_DIR, 0700, true );
+    foreach ( [ 'hyper-cache/plugin.php', 'surge/surge.php', 'surge/include/serve.php' ] as $name ) {
+        is_dir( dirname( WP_PLUGIN_DIR . '/' . $name ) ) || mkdir( dirname( WP_PLUGIN_DIR . '/' . $name ), 0700, true );
+        touch( WP_PLUGIN_DIR . '/' . $name );
+    }
     touch( ABSPATH . 'wp-admin/includes/plugin.php' );
     register_shutdown_function( static function (): void {
         is_file( FILE ) && unlink( FILE );
         is_dir( WPMU_PLUGIN_DIR . '/breeze' ) && rmdir( WPMU_PLUGIN_DIR . '/breeze' );
         rmdir( WPMU_PLUGIN_DIR );
+        foreach ( [ 'hyper-cache/plugin.php', 'surge/include/serve.php', 'surge/surge.php' ] as $name ) {
+            unlink( WP_PLUGIN_DIR . '/' . $name );
+            rmdir( dirname( WP_PLUGIN_DIR . '/' . $name ) );
+        }
+        rmdir( WP_PLUGIN_DIR );
         rmdir( WP_CONTENT_DIR );
         unlink( ABSPATH . 'wp-admin/includes/plugin.php' );
         rmdir( ABSPATH . 'wp-admin/includes' );
@@ -60,7 +71,17 @@ namespace {
         return $name === 'active_sitewide_plugins' ? $GLOBALS['network'] ?? [] : $default;
     }
 
+    /** 存在資料庫裡的啟用清單，不經過篩選器；平常與 get_option() 相同。 */
+    function wp_load_alloptions(): array {
+        return [ 'active_plugins' => $GLOBALS['stored_active'] ?? serialize( $GLOBALS['active'] ) ];
+    }
+
+    function maybe_unserialize( $value ) {
+        return is_string( $value ) && str_starts_with( $value, 'a:' ) ? unserialize( $value ) : $value;
+    }
+
     function get_plugins(): array {
+        $GLOBALS['scans']++;
         return $GLOBALS['installed'];
     }
 
@@ -96,6 +117,8 @@ namespace {
         }
         $GLOBALS['must_use'] = $GLOBALS['transients'] = $GLOBALS['invalidated'] = [];
         $GLOBALS['unlink_fails'] = $GLOBALS['linked'] = $GLOBALS['multisite'] = false;
+        $GLOBALS['stored_active'] = null;
+        $GLOBALS['scans'] = 0;
     }
 
     require dirname( __DIR__ ) . '/src/YSCacheEarly.php';
@@ -129,7 +152,7 @@ namespace {
         expect_same( [ 'leftover', $label ], [ $found['status'], $found['plugin'] ], 'Left behind by a plugin that is not active: ' . $label );
         site( $code, [ $plugin ], [ $label ] );
         $found = Dropin::inspect();
-        expect_same( [ 'active', $label ], [ $found['status'], $found['plugin'] ], 'In use by an active plugin: ' . $label );
+        expect_same( [ 'active', $label, 0 ], [ $found['status'], $found['plugin'], $GLOBALS['scans'] ], 'In use by an active plugin, found without reading the plugin folder: ' . $label );
         expect_same( false, Dropin::clearLeftover(), 'and not touched' );
         // 外掛標頭的名稱改過（白牌）：以資料夾認出來。
         site( $code, [ $plugin ], [ 'Company speed' ] );
@@ -147,6 +170,22 @@ namespace {
     // 內容像某個快取外掛的，但載入的是另一個啟用中外掛的程式（從它分出來的外掛）：是那個外掛在用。
     site( $breeze . "include WP_CONTENT_DIR . '/plugins/company-cache/cache.php';\n", [ 'company-cache/main.php' ] );
     expect_same( [ 'active', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'A fork that kept the mark of the original' );
+
+    // 同一家的小外掛，名稱裡提到快取外掛，但不是它：檔案照樣是留下的。
+    foreach ( [ 'Heartbeat Control by Breeze' => 'leftover', 'Breeze | Customize something' => 'leftover', 'Breezeway' => 'leftover', 'Breeze' => 'active', 'Breeze – WordPress Cache Plugin' => 'active', 'breeze (company edition)' => 'active' ] as $name => $status ) {
+        site( $breeze, [ 'other/main.php' ], [ $name ] );
+        expect_same( $status, Dropin::inspect()['status'], 'Active plugin with a similar name: ' . $name );
+    }
+
+    // 除錯工具只在這位管理員的請求裡把外掛藏起來：存下的啟用清單還有它，其他人的請求照樣載入。清單讀不出來時照看得到的判斷。
+    site( $breeze );
+    $GLOBALS['stored_active'] = serialize( [ 'ys-cache/ys-cache.php', 'breeze/breeze.php' ] );
+    expect_same( [ 'active', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'A plugin that is hidden in this session only' );
+    foreach ( [ 'a:1:{broken', '', serialize( [ [ 'x' ] ] ) ] as $stored ) {
+        site( $breeze );
+        $GLOBALS['stored_active'] = str_contains( $stored, 'broken' ) ? 'x' . $stored : $stored;
+        expect_same( 'leftover', Dropin::inspect()['status'], 'A stored list that cannot be read: ' . $stored );
+    }
 
     // mu-plugins 裡的快取外掛每個請求都會載入，不在啟用清單。
     site( $breeze );
@@ -211,19 +250,23 @@ namespace {
     clearstatcache();
     if ( ! is_writable( FILE ) ) {
         expect_same( [ 'readonly', $own ], [ Dropin::remove( hash( 'sha256', $own ) ), file_get_contents( FILE ) ], 'Neither works' );
+        chmod( FILE, 0644 );
         site( $files['Breeze'][0] );
         chmod( FILE, 0444 );
         $GLOBALS['unlink_fails'] = true;
         clearstatcache();
-        expect_same( [ false, [] ], [ Dropin::clearLeftover(), $GLOBALS['transients'] ], 'Nothing is announced when it is still there' );
+        expect_same( [ 'leftover', false, [] ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), $GLOBALS['transients'] ], 'Nothing is announced when it is still there' );
     }
     chmod( FILE, 0644 );
 
     // 不是能刪的檔案。
     site( null );
     expect_same( [ 'none', 'removed' ], [ Dropin::inspect()['status'], Dropin::remove( 'x' ) ], 'No file' );
+    site( '' );
+    expect_same( [ 'empty', 'removed', true ], [ Dropin::inspect()['status'], Dropin::remove( 'x' ), is_file( FILE ) ], 'An empty file does nothing' );
+    // 只有空白的檔案不是空的：其他地方看檔案大小，當成別人的檔案，所以照樣給網站管理員一個按鈕。
     site( "  \n" );
-    expect_same( 'empty', Dropin::inspect()['status'], 'Only spaces' );
+    expect_same( [ 'unknown', '', false, 'removed' ], [ Dropin::inspect()['status'], Dropin::inspect()['lines'], Dropin::clearLeftover(), Dropin::remove( hash_file( 'sha256', FILE ) ) ], 'Only spaces' );
     site( ( new ReflectionClassConstant( YangSheep\Cache\YSCacheEarly::class, 'MARK' ) )->getValue() . "\n" );
     expect_same( [ 'ours', 'kept', true ], [ Dropin::inspect()['status'], Dropin::remove( hash_file( 'sha256', FILE ) ), is_file( FILE ) ], 'The file of YS CACHE' );
     site( $files['Breeze'][0] );
@@ -237,6 +280,19 @@ namespace {
     $big = $files['Cache Enabler'][0] . str_repeat( "// filler\n", 200000 );
     site( $big );
     expect_same( [ 'leftover', hash( 'sha256', $big ), strlen( $big ) ], [ Dropin::inspect()['status'], Dropin::inspect()['hash'], Dropin::inspect()['size'] ], 'A large file' );
+
+    // 不在啟用清單，由 mu-plugins 的程式載入一般外掛資料夾裡的快取外掛：主程式已經載入，還在用。只載入它的其他檔案（留下的
+    // advanced-cache.php 自己就會載入）不算。
+    include_once WP_PLUGIN_DIR . '/surge/include/serve.php';
+    site( $files['Surge'][0] );
+    $GLOBALS['installed']['surge/surge.php'] = [ 'Name' => 'Surge' ];
+    expect_same( 'leftover', Dropin::inspect()['status'], 'A leftover file loads part of its plugin' );
+    include_once WP_PLUGIN_DIR . '/hyper-cache/plugin.php';
+    site( $files['Hyper Cache'][0] );
+    $GLOBALS['installed']['hyper-cache/plugin.php'] = [ 'Name' => 'Company cache' ];
+    expect_same( [ 'active', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'A cache plugin that a must-use plugin loads' );
+    // 接手時剛剛才停用的外掛，這個請求裡已經載入過：它不算。
+    expect_same( [ 'leftover', true, false ], [ Dropin::inspect( 'hyper-cache/plugin.php' )['status'], Dropin::clearLeftover( 'hyper-cache/plugin.php' ), is_file( FILE ) ], 'The plugin that was deactivated a moment ago' );
 
     echo "Drop-in ownership tests passed.\n";
 }

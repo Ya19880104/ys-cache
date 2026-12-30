@@ -7,8 +7,8 @@ defined( 'ABSPATH' ) || exit;
 /**
  * wp-content/advanced-cache.php 是誰的。WordPress 只載入一個 advanced-cache.php，別的外掛的檔案在的時候，YS CACHE 的提前快取接不上。
  * 快取外掛停用後常把檔案留下來（資料夾被直接刪除、停用時寫不進 wp-content）：
- * - 認得出是哪個快取外掛的、那個外掛已經不在用：YS CACHE 自動刪除（clearLeftover()）。那個外掛再啟用時會自己寫回來。
- * - 還在用的外掛的：不動。
+ * - 認得出是哪個快取外掛的、那個外掛已經不在用：YS CACHE 自動刪除（clearLeftover()）。大多數的外掛再啟用時會自己寫回來。
+ * - 還在用的外掛的：不動。只在這位管理員的請求裡藏起來的（除錯工具）、不在啟用清單而由 mu-plugins 載入的，也算還在用。
  * - 認不得的：由網站管理員看過內容再按下刪除（Admin\YSCacheTakeover），不自動刪。
  */
 final class YSCacheDropin {
@@ -45,11 +45,11 @@ final class YSCacheDropin {
     /**
      * status：none（沒有檔案）、empty（空檔案）、ours（YS CACHE 的）、link（符號連結，例如主機商放的）、unreadable（讀不到，或不是檔案）、
      * active（plugin 這個啟用中的外掛的）、leftover（plugin 留下的，那個外掛已經不在用）、unknown（認不得）。
-     * 後面幾種另外有大小、修改時間、整個檔案的 sha256 與開頭幾行。
+     * 後面幾種另外有大小、修改時間、整個檔案的 sha256 與開頭幾行。$gone 是這個請求剛停用的外掛檔：它的程式已經載入，不能算還在用。
      *
      * @return array{status:string,plugin:string,size:int,modified:int,hash:string,lines:string}
      */
-    public static function inspect(): array {
+    public static function inspect( string $gone = '' ): array {
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $found = [ 'status' => 'none', 'plugin' => '', 'size' => 0, 'modified' => 0, 'hash' => '', 'lines' => '' ];
         clearstatcache( true, $file );
@@ -63,13 +63,14 @@ final class YSCacheDropin {
         if ( ! is_string( $code ) ) {
             return [ 'status' => 'unreadable' ] + $found;
         }
-        if ( trim( $code ) === '' ) {
+        // 只有空白的不算空：接上讀取器前看的是檔案大小（YSCache::blockingCache()），那種檔案一樣擋著。
+        if ( $code === '' ) {
             return [ 'status' => 'empty' ] + $found;
         }
         if ( YSCacheEarly::owned() ) {
             return [ 'status' => 'ours' ] + $found;
         }
-        [ $status, $plugin ] = self::owner( $code );
+        [ $status, $plugin ] = self::owner( $code, $gone );
         return [
             'status'   => $status,
             'plugin'   => $plugin,
@@ -80,13 +81,13 @@ final class YSCacheDropin {
         ];
     }
 
-    /** 已經不在用的快取外掛留下的檔案就刪除，並記下是誰留下的。回傳是否刪了。 */
-    public static function clearLeftover(): bool {
+    /** 已經不在用的快取外掛留下的檔案就刪除，並記下是誰留下的。$gone 見 inspect()。回傳是否刪了。 */
+    public static function clearLeftover( string $gone = '' ): bool {
         if ( is_multisite() ) {
             return false;
         }
-        $found = self::inspect();
-        if ( $found['status'] !== 'leftover' || self::remove( $found['hash'] ) !== 'removed' ) {
+        $found = self::inspect( $gone );
+        if ( $found['status'] !== 'leftover' || self::remove( $found['hash'], $gone ) !== 'removed' ) {
             return false;
         }
         set_transient( self::REMOVED, $found['plugin'], DAY_IN_SECONDS );
@@ -97,8 +98,8 @@ final class YSCacheDropin {
      * 刪除認不得的，或已經不在用的外掛留下的檔案。$hash 是呼叫的人看到的那一份：之後內容變了就不刪。
      * 回傳 removed（已經不在，或刪不掉而清空）、changed（內容變了）、readonly（沒有權限）、kept（不是能刪的檔案）。
      */
-    public static function remove( string $hash ): string {
-        $found = self::inspect();
+    public static function remove( string $hash, string $gone = '' ): string {
+        $found = self::inspect( $gone );
         if ( in_array( $found['status'], [ 'none', 'empty' ], true ) ) {
             return 'removed';
         }
@@ -119,27 +120,30 @@ final class YSCacheDropin {
     }
 
     /** [ active、leftover 或 unknown, 外掛的名稱 ]。 */
-    private static function owner( string $code ): array {
-        $active = self::activePlugins();
+    private static function owner( string $code, string $gone ): array {
+        $listed = self::listed();
         foreach ( self::KNOWN as $label => [ $folders, $marks ] ) {
             foreach ( $marks as $mark ) {
                 if ( ! str_contains( $code, $mark ) ) {
                     continue 2;
                 }
             }
-            foreach ( $active as $folder => $name ) {
-                if ( in_array( (string) $folder, $folders, true ) || stripos( $name, $label ) !== false ) {
+            // 先看資料夾：不必為了每個後台頁面讀一次所有外掛的標頭（get_plugins()）。
+            foreach ( $folders as $folder ) {
+                if ( isset( $listed[ $folder ] ) || ( defined( 'WPMU_PLUGIN_DIR' ) && is_dir( WPMU_PLUGIN_DIR . '/' . $folder ) ) ) {
                     return [ 'active', $label ];
                 }
             }
-            foreach ( $folders as $folder ) {
-                if ( defined( 'WPMU_PLUGIN_DIR' ) && is_dir( WPMU_PLUGIN_DIR . '/' . $folder ) ) {
+            $active = self::activePlugins( $listed, $gone );
+            foreach ( $active as $folder => $name ) {
+                // 名稱要以快取外掛的名稱開頭，後面接的不是同一家小外掛的寫法（WP Rocket | …）。
+                if ( in_array( (string) $folder, $folders, true ) || preg_match( '~\A' . preg_quote( $label, '~' ) . '(?!\w|\s*\|)~i', $name ) === 1 ) {
                     return [ 'active', $label ];
                 }
             }
             return [ self::loadedBy( $code, $active ) === '' ? 'leftover' : 'active', $label ];
         }
-        $name = self::loadedBy( $code, $active );
+        $name = self::loadedBy( $code, self::activePlugins( $listed, $gone ) );
         return [ $name === '' ? 'unknown' : 'active', $name ];
     }
 
@@ -153,17 +157,45 @@ final class YSCacheDropin {
         return '';
     }
 
-    /** 啟用中的外掛（YS CACHE 自己除外）：資料夾 => 外掛標頭的名稱；mu-plugins 的只有名稱。 */
-    private static function activePlugins(): array {
-        require_once ABSPATH . 'wp-admin/includes/plugin.php';
-        $files = array_merge( (array) get_option( 'active_plugins', [] ), is_multisite() ? array_keys( (array) get_site_option( 'active_sitewide_plugins', [] ) ) : [] );
-        $installed = get_plugins();
-        $active = [];
-        foreach ( $files as $file ) {
-            $folder = is_string( $file ) ? explode( '/', $file, 2 )[0] : '';
-            if ( $folder !== '' && $folder !== 'ys-cache' && ( $installed[ $file ]['Name'] ?? '' ) !== 'YS CACHE' ) {
-                $active[ $folder ] = (string) ( $installed[ $file ]['Name'] ?? '' );
+    /**
+     * 啟用清單：資料夾 => 外掛檔。除錯工具可能只在這位管理員的請求裡把外掛藏起來（option_active_plugins 篩選器），其他人的請求照常載入它們：
+     * 資料庫裡存的那一份也算。
+     */
+    private static function listed(): array {
+        $stored = maybe_unserialize( wp_load_alloptions()['active_plugins'] ?? '' );
+        $listed = [];
+        foreach ( [ ...(array) get_option( 'active_plugins', [] ), ...( is_array( $stored ) ? $stored : [] ),
+            ...( is_multisite() ? array_keys( (array) get_site_option( 'active_sitewide_plugins', [] ) ) : [] ) ] as $file ) {
+            if ( is_string( $file ) && $file !== '' ) {
+                $listed[ explode( '/', $file, 2 )[0] ] = $file;
             }
+        }
+        return $listed;
+    }
+
+    /**
+     * 還在用的外掛（YS CACHE 自己除外）：資料夾 => 外掛標頭的名稱；mu-plugins 的只有名稱。主程式已經載入的也算，不論在不在啟用清單
+     * （例如 mu-plugins 裡的一行程式載入一般外掛資料夾裡的外掛），$gone 除外。
+     */
+    private static function activePlugins( array $listed, string $gone ): array {
+        require_once ABSPATH . 'wp-admin/includes/plugin.php';
+        $loaded = array_flip( get_included_files() );
+        $active = [];
+        foreach ( get_plugins() as $file => $headers ) {
+            $folder = explode( '/', (string) $file, 2 )[0];
+            $name = (string) ( $headers['Name'] ?? '' );
+            if ( $folder === 'ys-cache' || $name === 'YS CACHE' ) {
+                unset( $listed[ $folder ] );
+                continue;
+            }
+            $path = $file !== $gone && defined( 'WP_PLUGIN_DIR' ) ? realpath( WP_PLUGIN_DIR . '/' . $file ) : false;
+            if ( ( $listed[ $folder ] ?? '' ) === $file || ( $path !== false && isset( $loaded[ $path ] ) ) ) {
+                $active[ $folder ] = $name;
+            }
+        }
+        // 啟用清單裡有、外掛資料夾裡找不到的：檔案可能正在更換。
+        foreach ( array_diff_key( $listed, $active, [ 'ys-cache' => true ] ) as $folder => $file ) {
+            $active[ $folder ] = '';
         }
         foreach ( get_mu_plugins() as $headers ) {
             $active[] = (string) ( $headers['Name'] ?? '' );

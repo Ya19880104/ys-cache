@@ -387,7 +387,7 @@ final class YSCacheImport
             }
             clearstatcache(true, WP_CONTENT_DIR . '/advanced-cache.php');
             // 來源外掛停用時沒有刪掉自己的檔案（例如當時寫不進 wp-content）。
-            YSCacheDropin::clearLeftover();
+            YSCacheDropin::clearLeftover($sourcePlugin);
         }
 
         try {
