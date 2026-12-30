@@ -52,19 +52,21 @@ final class YSCacheImport
         }, 2);
     }
 
+    /** 啟用中的優先。都停用了、又不只一個時，是上一次沒有匯入成功的那一個（remember()）：另一個的設定可能很久沒用了。 */
     public static function findSourcePlugin(): string
     {
         require_once ABSPATH . 'wp-admin/includes/plugin.php';
-        $first = '';
+        $inactive = [];
         foreach (get_plugins() as $file => $headers) {
             if (self::kind($headers['Name'] ?? '') !== '') {
                 if (is_plugin_active($file)) {
                     return $file;
                 }
-                $first = $first ?: $file;
+                $inactive[] = $file;
             }
         }
-        return $first;
+        $last = count($inactive) > 1 ? self::lastResult()['plugin'] ?? '' : '';
+        return in_array($last, $inactive, true) ? $last : $inactive[0] ?? '';
     }
 
     /** 網站上有啟用中、能自動移轉的快取外掛（WP Rocket 或 FlyingPress）。 */
@@ -252,15 +254,18 @@ final class YSCacheImport
 
     private static function remember(array|WP_Error $result, string $success): bool
     {
+        $plugin = YSCacheMigrationState::read('restore')['plugin'] ?? self::findSourcePlugin();
         if (is_wp_error($result)) {
             $states = ['source_plugin' => 'idle', 'restore' => 'restoring'];
             return YSCacheMigrationState::write('result', [
+                'plugin' => $plugin,
                 'state' => $states[$result->get_error_code()] ?? 'error',
                 'message' => $result->get_error_message(),
                 'warnings' => [],
             ]);
         }
         return YSCacheMigrationState::write('result', [
+            'plugin' => $plugin,
             'state' => $result['state'] ?? $success,
             'message' => $result['message'],
             'warnings' => $result['warnings'] ?? [],
@@ -339,8 +344,9 @@ final class YSCacheImport
             });
         }
 
-        if ($active && $kind === 'rocket' && self::rocketLeavesFile($sourcePlugin)) {
-            return new WP_Error('dropin', __('WP Rocket cannot remove wp-content/advanced-cache.php on this site, and YS CACHE cannot tell whether somebody changed that file, so nothing was changed. Look at the file, delete it in your hosting file manager or over FTP, then try again.', 'ys-cache'));
+        $obstacle = $active && $kind === 'rocket' ? self::rocketFileStays($sourcePlugin) : '';
+        if ($obstacle !== '') {
+            return new WP_Error('dropin', $obstacle);
         }
 
         $source = get_option($kind === 'flyingpress' ? self::SOURCES['FlyingPress'][1] : self::SOURCES['WP Rocket'][1]);
@@ -546,17 +552,26 @@ final class YSCacheImport
     }
 
     /**
-     * WP Rocket 停用後，它的 advanced-cache.php 會留著擋住 YS CACHE 嗎。平常它停用時自己清空；檔案寫不進去，或主機以篩選器關掉時不清。
-     * 留下的和原廠相同，YS CACHE 會刪（clearLeftover()）；不同的不刪，切換就一定失敗。FlyingPress 停用時是直接刪除，不會這樣。
+     * WP Rocket 停用後，它的 advanced-cache.php 會留著擋住 YS CACHE 時（切換一定失敗），是要告訴網站管理員的話；不會時是空字串。平常它停用時
+     * 自己清空；檔案寫不進去，或主機以篩選器關掉時不清。留下的和原廠相同，YS CACHE 會刪（clearLeftover()），除非檔案與資料夾都不能寫；
+     * 不同的不刪。WP_CACHE 關閉時檔案不擋路（YSCache::blockingCache()）。FlyingPress 停用時是直接刪除，不會這樣。
      */
-    private static function rocketLeavesFile(string $sourcePlugin): bool
+    private static function rocketFileStays(string $sourcePlugin): string
     {
-        if (is_writable(WP_CONTENT_DIR . '/advanced-cache.php') && apply_filters('rocket_generate_advanced_cache_file', true)) {
-            return false;
+        $file = WP_CONTENT_DIR . '/advanced-cache.php';
+        if (!defined('WP_CACHE') || !WP_CACHE || (is_writable($file) && apply_filters('rocket_generate_advanced_cache_file', true))) {
+            return '';
         }
         $found = YSCacheDropin::inspect($sourcePlugin);
         // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別，那一版會刪。
-        return $found['status'] === 'leftover' && is_callable([YSCacheDropin::class, 'clearable']) && !YSCacheDropin::clearable($found, true);
+        if ($found['status'] !== 'leftover' || !is_callable([YSCacheDropin::class, 'clearable'])) {
+            return '';
+        }
+        if (!YSCacheDropin::clearable($found, true)) {
+            return __('WP Rocket cannot remove wp-content/advanced-cache.php on this site, and YS CACHE cannot tell whether somebody changed that file, so nothing was changed. Look at the file, delete it in your hosting file manager or over FTP, then try again.', 'ys-cache');
+        }
+        return is_writable($file) || is_writable(WP_CONTENT_DIR) ? ''
+            : __('The web server is not allowed to delete wp-content/advanced-cache.php. Delete it in your hosting file manager or over FTP, then reload this page.', 'ys-cache');
     }
 
     /** advanced-cache.php 不存在、是空檔案，或確實是來源外掛的（WP Rocket 或 FlyingPress，依 $kind）。 */

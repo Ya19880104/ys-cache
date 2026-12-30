@@ -43,14 +43,19 @@ namespace {
         is_dir( dirname( WP_PLUGIN_DIR . '/' . $name ) ) || mkdir( dirname( WP_PLUGIN_DIR . '/' . $name ), 0700, true );
         touch( WP_PLUGIN_DIR . '/' . $name );
     }
+    /** 外掛的主程式：有外掛標頭。 */
+    const MAIN = "<?php\n/**\n * Plugin Name: A page cache\n */\n";
+    file_put_contents( WP_PLUGIN_DIR . '/surge/surge.php', MAIN );
     touch( ABSPATH . 'wp-admin/includes/plugin.php' );
     register_shutdown_function( static function (): void {
         is_file( FILE ) && unlink( FILE );
         is_dir( WPMU_PLUGIN_DIR . '/breeze' ) && rmdir( WPMU_PLUGIN_DIR . '/breeze' );
-        foreach ( [ WPMU_PLUGIN_DIR . '/company/surge/surge.php', ABSPATH . 'company/cache-enabler/constants.php' ] as $file ) {
+        foreach ( [ WPMU_PLUGIN_DIR . '/company/speedycache/speedycache.php', WPMU_PLUGIN_DIR . '/company/vendor/psr/simple-cache/src/CacheInterface.php', WPMU_PLUGIN_DIR . '/company/integrations/wp-rocket/compat.php',
+            ABSPATH . 'company/flying-press/flying-press.php', ABSPATH . 'company/cache-enabler/constants.php' ] as $file ) {
             is_file( $file ) && unlink( $file );
         }
-        foreach ( [ WPMU_PLUGIN_DIR . '/company/surge', WPMU_PLUGIN_DIR . '/company', ABSPATH . 'company/cache-enabler', ABSPATH . 'company/wp-rocket', ABSPATH . 'company',
+        foreach ( [ WPMU_PLUGIN_DIR . '/company/speedycache', ...array_map( static fn ( string $folder ): string => WPMU_PLUGIN_DIR . '/company/' . $folder, [ 'vendor/psr/simple-cache/src', 'vendor/psr/simple-cache', 'vendor/psr', 'vendor',
+            'integrations/wp-rocket', 'integrations' ] ), WPMU_PLUGIN_DIR . '/company', ABSPATH . 'company/flying-press', ABSPATH . 'company/cache-enabler', ABSPATH . 'company/wp-rocket', ABSPATH . 'company',
             WP_PLUGIN_DIR . '/wp-rocket', WP_CONTENT_DIR . '/cache/wp-rocket', WP_CONTENT_DIR . '/cache' ] as $folder ) {
             is_dir( $folder ) && rmdir( $folder );
         }
@@ -235,6 +240,7 @@ namespace {
         'The folder of the plugin'      => [ $path( WP_PLUGIN_DIR . '/wp-rocket/' ), true ],
         'Its cache folder is still there' => [ $path( WP_PLUGIN_DIR . '/wp-rocket/', WP_CONTENT_DIR . '/cache/wp-rocket/' ), true ],
         'A folder that is gone'         => [ $path( '/home/a/wp-content/plugins/wp-rocket/' ), true ],
+        'A path that nothing can load'  => [ str_replace( '/home/a/wp-content/plugins/', "/home/a\0/wp-content/plugins/", $path( '/home/a/wp-content/plugins/wp-rocket/' ) ), true ],
         'Another folder'                => [ $path( ABSPATH . 'company/wp-rocket/' ), false ],
         'Another folder in one line'    => [ str_replace( "include_once '/home/a/wp-content/plugins/", "include_once '" . ABSPATH . 'company/', $path( '/home/a/wp-content/plugins/wp-rocket/' ) ), false ],
         'Cache Enabler, another folder' => [ str_replace( '/home/a/public_html/wp-content/plugins', ABSPATH . 'company', $enabler ), false ],
@@ -390,6 +396,14 @@ namespace {
     site( $files['Hyper Cache'][0] );
     $GLOBALS['installed']['hyper-cache/plugin.php'] = [ 'Name' => 'Company cache' ];
     expect_same( [ 'active', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'A cache plugin that a must-use plugin loads' );
+    // 只有它自己的檔案不必等：另一個外掛可能正好在啟用。資料夾改過名稱時看外掛標頭。
+    foreach ( [ 'flying-press/flying-press.php' => [ 'FlyingPress', false ], 'surge-tools/surge-tools.php' => [ 'Surge | Tools', false ], 'fast/surge.php' => [ 'Surge', true ] ] as $gone => [ $name, $cleared ] ) {
+        site( SURGE );
+        touch( FILE );
+        clearstatcache();
+        $GLOBALS['installed'][ $gone ] = [ 'Name' => $name ];
+        expect_same( [ true, $cleared, ! $cleared ], [ Dropin::inspect( $gone )['original'], Dropin::clearLeftover( $gone ), is_file( FILE ) ], 'Just written, and this plugin was deactivated a moment ago: ' . $gone );
+    }
     // 接手時剛剛才停用的外掛，這個請求裡已經載入過：它不算。它的檔案不必等：是這個請求停用它的，沒有人正在啟用。改過的照樣不刪。
     include_once WP_PLUGIN_DIR . '/surge/surge.php';
     foreach ( [ SURGE => true, SURGE . "// own\n" => false ] as $code => $cleared ) {
@@ -399,23 +413,30 @@ namespace {
         $GLOBALS['installed']['surge/surge.php'] = [ 'Name' => 'Surge' ];
         expect_same( [ 'active', false, 'leftover', $cleared, ! $cleared ], [ Dropin::inspect()['status'], Dropin::clearable( Dropin::inspect(), true ), Dropin::inspect( 'surge/surge.php' )['status'], Dropin::clearLeftover( 'surge/surge.php' ), is_file( FILE ) ], 'The plugin that was deactivated a moment ago' );
     }
-    // 只有它自己的檔案不必等：另一個外掛可能正好在啟用。資料夾改過名稱時看外掛標頭。
-    foreach ( [ 'flying-press/flying-press.php' => [ 'FlyingPress', false ], 'surge-tools/surge-tools.php' => [ 'Surge | Tools', false ], 'fast/surge.php' => [ 'Surge', true ] ] as $gone => [ $name, $cleared ] ) {
-        site( SURGE );
-        touch( FILE );
-        clearstatcache();
-        $GLOBALS['installed'][ $gone ] = [ 'Name' => $name ];
-        expect_same( [ true, $cleared, ! $cleared ], [ Dropin::inspect( $gone )['original'], Dropin::clearLeftover( $gone ), is_file( FILE ) ], 'Just written, and this plugin was deactivated a moment ago: ' . $gone );
-    }
     // mu-plugins 裡的載入器從更深的資料夾載入的：還在用。
-    mkdir( WPMU_PLUGIN_DIR . '/company/surge', 0700, true );
-    touch( WPMU_PLUGIN_DIR . '/company/surge/surge.php' );
-    site( SURGE );
+    mkdir( WPMU_PLUGIN_DIR . '/company/speedycache', 0700, true );
+    file_put_contents( WPMU_PLUGIN_DIR . '/company/speedycache/speedycache.php', MAIN );
+    site( $files['SpeedyCache'][0] );
     expect_same( 'leftover', Dropin::inspect()['status'], 'Only there, nobody loads it' );
-    include_once WPMU_PLUGIN_DIR . '/company/surge/surge.php';
-    expect_same( [ 'active', 'Surge', false ], [ Dropin::inspect()['status'], Dropin::inspect()['plugin'], Dropin::clearLeftover() ], 'Loaded by a must-use plugin' );
+    include_once WPMU_PLUGIN_DIR . '/company/speedycache/speedycache.php';
+    expect_same( [ 'active', 'SpeedyCache', false ], [ Dropin::inspect()['status'], Dropin::inspect()['plugin'], Dropin::clearLeftover() ], 'Loaded by a must-use plugin' );
     site( $files['Breeze'][0] );
     expect_same( 'leftover', Dropin::inspect()['status'], 'Another plugin is not' );
+    // 同名資料夾裡的別的程式不算：Composer 的 psr/simple-cache，公司外掛裡處理 WP Rocket 相容的檔案。
+    foreach ( [ 'vendor/psr/simple-cache/src/CacheInterface.php' => 'Simple Cache', 'integrations/wp-rocket/compat.php' => 'WP Rocket' ] as $file => $label ) {
+        mkdir( dirname( WPMU_PLUGIN_DIR . '/company/' . $file ), 0700, true );
+        touch( WPMU_PLUGIN_DIR . '/company/' . $file );
+        include_once WPMU_PLUGIN_DIR . '/company/' . $file;
+        site( $files[ $label ][0] );
+        expect_same( [ 'leftover', $label ], [ Dropin::inspect()['status'], Dropin::inspect()['plugin'] ], 'Only the name of the folder is the same: ' . $file );
+    }
+    // 載入器從 mu-plugins 以外的地方載入的（幾個網站共用的資料夾；mu-plugins 裡的連結也一樣，PHP 記的是真正的路徑）：也還在用。
+    mkdir( ABSPATH . 'company/flying-press', 0700, true );
+    file_put_contents( ABSPATH . 'company/flying-press/flying-press.php', MAIN );
+    site( $files['FlyingPress'][0] );
+    expect_same( 'leftover', Dropin::inspect()['status'], 'Only there, nobody loads it from the shared folder' );
+    include_once ABSPATH . 'company/flying-press/flying-press.php';
+    expect_same( [ 'active', 'FlyingPress', false, true ], [ Dropin::inspect()['status'], Dropin::inspect()['plugin'], Dropin::clearLeftover(), is_file( FILE ) ], 'Loaded from a shared folder' );
     // 接手之前先問（Admin\YSCacheTakeover::others()）：接著要停用的外掛還在啟用清單裡，也不算。別的外掛照舊算。
     site( $files['WP Rocket'][0], [ 'wp-rocket/wp-rocket.php', 'surge/surge.php' ] );
     expect_same( [ 'leftover', 'active', 'active' ], [ Dropin::inspect( 'wp-rocket/wp-rocket.php' )['status'], Dropin::inspect( 'surge/surge.php' )['status'], Dropin::inspect()['status'] ], 'The plugin that is about to be deactivated' );

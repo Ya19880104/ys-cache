@@ -139,14 +139,26 @@ final class YSCacheTakeover {
         return ! empty( $settings['resume'] ) && $settings['resume'] !== 'saved' && self::waiting( $settings ) && ( self::importFailed() || YSCacheImport::pending() );
     }
 
-    /** 少了排除規則，那個外掛還裝著：可以再匯入一次，所以不自己開始，由網站管理員決定。 */
+    /**
+     * 少了排除規則，那個外掛還裝著：可以再匯入一次，所以不自己開始，由網站管理員決定。沒有匯入成功的那一個已經刪除、只剩另一個停用中的，
+     * 不算：另一個的設定可能很久沒用了。beta.24 或更早的紀錄沒有寫是哪一個（plugin）。
+     */
     public static function undecided( array $settings ): bool {
-        return self::rulesMissing( $settings ) && YSCacheImport::findSourcePlugin() !== '';
+        $source = self::rulesMissing( $settings ) ? YSCacheImport::findSourcePlugin() : '';
+        return $source !== '' && ( in_array( YSCacheImport::lastResult()['plugin'] ?? '', [ '', $source ], true ) || is_plugin_active( $source ) );
     }
 
     /** 網站管理員刪除 advanced-cache.php 之後不直接開始，先提出匯入。來源外掛還在運作的，刪完接著就匯入。 */
     private static function importsNext( array $settings ): bool {
         return ! YSCacheImport::sourceActive() && self::undecided( $settings );
+    }
+
+    /**
+     * 網站管理員按下「刪除檔案」就開始，但少了先前那個外掛的排除規則：沒有得匯入了，或在設定頁關掉的。快取本來就開著，或自己加過排除規則的
+     * （resume 是 saved）不算。
+     */
+    private static function startsUnimported( array $settings ): bool {
+        return empty( $settings['enabled'] ) && ( $settings['resume'] ?? false ) !== 'saved' && self::importFailed();
     }
 
     /**
@@ -403,7 +415,8 @@ final class YSCacheTakeover {
             return;
         }
         $file = $offer['file'] ?? null;
-        $importsNext = $file !== null && self::importsNext( (array) YSCache::knownSettings() );
+        $known = (array) YSCache::knownSettings();
+        $importsNext = $file !== null && self::importsNext( $known );
         $settings = admin_url( 'admin.php?page=ys-cache' );
         $results = admin_url( 'tools.php?page=ys-cache-import' );
         echo '<div class="notice notice-warning' . esc_attr( $class ) . '">';
@@ -445,6 +458,8 @@ final class YSCacheTakeover {
             if ( $importsNext ) {
                 /* translators: %s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
                 $why[] = sprintf( __( 'The settings of %s were not imported yet. After you delete the file, YS CACHE offers to import them.', 'ys-cache' ), self::sourceName() );
+            } elseif ( ! YSCacheImport::sourceActive() && self::startsUnimported( $known ) ) {
+                $why[] = self::unimported();
             }
             echo '<p>' . esc_html( YSCacheAdmin::sentences( $why ) ) . '</p>';
             echo '<details><summary>' . esc_html( sprintf(
@@ -528,8 +543,8 @@ final class YSCacheTakeover {
             /* translators: %s: what to do next. */
             wp_send_json_success( [ 'message' => sprintf( __( 'The file was deleted. %s', 'ys-cache' ), self::next( '', $settings ) ), 'next' => $next ] );
         }
-        // 快取本來沒有開、也沒有加過排除規則：說明少了什麼。在設定頁關掉的也算。開啟之後就看不出來了，先看。
-        $unimported = empty( $settings['enabled'] ) && ( $settings['resume'] ?? false ) !== 'saved' && self::importFailed();
+        // 說明少了什麼。開啟之後就看不出來了，先看。
+        $unimported = self::startsUnimported( $settings );
         if ( ! YSCache::enable() ) {
             wp_send_json_error( [ 'message' => __( 'The file was deleted, but YS CACHE could not turn on its HTML cache. Open the YS CACHE settings to see what is missing.', 'ys-cache' ) ], 500 );
         }

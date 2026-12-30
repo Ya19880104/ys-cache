@@ -12,6 +12,15 @@ namespace YangSheep\Cache\Admin {
     }
 }
 
+namespace YangSheep\Cache\Migration {
+    /** $GLOBALS['locked']：寫不進去的檔案與資料夾。 */
+    function is_writable(string $path): bool
+    {
+        $same = static fn (string $path): string => rtrim(str_replace('//', '/', $path), '/');
+        return !in_array($same($path), array_map($same, $GLOBALS['locked'] ?? []), true) && \is_writable($path);
+    }
+}
+
 namespace YangSheep\Cache {
     final class YSCache
     {
@@ -137,6 +146,8 @@ namespace {
     define('ABSPATH', sys_get_temp_dir() . '/ys-cache-import-' . bin2hex(random_bytes(8)) . '/');
     define('DB_NAME', 'ys-cache-test');
     define('WP_CONTENT_DIR', ABSPATH);
+    // 另外以 off 這個參數執行一次：WP_CACHE 關閉，advanced-cache.php 不擋路（YSCache::blockingCache()）。
+    define('WP_CACHE', ($argv[1] ?? '') !== 'off');
     define('DAY_IN_SECONDS', 86400);
     define('WP_PLUGIN_DIR', ABSPATH . 'plugins');
     define('WP_ROCKET_CF_API_KEY', 'fixture-secret');
@@ -499,12 +510,27 @@ namespace {
             $filters['rocket_generate_advanced_cache_file'] = static fn () => false;
         }
         $result = YSCacheImport::migrate();
-        chmod(ABSPATH . 'advanced-cache.php', 0644);
+        is_file(ABSPATH . 'advanced-cache.php') && chmod(ABSPATH . 'advanced-cache.php', 0644);
+        if (!WP_CACHE) {
+            verify(is_array($result) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE), 'with WP_CACHE off the file is not in the way: ' . $why . ': ' . json_encode([$result, $events]));
+            continue;
+        }
         verify(is_wp_error($result) && $result->code === 'dropin' && $result->message === $stuck && !$events && !$cron && is_plugin_active(SOURCE_PLUGIN_FILE) && !YSCacheImport::pending()
             && YSCacheImport::lastResult()['state'] === 'error' && YSCacheImport::lastResult()['message'] === $stuck, 'WP Rocket could not remove the changed file, so it stays active: ' . $why . ': ' . json_encode([$result, $events]));
         // 刪掉檔案之後就能切換。
         unlink(ABSPATH . 'advanced-cache.php');
         verify(is_array(YSCacheImport::migrate()) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE), 'it works once the file is gone: ' . $why);
+    }
+    // 沒有改過，但檔案與 wp-content 都不能寫：YS CACHE 也刪不掉，同樣先說明。其中一個能寫就刪得掉或清得掉。
+    foreach (['both' => [['', 'advanced-cache.php'], !WP_CACHE], 'only the file' => [['advanced-cache.php'], true], 'only the folder' => [[''], true]] as $why => [$paths, $switches]) {
+        fixture();
+        left_behind(ROCKET_DROPIN);
+        $filters['rocket_generate_advanced_cache_file'] = static fn () => false;
+        $locked = array_map(static fn (string $path): string => ABSPATH . $path, $paths);
+        $result = YSCacheImport::migrate();
+        $locked = [];
+        verify(is_array($result) === $switches && is_plugin_active(SOURCE_PLUGIN_FILE) !== $switches && ($switches || (!$events && !$cron && $result->code === 'dropin'
+            && $result->message === 'The web server is not allowed to delete wp-content/advanced-cache.php. Delete it in your hosting file manager or over FTP, then reload this page.')), 'an original file that nobody can delete: ' . $why . ': ' . json_encode([$result, $events]));
     }
     // 沒有改過的 YS CACHE 自己刪；空檔案不擋路。
     foreach ([[ROCKET_DROPIN, 3600], [ROCKET_DROPIN, 0], ['', 3600]] as [$code, $age]) {
@@ -1039,6 +1065,30 @@ namespace {
         verify(!is_wp_error($result) && str_starts_with($cache_settings['exclude_paths'], "/existing/\n"), 'settings that can be read the second time keep the stored rules: ' . $source);
     }
 
+    // WP Rocket 與 FlyingPress 都裝著（外掛清單照名稱排，FlyingPress 在前）：沒有成功的那一次記下是哪一個，它停用之後再匯入的也是它，不是
+    // 很久沒用的另一個。啟用中的永遠優先；beta.24 或更早的紀錄沒有寫是哪一個，照清單的第一個。
+    foreach (['fixture' => SOURCE_PLUGIN_FILE, 'fp_fixture' => FP_FILE] as $prepare => $source) {
+        $prepare();
+        $installed = [FP_FILE => ['Name' => 'FlyingPress'], SOURCE_PLUGIN_FILE => ['Name' => 'WP Rocket']];
+        $settings = $options;
+        $options = [];
+        verify(is_wp_error(YSCacheImport::migrate()) && YSCacheImport::lastResult()['state'] === 'error' && YSCacheImport::lastResult()['plugin'] === $source, 'the failed import says which plugin it was about: ' . $source);
+        $options = $settings;
+        verify(YSCacheImport::findSourcePlugin() === $source, 'the active one');
+        $active = [CORE_FILE];
+        verify(YSCacheImport::findSourcePlugin() === $source, 'the one whose import failed, although it is inactive now: ' . $source);
+        $active = [CORE_FILE, FP_FILE];
+        verify(YSCacheImport::findSourcePlugin() === FP_FILE, 'an active one comes first');
+        $active = [CORE_FILE];
+        $old = YSCacheImport::lastResult();
+        unset($old['plugin']);
+        YSCacheMigrationState::write('result', $old);
+        verify(YSCacheImport::findSourcePlugin() === FP_FILE, 'a record of beta.24');
+        YSCacheMigrationState::write('result', ['plugin' => 'gone/gone.php'] + $old);
+        verify(YSCacheImport::findSourcePlugin() === FP_FILE, 'a plugin that is gone');
+        YSCacheMigrationState::delete('result');
+    }
+
     // YS CACHE 用過之後才停用（YSCache::disable()）：先前沒有成功的匯入不再算數。還在還原的、成功的與別的紀錄都留著。
     fixture();
     YSCacheMigrationState::install();
@@ -1074,5 +1124,6 @@ namespace {
     activate_plugin(CORE_FILE);
     verify(!is_plugin_active(FP_FILE) && $cache_settings['enabled'] && YSCacheImport::lastResult()['state'] === 'success', 'activating with WP-CLI also switches from FlyingPress');
 
+    verify(!WP_CACHE || shell_exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' off') === "Automatic import regression checks passed.\n", 'the same with WP_CACHE off');
     echo "Automatic import regression checks passed.\n";
 }

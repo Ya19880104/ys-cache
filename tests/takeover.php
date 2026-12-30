@@ -665,18 +665,31 @@ namespace {
             }
         }
     }
+    // 裝著兩個可以匯入的，失敗的那一個已經刪除：不提出另一個很久沒用的設定，照沒有得匯入的處理。另一個啟用中的不一樣，它的規則是現在的。
+    $failed = static fn ( string $plugin, array $state = [] ): array => $state + $new + [ 'installed_source' => 'flying-press/flying-press.php', 'last' => [ 'state' => 'error', 'message' => 'x', 'plugin' => $plugin ] ];
+    foreach ( [ 'it is gone' => [ $failed( 'wp-rocket/wp-rocket.php' ), false ], 'it is there' => [ $failed( 'flying-press/flying-press.php' ), true ], 'written by beta.24' => [ $failed( '' ), true ],
+        'the other one is active' => [ $failed( 'wp-rocket/wp-rocket.php', [ 'source' => 'flying-press/flying-press.php', 'active' => [ 'flying-press/flying-press.php' ] ] ), true ] ] as $name => [ $state, $waits ] ) {
+        site( OWN, $state );
+        expect_same( $waits, Takeover::undecided( (array) $GLOBALS['settings'] ), 'The plugin whose import failed: ' . $name );
+    }
+    site( OWN, $failed( 'wp-rocket/wp-rocket.php' ) );
+    $html = shown();
+    expect_same( [ false, true, true ], [ str_contains( $html, 'were not imported yet' ), str_contains( $html, 'were never imported' ), str_contains( $html, 'Delete the file and use YS CACHE' ) ], 'The plugin whose import failed is gone' );
     // WP Rocket 還在運作時刪完接著匯入；加過排除規則、外掛已經刪除的直接開始：按鈕照原來的說法。
     foreach ( [ 'WP Rocket is active' => $new + [ 'source' => 'wp-rocket/wp-rocket.php', 'installed_source' => 'wp-rocket/wp-rocket.php' ], 'exclusions added' => [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ], 'installed_source' => 'wp-rocket/wp-rocket.php' ],
         'WP Rocket was deleted' => $new ] as $name => $state ) {
         site( OWN, $state + [ 'last' => [ 'state' => 'error', 'message' => 'x' ] ] );
         $html = shown();
-        expect_same( [ false, true ], [ str_contains( $html, 'were not imported yet' ), str_contains( $html, 'Delete the file and use YS CACHE' ) ], 'The button starts the cache: ' . $name );
+        expect_same( [ false, true, $name === 'WP Rocket was deleted' ], [ str_contains( $html, 'were not imported yet' ), str_contains( $html, 'Delete the file and use YS CACHE' ), str_contains( $html, 'were never imported' ) ], 'The button starts the cache: ' . $name );
     }
-    // 不再有得匯入，或在設定頁關掉的：按下的人決定開始，說明少了什麼。設定頁接著載入，那裡再說一次。
+    // 不再有得匯入，或在設定頁關掉的：按下的人決定開始，按下之前與之後都說明少了什麼。設定頁接著載入，那裡再說一次。
     foreach ( [ 'error' => true, 'restored' => true, 'success' => false, 'idle' => false ] as $before => $said ) {
         foreach ( [ 'nothing to import' => [ $new + [ 'installed_source' => '' ], $said ], 'exclusions added' => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ] ], false ], 'already on' => [ [], false ],
-            'off' => [ [ 'settings' => [ 'enabled' => false ] ], $said ] ] as $name => [ $state, $expected ] ) {
+            'off' => [ [ 'settings' => [ 'enabled' => false ], 'screen' => 'toplevel_page_ys-cache' ], $said ] ] as $name => [ $state, $expected ] ) {
             site( OWN, $state + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => $before, 'message' => 'x' ] ] );
+            ob_start();
+            Takeover::settingsNotice();
+            expect_same( $expected, str_contains( (string) ob_get_clean(), 'were never imported' ), 'Said before the click: ' . $before . ', ' . $name );
             [ $done, , $data ] = $pressed();
             expect_same( [ true, [ 'enable', 'wp-config' ], $expected, $expected ? 'unimported' : null ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'never imported' ), $GLOBALS['transients']['ys_cache_started'] ?? null ], 'After an earlier import: ' . $before . ', ' . $name );
         }

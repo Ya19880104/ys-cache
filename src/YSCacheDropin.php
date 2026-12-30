@@ -176,7 +176,7 @@ REGEX;
                     return [ 'active', $label ];
                 }
             }
-            return [ self::loadedBy( $code, $active ) === '' && ! self::mustUse( $folders ) ? 'leftover' : 'active', $label ];
+            return [ self::loadedBy( $code, $active ) === '' && ! self::loaded( $folders, $gone ) ? 'leftover' : 'active', $label ];
         }
         $name = self::loadedBy( $code, self::activePlugins( $listed, $gone ) );
         return [ $name === '' ? 'unknown' : 'active', $name ];
@@ -187,11 +187,14 @@ REGEX;
         return in_array( $folder, self::KNOWN[ $label ][0], true ) || preg_match( '~\A' . preg_quote( $label, '~' ) . '(?!\w|\s*\|)~i', $name ) === 1;
     }
 
-    /** mu-plugins 裡的載入器從更深的資料夾載入的（mu-plugins/公司/wp-rocket/…）：看這個請求載入過哪些檔案。 */
-    private static function mustUse( array $folders ): bool {
-        $root = defined( 'WPMU_PLUGIN_DIR' ) ? realpath( WPMU_PLUGIN_DIR ) : false;
-        foreach ( $root === false ? [] : get_included_files() as $file ) {
-            if ( str_starts_with( $file, $root . DIRECTORY_SEPARATOR ) && array_intersect( $folders, explode( DIRECTORY_SEPARATOR, substr( $file, strlen( $root ) ) ) ) !== [] ) {
+    /**
+     * 不在外掛清單裡，由載入器載入的（mu-plugins/公司/wp-rocket/wp-rocket.php，或幾個網站共用的資料夾）：這個請求載入過它的主程式。主程式
+     * 有外掛標頭；同名資料夾裡的別的檔案不算，留下的 advanced-cache.php 自己也會載入外掛的一部分。$gone 除外。
+     */
+    private static function loaded( array $folders, string $gone ): bool {
+        $own = $gone !== '' ? realpath( WP_PLUGIN_DIR . '/' . $gone ) : false;
+        foreach ( get_included_files() as $file ) {
+            if ( $file !== $own && in_array( basename( dirname( $file ) ), $folders, true ) && str_contains( (string) @file_get_contents( $file, false, null, 0, 8192 ), 'Plugin Name:' ) ) {
                 return true;
             }
         }
@@ -205,7 +208,7 @@ REGEX;
     private static function isOriginal( string $code, string $plugin ): bool {
         $code = str_replace( "\r\n", "\n", $code );
         // 要載入的程式在另一個還在的資料夾：有人改過路徑，或外掛裝在別的地方，還在用。已經不在的（網站搬過家）不算；快取資料夾常常還留著，不看。
-        $paths = [ 'WP Rocket' => "~^(?!\\\$rocket_cache_path).*?'([^'\n]*[/\\\\]wp-rocket)/~m", 'Cache Enabler' => "~ = '([^'\n]*)[/\\\\]constants\.php';~" ][ $plugin ] ?? '';
+        $paths = [ 'WP Rocket' => "~^(?!\\\$rocket_cache_path).*?'([^'\n\\x00]*[/\\\\]wp-rocket)/~m", 'Cache Enabler' => "~ = '([^'\n\\x00]*)[/\\\\]constants\.php';~" ][ $plugin ] ?? '';
         if ( $paths !== '' ) {
             $own = @realpath( WP_PLUGIN_DIR . '/' . self::KNOWN[ $plugin ][0][0] );
             $elsewhere = static fn ( string $folder ): bool => ! in_array( @realpath( $folder ), [ false, $own ], true );
