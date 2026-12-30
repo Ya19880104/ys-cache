@@ -338,57 +338,12 @@ final class YSCacheImport
                 'include_cookies' => has_filter('flying_press_cache_include_cookies') ? (array) apply_filters('flying_press_cache_include_cookies', []) : [],
                 'cacheable_filter' => self::foreignCallback('flying_press_is_cacheable', 'FlyingPress\\'),
             ]);
-            if ($migration['unsupported'] || $migration['oversized']) {
-                return self::flyingPressRefusal($migration);
-            }
         } else {
             $migration = YSCacheImportSettings::convert($source, $current);
         }
-        if ($migration['unsupported'] || $migration['oversized']) {
-            $names = self::ruleFields();
-            $messages = [];
-            if ($migration['unsupported']) {
-                $messages[] = sprintf(
-                    /* translators: %s is a list of WP Rocket field names. */
-                    __('Some exclusion rules could not be converted (%s). Use literal values, URL paths, or the (.*) wildcard format and try again.', 'ys-cache'),
-                    implode(wp_get_list_item_separator(), array_map(static fn (string $field): string => $names[$field][0] ?? $field, $migration['unsupported']))
-                );
-                // WP Rocket 的 User-Agent 規則接受 (.*)（它的範例是 (.*)Mobile(.*)Safari(.*)），YS CACHE 以一段連續文字比對：中間的
-                // (.*) 無法等價轉換，縮成較短的文字會排除更多訪客，所以不轉換，只說明限制。
-                if (in_array('cache_reject_ua', $migration['unsupported'], true)) {
-                    $messages[] = __('YS CACHE User-Agent rules match one continuous piece of text, so (.*) can only appear at the start or end.', 'ys-cache');
-                }
-            }
-            if ($migration['oversized']) {
-                // 以兩邊介面上的欄位名稱說明，並分開 YS CACHE 原有與 WP Rocket 加入的大小：該縮短的可能是 YS CACHE 自己的清單。
-                // 上限與大小都以 number_format_i18n() 顯示，同一句的數字格式一致。
-                foreach ($migration['oversized'] as $field => $size) {
-                    $messages[] = sprintf(
-                        /* translators: 1: WP Rocket field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from WP Rocket, 6: the limit in bytes, 7: the limit in Chinese characters. */
-                        __('WP Rocket “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from WP Rocket), over the %6$s-byte limit (about %7$s Chinese characters).', 'ys-cache'),
-                        $names[$field][0] ?? $field,
-                        $names[$field][1] ?? $field,
-                        number_format_i18n($size['bytes']),
-                        number_format_i18n($size['existing']),
-                        number_format_i18n(max(0, $size['bytes'] - $size['existing'])),
-                        number_format_i18n(12000),
-                        number_format_i18n(4000)
-                    );
-                }
-                $messages[] = __('Nothing was imported. Shorten the longer list, then try again.', 'ys-cache');
-                // 兩邊的寫法不同：WP Rocket 的路徑用 (.*)，YS CACHE 的路徑用 *（YS CACHE 把 (.*) 當成文字，規則會比對不到）。
-                // WP Rocket 的 Cookie 規則不接受萬用字元，User-Agent 規則接受 (.*)；YS CACHE 的 Cookie 規則比對名稱開頭，User-Agent
-                // 規則比對一段文字，只能轉換開頭或結尾的 (.*)。
-                if (isset($migration['oversized']['cache_reject_uri'])) {
-                    $messages[] = __('In WP Rocket, (.*) combines path rules. YS CACHE path rules use * instead.', 'ys-cache');
-                }
-                if (isset($migration['oversized']['cache_reject_cookies']) || isset($migration['oversized']['cache_reject_ua'])) {
-                    $messages[] = __('YS CACHE cookie rules match name prefixes and User-Agent rules match part of the text, so one shorter rule can replace several.', 'ys-cache');
-                }
-            }
-            return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', self::sentences($messages));
+        if ($migration['oversized']) {
+            return self::oversized($migration['oversized'], $kind);
         }
-
         // rocket_active 是舊的鍵名，意思是「移轉前來源外掛是啟用的」，FlyingPress 也用它（還原時看）。
         $record = [
             'plugin' => $sourcePlugin,
@@ -455,54 +410,39 @@ final class YSCacheImport
     }
 
     /**
-     * 排除清單在兩邊介面上的名稱（WP Rocket「進階規則」的欄位、YS CACHE「排除」分頁的欄位），訊息不顯示內部鍵名。
-     *
-     * @return array<string, array{0: string, 1: string}>
+     * 排除清單合起來超過 YS CACHE 的上限：整個匯入停下（存檔時尾端的排除規則會被丟掉，對應的頁面就變成可以快取），說明要縮短哪一邊。
+     * 以兩邊介面上的欄位名稱說明，不顯示內部鍵名，並分開 YS CACHE 原有與匯入的大小：該縮短的可能是 YS CACHE 自己的清單。上限與大小都以
+     * number_format_i18n() 顯示，同一句的數字格式一致。
      */
-    private static function ruleFields(): array
+    private static function oversized(array $lists, string $kind): WP_Error
     {
-        $exclusions = __('Exclusions', 'ys-cache');
-        return [
-            'cache_reject_uri' => [__('Never Cache URL(s)', 'ys-cache'), $exclusions . ' → ' . __('Paths', 'ys-cache')],
-            'cache_reject_cookies' => [__('Never Cache Cookies', 'ys-cache'), $exclusions . ' → Cookie'],
-            'cache_reject_ua' => [__('Never Cache User Agent(s)', 'ys-cache'), $exclusions . ' → User-Agent'],
-        ];
-    }
-
-    /** FlyingPress 的排除規則轉不了或太長：整個匯入停下，以 FlyingPress 介面上的欄位名稱說明。 */
-    private static function flyingPressRefusal(array $migration): WP_Error
-    {
-        $exclusions = __('Exclusions', 'ys-cache');
-        $names = [
-            'cache_bypass_urls' => [__('Exclude Pages from Cache', 'ys-cache'), $exclusions . ' → ' . __('Paths', 'ys-cache')],
-            'cache_bypass_cookies' => [__('Bypass Cache for Cookies', 'ys-cache'), $exclusions . ' → Cookie'],
-            'flying_press_cache_include_cookies' => ['flying_press_cache_include_cookies', $exclusions . ' → Cookie'],
+        $exclusions = __('Exclusions', 'ys-cache') . ' → ';
+        $paths = $exclusions . __('Paths', 'ys-cache');
+        $names = $kind === 'flyingpress' ? [
+            'cache_bypass_urls' => [__('Exclude Pages from Cache', 'ys-cache'), $paths],
+            'cache_bypass_cookies' => [__('Bypass Cache for Cookies', 'ys-cache'), $exclusions . 'Cookie'],
+        ] : [
+            'cache_reject_uri' => [__('Never Cache URL(s)', 'ys-cache'), $paths],
+            'cache_reject_cookies' => [__('Never Cache Cookies', 'ys-cache'), $exclusions . 'Cookie'],
+            'cache_reject_ua' => [__('Never Cache User Agent(s)', 'ys-cache'), $exclusions . 'User-Agent'],
         ];
         $messages = [];
-        if ($migration['unsupported']) {
+        foreach ($lists as $field => $size) {
             $messages[] = sprintf(
-                /* translators: %s is a list of FlyingPress field names. */
-                __('Some FlyingPress exclusion rules could not be converted (%s). Use plain text without query strings, anchors, wildcards or regular expressions, and do not exclude the whole site. Then try again.', 'ys-cache'),
-                implode(wp_get_list_item_separator(), array_map(static fn (string $field): string => $names[$field][0] ?? $field, $migration['unsupported']))
-            );
-        }
-        foreach ($migration['oversized'] as $field => $size) {
-            $messages[] = sprintf(
-                /* translators: 1: FlyingPress field name, 2: YS CACHE field name, 3: merged size in bytes, 4: bytes already in YS CACHE, 5: bytes added from FlyingPress, 6: the limit in bytes, 7: the limit in Chinese characters. */
-                __('FlyingPress “%1$s” and YS CACHE “%2$s” would come to %3$s bytes together (%4$s bytes already in YS CACHE, %5$s bytes from FlyingPress), over the %6$s-byte limit (about %7$s Chinese characters).', 'ys-cache'),
+                /* translators: 1: name of the previous cache plugin, 2: field name in that plugin, 3: YS CACHE field name, 4: merged size in bytes, 5: bytes already in YS CACHE, 6: bytes added from the previous plugin, 7: the limit in bytes, 8: the limit in Chinese characters. */
+                __('%1$s “%2$s” and YS CACHE “%3$s” would come to %4$s bytes together (%5$s bytes already in YS CACHE, %6$s bytes from %1$s), over the %7$s-byte limit (about %8$s Chinese characters).', 'ys-cache'),
+                $kind === 'flyingpress' ? 'FlyingPress' : 'WP Rocket',
                 $names[$field][0] ?? $field,
                 $names[$field][1] ?? $field,
                 number_format_i18n($size['bytes']),
                 number_format_i18n($size['existing']),
                 number_format_i18n(max(0, $size['bytes'] - $size['existing'])),
-                number_format_i18n(12000),
-                number_format_i18n(4000)
+                number_format_i18n(YSCache::EXCLUSION_BYTES),
+                number_format_i18n(YSCache::EXCLUSION_BYTES / 3)
             );
         }
-        if ($migration['oversized']) {
-            $messages[] = __('Nothing was imported. Shorten the longer list, then try again.', 'ys-cache');
-        }
-        return new WP_Error($migration['unsupported'] ? 'unsupported' : 'oversized', self::sentences($messages));
+        $messages[] = __('Nothing was imported. Shorten the longer list, then try again.', 'ys-cache');
+        return new WP_Error('oversized', self::sentences($messages));
     }
 
     /** 把幾句話接成一段：句子之間的分隔可翻譯（英文是空白，中文的句號後面不加空白）。 */

@@ -224,8 +224,11 @@ namespace {
     $oversized = [ YangSheep\Cache\YSCache::class, 'oversizedRules' ];
     expect_same( false, $oversized( [ 'exclude_paths' => str_repeat( '頁', 4000 ), 'assets' => [ 'js_excludes' => str_repeat( 'a', 12000 ) ] ] ),
         'Accept rule lists of up to 12000 bytes' );
-    foreach ( [ 'ignore_params', 'cache_query_params', 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'ttl_paths', 'public_cf7_paths', 'preload_exclude' ] as $key ) {
+    foreach ( [ 'ignore_params', 'cache_query_params', 'ttl_paths', 'public_cf7_paths', 'always_purge' ] as $key ) {
         expect_same( true, $oversized( [ $key => '/' . str_repeat( '頁', 4000 ) ] ), 'Refuse a ' . $key . ' list over 12000 bytes' );
+    }
+    foreach ( [ 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'preload_exclude' ] as $key ) {
+        expect_same( [ false, true ], [ $oversized( [ $key => str_repeat( '頁', 16000 ) ] ), $oversized( [ $key => '/' . str_repeat( '頁', 16000 ) ] ) ], 'Refuse a ' . $key . ' list over 48000 bytes' );
     }
     foreach ( [ 'css_excludes', 'js_excludes', 'js_defer_include' ] as $key ) {
         expect_same( true, $oversized( [ 'assets' => [ $key => str_repeat( 'a', 12001 ) ] ] ), 'Refuse a ' . $key . ' list over 12000 bytes' );
@@ -363,8 +366,12 @@ namespace {
     // 比對整個元素：屬性裡的 PHP 結束標記也有 >。
     preg_match_all( '~<textarea\b.*?</textarea>~s', $template, $areas );
     expect_same( 11, count( $areas[0] ), 'Find every textarea on the settings page' );
-    $unlimited = array_values( array_filter( $areas[0], static fn ( string $tag ): bool => ! str_contains( $tag, 'data-max-bytes="12000"' ) ) );
-    expect_same( 1, count( $unlimited ), 'Every rule field carries the 12000-byte limit' );
+    $unlimited = array_values( array_filter( $areas[0], static fn ( string $tag ): bool => ! str_contains( $tag, 'data-max-bytes="' ) ) );
+    expect_same( 1, count( $unlimited ), 'Every rule field carries its byte limit' );
+    // 三個排除欄位在同一個迴圈裡，連同「不預載這些頁面」是 48000，與 YSCache::EXCLUSION_BYTES 相同；其他是 12000。
+    $longer = array_values( array_filter( $areas[0], static fn ( string $tag ): bool => str_contains( $tag, 'data-max-bytes="' . YangSheep\Cache\YSCache::EXCLUSION_BYTES . '"' ) ) );
+    expect_same( [ 2, true, true, 8 ], [ count( $longer ), str_contains( $longer[0] ?? '', 'name="preload_exclude"' ), str_contains( $longer[1] ?? '', 'name="<?php echo esc_attr( $key ); ?>"' ),
+        substr_count( implode( '', $areas[0] ), 'data-max-bytes="' . YangSheep\Cache\YSCache::RULE_BYTES . '"' ) ], 'Exclusion fields accept longer lists than the others' );
     expect_same( true, str_contains( $unlimited[0] ?? '', 'name="alias_hosts"' ), 'Only the alias host list has no byte limit' );
     expect_same( true, str_contains( $script, "querySelectorAll('textarea[data-max-bytes]')" ) && str_contains( $script, 'oversized.reportValidity()' )
         && str_contains( $script, 'setCustomValidity(valid' ), 'The settings page checks the byte limit and reports it next to the field' );
@@ -379,14 +386,15 @@ namespace {
     $admin = (string) file_get_contents( dirname( __DIR__ ) . '/src/Admin/YSCacheAdmin.php' );
     $limit = preg_match( "~postedObject\( 'settings', ([0-9]+) \)~", $admin, $found ) ? (int) $found[1] : 0;
     $fullRules = '';
-    while ( strlen( $fullRules ) < 11990 ) {
+    while ( strlen( $fullRules ) < 47990 ) {
         $fullRules .= '/商品/"引號"\\反斜線/' . "\n";
     }
+    $longRules = substr( $fullRules, 0, 47990 );
     $fullRules = substr( $fullRules, 0, 11990 );
-    $posted = addslashes( (string) json_encode( array_fill_keys( [ 'always_purge', 'ignore_params', 'cache_query_params', 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'ttl_paths',
-        'public_cf7_paths', 'preload_exclude' ], $fullRules ) + [ 'assets' => array_fill_keys( [ 'css_excludes', 'js_excludes', 'js_defer_include' ], $fullRules ) ],
+    $posted = addslashes( (string) json_encode( array_fill_keys( [ 'always_purge', 'ignore_params', 'cache_query_params', 'ttl_paths', 'public_cf7_paths' ], $fullRules ) +
+        array_fill_keys( [ 'exclude_paths', 'exclude_cookies', 'exclude_agents', 'preload_exclude' ], $longRules ) + [ 'assets' => array_fill_keys( [ 'css_excludes', 'js_excludes', 'js_defer_include' ], $fullRules ) ],
         JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES ) );
-    expect_same( true, strlen( $posted ) + 50000 < $limit && 12 * 12000 * 4 < $limit, 'The settings request limit fits every rule field at its byte limit' );
+    expect_same( true, strlen( $posted ) + 50000 < $limit && ( 8 * 12000 + 4 * 48000 ) * 4 < $limit, 'The settings request limit fits every rule field at its byte limit' );
 
     // 設定頁顯示預載存下的網址：例子截在 300 位元組，可能切在百分比編碼或中文字的位元組中間，去掉殘缺的部分再解碼顯示；
     // 中間有無效的位元組時顯示原本的編碼。結果一定是有效的 UTF-8，整段說明才不會被 esc_html() 換成空白。

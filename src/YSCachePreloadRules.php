@@ -20,6 +20,7 @@ defined( 'ABSPATH' ) || exit;
  * - 從 WP Rocket 複製的 (.*) 規則照 WP Rocket 的比對方式，先以 user_trailingslashit() 處理再換成 *：固定網址結尾有斜線時，
  *   /shop/(.*) 成為 /shop/* 再加上結尾斜線，和 WP Rocket 一樣不含 /shop/ 本身（YS CACHE 自己的 /path/* 則包括 /path）。網址沒有
  *   結尾斜線時，比對也像 WP Rocket 補上斜線再比一次（YSCachePreload::excluded()），.html 結尾的網址照樣排除。
+ * - regex: 開頭的規則（YSCacheEarlyRequest::regexSource()）原樣存下，不轉換。
  * - 其他正規式語法（\ [ ] { } ( ) | ^ $ + < > ?）照存，但只當成文字比對、不會比對到頁面，存檔時列出來提醒（syntax）。
  *   例外是轉換後 < 不再接空白的規則：下一次存檔會被當成 HTML 標籤刪掉，YSCache::preloadRuleList() 不存，只列在提醒裡。
  */
@@ -34,6 +35,10 @@ final class YSCachePreloadRules {
      * @return array{0:string,1:string} [ 種類, 轉換後的規則 ]
      */
     public static function convert( string $line ): array {
+        $regex = stripos( ltrim( $line ), 'regex:' ) === 0 ? YSCacheEarlyRequest::regexSource( $line ) : null;
+        if ( $regex !== null ) {
+            return [ 'rule', 'regex:' . $regex ];
+        }
         $result = self::once( $line );
         // 第一次之後每次改變都會縮短規則（結尾斜線最多補一次），一定會停下，次數不超過規則長度（/a.....* 每次少一個點）；上限只是保險。
         for ( $limit = strlen( $line ) + 10; $limit > 0 && ( $result[0] === 'rule' || $result[0] === 'syntax' ); $limit-- ) {

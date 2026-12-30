@@ -1033,6 +1033,9 @@ namespace {
             in_array( '/product_tag/gift/', $limited, true ), in_array( '/category/news/', $limited, true ), in_array( '/store/', $limited, true ) ],
             'Leave out the paths not to preload' );
         expect_same( "/members/*\n/about\n/product_cat/*\n*/gift/", Preload::excludeRules( YSCache::$settings ), 'Combine the never-cache paths with the paths not to preload' );
+        // regex: 開頭的規則整段比對路徑，結尾斜線可有可無。
+        expect_same( [ true, true, true, false, true ], [ Preload::excluded( "/x/\nregex:/(tag|author)/.+", '/author/admin/' ), Preload::excluded( 'regex:/tag/[0-9]+', '/tag/2026/' ),
+            Preload::excluded( 'regex:/手.*', '/%e6%89%8b%e5%b7%a5/' ), Preload::excluded( 'regex:/tag', '/tag/2026/' ), Preload::excluded( 'regex:/(', '/tag/' ) ], 'Regular expression rules' );
         unset( YSCache::$settings['preload_exclude'] );
         // WP Rocket 的 /author/(.*) 存成 /author/*/（YSCache::preloadRuleList()）：與 WP Rocket 相同，不含 /author/ 本身。
         expect_same( [ false, false, true, true ], [ Preload::excluded( '/author/*/', '/author/' ), Preload::excluded( '/author/*/', '/author' ),

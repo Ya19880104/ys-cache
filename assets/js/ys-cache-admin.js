@@ -103,8 +103,8 @@
 
     lifetime.addEventListener('input', validateLifetime);
 
-    // 規則欄位的上限是 12000 位元組（YSCache::oversizedRules()）。不用 maxlength：它以字元計，瀏覽器會把超過的貼上內容默默截在
-    // 12000 字（純英數時看不出超過，尾端規則直接消失，還可能留下半條規則），中文規則則約 4000 字就超過位元組上限。
+    // 規則欄位的上限是位元組（data-max-bytes：排除規則 48000，其他 12000，見 YSCache::oversizedRules()）。不用 maxlength：它以字元計，
+    // 瀏覽器會把超過的貼上內容默默截掉（純英數時看不出超過，尾端規則直接消失，還可能留下半條規則），中文一個字是三個位元組。
     // 改依位元組驗證：超過時欄位無效，存檔時瀏覽器在欄位旁提示（與期限欄位相同），伺服器也會拒絕存檔。
     const encoder = new TextEncoder();
     const ruleFields = Array.from(form.querySelectorAll('textarea[data-max-bytes]'));

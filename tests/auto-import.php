@@ -42,10 +42,24 @@ namespace YangSheep\Cache {
             return 'Dynamic Caching in SiteGround Speed Optimizer is on (' . $blocking . ').';
         }
 
-        /** 測試替身：與 YS CACHE 相同，以三個探測路徑檢查（只處理 * 萬用字元）。 */
+        public const EXCLUSION_BYTES = 48000;
+
+        /** 測試替身：寫錯的正規式，或符合每個 cookie 名稱、User-Agent 的。與真正的 YS CACHE 一起用的檢查在 tests/exclude-guard.php。 */
+        public static function regexProblem($value, bool $path): ?array
+        {
+            if (!str_starts_with((string) $value, 'regex:')) {
+                return null;
+            }
+            $source = substr((string) $value, 6);
+            $problem = @preg_match('~' . $source . '~i', '') === false ? 'error' : (!$path && preg_match('~' . $source . '~i', '') ? 'everyone' : '');
+            return $problem === '' ? null : ['line' => 1, 'rule' => $value, 'problem' => $problem];
+        }
+
+        /** 測試替身：與 YS CACHE 相同，以三個探測路徑檢查。 */
         public static function wholeSiteRule($value, bool $preload = false): ?array
         {
-            $pattern = '~^' . str_replace('\\*', '.*', preg_quote((string) $value, '~')) . '/?$~i';
+            $pattern = '~^' . (str_starts_with((string) $value, 'regex:') ? '(?:' . substr((string) $value, 6) . ')'
+                : str_replace('\\*', '.*', preg_quote((string) $value, '~'))) . '/?$~i';
             foreach (['/', '/ys-cache-probe/', '/a/b/c/'] as $probe) {
                 if (!preg_match($pattern, $probe)) {
                     return null;
@@ -389,43 +403,39 @@ namespace {
     $result = YSCacheImport::migrate();
     verify(is_wp_error($result) && $result->code === 'dropin' && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'foreign drop-in prevents deactivation');
 
+    // 正規式的排除規則以 regex: 開頭接手，不再擋下切換；比對不到頁面與會排除整個網站的只略過，並列在提醒裡。
     fixture();
-    $options['wp_rocket_settings']['cache_reject_uri'] = ['/anything/(one|two)/'];
+    $options['wp_rocket_settings']['cache_reject_uri'] = ['/anything/(one|two)/', '/members/(.*)', '(.*)/wishlist/(.*)', 'vip/(.*)', 'https://sample.test/[a-z]{2}/promo/(.*)', '^/tag/[0-9]+$',
+        '/products?/(.*)', '/broken(', '/shop/?orderby=price', '/about/#team', '//cdn.example/x', '/(.*)', '(.*)'];
+    $options['wp_rocket_settings']['cache_reject_cookies'] = ['private_session_'];
+    $options['wp_rocket_settings']['cache_reject_ua'] = ['(.*)Mobile(.*)Safari(.*)', 'Example\\ Bot(.*)', '(.*)'];
     $result = YSCacheImport::migrate();
-    verify(is_wp_error($result) && $result->code === 'unsupported' && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'unsupported exclusions prevent deactivation');
+    verify(!is_wp_error($result) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE), 'regular expressions no longer stop the switch');
+    verify($cache_settings['exclude_paths'] === "regex:/anything/(one|two)\n/members/*\n*/wishlist/*\n/vip/*\nregex:/[a-z]{2}/promo/(.*)\nregex:^/tag/[0-9]+$\nregex:/products?/(.*)",
+        'path rules become wildcards where that is enough and regular expressions otherwise: ' . $cache_settings['exclude_paths']);
+    verify($cache_settings['exclude_agents'] === "regex:(.*)Mobile(.*)Safari(.*)\nExample Bot" && $cache_settings['exclude_cookies'] === 'private_session_', 'User-Agent rules keep (.*) in the middle: ' . $cache_settings['exclude_agents']);
+    verify(array_slice($result['warnings'], 0, 2) === ['These exclusion rules were not imported because they would keep the whole site, or every visitor, out of the cache: /(.*), (.*).',
+        'These exclusion rules were not imported because they match no page on this site or are not valid regular expressions: /broken(, /shop/?orderby=price, /about/#team, //cdn.example/x.'],
+        'skipped rules are listed: ' . json_encode($result['warnings']));
 
-    // 每一條都能轉換、合併後卻超過 12000 位元組：照樣不匯入（存檔時尾端的排除規則會被丟掉），但訊息說的是長度，不是格式。
+    // 每一條都能轉換、合併後卻超過 48000 位元組：照樣不匯入（存檔時尾端的排除規則會被丟掉）。
     fixture();
-    $options['wp_rocket_settings']['cache_reject_uri'] = array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/(.*)', $n), range(1, 450));
+    $options['wp_rocket_settings']['cache_reject_uri'] = array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/(.*)', $n), range(1, 1700));
     $result = YSCacheImport::migrate();
     verify(is_wp_error($result) && $result->code === 'oversized'
-        && str_contains($result->message, 'WP Rocket “Never Cache URL(s)” and YS CACHE “Exclusions → Paths” would come to 13,049 bytes together (0 bytes already in YS CACHE, 13,049 bytes from WP Rocket)')
-        && str_contains($result->message, 'YS CACHE path rules use * instead') && !str_contains($result->message, 'cookie rules')
-        && !str_contains($result->message, 'cache_reject_uri') && !str_contains($result->message, 'could not be converted') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE),
-        'a merged rule list over 12000 bytes is refused with a length message in the names both screens show');
+        && $result->message === 'WP Rocket “Never Cache URL(s)” and YS CACHE “Exclusions → Paths” would come to 49,299 bytes together (0 bytes already in YS CACHE, 49,299 bytes from WP Rocket), over the 48,000-byte limit (about 16,000 Chinese characters). Nothing was imported. Shorten the longer list, then try again.'
+        && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'a merged rule list over 48000 bytes is refused with a length message in the names both screens show: ' . ($result->message ?? ''));
     $converted = YSCacheImportSettings::convert($options['wp_rocket_settings'], []);
-    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_reject_uri' => ['bytes' => 13049, 'existing' => 0]], 'convertible rules over the limit are reported as oversized, not unsupported');
+    verify($converted['oversized'] === ['cache_reject_uri' => ['bytes' => 49299, 'existing' => 0]], 'rules over the limit are reported');
     // 現有清單已接近上限，WP Rocket 只多一條合法規則：訊息分開兩邊的大小，看得出該縮短的是 YS CACHE 的清單。
-    $converted = YSCacheImportSettings::convert(['cache_reject_uri' => ['/members/extra/(.*)']], ['exclude_paths' => '/' . str_repeat('a', 11990)]);
-    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_reject_uri' => ['bytes' => 12008, 'existing' => 11991]], 'an existing list near the limit is reported as oversized');
+    $converted = YSCacheImportSettings::convert(['cache_reject_uri' => ['/members/extra/(.*)']], ['exclude_paths' => '/' . str_repeat('a', 47990)]);
+    verify($converted['oversized'] === ['cache_reject_uri' => ['bytes' => 48008, 'existing' => 47991]], 'an existing list near the limit is reported as oversized');
     fixture();
     $options['wp_rocket_settings']['cache_reject_uri'] = ['/members/extra/(.*)'];
-    $cache_settings['exclude_paths'] = '/' . str_repeat('a', 11990);
+    $cache_settings['exclude_paths'] = '/' . str_repeat('a', 47990);
     $result = YSCacheImport::migrate();
-    verify(is_wp_error($result) && $result->code === 'oversized' && str_contains($result->message, '(11,991 bytes already in YS CACHE, 17 bytes from WP Rocket)'),
+    verify(is_wp_error($result) && $result->code === 'oversized' && str_contains($result->message, '(47,991 bytes already in YS CACHE, 17 bytes from WP Rocket)'),
         'the message shows that the existing YS CACHE list is the long one');
-    // Cookie 清單：兩邊都不接受萬用字元，建議改用較短的前綴，不建議 (.*)。
-    fixture();
-    $options['wp_rocket_settings']['cache_reject_cookies'] = array_map(static fn (int $n): string => sprintf('wordpress_private_cookie_%04d', $n), range(1, 500));
-    $result = YSCacheImport::migrate();
-    verify(is_wp_error($result) && $result->code === 'oversized' && str_contains($result->message, 'WP Rocket “Never Cache Cookies” and YS CACHE “Exclusions → Cookie”')
-        && str_contains($result->message, 'cookie rules match name prefixes') && !str_contains($result->message, '(.*)'), 'an oversized cookie list gets advice that fits cookie rules');
-    // 兩種問題同時出現時兩個都說。
-    fixture();
-    $options['wp_rocket_settings']['cache_reject_uri'] = array_merge(['/anything/(one|two)/'], array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/(.*)', $n), range(1, 450)));
-    $result = YSCacheImport::migrate();
-    verify(is_wp_error($result) && $result->code === 'unsupported' && str_contains($result->message, 'could not be converted (Never Cache URL(s))')
-        && str_contains($result->message, 'would come to 13,049 bytes together') && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'unsupported and oversized rules are both reported');
 
     fixture();
     $authorized = false;
@@ -555,28 +565,28 @@ namespace {
     verify($result['settings']['ttl_seconds'] === 2220 && !isset($result['settings']['ttl']), 'legacy lifetime survives an indefinite source value');
 
     // WP Rocket 的「不預載的網址」（preload_excluded_uri）：與排除路徑相同的轉換，另外接受 * 開頭；重複的略過，轉不了的
-    // （正規式群組、查詢字串、錨點，包括帶查詢字串的完整網址）與放不進 12000 位元組的只分別提醒，不擋下匯入。
+    // （查詢字串、錨點，包括帶查詢字串的完整網址）與放不進 48000 位元組的只分別提醒，不擋下匯入；正規式以 regex: 開頭接手。
     // WP Rocket 比對前以 user_trailingslashit() 處理規則：/author/(.*) 是 /author/(.*)/，不含 /author/ 本身，轉成 /author/*/。
     // 轉不了的規則列在提醒裡（最多五條，以 WordPress 的清單分隔符號接起來）：匯入後 WP Rocket 已停用，使用者才知道要改寫哪幾條。
     $skipped = static fn (array $rules): string => count($rules) === 1
-        ? '1 preload exclusion could not be converted and was skipped: ' . $rules[0] . '. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need it, rewrite it that way and add it there.'
-        : count($rules) . ' preload exclusions could not be converted and were skipped: ' . implode(', ', array_slice($rules, 0, 5)) . (count($rules) > 5 ? '…' : '')
-            . '. “Do not preload these pages” matches paths only, with * as the wildcard (query strings and other regular expressions are not supported). If you still need them, rewrite them that way and add them there.';
+        ? '1 preload exclusion was skipped because it matches no page or the whole site: ' . $rules[0] . '. “Do not preload these pages” compares paths, without query strings or anchors. If you still need it, add a path rule there.'
+        : count($rules) . ' preload exclusions were skipped because they match no page or the whole site: ' . implode(', ', array_slice($rules, 0, 5)) . (count($rules) > 5 ? '…' : '')
+            . '. “Do not preload these pages” compares paths, without query strings or anchors. If you still need them, add path rules there.';
     $overflowed = static fn (int $count): string => $count === 1
-        ? '1 preload exclusion did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *.'
-        : $count . ' preload exclusions did not fit within the 12,000-byte limit of “Do not preload these pages” (about 4,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *.';
+        ? '1 preload exclusion did not fit within the 48,000-byte limit of “Do not preload these pages” (about 16,000 Chinese characters) and was not imported. If you still need it, shorten that list first, for example by combining paths with *.'
+        : $count . ' preload exclusions did not fit within the 48,000-byte limit of “Do not preload these pages” (about 16,000 Chinese characters) and were not imported. If you still need them, shorten that list first, for example by combining paths with *.';
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/author/(.*)', '(.*)/feed/', 'https://sample.test/%E6%B4%BB%E5%8B%95/', '/existing/',
         '/tag/(one|two)/', '/search?s=(.*)', '/author/(.*)', '//cdn.example/x/', 'https://sample.test/?s=(.*)', 'https://sample.test/(.*)?add-to-cart=(.*)',
         'https://sample.test/shop/(.*)', '/about/#team']], ['preload_exclude' => '/existing/']);
-    verify($result['settings']['preload_exclude'] === "/existing/\n/author/*/\n*/feed/\n/活動/\n/shop/*/"
-        && $result['warnings'] === [$skipped(['/tag/(one|two)/', '/search?s=(.*)', '//cdn.example/x/', 'https://sample.test/?s=(.*)', 'https://sample.test/(.*)?add-to-cart=(.*)', '/about/#team'])]
-        && $result['unsupported'] === [] && $result['oversized'] === [], 'preload exclusions convert like WP Rocket, skip duplicates and warn about the rest');
+    verify($result['settings']['preload_exclude'] === "/existing/\n/author/*/\n*/feed/\n/活動/\nregex:/tag/(one|two)\n/shop/*/"
+        && $result['warnings'] === [$skipped(['/search?s=(.*)', '//cdn.example/x/', 'https://sample.test/?s=(.*)', 'https://sample.test/(.*)?add-to-cart=(.*)', '/about/#team'])]
+        && $result['oversized'] === [], 'preload exclusions convert like WP Rocket, skip duplicates and warn about the rest');
     // 與設定頁存檔相同的轉換（YSCachePreloadRules）：WP Rocket 的 /?(.*)、/??(.*) 是「斜線可有可無再接任意字元」，結尾的 /? 去掉，
-    // 沒有路徑的完整網址是首頁，^https://… 也是完整網址；? 當量詞的其他寫法（/products?/）與路徑中間的完整網址比對不到頁面，列出來提醒。
+    // 沒有路徑的完整網址是首頁，^https://… 也是完整網址；? 當量詞的其他寫法（/products?/）與路徑中間的完整網址以正規式接手。
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/shop/?(.*)', '/checkout/??(.*)', '/blog/?', '/news/?$', 'https://sample.test',
         '^https://sample.test/landing/', '/products?/(.*)', '/go/https://partner.example/(.*)']], []);
-    verify($result['settings']['preload_exclude'] === "/shop*/\n/checkout*/\n/blog\n/news\n/\n/landing/"
-        && $result['warnings'] === [$skipped(['/products?/(.*)', '/go/https://partner.example/(.*)'])],
+    verify($result['settings']['preload_exclude'] === "/shop*/\n/checkout*/\n/blog\n/news\n/\n/landing/\nregex:/products?/(.*)\nregex:/go/https://partner.example/(.*)"
+        && $result['warnings'] === [],
         'preload exclusions import the same way as a manual save');
     // 解碼後才出現的 .*（.%2A、%2E%2A）照設定頁存檔的方式轉換，之後在設定頁存檔規則不會再變；解碼出的 #（%23）照舊略過，
     // 不會被當成錨點去掉而匯入較短的路徑。
@@ -589,32 +599,27 @@ namespace {
     $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/shop/(.*)', '(.*)/feed/']], []);
     unset($GLOBALS['trailing_slashes']);
     verify($result['settings']['preload_exclude'] === "/shop/*\n*/feed", 'without trailing slashes the WP Rocket rules keep no trailing slash');
-    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/one-more/', '/two-more/']], ['preload_exclude' => '/' . str_repeat('a', 11985)]);
-    verify(str_ends_with($result['settings']['preload_exclude'], "\n/one-more/") && strlen($result['settings']['preload_exclude']) <= 12000
-        && $result['warnings'] === [$overflowed(1)], 'preload exclusions stop at 12000 bytes with a length message');
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/one-more/', '/two-more/']], ['preload_exclude' => '/' . str_repeat('a', 47985)]);
+    verify(str_ends_with($result['settings']['preload_exclude'], "\n/one-more/") && strlen($result['settings']['preload_exclude']) <= 48000
+        && $result['warnings'] === [$overflowed(1)], 'preload exclusions stop at 48000 bytes with a length message');
     // 兩種原因同時出現時分開提醒：格式要改寫，長度要先縮短清單。
-    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/tag/(one|two)/', '/one-more/', '/two-more/', '/three-more/']], ['preload_exclude' => '/' . str_repeat('a', 11985)]);
-    verify($result['warnings'] === [$skipped(['/tag/(one|two)/']), $overflowed(2)], 'unconvertible and oversized preload exclusions are reported separately');
+    $result = YSCacheImportSettings::convert(['preload_excluded_uri' => ['/tag/?q=(.*)', '/one-more/', '/two-more/', '/three-more/']], ['preload_exclude' => '/' . str_repeat('a', 47985)]);
+    verify($result['warnings'] === [$skipped(['/tag/?q=(.*)']), $overflowed(2)], 'unconvertible and oversized preload exclusions are reported separately');
     $result = YSCacheImportSettings::convert([], []);
     verify($result['settings']['preload_exclude'] === '' && $result['warnings'] === [], 'no preload exclusions to import');
     fixture(false);
-    $options['wp_rocket_settings']['preload_excluded_uri'] = ['/tag/(one|two)/', '/author/(.*)'];
+    $options['wp_rocket_settings']['preload_excluded_uri'] = ['/tag/?q=(.*)', '/author/(.*)'];
     activate_plugin(CORE_FILE);
     $result = YSCacheImport::lastResult();
     verify($result['state'] === 'success' && $cache_settings['preload_exclude'] === '/author/*/'
-        && $result['warnings'] === [$skipped(['/tag/(one|two)/'])], 'an unconvertible preload exclusion only warns');
+        && $result['warnings'] === [$skipped(['/tag/?q=(.*)'])], 'an unconvertible preload exclusion only warns');
 
-    // 匯入錯誤訊息：欄位名稱以 WordPress 的清單分隔符號接起來（中文是「、」），句子之間的分隔可翻譯；WP Rocket 範例的
-    // User-Agent 規則（中間有 (.*)）說明 YS CACHE 只接受開頭或結尾的 (.*)。
-    fixture();
+    // 提醒裡的清單以 WordPress 的清單分隔符號接起來（中文是「、」），最多五條。
     $GLOBALS['list_separator'] = '、';
-    $options['wp_rocket_settings']['cache_reject_uri'] = ['/anything/(one|two)/'];
-    $options['wp_rocket_settings']['cache_reject_ua'] = ['(.*)Mobile(.*)Safari(.*)'];
-    $result = YSCacheImport::migrate();
+    $result = YSCacheImportSettings::convert(['cache_reject_uri' => ['/a(', '/b(', '/c(', '/d(', '/e(', '/f(']], []);
     unset($GLOBALS['list_separator']);
-    verify(is_wp_error($result) && $result->code === 'unsupported'
-        && $result->message === 'Some exclusion rules could not be converted (Never Cache URL(s)、Never Cache User Agent(s)). Use literal values, URL paths, or the (.*) wildcard format and try again. '
-            . 'YS CACHE User-Agent rules match one continuous piece of text, so (.*) can only appear at the start or end.' && !$events, 'unsupported fields use the list separator and explain the User-Agent limit');
+    verify($result['warnings'] === ['These exclusion rules were not imported because they match no page on this site or are not valid regular expressions: /a(、/b(、/c(、/d(、/e(….', ...array_slice($result['warnings'], 1)],
+        'skipped rules use the list separator and stop at five: ' . json_encode($result['warnings'], JSON_UNESCAPED_UNICODE));
 
     // 匯入頁的表單有 name="action" 的隱藏欄位（admin-ajax 的動作名稱），form.action 拿到的是那個欄位：按鈕要送到表單的
     // action 屬性（admin-ajax.php），不能用 form.action，否則每次匯入與還原都送到不存在的網址。
@@ -652,8 +657,6 @@ namespace {
         file_put_contents(ABSPATH . 'advanced-cache.php', FP_DROPIN);
     }
 
-    // 只有沒寫 ^ 的名稱要提醒：^名稱 與 ^名稱$ 和 YS CACHE 相同或排除得更多。
-    $cookieWarning = 'YS CACHE matches cookie names from the start and with the same capital letters, while FlyingPress matched them anywhere in the name and ignored capital letters. Check these cookie rules: fixture_cookie.';
     $queryWarning = 'Some FlyingPress query parameters were not imported: Size. YS CACHE caches separate copies only for parameter names made of lowercase letters, digits, - and _.';
 
     fp_fixture(false);
@@ -666,7 +669,7 @@ namespace {
     $result = YSCacheImport::lastResult();
     verify($result['state'] === 'success' && !YSCacheImport::pending() && !$cron, 'the FlyingPress switch is recorded as a success and the rollback is cleared');
     verify($cache_settings['exclude_paths'] === "*/members/*\n/landing/*\n*checkout*\n*/網頁/*\n/promo/*", 'FlyingPress page exclusions become path rules');
-    verify($cache_settings['exclude_cookies'] === "wp_woocommerce_session_\nfixture_cookie\nexact_cookie", 'FlyingPress cookie rules become name prefixes');
+    verify($cache_settings['exclude_cookies'] === "wp_woocommerce_session_\nregex:fixture_cookie.*\nexact_cookie", 'anchored FlyingPress cookie rules become name prefixes, the others keep matching anywhere in the name');
     verify($cache_settings['cache_query_params'] === 'color' && $cache_settings['prefetch'] === false, 'query parameters and link prefetch carry over');
     $cdn = $cache_settings['providers']['cdn'];
     // 改不改寫只看 rewrite_urls、rewrite_images（CNAME 層沒有開關）：兩個都關，網域與範圍留著。
@@ -674,7 +677,7 @@ namespace {
     verify(count($cdn) === 1 && $cdn[0]['provider'] === 'cname' && $cdn[0]['hostname'] === 'cdn.sample.test' && !$cdn[0]['rewrite_images']
         && !$cdn[0]['rewrite_urls'] && $cdn[0]['scope'] === 'static' && $routes->invoke(null, ['cdn' => $cdn]) === [],
         'an image CDN without a Bunny credential becomes a CNAME layer that rewrites nothing until someone checks it');
-    verify($result['warnings'] === [$cookieWarning, $queryWarning, 'YS CACHE could not confirm that cdn.sample.test serves this site\'s files, so it was added to the CDN settings without rewriting any addresses. After checking it, tick “Rewrite public asset URLs to this CDN hostname” for that layer and save.',
+    verify($result['warnings'] === [$queryWarning, 'YS CACHE could not confirm that cdn.sample.test serves this site\'s files, so it was added to the CDN settings without rewriting any addresses. After checking it, tick “Rewrite public asset URLs to this CDN hostname” for that layer and save.',
         'FlyingPress served only images from this CDN. Once you tick the box, YS CACHE also serves CSS, JavaScript, fonts and media files from it.'], 'warnings explain what differs');
     // 再匯入一次：同一個網域已經在設定裡（不改寫的 CNAME 層），不重複加入。
     $again = YSCacheImportSettings::convertFlyingPress($fpSettings, $cache_settings);
@@ -697,7 +700,7 @@ namespace {
         'a confirmed Bunny pull zone becomes a purgeable Bunny layer for every file type');
     verify(($routes->invoke(null, ['cdn' => $cdn])['image']['host'] ?? '') === 'sample.b-cdn.net', 'a confirmed Bunny layer rewrites file addresses right away');
     verify(!str_contains(json_encode(YSCacheImport::lastResult()) . json_encode($wpdb->records), 'bunny-fixture-key'), 'the Bunny key stays out of the migration records');
-    verify(YSCacheImport::lastResult()['warnings'] === [$cookieWarning, $queryWarning], 'a confirmed Bunny layer needs no CDN warning');
+    verify(YSCacheImport::lastResult()['warnings'] === [$queryWarning], 'a confirmed Bunny layer needs no CDN warning');
 
     // 金鑰在、拉取區卻沒有這個網域：照樣改寫網址（CNAME 層），提醒還不能清除。
     fp_fixture(false);
@@ -710,7 +713,7 @@ namespace {
     $cdn = $cache_settings['providers']['cdn'];
     verify($cdn[0]['provider'] === 'cname' && $cdn[0]['scope'] === 'code' && !$cdn[0]['rewrite_urls'] && !$cdn[0]['rewrite_images'] && !isset($cdn[0]['token'])
         && $routes->invoke(null, ['cdn' => $cdn]) === [], 'CSS, JavaScript and fonts become a code layer that rewrites nothing, without the unconfirmed key');
-    verify(array_slice(YSCacheImport::lastResult()['warnings'], 2) === [
+    verify(array_slice(YSCacheImport::lastResult()['warnings'], 1) === [
         'FlyingPress also served fonts from the CDN. YS CACHE serves CSS and JavaScript from it, and fonts from the site.',
         'The Bunny CDN credential on this site could not be confirmed for other.b-cdn.net, so it was added to the CDN settings without rewriting any addresses. After checking that it serves this site\'s files, tick “Rewrite public asset URLs to this CDN hostname” for that layer, or add it as a Bunny CDN layer so YS CACHE can also purge it.',
     ], 'an unconfirmed Bunny key and the font difference are both explained');
@@ -759,61 +762,73 @@ namespace {
     verify(count($converted['settings']['providers']['cdn']) === 1 && $converted['warnings'] === ['YS CACHE already serves files from a CDN. Its settings were kept.'],
         'an existing YS CACHE CDN is kept');
 
-    // 轉不了的排除規則：整個匯入停下、FlyingPress 照常啟用。FlyingPress 比對含網域的完整網址，網域就含有的文字等於不快取整個網站。
+    // 網址排除規則：FlyingPress 比對含網域的完整網址，網域就含有的文字等於不快取整個網站；別的網站、錨點比對不到頁面。都只略過並列出來。
     $GLOBALS['options'] = ['siteurl' => 'https://sample.test'];
-    foreach (['?ref=', 'utm=1', '/shop/*', '(a|b)', '/', 'sample', 'a', 'https://sample.test/', 'test/shop/', 'https://other.example/x', 'other.example/sample.test/x', '%3Fx', 'mailto:x'] as $rule) {
+    $everything = static fn (string $rule): string => 'These exclusion rules were not imported because they would keep the whole site, or every visitor, out of the cache: ' . $rule . '.';
+    $nothing = static fn (string $rule): string => 'These exclusion rules were not imported because they match no page on this site or are not valid regular expressions: ' . $rule . '.';
+    foreach (['/', 'sample', 'a', 'https://sample.test/', '*', '/*', 'http://sample.test/(.*)'] as $rule) {
         $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule]], []);
-        verify($converted['unsupported'] === ['cache_bypass_urls'], 'unsupported FlyingPress page exclusion: ' . $rule);
+        verify($converted['settings']['exclude_paths'] === '' && $converted['warnings'] === [$everything($rule)], 'a FlyingPress exclusion for the whole site is skipped: ' . $rule);
     }
-    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => ['/Shop/', 'HTTPS://SAMPLE.TEST/Landing/', '//sample.test/sale/', 'faq']], []);
-    verify($converted['unsupported'] === [] && $converted['settings']['exclude_paths'] === "*/Shop/*\n/Landing/*\n/sale/*\n*faq*", 'case and the site host prefix are handled');
-    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['(wp|wc)_session', 'a b', '^']], []);
-    verify($converted['unsupported'] === ['cache_bypass_cookies'] && $converted['warnings'] === [], 'unsupported FlyingPress cookie rules');
-    // 「名稱$」是以這段文字結尾（例如 site_member）：YS CACHE 比對開頭，換不過來；^名稱$ 是整個名稱，轉成開頭只會排除得更多。
-    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['_member$']], []);
-    verify($converted['unsupported'] === ['cache_bypass_cookies'], 'a cookie rule matching the end of the name stops the switch');
-    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['^member$', '^vip(.*)']], []);
-    verify($converted['unsupported'] === [] && $converted['settings']['exclude_cookies'] === "member\nvip" && $converted['warnings'] === [], 'anchored cookie rules convert without a warning');
-    // FlyingPress 不分大小寫，YS CACHE 分：^Member 也比對到 member_x，換過來就比對不到，要列出來。
-    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['^Member', '^vip']], []);
-    verify($converted['settings']['exclude_cookies'] === "Member\nvip" && $converted['warnings'] === [
-        'YS CACHE matches cookie names from the start and with the same capital letters, while FlyingPress matched them anywhere in the name and ignored capital letters. Check these cookie rules: Member.',
-    ], 'a cookie rule with capital letters is listed');
+    foreach (['https://other.example/x', 'other.example/sample.test/x', '//cdn.example/x', 'ftp://files/x', '/about/#team', 'a b', 'back\\slash'] as $rule) {
+        $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule]], []);
+        verify($converted['settings']['exclude_paths'] === '' && $converted['warnings'] === [$nothing($rule)], 'a FlyingPress exclusion that matches no page is skipped: ' . $rule . ' ' . json_encode($converted['warnings']));
+    }
+    foreach (['/Shop/' => '*/Shop/*', 'HTTPS://SAMPLE.TEST/Landing/' => '/Landing/*', '//sample.test/sale/' => '/sale/*', 'faq' => '*faq*', 'mailto:x' => '*mailto:x*',
+        // FlyingPress 把 * 與 (.*) 當成文字；寫的人要的是萬用字元。其他符號在一般寫法裡是文字，與 FlyingPress 相同。
+        '/shop/*' => '*/shop/*', '/shop/(.*)/sale/' => '*/shop/*/sale/*', '(a|b)' => '*(a|b)*', '/a=b/' => '*/a=b/*',
+        // 可能跨過網域與路徑，也可能整段在路徑裡：兩種都排除。
+        'test/shop/' => "/shop/*\n*test/shop/*", 'le.test/x' => "/x*\n*le.test/x*"] as $rule => $expected) {
+        $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule]], []);
+        verify($converted['settings']['exclude_paths'] === $expected && $converted['warnings'] === [], 'FlyingPress page exclusion ' . $rule . ': ' . $converted['settings']['exclude_paths']);
+    }
+    // 查詢字串：帶這個參數的頁面不另外快取，路徑不排除；沒有列在另外快取的參數裡的，YS CACHE 本來就不快取，不必提醒。
+    foreach ([['?color=', "size", ['color']], ['/shop/?color=red', "size", ['color']], ['color=red', "size", ['color']], ['%3Fcolor', "size", ['color']], ['&size=', "color", ['size']],
+        ['?', '', ['color', 'size']], ['?ref=', "color\nsize", []], ['utm=1', "color\nsize", []]] as [$rule, $kept, $dropped]) {
+        $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule], 'cache_include_queries' => ['color', 'size']], []);
+        verify($converted['settings']['exclude_paths'] === '' && $converted['settings']['cache_query_params'] === $kept
+            && $converted['warnings'] === ($dropped === [] ? [] : ['Pages with these parameters in the address are not cached, because FlyingPress excluded them: ' . implode(', ', $dropped) . '.']),
+            'FlyingPress query exclusion ' . $rule . ': ' . json_encode([$converted['settings']['cache_query_params'], $converted['warnings']]));
+    }
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => ['?s=']], ['cache_search' => true]);
+    verify($converted['settings']['cache_search'] === false && YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => ['?ref=']], ['cache_search' => true])['settings']['cache_search'] === true,
+        'excluding ?s= keeps search results out of the cache');
+
+    // cookie 規則：FlyingPress 以正規式比對名稱的任何位置，不分大小寫。
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['(wp|wc)_session', '^member$', '^vip(.*)', '^Member', '_member$', 'tier[0-9]+']], []);
+    verify($converted['settings']['exclude_cookies'] === "regex:(wp|wc)_session\nmember\nvip\nregex:^Member\nregex:_member$\nregex:tier[0-9]+" && $converted['warnings'] === [],
+        'FlyingPress cookie rules match the same names as before: ' . $converted['settings']['exclude_cookies']);
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_cookies' => ['^', '.*', 'tier(', 'member']], []);
+    verify($converted['settings']['exclude_cookies'] === 'regex:member' && $converted['warnings'] === [$everything('^, .*'), $nothing('tier(')], 'cookie rules for every visitor and broken ones are skipped');
 
     // WordPress 在子資料夾（siteurl https://sample.test/wp）：FlyingPress 比對 https://sample.test/wp/ 加上請求路徑。
     $sub = ['siteurl' => 'https://sample.test/wp'];
-    foreach (['/wp/', 'wp/', 'sample.test/wp', '/wp/about/', 'wp/about', 'test/wp/x'] as $rule) {
+    foreach (['/wp/', 'wp/', 'sample.test/wp'] as $rule) {
         $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule]], [], $sub);
-        verify($converted['unsupported'] === ['cache_bypass_urls'], 'unsupported page exclusion under a subfolder install: ' . $rule);
+        verify($converted['settings']['exclude_paths'] === '' && $converted['warnings'] === [$everything($rule)], 'an exclusion for the whole subfolder install is skipped: ' . $rule);
+    }
+    foreach (['/wp/about/' => "/about/*\n*/wp/about/*", 'wp/about' => "/about*\n*wp/about*", 'test/wp/x' => "/x*\n*test/wp/x*"] as $rule => $expected) {
+        $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => [$rule]], [], $sub);
+        verify($converted['settings']['exclude_paths'] === $expected, 'page exclusion under a subfolder install: ' . $rule . ' ' . $converted['settings']['exclude_paths']);
     }
     $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => ['sample.test/wp/about', 'https://sample.test/wp/shop/', '/about/']], [], $sub);
-    verify($converted['unsupported'] === [] && $converted['settings']['exclude_paths'] === "/about*\n/shop/*\n*/about/*", 'a subfolder install keeps only the path after siteurl');
+    verify($converted['settings']['exclude_paths'] === "/about*\n/shop/*\n*/about/*", 'a subfolder install keeps only the path after siteurl');
+    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => ['/about/', 'faq']], [], ['siteurl' => '']);
+    verify($converted['settings']['exclude_paths'] === "*/about/*\n*faq*", 'without a site address the text is looked for in the path');
 
     // 網站程式掛在 FlyingPress 篩選器上：依值分開快取的 cookie 改成排除；flying_press_is_cacheable 只能提醒。
-    $converted = YSCacheImportSettings::convertFlyingPress([], [], ['include_cookies' => ['wmc_current_currency', 'lang code'], 'cacheable_filter' => true]);
-    verify($converted['unsupported'] === ['flying_press_cache_include_cookies'], 'a cookie name YS CACHE cannot hold stops the switch');
+    $converted = YSCacheImportSettings::convertFlyingPress([], [], ['include_cookies' => ['wmc_current_currency', 'lang.code', '']]);
+    verify($converted['settings']['exclude_cookies'] === "wmc_current_currency\nregex:^lang\\.code$", 'an unusual cookie name is matched exactly: ' . $converted['settings']['exclude_cookies']);
     $converted = YSCacheImportSettings::convertFlyingPress([], [], ['include_cookies' => ['wmc_current_currency'], 'cacheable_filter' => true]);
-    verify($converted['unsupported'] === [] && $converted['settings']['exclude_cookies'] === 'wmc_current_currency' && $converted['warnings'] === [
+    verify($converted['settings']['exclude_cookies'] === 'wmc_current_currency' && $converted['warnings'] === [
         'FlyingPress cached a separate copy for each value of these cookies: wmc_current_currency. YS CACHE does not use the cache for visitors who have them, and visitors without them all get the same cached page.',
         'Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.',
     ], 'cookies FlyingPress cached per value become exclusions; the cacheable filter is explained');
-    $converted = YSCacheImportSettings::convertFlyingPress(['cache_bypass_urls' => array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/', $n), range(1, 600))], []);
-    verify($converted['unsupported'] === [] && $converted['oversized'] === ['cache_bypass_urls' => ['bytes' => 17999, 'existing' => 0]], 'an oversized FlyingPress list is reported');
-
     fp_fixture();
-    $options['FLYING_PRESS_CONFIG']['cache_bypass_urls'] = ['?ref='];
-    $options['FLYING_PRESS_CONFIG']['cache_bypass_cookies'] = ['(wp|wc)_session'];
-    $GLOBALS['list_separator'] = '、';
-    $result = YSCacheImport::migrate();
-    unset($GLOBALS['list_separator']);
-    verify(is_wp_error($result) && $result->code === 'unsupported'
-        && $result->message === 'Some FlyingPress exclusion rules could not be converted (Exclude Pages from Cache、Bypass Cache for Cookies). Use plain text without query strings, anchors, wildcards or regular expressions, and do not exclude the whole site. Then try again.'
-        && !$events && is_plugin_active(FP_FILE), 'unsupported FlyingPress rules stop the switch with the FlyingPress field names');
-    fp_fixture();
-    $options['FLYING_PRESS_CONFIG']['cache_bypass_urls'] = array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/', $n), range(1, 600));
+    $options['FLYING_PRESS_CONFIG']['cache_bypass_urls'] = array_map(static fn (int $n): string => sprintf('/members/private-area-%04d/', $n), range(1, 1700));
     $result = YSCacheImport::migrate();
     verify(is_wp_error($result) && $result->code === 'oversized'
-        && str_contains($result->message, 'FlyingPress “Exclude Pages from Cache” and YS CACHE “Exclusions → Paths” would come to 17,999 bytes together (0 bytes already in YS CACHE, 17,999 bytes from FlyingPress)')
+        && str_contains($result->message, 'FlyingPress “Exclude Pages from Cache” and YS CACHE “Exclusions → Paths” would come to 50,999 bytes together (0 bytes already in YS CACHE, 50,999 bytes from FlyingPress)')
         && str_contains($result->message, 'Nothing was imported.') && !$events && is_plugin_active(FP_FILE), 'an oversized FlyingPress list stops the switch with a length message');
 
     // FlyingPress 5.6 自己一定掛 flying_press_is_cacheable（WooCommerce、Pretty Links 整合），這些不提醒。
@@ -833,7 +848,7 @@ namespace {
     activate_plugin(CORE_FILE);
     verify(!is_plugin_active(FP_FILE) && str_ends_with($cache_settings['exclude_cookies'], "\nwmc_current_currency")
         && in_array('Code on this site decided through the flying_press_is_cacheable filter which pages FlyingPress cached. YS CACHE does not read that filter. Add the pages it kept out of the cache to the exclusions.', YSCacheImport::lastResult()['warnings'], true)
-        && count(YSCacheImport::lastResult()['warnings']) === 6, 'the switch reads FlyingPress filters and flags callbacks from other code');
+        && count(YSCacheImport::lastResult()['warnings']) === 5, 'the switch reads FlyingPress filters and flags callbacks from other code');
     unset($filters['flying_press_cache_include_cookies'], $GLOBALS['wp_filter']['flying_press_is_cacheable']);
 
     // drop-in 要是 FlyingPress 的：別的外掛的（包括 WP Rocket 的）都不停用 FlyingPress。

@@ -1935,13 +1935,20 @@ final class YSCachePreload {
     /**
      * 與 YSCache 的 exclude_paths 比對相同：* 為萬用字元，/path/* 也排除 /path 本身，原始與解碼後的路徑都比對。以 / 結尾、含 * 的
      * 規則（WP Rocket 的 (.*) 規則轉成的 /events/*\/、*.html/，見 YSCachePreloadRules）在網址沒有結尾斜線時，像 WP Rocket 比對前
-     * 對網址做 user_trailingslashit() 一樣補上斜線再比一次：.html 這類沒有結尾斜線的網址照樣排除。
+     * 對網址做 user_trailingslashit() 一樣補上斜線再比一次：.html 這類沒有結尾斜線的網址照樣排除。regex: 開頭的規則是正規式。
      */
     public static function excluded( string $rules, string $path ): bool {
         $decoded = rawurldecode( $path );
         foreach ( preg_split( '/\r\n?|\n/', $rules, -1, PREG_SPLIT_NO_EMPTY ) ?: [] as $item ) {
             $item = trim( $item );
             if ( $item === '' ) {
+                continue;
+            }
+            $regex = stripos( $item, 'regex:' ) === 0 ? YSCacheEarlyRequest::regexSource( $item ) : null;
+            if ( $regex !== null ) {
+                if ( YSCacheEarlyRequest::regexMatches( $regex, $path, true ) || YSCacheEarlyRequest::regexMatches( $regex, $decoded, true ) ) {
+                    return true;
+                }
                 continue;
             }
             $pattern = '~\A' . str_replace( '\*', '.*', preg_quote( $item, '~' ) ) . '/?\z~iD';

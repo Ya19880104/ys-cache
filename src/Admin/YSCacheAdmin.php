@@ -182,11 +182,31 @@ final class YSCacheAdmin {
 
     public static function save(): void {
         self::authorize();
-        // 整份設定的上限要大於各欄位上限的總和：12 個規則欄位各 12000 位元組，經 JSON 與 wp_magic_quotes() 跳脫後最多約四倍，
-        // 再加上其他設定。上限太小時，每個欄位都合法的設定會被當成格式錯誤而整份存不進去。
-        $settings = self::postedObject( 'settings', 650000 );
+        // 整份設定的上限要大於各欄位上限的總和：8 個規則欄位各 12000 位元組、4 個排除欄位各 48000，經 JSON 與 wp_magic_quotes() 跳脫後
+        // 最多約四倍，再加上其他設定。上限太小時，每個欄位都合法的設定會被當成格式錯誤而整份存不進去。
+        $settings = self::postedObject( 'settings', 1300000 );
         if ( YSCache::oversizedRules( $settings ) ) {
-            wp_send_json_error( [ 'message' => __( 'A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again.', 'ys-cache' ) ], 400 );
+            wp_send_json_error( [ 'message' => __( 'A rule list is too long, so the settings were not saved. Exclusion lists may have up to 48,000 bytes (about 16,000 Chinese characters), the others 12,000 bytes (about 4,000). Shorten the list and save again.', 'ys-cache' ) ], 400 );
+        }
+        foreach ( [
+            'exclude_paths' => [ true, __( 'Paths', 'ys-cache' ) ],
+            'exclude_cookies' => [ false, 'Cookie' ],
+            'exclude_agents' => [ false, 'User-Agent' ],
+            'preload_exclude' => [ true, __( 'Do not preload these pages', 'ys-cache' ) ],
+        ] as $field => [ $path, $label ] ) {
+            $broken = YSCache::regexProblem( $settings[ $field ] ?? '', $path );
+            if ( $broken !== null ) {
+                wp_send_json_error( [ 'message' => sprintf(
+                    $broken['problem'] === 'everyone'
+                        /* translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line. */
+                        ? __( 'Line %1$d of “%2$s” (%3$s) matches every visitor, so the settings were not saved. Remove or narrow that rule and save again.', 'ys-cache' )
+                        /* translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line. */
+                        : __( 'Line %1$d of “%2$s” (%3$s) is not a valid regular expression, so the settings were not saved. Fix or remove that rule and save again.', 'ys-cache' ),
+                    $broken['line'],
+                    $label,
+                    $broken['rule']
+                ) ], 400 );
+            }
         }
         $wholeSiteExclude = YSCache::wholeSiteRule( $settings['exclude_paths'] ?? '', false );
         if ( $wholeSiteExclude !== null ) {
@@ -327,7 +347,7 @@ final class YSCacheAdmin {
         if ( $preloadRules['syntax'] ) {
             $messages[] = sprintf(
                 /* translators: %s is a list of rules. */
-                __( 'These rules in “Do not preload these pages” use syntax that is not supported, such as regular expressions or an address without https:, so they match no page. Rewrite them as paths with *, for example /blog/* instead of /blog/.+: %s.', 'ys-cache' ),
+                __( 'These rules in “Do not preload these pages” use syntax that is not supported, such as an address without https: or a regular expression that does not start with regex:, so they match no page. Rewrite them as paths with *, or put regex: in front: %s.', 'ys-cache' ),
                 self::ruleList( $preloadRules['syntax'] )
             );
         }

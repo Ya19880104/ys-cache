@@ -145,7 +145,8 @@ namespace {
     $many = YSCachePrefetch::excludeUncached( [] );
     expect_same( [ true, false ], [ in_array( '/r30', $many, true ), in_array( '/r31', $many, true ) ], 'Only the first 30 never-cached rules travel with every page' );
     // 含 ? 或 # 的規則比對不到頁面，不占 30 條的名額。
-    $GLOBALS['settings']['exclude_paths'] = "/search?q=*\n/page#top\n" . $GLOBALS['settings']['exclude_paths'];
+    // regex: 開頭的規則寫不成這裡的樣式，同樣不占名額。
+    $GLOBALS['settings']['exclude_paths'] = "/search?q=*\n/page#top\nregex:/(news|event)/[0-9]+\n" . $GLOBALS['settings']['exclude_paths'];
     $many = YSCachePrefetch::excludeUncached( [] );
     expect_same( [ true, false ], [ in_array( '/r30', $many, true ), in_array( '/r31', $many, true ) ], 'Rules with ? or # do not take any of the 30 places' );
     $GLOBALS['settings'] = [ 'enabled' => true, 'delegated' => true, 'prefetch' => true, 'exclude_paths' => '/members/*' ];

@@ -472,7 +472,7 @@ final class YSCacheEarly {
     /**
      * 讀取器與寫入端共用的設定。
      *
-     * @return array{directory:string,host:string,deny_cookies:array,deny_agents:array,ignore_params:array,cache_query:array,cache_search:bool,share_devices:bool,never_store_paths:array,languages:array,language_hosts:array,translation_headers:array,writer_cookies:array,session_name:string,empty_cart_sessions:array,marked_cart_sessions:array}
+     * @return array{directory:string,host:string,deny_cookies:array,deny_cookie_patterns:array,deny_agents:array,ignore_params:array,cache_query:array,cache_search:bool,share_devices:bool,never_store_paths:array,languages:array,language_hosts:array,translation_headers:array,writer_cookies:array,session_name:string,empty_cart_sessions:array,marked_cart_sessions:array}
      */
     public static function config( array $settings, bool $fresh = false ): array {
         if ( self::$config !== null && ! $fresh ) {
@@ -488,16 +488,26 @@ final class YSCacheEarly {
             }
         }
         $custom = [];
+        $patterns = [];
         foreach ( self::lines( $settings['exclude_cookies'] ?? '' ) as $name ) {
-            if ( preg_match( '~\A[\x21-\x7e]{1,128}\z~', $name ) && ! str_contains( $name, '=' ) ) {
+            // regex: 開頭的規則：讀取器以正規式比對名稱。升級途中舊的 YSCacheEarlyRequest 還沒有這個方法，那時也不會有這種規則。
+            $pattern = stripos( $name, 'regex:' ) === 0 && is_callable( [ YSCacheEarlyRequest::class, 'regexSource' ] ) ? YSCacheEarlyRequest::regexSource( $name ) : null;
+            if ( $pattern !== null ) {
+                $patterns[] = $pattern;
+            } elseif ( preg_match( '~\A[\x21-\x7e]{1,128}\z~', $name ) && ! str_contains( $name, '=' ) ) {
                 $custom[] = rtrim( $name, '*' );
             }
         }
         array_push( $deny, ...$custom );
         // 管理員在「Cookie 排除」明列 YS CART 工作階段（或它的前綴）時，這些訪客一律交給 WordPress，不以空購物車標記放行。
-        $emptyCartSessions = array_values( array_filter( [ YSCacheEmptyCart::SESSION_COOKIE ], static function ( string $session ) use ( $custom ): bool {
+        $emptyCartSessions = array_values( array_filter( [ YSCacheEmptyCart::SESSION_COOKIE ], static function ( string $session ) use ( $custom, $patterns ): bool {
             foreach ( $custom as $prefix ) {
                 if ( $prefix !== '' && str_starts_with( $session, $prefix ) ) {
+                    return false;
+                }
+            }
+            foreach ( $patterns as $pattern ) {
+                if ( YSCacheEarlyRequest::regexMatches( $pattern, $session ) ) {
                     return false;
                 }
             }
@@ -517,6 +527,7 @@ final class YSCacheEarly {
             'directory'        => self::directory(),
             'host'             => self::host(),
             'deny_cookies'     => array_values( array_unique( array_filter( $deny, 'is_string' ) ) ),
+            'deny_cookie_patterns' => array_values( array_unique( $patterns ) ),
             'deny_agents'      => self::lines( $settings['exclude_agents'] ?? '' ),
             'ignore_params'    => array_values( array_unique( $ignore ) ),
             'cache_query'      => self::cacheQueryKeys( $settings ),
@@ -888,8 +899,9 @@ final class YSCacheEarly {
             // 空購物車的迷你購物車片段由讀取器送出（YSCacheEarlyRequest::fragmentsRequest()）。
             'woo_fragments'    => $config['woo_fragments'],
             'fragments_homes'  => $config['fragments_homes'],
-            // 設定關著時沒有這一項：drop-in 和以前的版本相同，更新外掛才留得住已存的頁面（keepsPages()）。
-        ] + ( $config['marked_cart_sessions'] === [] ? [] : [ 'marked_cart_sessions' => $config['marked_cart_sessions'] ] );
+            // 設定關著、沒有 Cookie 排除的正規式時沒有這兩項：drop-in 和以前的版本相同，更新外掛才留得住已存的頁面（keepsPages()）。
+        ] + ( $config['marked_cart_sessions'] === [] ? [] : [ 'marked_cart_sessions' => $config['marked_cart_sessions'] ] )
+            + ( $config['deny_cookie_patterns'] === [] ? [] : [ 'deny_cookie_patterns' => $config['deny_cookie_patterns'] ] );
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
         $restoreEmpty = is_file( $file ) && ( filesize( $file ) === 0 || str_contains( (string) file_get_contents( $file ), "// Restore empty drop-in\n" ) );
         $version = defined( 'YS_CACHE_VERSION' ) ? (string) YS_CACHE_VERSION : '';

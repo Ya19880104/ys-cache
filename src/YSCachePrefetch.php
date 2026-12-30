@@ -120,9 +120,9 @@ JS;
         $feed = is_object( $GLOBALS['wp_rewrite'] ?? null ) && is_string( $GLOBALS['wp_rewrite']->feed_base ?? null ) && $GLOBALS['wp_rewrite']->feed_base !== ''
             ? trim( $GLOBALS['wp_rewrite']->feed_base, '/' ) : 'feed';
         array_push( $paths, ...self::rulePatterns( '/' . $feed . '/*' ), ...self::rulePatterns( '/*/' . $feed . '/*' ) );
-        // 比對不到任何頁面的規則（含 ? 或 #，見 rulePatterns()）不占 30 條的名額。
+        // 比對不到任何頁面的規則（含 ? 或 #，見 rulePatterns()）與寫不成這裡的樣式的 regex: 規則不占 30 條的名額。
         $rules = preg_split( '/\r\n?|\n/', (string) ( $settings['exclude_paths'] ?? '' ), -1, PREG_SPLIT_NO_EMPTY ) ?: [];
-        $rules = array_filter( array_map( 'trim', $rules ), static fn ( string $rule ): bool => $rule !== '' && strpbrk( $rule, '?#' ) === false );
+        $rules = array_filter( array_map( 'trim', $rules ), static fn ( string $rule ): bool => $rule !== '' && strpbrk( $rule, '?#' ) === false && stripos( $rule, 'regex:' ) !== 0 );
         foreach ( array_slice( array_values( $rules ), 0, self::MAX_EXCLUDE_RULES ) as $rule ) {
             array_push( $paths, ...self::rulePatterns( $rule ) );
         }

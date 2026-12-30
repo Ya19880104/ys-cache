@@ -176,7 +176,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
 <div class="wrap ys-cache-admin" id="ys-cache-admin"
     data-nonce="<?php echo esc_attr( wp_create_nonce( 'ys_cache_admin' ) ); ?>"
     data-error="<?php esc_attr_e( 'The request failed. Try again.', 'ys-cache' ); ?>"
-    data-rules-too-long="<?php esc_attr_e( 'A rule list is longer than 12,000 bytes (about 4,000 Chinese characters), so the settings were not saved. Shorten it and save again.', 'ys-cache' ); ?>"
+    data-rules-too-long="<?php esc_attr_e( 'A rule list is too long, so the settings were not saved. Exclusion lists may have up to 48,000 bytes (about 16,000 Chinese characters), the others 12,000 bytes (about 4,000). Shorten the list and save again.', 'ys-cache' ); ?>"
     data-confirm-cdn-removal="<?php esc_attr_e( 'Remove this CDN layer? The change will apply when you save your settings.', 'ys-cache' ); ?>"
     data-credential-missing="<?php echo esc_attr( $credentialMissing ); ?>"
     data-credential-saved="<?php echo esc_attr( $credentialSaved ); ?>"
@@ -450,9 +450,9 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 <?php endif; ?>
                 <label class="ys-cache-preload-exclude" for="ys-cache-preload-exclude">
                     <span class="ys-cache-preload-heading"><?php esc_html_e( 'Do not preload these pages', 'ys-cache' ); ?></span>
-                    <textarea id="ys-cache-preload-exclude" name="preload_exclude" rows="3" data-max-bytes="12000" placeholder="/author/*" aria-describedby="ys-cache-preload-exclude-help"><?php echo esc_textarea( (string) ( $settings['preload_exclude'] ?? '' ) ); ?></textarea>
+                    <textarea id="ys-cache-preload-exclude" name="preload_exclude" rows="3" data-max-bytes="48000" placeholder="/author/*" aria-describedby="ys-cache-preload-exclude-help"><?php echo esc_textarea( (string) ( $settings['preload_exclude'] ?? '' ) ); ?></textarea>
                 </label>
-                <p class="description" id="ys-cache-preload-exclude-help"><?php esc_html_e( 'One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: when permalinks end with a slash, /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. Query strings and other regular expressions are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded.', 'ys-cache' ); ?></p>
+                <p class="description" id="ys-cache-preload-exclude-help"><?php esc_html_e( 'One path per line, such as /author/*. * matches any characters, and /path/* also covers /path itself. Rules copied from WP Rocket are converted when saved: when permalinks end with a slash, /path/(.*) becomes /path/*/, which, as in WP Rocket, leaves /path itself preloaded. A line that starts with regex: is a regular expression for the whole path, such as regex:/(tag|author)/.+. Query strings are not supported. These pages are still cached when a visitor opens them; preload only stops rendering them in advance. Pages excluded from the cache are never preloaded.', 'ys-cache' ); ?></p>
             </div>
             <label class="ys-cache-switch">
                 <input name="prefetch" type="checkbox" role="switch" aria-describedby="ys-cache-prefetch-help" <?php checked( ! empty( $settings['prefetch'] ) ); ?>>
@@ -566,10 +566,17 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                     '<code>/en/contact/</code>'
                 );
             ?></p>
+            <p class="description"><?php
+                printf(
+                    /* translators: %s: example rule. */
+                    esc_html__( 'A line that starts with regex: is a regular expression, such as %s. For a path it has to match the whole path. For a cookie name or User-Agent it can match any part. Letter case is ignored.', 'ys-cache' ),
+                    '<code>regex:/(news|event)/.+</code>'
+                );
+            ?></p>
             <div class="ys-cache-grid">
                 <?php foreach ( [ 'exclude_paths' => [ __( 'Paths', 'ys-cache' ), '/members/*' ], 'exclude_cookies' => [ 'Cookie', 'private_session_' ], 'exclude_agents' => [ 'User-Agent', 'ExampleBot' ] ] as $key => [ $label, $example ] ) : ?>
                     <label><?php echo esc_html( $label ); ?>
-                        <textarea name="<?php echo esc_attr( $key ); ?>" rows="5" data-max-bytes="12000" placeholder="<?php echo esc_attr( $example ); ?>"><?php echo esc_textarea( $settings[ $key ] ); ?></textarea>
+                        <textarea name="<?php echo esc_attr( $key ); ?>" rows="5" data-max-bytes="48000" placeholder="<?php echo esc_attr( $example ); ?>"><?php echo esc_textarea( $settings[ $key ] ); ?></textarea>
                     </label>
                 <?php endforeach; ?>
             </div>

@@ -199,13 +199,14 @@ final class YSCacheEarlyRequest {
 
     /**
      * 帶有排除清單（加上 $extra）裡的 cookie，或 Cookie 標頭解析不出來時回傳 'cookie'。YS CACHE 確認購物車是空的 YS CART 工作階段，以及
-     * $allowed 裡的（markedCarts()）不算。
+     * $allowed 裡的（markedCarts()）不算。排除清單裡的正規式（regex: 開頭的規則）在 deny_cookie_patterns，有這種規則時才有這一項。
      */
     private static function cookieReason( array $server, array $cookies, array $config, array $extra = [], array $allowed = [] ): ?string {
         $deny = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::LATER_COOKIES, ...$extra ];
+        $patterns = (array) ( $config['deny_cookie_patterns'] ?? [] );
         $allowed += self::verifiedEmptyCarts( $cookies, $config );
         foreach ( array_keys( $cookies ) as $name ) {
-            if ( ! is_string( $name ) || ( ! isset( $allowed[ $name ] ) && self::matches( $name, $deny ) ) ) {
+            if ( ! is_string( $name ) || ( ! isset( $allowed[ $name ] ) && ( self::matches( $name, $deny ) || self::matchesPattern( $name, $patterns ) ) ) ) {
                 return 'cookie';
             }
         }
@@ -259,11 +260,8 @@ final class YSCacheEarlyRequest {
         if ( $cookie !== null ) {
             return $cookie;
         }
-        $agent = (string) ( $server['HTTP_USER_AGENT'] ?? '' );
-        foreach ( (array) ( $config['deny_agents'] ?? [] ) as $excluded ) {
-            if ( is_string( $excluded ) && trim( $excluded ) !== '' && stripos( $agent, trim( $excluded ) ) !== false ) {
-                return 'agent';
-            }
+        if ( self::agentListed( (array) ( $config['deny_agents'] ?? [] ), (string) ( $server['HTTP_USER_AGENT'] ?? '' ) ) ) {
+            return 'agent';
         }
         $variant = self::variant( $server, $config );
         return $variant === null ? 'header' : [ 'path' => YSCacheEarlyStore::canonicalPath( $path ), 'variant' => $variant, 'query' => YSCacheEarlyStore::FRAGMENTS_QUERY ];
@@ -330,7 +328,9 @@ final class YSCacheEarlyRequest {
             }
         }
         $keep = [ ...(array) ( $config['deny_cookies'] ?? self::defaultDenyCookies() ), ...self::LATER_COOKIES, ...self::CART_COOKIES ];
-        return array_filter( $cookies, static fn ( $name ): bool => isset( $sent[ $name ] ) || self::matches( (string) $name, $keep ), ARRAY_FILTER_USE_KEY );
+        $patterns = (array) ( $config['deny_cookie_patterns'] ?? [] );
+        return array_filter( $cookies, static fn ( $name ): bool => isset( $sent[ $name ] ) || self::matches( (string) $name, $keep ) ||
+            self::matchesPattern( (string) $name, $patterns ), ARRAY_FILTER_USE_KEY );
     }
 
     /**
@@ -392,11 +392,8 @@ final class YSCacheEarlyRequest {
         if ( $accept !== '' && ! preg_match( '~(?:^|,)\s*(?:text/html|\*/\*)(?:\s*[;,]|$)~i', $accept ) ) {
             return 'header';
         }
-        $agent = (string) ( $server['HTTP_USER_AGENT'] ?? '' );
-        foreach ( (array) ( $config['deny_agents'] ?? [] ) as $excluded ) {
-            if ( is_string( $excluded ) && trim( $excluded ) !== '' && stripos( $agent, trim( $excluded ) ) !== false ) {
-                return 'agent';
-            }
+        if ( self::agentListed( (array) ( $config['deny_agents'] ?? [] ), (string) ( $server['HTTP_USER_AGENT'] ?? '' ) ) ) {
+            return 'agent';
         }
         // %E6 與 %e6 是同一個網址：讀取端與寫入端都用標準路徑，同一頁只存一份。
         $request = [ 'path' => YSCacheEarlyStore::canonicalPath( $path ) ];
@@ -611,12 +608,63 @@ final class YSCacheEarlyRequest {
         return false;
     }
 
-    /** 路徑符合規則清單（與 YSCache 的路徑規則相同：* 為萬用字元，/path/* 也包含 /path 本身，原始與解碼後的路徑都比對，不分大小寫）。 */
+    /**
+     * 排除規則以 regex: 開頭時（例如 regex:/(news|event)/.+），冒號後面是正規式：回傳它，不是這種規則時回傳 null。從 WP Rocket、FlyingPress
+     * 接手的規則，* 萬用字元表示不了的就這樣存。
+     */
+    public static function regexSource( string $rule ): ?string {
+        $rule = trim( $rule );
+        return strncasecmp( $rule, 'regex:', 6 ) === 0 ? trim( substr( $rule, 6 ) ) : null;
+    }
+
+    /**
+     * 正規式符合這段文字，不分大小寫。路徑（$path）要整段符合，結尾的斜線可有可無，與其他路徑規則相同；cookie 名稱與 User-Agent 比對
+     * 任何位置。設定頁不收寫錯的正規式（YSCache::regexProblem()），程式直接存進去的，或 PCRE 比對到上限時，都當成符合：寧可不快取，
+     * 不把該排除的頁面存起來。
+     */
+    public static function regexMatches( string $source, string $subject, bool $path = false ): bool {
+        if ( $source === '' ) {
+            return true;
+        }
+        $pattern = "\x01" . ( $path ? '\A(?:' . $source . ')/?\z' : $source ) . "\x01iD";
+        // 中文以文字比對（u）；網址或 User-Agent 裡有無效的 UTF-8 時改照位元組比對。
+        foreach ( [ 'u', '' ] as $unicode ) {
+            $found = @preg_match( $pattern . $unicode, $subject );
+            if ( $found !== false ) {
+                return $found === 1;
+            }
+        }
+        return true;
+    }
+
+    /** User-Agent 含有清單裡的文字（不分大小寫），或符合 regex: 開頭的規則。 */
+    private static function agentListed( array $rules, string $agent ): bool {
+        foreach ( $rules as $rule ) {
+            $rule = is_string( $rule ) ? trim( $rule ) : '';
+            $regex = self::regexSource( $rule );
+            if ( $rule !== '' && ( $regex === null ? stripos( $agent, $rule ) !== false : self::regexMatches( $regex, $agent ) ) ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 路徑符合規則清單（與 YSCache 的路徑規則相同：* 為萬用字元，/path/* 也包含 /path 本身，原始與解碼後的路徑都比對，不分大小寫；
+     * regex: 開頭的是正規式）。
+     */
     public static function pathListed( array $rules, string $path ): bool {
         $decoded = rawurldecode( $path );
         foreach ( $rules as $rule ) {
             $rule = is_string( $rule ) ? trim( $rule ) : '';
             if ( $rule === '' ) {
+                continue;
+            }
+            $regex = self::regexSource( $rule );
+            if ( $regex !== null ) {
+                if ( self::regexMatches( $regex, $path, true ) || self::regexMatches( $regex, $decoded, true ) ) {
+                    return true;
+                }
                 continue;
             }
             $pattern = '~\A' . str_replace( '\*', '.*', preg_quote( $rule, '~' ) ) . '/?\z~iD';
@@ -1071,6 +1119,16 @@ final class YSCacheEarlyRequest {
             }
         }
         return $accepted;
+    }
+
+    /** cookie 名稱符合清單裡的正規式。 */
+    private static function matchesPattern( string $name, array $patterns ): bool {
+        foreach ( $patterns as $pattern ) {
+            if ( is_string( $pattern ) && self::regexMatches( $pattern, $name ) ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function matches( string $name, array $prefixes ): bool {

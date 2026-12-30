@@ -482,6 +482,18 @@ namespace {
         $queryConfig = Early::config( array_replace( $settings, [ 'cache_query_params' => "color\nBad Name\nsize", 'exclude_paths' => "/members/*", 'public_cf7_paths' => "/contact/" ] ), true );
         expect_same( [ '/members/*', '/contact/' ], $queryConfig['never_store_paths'], 'Hand excluded and public form paths to the reader' );
         // 直接輸入中文的規則：「全」（E5 85 A8）、「公」（E5 85 AC）這類含 0x85 位元組的字不會把一條規則切成兩段。
+        // regex: 開頭的規則：cookie 名稱的正規式另外交給讀取器（有這種規則才有這一項，沒有的網站 drop-in 不變），路徑與 User-Agent 原樣交給它。
+        $regexSettings = array_replace( $settings, [ 'exclude_paths' => "/members/*\nregex:/(news|event)/.+", 'exclude_cookies' => "regex:_tier_[0-9]+$\nprivate_session_*", 'exclude_agents' => 'regex:Mobile.*Safari' ] );
+        $regexConfig = Early::config( $regexSettings, true );
+        expect_same( [ [ '/members/*', 'regex:/(news|event)/.+' ], [ '_tier_[0-9]+$' ], [ 'regex:Mobile.*Safari' ], true, false ],
+            [ $regexConfig['never_store_paths'], $regexConfig['deny_cookie_patterns'], $regexConfig['deny_agents'], in_array( 'private_session_', $regexConfig['deny_cookies'], true ),
+                (bool) preg_grep( '~regex~', $regexConfig['deny_cookies'] ) ], 'Hand regular expression rules to the reader' );
+        $dropinCode = new ReflectionMethod( Early::class, 'dropinCode' );
+        expect_same( [ false, true ], [ str_contains( $dropinCode->invoke( null, $settings ), 'deny_cookie_patterns' ), str_contains( $dropinCode->invoke( null, $regexSettings ), "'deny_cookie_patterns'" ) ],
+            'The drop-in only changes for sites with a cookie pattern' );
+        // 正規式涵蓋 YS CART 的工作階段時，和明列它一樣：這些訪客一律交給 WordPress。
+        expect_same( [ [], [ 'ys_ec_session' ] ], [ Early::config( array_replace( $settings, [ 'exclude_cookies' => 'regex:^ys_ec_' ] ), true )['empty_cart_sessions'],
+            Early::config( array_replace( $settings, [ 'exclude_cookies' => 'regex:^ys_ec_landing' ] ), true )['empty_cart_sessions'] ], 'A pattern for the YS CART session opts out as well' );
         $cjkConfig = Early::config( array_replace( $settings, [ 'exclude_paths' => "/全部商品/*\r\n/會員專區/*", 'public_cf7_paths' => "/公司簡介/" ] ), true );
         expect_same( [ '/全部商品/*', '/會員專區/*', '/公司簡介/' ], $cjkConfig['never_store_paths'], 'Chinese rules with the 0x85 byte stay whole for the reader' );
         // 商店私人頁（WooCommerce 的購物車、結帳、我的帳戶，YS CART 的購物車等）寫入端一律不存：讀取器保留它們的追蹤參數。

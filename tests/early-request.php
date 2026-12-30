@@ -781,4 +781,35 @@ expect_same( false, Request::acceptsGzip( '' ), 'No header means identity' );
 expect_same( true, Request::acceptsGzip( '*' ), 'Wildcard accepts gzip' );
 expect_same( false, Request::acceptsGzip( 'identity' ), 'Identity only' );
 
+// regex: 開頭的排除規則（從 WP Rocket、FlyingPress 接手的正規式）：路徑要整段符合，cookie 名稱與 User-Agent 比對任何位置，都不分大小寫。
+expect_same( [ '/(a|b)/.+', '^x$', null, null ], [ Request::regexSource( 'regex:/(a|b)/.+' ), Request::regexSource( '  REGEX: ^x$ ' ), Request::regexSource( '/regex:/x' ), Request::regexSource( '/news/*' ) ],
+    'Read the pattern behind regex:' );
+foreach ( [
+    [ '/(news|event)/.+', '/news/fair/', true ], [ '/(news|event)/.+', '/NEWS/fair', true ], [ '/(news|event)/.+', '/newsroom/', false ], [ '/(news|event)/.+', '/en/news/fair/', false ],
+    // 結尾的斜線可有可無，與其他路徑規則相同；選項兩側都受整段比對限制。
+    [ '/shop', '/shop/', true ], [ '/a|/b', '/b/', true ], [ '/a|/b', '/b/c/', false ], [ '/tag/[0-9]+', '/tag/2026/', true ], [ '/tag/[0-9]+', '/tag/spring/', false ],
+    // 中文以解碼後的路徑比對，字元集合照文字而不是位元組。
+    [ '/[手工]+皂/.*', '/%e6%89%8b%e5%b7%a5%e7%9a%82/a/', true ], [ '/%e6%89%8b.*', '/%e6%89%8b%e5%b7%a5%e7%9a%82/', true ], [ '/(?<year>\d{4})/.*', '/2026/hello/', true ],
+    // 寫錯的正規式（只有程式直接存設定才會有）：寧可不快取。
+    [ '/(news', '/other/', true ], [ '', '/other/', true ],
+] as [ $source, $path, $expected ] ) {
+    expect_same( $expected, Request::pathListed( [ '/members/*', 'regex:' . $source ], $path ), 'Match a regex: path rule: ' . $source . ' on ' . $path );
+}
+$cookied = array_replace( $request, [ 'HTTP_COOKIE' => 'member_tier_7=gold' ] );
+foreach ( [ [ 'tier_[0-9]+$', 'cookie' ], [ '^MEMBER_', 'cookie' ], [ '^tier_', null ], [ 'tier_[a-z]+$', null ] ] as [ $source, $reason ] ) {
+    $answer = $hit( $cookied, [ 'member_tier_7' => 'gold' ], $config + [ 'deny_cookie_patterns' => [ $source ] ] );
+    expect_same( $reason, is_array( $answer ) ? null : $answer, 'Compare cookie names with a pattern: ' . $source );
+}
+expect_same( true, is_array( $hit( $cookied, [ 'member_tier_7' => 'gold' ], $config ) ), 'The same cookie is served without the pattern' );
+// 外掛在這次請求才寫進 $_COOKIE 的名稱：符合排除規則的一律保留（照舊不寫入）。
+expect_same( [ 'member_tier_7' ], array_keys( Request::sentCookies( [ 'member_tier_7' => 'gold', 'swpm_session' => 'x' ], '', [ 'deny_cookies' => [ 'wordpress_logged_in_' ], 'deny_cookie_patterns' => [ '_tier_' ] ] ) ),
+    'Keep a cookie that a pattern excludes' );
+foreach ( [ [ 'regex:Chrome.*Safari', 'agent' ], [ 'regex:chrome/\d+', 'agent' ], [ 'regex:^Chrome', null ], [ 'Chrome.*Safari', null ], [ 'windows nt', 'agent' ] ] as [ $rule, $reason ] ) {
+    $answer = $hit( $request, [], $config + [ 'deny_agents' => [ $rule ] ] );
+    expect_same( $reason, is_array( $answer ) ? null : $answer, 'Compare the User-Agent with a pattern: ' . $rule );
+    $answer = Request::fragmentsRequest( array_replace( $request, [ 'REQUEST_METHOD' => 'POST', 'REQUEST_URI' => '/?wc-ajax=get_refreshed_fragments' ] ), [],
+        $config + [ 'deny_agents' => [ $rule ], 'woo_fragments' => true, 'fragments_homes' => [ '/' ] ] );
+    expect_same( $reason, is_array( $answer ) ? null : $answer, 'And for the mini-cart request: ' . $rule );
+}
+
 echo "Early request checks passed.\n";

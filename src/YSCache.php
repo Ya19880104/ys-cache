@@ -24,6 +24,11 @@ final class YSCache {
     public const NEVER_CACHE_META = '_ys_cache_never_cache';
     /** 檢查排除規則是否會涵蓋整個網站的探測路徑（三個都符合代表整站被排除）。 */
     private const WHOLE_SITE_PROBES = [ '/', '/ys-cache-probe/', '/a/b/c/' ];
+    /** 規則欄位的上限（位元組）。排除規則與「不預載這些頁面」可能從別的快取外掛接手很長的清單，上限較大。設定頁的 data-max-bytes 與此相同。 */
+    public const RULE_BYTES = 12000;
+    public const EXCLUSION_BYTES = 48000;
+    /** 排除規則的欄位 => 是不是比對路徑（其他比對 cookie 名稱或 User-Agent）。這幾個欄位可以用 regex: 開頭的規則。 */
+    private const EXCLUSIONS = [ 'exclude_paths' => true, 'exclude_cookies' => false, 'exclude_agents' => false, 'preload_exclude' => true ];
     /** 啟用時 YS CACHE 讓開的頁面快取外掛（外掛資料夾 => 名稱，設定頁的說明指名用）。 */
     private const CACHE_PLUGINS = [
         'wp-rocket'              => 'WP Rocket',
@@ -313,6 +318,11 @@ final class YSCache {
             ( array_key_exists( 'preload_exclude', $input ) && self::wholeSiteRule( $input['preload_exclude'], true ) !== null ) ) {
             return false;
         }
+        foreach ( self::EXCLUSIONS as $field => $path ) {
+            if ( array_key_exists( $field, $input ) && self::regexProblem( $input[ $field ], $path ) !== null ) {
+                return false;
+            }
+        }
         if ( array_key_exists( 'always_purge', $input ) ) {
             $always = self::alwaysPurgeList( $input['always_purge'] );
             if ( $always['overflow'] || $always['errors'] !== [] ) {
@@ -438,9 +448,9 @@ final class YSCache {
             'early_paths'     => '',
             'early_pixel_shell' => false,
             'guest_template'  => false,
-            'exclude_paths'   => self::lines( $settings['exclude_paths'] ),
-            'exclude_cookies' => self::lines( $settings['exclude_cookies'] ),
-            'exclude_agents'  => self::lines( $settings['exclude_agents'] ),
+            'exclude_paths'   => self::lines( $settings['exclude_paths'], self::EXCLUSION_BYTES ),
+            'exclude_cookies' => self::lines( $settings['exclude_cookies'], self::EXCLUSION_BYTES ),
+            'exclude_agents'  => self::lines( $settings['exclude_agents'], self::EXCLUSION_BYTES ),
             'ttl_paths'       => self::lines( $settings['ttl_paths'] ),
             'public_cf7_paths' => self::lines( $settings['public_cf7_paths'] ),
             'public_form_fragments' => ! empty( $settings['public_form_fragments'] ),
@@ -472,7 +482,7 @@ final class YSCache {
     /**
      * 不預載的路徑（「不預載這些頁面」）：每行一條，* 為萬用字元，與排除路徑的寫法相同；沒有開頭斜線時補上，去除重複。
      * 每條規則的轉換（完整網址、錨點、WP Rocket 的 (.*) 與 /?(.*) 寫法、查詢字串、其他正規式語法）見 YSCachePreloadRules，
-     * 從 WP Rocket 匯入時也用同一套。query 是含查詢字串、略過的規則（原文）；syntax 是比對不到頁面、存檔時列出提醒的規則，
+     * 從 WP Rocket 匯入時也用同一套；regex: 開頭的規則原樣存下。query 是含查詢字串、略過的規則（原文）；syntax 是比對不到頁面、存檔時列出提醒的規則，
      * 通常照存，但下一次存檔會被當成 HTML 標籤刪掉的 < 寫法不存，只列在提醒裡。
      *
      * @return array{rules:string[],query:string[],syntax:string[]}
@@ -481,7 +491,7 @@ final class YSCache {
         $rules = [];
         $query = [];
         $syntax = [];
-        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value ), -1, PREG_SPLIT_NO_EMPTY ) ?: [] as $line ) {
+        foreach ( preg_split( '/\r\n?|\n/', self::lines( $value, self::EXCLUSION_BYTES ), -1, PREG_SPLIT_NO_EMPTY ) ?: [] as $line ) {
             [ $kind, $rule ] = YSCachePreloadRules::convert( $line );
             if ( $kind === 'query' ) {
                 $query[ trim( $line ) ] = true;
@@ -517,23 +527,55 @@ final class YSCache {
     }
 
     /**
-     * 設定頁送出的規則欄位有沒有超過 12000 位元組（lines() 與 YSCacheAssetOptimization 只留這麼多；中文規則約 4000 字就達到）。
-     * 超過時尾端的規則會被丟掉、對應的頁面變成可以快取，所以存檔前先檢查，超過就不存。設定頁在瀏覽器端也以位元組檢查
-     * （data-max-bytes），這裡是伺服器端的最後一道檢查。
+     * 設定頁送出的規則欄位有沒有超過上限（排除規則與「不預載這些頁面」48000 位元組，中文約 16000 字；其他 12000，約 4000 字。lines() 與
+     * YSCacheAssetOptimization 只留這麼多）。超過時尾端的規則會被丟掉、對應的頁面變成可以快取，所以存檔前先檢查，超過就不存。設定頁在
+     * 瀏覽器端也以位元組檢查（data-max-bytes），這裡是伺服器端的最後一道檢查。
      */
     public static function oversizedRules( array $input ): bool {
         $assets = is_array( $input['assets'] ?? null ) ? $input['assets'] : [];
-        foreach ( [
-            $input['ignore_params'] ?? '', $input['cache_query_params'] ?? '', $input['always_purge'] ?? '', $input['exclude_paths'] ?? '', $input['exclude_cookies'] ?? '',
-            $input['exclude_agents'] ?? '', $input['ttl_paths'] ?? '', $input['public_cf7_paths'] ?? '', $input['preload_exclude'] ?? '',
-            $assets['css_excludes'] ?? '', $assets['js_excludes'] ?? '', $assets['js_defer_include'] ?? '',
-        ] as $value ) {
+        $fields = array_intersect_key( $input, array_flip( [ 'ignore_params', 'cache_query_params', 'always_purge', 'ttl_paths', 'public_cf7_paths' ] ) + self::EXCLUSIONS ) +
+            array_intersect_key( $assets, array_flip( [ 'css_excludes', 'js_excludes', 'js_defer_include' ] ) );
+        foreach ( $fields as $field => $value ) {
             $text = is_array( $value ) ? implode( "\n", array_filter( $value, 'is_string' ) ) : $value;
-            if ( is_string( $text ) && strlen( $text ) > 12000 ) {
+            if ( is_string( $text ) && strlen( $text ) > ( isset( self::EXCLUSIONS[ $field ] ) ? self::EXCLUSION_BYTES : self::RULE_BYTES ) ) {
                 return true;
             }
         }
         return false;
+    }
+
+    /**
+     * 排除規則裡第一條不能用的 regex: 規則：寫錯的正規式（error），或符合每個 cookie 名稱、每個 User-Agent 的（everyone；$path 為 false 時）。
+     * 會排除整個網站的路徑規則由 wholeSiteRule() 檢查。比對失敗時當成符合（YSCacheEarlyRequest::regexMatches()），寫錯的規則存進去，
+     * 整個網站就不快取了。
+     *
+     * @return array{line:int,rule:string,problem:string}|null
+     */
+    public static function regexProblem( $value, bool $path ): ?array {
+        $value = is_array( $value ) ? implode( "\n", array_filter( $value, 'is_string' ) ) : $value;
+        foreach ( is_string( $value ) ? ( preg_split( '/\r\n?|\n/', $value ) ?: [] ) : [] as $index => $raw ) {
+            $source = YSCacheEarlyRequest::regexSource( self::lines( $raw, self::EXCLUSION_BYTES ) );
+            if ( $source === null ) {
+                continue;
+            }
+            $problem = '';
+            // 單獨一條與包進整段比對的括號都要能用：/a)|(/b 只有包起來才湊成對，(?x) 的 # 註解會吃掉後面的括號。
+            if ( $source === '' || ! self::regexCompiles( $source ) || ( $path && ! self::regexCompiles( '\A(?:' . $source . ')/?\z' ) ) ) {
+                $problem = 'error';
+            } elseif ( ! $path && ( YSCacheEarlyRequest::regexMatches( $source, '' ) ||
+                ( YSCacheEarlyRequest::regexMatches( $source, 'ys-cache-probe' ) && YSCacheEarlyRequest::regexMatches( $source, '_ZQ=81' ) ) ) ) {
+                $problem = 'everyone';
+            }
+            if ( $problem !== '' ) {
+                return [ 'line' => $index + 1, 'rule' => trim( $raw ), 'problem' => $problem ];
+            }
+        }
+        return null;
+    }
+
+    /** 正規式寫法正確（與 YSCacheEarlyRequest::regexMatches() 相同的界定符號與修飾符）。 */
+    private static function regexCompiles( string $source ): bool {
+        return @preg_match( "\x01" . $source . "\x01iDu", '' ) !== false || @preg_match( "\x01" . $source . "\x01iD", '' ) !== false;
     }
 
     /**
@@ -694,7 +736,7 @@ final class YSCache {
             return null;
         }
         foreach ( preg_split( '/\r\n?|\n/', $value ) ?: [] as $index => $raw ) {
-            $line = self::lines( $raw );
+            $line = self::lines( $raw, self::EXCLUSION_BYTES );
             if ( $line === '' ) {
                 continue;
             }
@@ -726,6 +768,10 @@ final class YSCache {
         if ( $rule === '' ) {
             return false;
         }
+        $regex = YSCacheEarlyRequest::regexSource( $rule );
+        if ( $regex !== null ) {
+            return YSCacheEarlyRequest::regexMatches( $regex, $subject, true );
+        }
         if ( str_ends_with( $rule, '/*' ) && strcasecmp( substr( $rule, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) {
             return true;
         }
@@ -737,27 +783,53 @@ final class YSCache {
             && ! str_ends_with( $subject, '/' ) && preg_match( $pattern, $subject . '/' ) === 1;
     }
 
-    private static function lines( $value ): string {
+    /** 規則欄位存下的寫法：每行一條，去掉 HTML 標籤與控制字元，最多 $limit 位元組。 */
+    private static function lines( $value, int $limit = self::RULE_BYTES ): string {
         if ( is_array( $value ) ) {
             $value = implode( "\n", array_filter( $value, 'is_string' ) );
         }
         if ( ! is_string( $value ) ) {
             return '';
         }
-        // 超過 12000 位元組時只留完整的規則行：中文一個字三個位元組，直接截斷可能切在字中間，wp_check_invalid_utf8() 會把
+        // 超過上限時只留完整的規則行：中文一個字三個位元組，直接截斷可能切在字中間，wp_check_invalid_utf8() 會把
         // 整個欄位換成空字串，所有規則（包括英文規則）都消失。單一行就超過上限時才截在字元邊界。設定頁存檔時超過上限
         // 會先被 oversizedRules() 擋下，這裡處理匯入與程式呼叫。
-        if ( strlen( $value ) > 12000 ) {
-            // 多看一個位元組：第 12000 個位元組之後剛好是換行時，最後一行也是完整的。
-            $cut = substr( $value, 0, 12001 );
+        if ( strlen( $value ) > $limit ) {
+            // 多看一個位元組：最後一個位元組之後剛好是換行時，最後一行也是完整的。
+            $cut = substr( $value, 0, $limit + 1 );
             $break = max( (int) strrpos( $cut, "\n" ), (int) strrpos( $cut, "\r" ) );
-            $value = $break > 0 ? substr( $cut, 0, $break ) : substr( $value, 0, 12000 );
+            $value = $break > 0 ? substr( $cut, 0, $break ) : substr( $value, 0, $limit );
             for ( $drop = 0; $drop < 3 && preg_match( '//u', $value ) !== 1; $drop++ ) {
                 $value = substr( $value, 0, -1 );
             }
         }
-        $value = wp_strip_all_tags( wp_check_invalid_utf8( $value ) );
+        $value = self::withoutTags( wp_check_invalid_utf8( $value ) );
         return trim( preg_replace( '/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/', '', $value ) ?? '' );
+    }
+
+    /**
+     * 去掉 HTML 標籤，regex: 開頭的規則除外：(?<name>…)、(?<!…) 的 < 是正規式的語法。其他行一段一段分開處理，沒有收尾的 < 不會吃掉
+     * 後面的正規式（少一條排除規則，該排除的頁面就會存起來）。
+     */
+    private static function withoutTags( string $value ): string {
+        if ( stripos( $value, 'regex:' ) === false ) {
+            return wp_strip_all_tags( $value );
+        }
+        $kept = [];
+        $plain = [];
+        foreach ( [ ...( preg_split( '/\r\n?|\n/', $value ) ?: [] ), null ] as $line ) {
+            $regex = $line === null ? null : YSCacheEarlyRequest::regexSource( $line );
+            if ( $line !== null && $regex === null ) {
+                $plain[] = $line;
+                continue;
+            }
+            $kept[] = wp_strip_all_tags( implode( "\n", $plain ) );
+            $plain = [];
+            if ( $regex !== null ) {
+                $kept[] = 'regex:' . $regex;
+            }
+        }
+        return implode( "\n", array_filter( $kept, static fn ( string $part ): bool => trim( $part ) !== '' ) );
     }
 
     public static function blockingCache( ?array $settings = null ): string {
@@ -1427,7 +1499,7 @@ final class YSCache {
     /** 路徑列在排除路徑：原始與解碼後都比對（提前快取的頁面與迷你購物車片段共用）。 */
     private static function excludedPath( array $settings, string $path ): bool {
         $excluded = (string) ( $settings['exclude_paths'] ?? '' );
-        return $excluded !== '' && ( self::match( $excluded, $path, 'path' ) || self::match( $excluded, rawurldecode( $path ), 'path' ) );
+        return $excluded !== '' && ( self::match( $excluded, $path, 'path', true ) || self::match( $excluded, rawurldecode( $path ), 'path', true ) );
     }
 
     /**
@@ -1436,7 +1508,7 @@ final class YSCache {
      * 頁面寫入端（earlyHeaders()）用同一套規則；片段另外把整個 WooCommerce 工作階段算進去（購物車是否為空都一樣）。
      */
     private static function fragmentsStateCookie( array $settings, string $json ): bool {
-        $state = array_values( array_unique( [ ...self::earlyStateCookies( $settings, $json ), ...YSCacheEarlyRequest::CART_COOKIES ] ) );
+        $state = array_values( array_unique( [ ...self::earlyStateCookies( $settings, $json ), ...self::patternCookies( $settings, headers_list() ), ...YSCacheEarlyRequest::CART_COOKIES ] ) );
         return YSCacheIntegrations::shareableResponseHeaders( headers_list(), $json, $state ) === null;
     }
 
@@ -1909,10 +1981,18 @@ final class YSCache {
         }
     }
 
-    private static function match( string $list, string $subject, string $mode ): bool {
+    /** $regex：排除規則的清單，regex: 開頭的規則以正規式比對（YSCacheEarlyRequest::regexMatches()，比對失敗當成符合，所以只用在排除）。 */
+    private static function match( string $list, string $subject, string $mode, bool $regex = false ): bool {
         foreach ( preg_split( '/\r\n?|\n/', $list, -1, PREG_SPLIT_NO_EMPTY ) as $item ) {
             $item = trim( $item );
             if ( $item === '' ) {
+                continue;
+            }
+            $source = $regex ? YSCacheEarlyRequest::regexSource( $item ) : null;
+            if ( $source !== null ) {
+                if ( YSCacheEarlyRequest::regexMatches( $source, $subject, $mode === 'path' ) ) {
+                    return true;
+                }
                 continue;
             }
             if ( $mode === 'contains' && stripos( $subject, $item ) !== false ) {
@@ -1977,9 +2057,9 @@ final class YSCache {
         $decoded = rawurldecode( $uri );
         if ( preg_match( '~[\x00-\x20\x7f?#\\\\]|(?:^|/)\.{1,2}(?:/|$)~', $decoded ) ||
             preg_match( '~%(?:2f|5c|25)~i', $uri ) ||
-            self::match( $settings['exclude_paths'], $uri, 'path' ) ||
-            self::match( $settings['exclude_paths'], $decoded, 'path' ) ||
-            self::match( $settings['exclude_agents'], (string) ( $_SERVER['HTTP_USER_AGENT'] ?? '' ), 'contains' ) ) {
+            self::match( $settings['exclude_paths'], $uri, 'path', true ) ||
+            self::match( $settings['exclude_paths'], $decoded, 'path', true ) ||
+            self::match( $settings['exclude_agents'], (string) ( $_SERVER['HTTP_USER_AGENT'] ?? '' ), 'contains', true ) ) {
             return null;
         }
 
@@ -1988,7 +2068,7 @@ final class YSCache {
         foreach ( $_COOKIE as $name => $value ) {
             if ( ! is_string( $name ) ||
                 ( ! in_array( $name, $allowed, true ) && ! YSCacheIntegrations::isPublicCookie( $name, $value ) ) ||
-                self::match( $settings['exclude_cookies'], $name, 'prefix' ) ) {
+                self::match( $settings['exclude_cookies'], $name, 'prefix', true ) ) {
                 return null;
             }
             foreach ( YSCacheIntegrations::cookiePrefixes() as $prefix ) {
@@ -2516,7 +2596,7 @@ final class YSCache {
      * 頁面的長度與外掛自己的驗證標頭（ETag、Last-Modified）不進副本：讀取器命中時送出自己的。
      */
     private function earlyHeaders( array $baseline, array $headers, string $html, array $settings ): ?array {
-        $state = self::earlyStateCookies( $settings, $html );
+        $state = [ ...self::earlyStateCookies( $settings, $html ), ...self::patternCookies( $settings, [ ...$baseline, ...$headers ] ) ];
         $before = YSCacheIntegrations::shareableResponseHeaders( $baseline, $html, $state, null, self::pageServer() );
         $after = YSCacheIntegrations::shareableResponseHeaders( $headers, $html, $state, null, self::pageServer() );
         if ( $before === null || $after === null || self::cacheControls( $before ) !== self::cacheControls( $after ) ) {
@@ -2544,6 +2624,24 @@ final class YSCache {
         }
         $state = (array) apply_filters( 'ys_cache_personal_response_cookies', array_values( $state ) );
         return array_values( array_unique( array_filter( $state, static fn ( $name ): bool => is_string( $name ) && $name !== '' ) ) );
+    }
+
+    /** 回應送出的 cookie 裡，名稱符合「Cookie 排除」的正規式的那些：與其他排除的 cookie 相同，代表這次渲染已經個人化。 */
+    private static function patternCookies( array $settings, array $headers ): array {
+        $patterns = YSCacheEarly::config( $settings )['deny_cookie_patterns'] ?? [];
+        $names = [];
+        foreach ( $patterns === [] ? [] : $headers as $header ) {
+            if ( ! is_string( $header ) || ! preg_match( '~\ASet-Cookie\s*:\s*([^=;]+)=~i', $header, $cookie ) ) {
+                continue;
+            }
+            foreach ( $patterns as $pattern ) {
+                if ( YSCacheEarlyRequest::regexMatches( $pattern, trim( $cookie[1] ) ) ) {
+                    $names[] = trim( $cookie[1] );
+                    break;
+                }
+            }
+        }
+        return $names;
     }
 
     /** 這次渲染的 WooCommerce 工作階段可以共用：購物車是空的，頁面上也沒有綁定工作階段的 woocommerce-* nonce。 */
