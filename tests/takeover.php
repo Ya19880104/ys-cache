@@ -4,6 +4,7 @@
 //   網站管理員關掉的快取、多站台、沒有權限的人、還在還原的匯入都不動。
 // - 認不得的 advanced-cache.php：給網站管理員看內容，按下才刪；刪的一定是他看到的那一份。刪完接著匯入 WP Rocket、FlyingPress，或直接開啟。
 // - WP Rocket、FlyingPress 還在運作：一個按鈕匯入並切換，上次沒有成功的原因也寫出來。
+// - 其他快取外掛還在運作：說明是哪一個，按一下就停用它（WordPress 自己的停用網址），之後 YS CACHE 自己開始。
 
 namespace YangSheep\Cache\Database {
     final class YSCacheSettingsRepo {
@@ -152,8 +153,8 @@ namespace {
         return 'nonce-' . $action;
     }
 
-    function current_user_can( string $capability ): bool {
-        return in_array( $capability, $GLOBALS['can'], true );
+    function current_user_can( string $capability, ...$args ): bool {
+        return in_array( $capability, $GLOBALS['can'], true ) || ( $capability === 'deactivate_plugin' && ( $GLOBALS['may_deactivate'] ?? true ) );
     }
 
     function is_multisite(): bool {
@@ -242,6 +243,14 @@ namespace {
         return '/wp-admin/' . $path;
     }
 
+    function self_admin_url( string $path ): string {
+        return admin_url( $path );
+    }
+
+    function wp_nonce_url( string $url, string $action ): string {
+        return $url . '&_wpnonce=nonce-' . $action;
+    }
+
     function expect_same( $expected, $actual, string $message ): void {
         if ( $expected !== $actual ) {
             throw new RuntimeException( $message . ': ' . var_export( $actual, true ) . ' (expected ' . var_export( $expected, true ) . ')' );
@@ -257,7 +266,7 @@ namespace {
         is_file( FILE ) && unlink( FILE );
         $code === null || file_put_contents( FILE, $code );
         $defaults = [ 'settings' => [ 'enabled' => true ], 'stored' => true, 'source' => '', 'pending' => false, 'last' => [], 'can' => [ 'manage_options', 'activate_plugins' ],
-            'multisite' => false, 'ajax' => false, 'active' => [], 'transients' => [], 'screen' => 'plugins', 'can_enable' => true, 'log' => [], 'scripts' => [], 'blocking' => null, 'stored_reads' => 0 ];
+            'multisite' => false, 'ajax' => false, 'active' => [], 'transients' => [], 'screen' => 'plugins', 'can_enable' => true, 'log' => [], 'scripts' => [], 'blocking' => null, 'stored_reads' => 0, 'may_deactivate' => true ];
         foreach ( array_replace( $defaults, $state ) as $name => $value ) {
             $GLOBALS[ $name ] = $value;
         }
@@ -350,8 +359,8 @@ namespace {
         site( OWN, [ $name => $value ] );
         expect_same( '', shown(), 'Not shown: ' . $name );
     }
-    site( LEFT, [ 'active' => [ 'breeze/breeze.php' ], 'screen' => 'toplevel_page_ys-cache' ] );
-    expect_same( false, Takeover::settingsNotice(), 'The file of an active plugin has the general explanation' );
+    site( LEFT, [ 'active' => [ 'breeze/breeze.php' ], 'screen' => 'toplevel_page_ys-cache', 'settings' => [ 'enabled' => false ] ] );
+    expect_same( false, Takeover::settingsNotice(), 'YS CACHE is off on purpose: the file of an active plugin has the general explanation' );
 
     // 按下刪除。
     $pressed = static function ( array $post = [], string $method = 'POST' ): array {
@@ -420,6 +429,41 @@ namespace {
     expect_same( [ true, false ], [ str_contains( $html = shown(), 'Delete the file and use YS CACHE' ), str_contains( $html, 'Import its settings and switch' ) ], 'The file comes first' );
     site( null );
     expect_same( [ '', [] ], [ shown(), $GLOBALS['scripts'] ], 'Nothing in the way, nothing shown' );
+
+    // 其他快取外掛還在運作：說明是哪一個，按一下停用它。YS CACHE 在它停用後的下一個後台頁面開始（maintain()）。
+    $starts = 'YS CACHE takes over on its own once the other page cache is off.';
+    $breeze = [ 'active' => [ 'ys-cache/ys-cache.php', 'breeze/breeze.php' ], 'blocking' => 'breeze' ];
+    foreach ( [ 'on' => [], 'first install' => $new, 'on before a deactivation' => $resume ] as $name => $state ) {
+        site( LEFT, $state + $breeze );
+        $html = shown();
+        foreach ( [ 'breeze caches the pages. ' . $starts, 'href="/wp-admin/plugins.php?action=deactivate&amp;plugin=breeze%2Fbreeze.php&amp;_wpnonce=nonce-deactivate-plugin_breeze/breeze.php"', '>Deactivate Breeze and use YS CACHE</a>', 'Its settings are not imported.' ] as $part ) {
+            expect_same( true, str_contains( $html, $part ), 'Another cache plugin (' . $name . '): ' . $part . "\n" . $html );
+        }
+        expect_same( [ false, [], false ], [ str_contains( $html, '<form' ), $GLOBALS['scripts'], Takeover::offersFile() ], 'A plain WordPress link' );
+    }
+    site( null, [ 'screen' => 'toplevel_page_ys-cache' ] + $breeze );
+    ob_start();
+    expect_same( [ true, 1 ], [ Takeover::settingsNotice(), substr_count( (string) ob_get_clean(), 'breeze caches the pages.' ) ], 'The settings page says it once' );
+    foreach ( [ 'plugins', 'toplevel_page_ys-cache' ] as $screen ) {
+        site( null, [ 'screen' => $screen, 'settings' => [ 'enabled' => false ] ] + $breeze );
+        expect_same( [ '', false ], [ shown(), Takeover::settingsNotice() ], 'YS CACHE is off on purpose, it would not start: ' . $screen );
+    }
+    $explained = [
+        'no permission for this plugin'   => [ $breeze + [ 'may_deactivate' => false ], 'breeze caches the pages.' ],
+        'LiteSpeed Cache can work with it' => [ [ 'active' => [ 'litespeed-cache/litespeed-cache.php' ], 'blocking' => 'litespeed-cache' ], 'litespeed-cache caches the pages.' ],
+        'a hosting plugin'                => [ [ 'active' => [ 'sg-cachepress/sg-cachepress.php' ], 'blocking' => 'sg-cachepress' ], 'sg-cachepress caches the pages.' ],
+    ];
+    foreach ( $explained as $name => [ $state, $part ] ) {
+        site( null, $state );
+        $html = shown();
+        expect_same( [ true, false, false ], [ str_contains( $html, $part . ' ' . $starts ), str_contains( $html, '<a ' ), str_contains( $html, 'not imported' ) ], 'Explained without a button: ' . $name . "\n" . $html );
+    }
+    // 不在快取外掛名單裡，但檔案是它寫的：指名是誰，而不是「另一個外掛」。
+    site( LEFT, [ 'active' => [ 'breeze/breeze.php' ] ] );
+    $html = shown();
+    expect_same( [ true, false ], [ str_contains( $html, 'wp-content/advanced-cache.php belongs to Breeze, which is active.' ), str_contains( $html, '<a ' ) ], 'The owner of the file: ' . $html );
+    site( null, [ 'blocking' => 'advanced-cache.php' ] );
+    expect_same( '', shown(), 'A file that cannot be read or is a symbolic link has the general explanation' );
 
     // 按鈕的腳本，在 Node.js 裡執行：送出表單、成功後前往下一頁；切換到一半失敗時在新的請求裡還原。
     $node = getenv( 'NODE_BINARY' ) ?: '';

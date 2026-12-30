@@ -2354,6 +2354,20 @@ msgstr "YS CACHE 已刪除 %s 留下的 wp-content/advanced-cache.php。"
 msgid "No other page cache is active any more, so YS CACHE turned on its HTML cache."
 msgstr "已經沒有其他頁面快取在運作，YS CACHE 已開啟 HTML 快取。"
 
+#. translators: %s: name of the plugin that wrote the file.
+msgid "wp-content/advanced-cache.php belongs to %s, which is active. YS CACHE does not serve or store pages while that file is there."
+msgstr "wp-content/advanced-cache.php 是啟用中的 %s 的檔案。這個檔案還在的時候，YS CACHE 不送出也不儲存頁面。"
+
+msgid "YS CACHE takes over on its own once the other page cache is off."
+msgstr "那個頁面快取關掉之後，YS CACHE 會自動接手。"
+
+msgid "Its settings are not imported."
+msgstr "它的設定不會匯入。"
+
+#. translators: %s: name of the active cache plugin, such as WP Super Cache.
+msgid "Deactivate %s and use YS CACHE"
+msgstr "停用 %s，改用 YS CACHE"
+
 #. translators: %s: name of a cache plugin that is no longer active.
 #: src/Admin/YSCacheTakeover.php
 #, php-format
