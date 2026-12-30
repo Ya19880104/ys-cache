@@ -333,6 +333,14 @@ final class YSCacheImport
                 ? sprintf(__('wp-content/advanced-cache.php belongs to %s, which is active too, so nothing was changed. Keep only one page cache active, then try again.', 'ys-cache'), $found['plugin'])
                 : __('YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php, so nothing was changed. You can look at the file and delete it in the YS CACHE settings.', 'ys-cache'));
         }
+        // 來源外掛已經停用：擋著的是別的頁面快取，匯入不會停用它。先說是哪一個，不必還原什麼。
+        if (!$active) {
+            YSCacheDropin::clearLeftover();
+            $blocking = YSCache::blockingCache();
+            if ($blocking !== '') {
+                return new WP_Error('blocked', YSCache::blockingNotice($blocking));
+            }
+        }
 
         $source = get_option($kind === 'flyingpress' ? self::SOURCES['FlyingPress'][1] : self::SOURCES['WP Rocket'][1]);
         if (!is_array($source) || !$source) {

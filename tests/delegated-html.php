@@ -112,8 +112,9 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     function sanitize_text_field( $value ) { return trim( strip_tags( $value ) ); }
     function __( $message, $domain = '' ) { return $message; }
 
-    // 沒有在等別的頁面快取離開（那種網站見 tests/takeover.php、tests/activation.php）。
-    eval( 'namespace YangSheep\Cache\Admin; final class YSCacheTakeover { public static function waiting( array $settings ): bool { return false; } }' );
+    // 沒有在等別的頁面快取離開（那種網站見 tests/takeover.php、tests/activation.php）。holds()：少了排除規則、還沒決定的，只問還在等的網站。
+    eval( 'namespace YangSheep\Cache\Admin; final class YSCacheTakeover { public static function waiting( array $settings ): bool { return false; }
+        public static function holds( array $settings ): bool { return empty( $settings["resume"] ) ? throw new \LogicException( "Only a waiting site is asked" ) : $settings["resume"] === "on"; } }' );
 
     $path = parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
     // LiteSpeed Cache 的快取控制：伺服器預設存 300 秒，limitLiteSpeedTtl() 縮短時記下的秒數以 X-Fixture-Native-Ttl 回報。
@@ -167,7 +168,10 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
             $edge = str_starts_with( $this->path, '/edge' ) || $this->path === '/native-edge/';
             $local = $edge || str_starts_with( $this->path, '/local' ) || str_ends_with( $this->path, '-purge/' );
             // 路徑含 tagged 的頁面存半小時：效期三分鐘的頁面不記快取標籤。
-            return json_encode( [ 'enabled' => true, 'ttl' => str_contains( $this->path, 'tagged' ) ? 30 : 3,
+            // held：等著接手、少了排除規則；added：加過了；off：在設定頁關掉的。
+            $state = preg_match( '~-?(held|added|off)(?:-pys)?/\z~', $this->path, $found ) && ! str_contains( $this->path, 'auto-off' )
+                ? [ 'enabled' => false ] + [ 'held' => [ 'resume' => 'on' ], 'added' => [ 'resume' => 'saved' ], 'off' => [] ][ $found[1] ] : [];
+            return json_encode( $state + [ 'enabled' => true, 'ttl' => str_contains( $this->path, 'tagged' ) ? 30 : 3,
                 'auto_purge' => $this->path !== '/auto-off-purge/' && ! str_ends_with( $this->path, 'tagged-auto-off/' ), 'exclude_paths' => '/protected/',
                 'ttl_paths' => "/edge-short/* 9\n/edge-short 6\n/local-short 1\n/local-short 0", 'providers' => [
                 'enhance' => [ 'enabled' => ! $local && ! $native && ! $nginx, 'delegate_html' => ! $local && ! $native && ! $nginx, 'rules_verified' => ! str_starts_with( $this->path, '/unverified' ) ],
@@ -532,6 +536,15 @@ try {
         check( $headers['x-accel-expires'] ?? '', '0', 'Nginx keeps unverified or stateful HTML private for ' . $path );
         check( str_contains( $headers['cache-control'] ?? '', 'no-store' ), true, 'An upstream cache cannot store the rejected Nginx response' );
     }
+    // 等著接手、少了 WP Rocket 的排除規則，還沒決定：交給伺服器快取或 CDN 的頁面也不送出。加過排除規則，或在設定頁關掉的，照常交給它們。
+    foreach ( [ 'held' => false, 'added' => true, 'off' => true ] as $state => $shared ) {
+        foreach ( [ '/' . $state . '/' => [ 'x-accel-expires', '~\A@~' ], '/nginx-' . $state . '/' => [ 'x-accel-expires', '~\A@~' ], '/native-' . $state . '/' => [ 'x-litespeed-cache-control', '~\Apublic~' ],
+            '/edge-' . $state . '/' => [ 'cache-control', '~s-maxage=~' ] ] as $path => [ $name, $public ] ) {
+            [ $body, $headers ] = request( $address, $path );
+            check( [ str_contains( $body, 'fixture' ), preg_match( $public, $headers[ $name ] ?? '' ) === 1, str_contains( $headers['cache-control'] ?? '', 'no-store' ) ], [ true, $shared, ! $shared ],
+                'A server cache or CDN may keep the page: ' . $path );
+        }
+    }
     [ $body, $headers ] = request( $address, '/guest/' );
     check( $body, '<!doctype html><html><p>fixture</p></html>', 'Successful public guest render' );
     check( $headers['x-ys-cache'] ?? '', 'DELEGATED', 'Only safe guest HTML is delegated' );
@@ -887,7 +900,7 @@ try {
     // Nginx、LiteSpeed 的協商頁面。
     foreach ( [ '/unverified-pys/', '/nginx-unverified-pys/', '/nginx-offline-pys/', '/native-unverified-pys/', '/local-early-private-pys/',
         '/local-early-cookie-pys/', '/local-guest-nonce-pys/', '/local-autodetect-pys/', '/local-cart-pys/',
-        '/nginx-jetpack-vary-pys/', '/native-jetpack-vary-pys/', '/jetpack-vary-pys/' ] as $path ) {
+        '/nginx-jetpack-vary-pys/', '/native-jetpack-vary-pys/', '/jetpack-vary-pys/', '/nginx-held-pys/', '/native-held-pys/', '/held-pys/' ] as $path ) {
         [ , $headers ] = request( $address, $path );
         check( $headers['set-cookie'] ?? '', 'PHPSESSID=fixture-pys; path=/', 'PixelYourSite keeps its session on a render that is never stored: ' . $path );
     }

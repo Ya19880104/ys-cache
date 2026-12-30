@@ -106,6 +106,15 @@ namespace YangSheep\Cache\Admin {
         public static function next( string $blocking, array $settings ): string {
             return 'What happens after <' . $blocking . '>.';
         }
+
+        /** 少了排除規則，不交給伺服器快取。 */
+        public static function holds( array $settings ): bool {
+            return ! empty( $settings['held'] );
+        }
+
+        public static function undecided( array $settings ): bool {
+            return ! empty( $settings['held'] );
+        }
     }
 }
 
@@ -198,6 +207,15 @@ namespace {
     }
     $result = $check( [ 'enabled' => false, 'waiting' => true ] );
     expect_contains( 'turned off', $result['description'], 'Nothing is in the way' );
+    // 少了 WP Rocket、FlyingPress 的排除規則、不會自己開始的：說明要做什麼。伺服器快取管理 HTML 的也一樣（這時不交給它），不能說一切正常。
+    foreach ( [ 'local' => [], 'delegated' => [ 'delegated' => true ], 'nginx' => [ 'nginx' => true ], 'litespeed' => [ 'litespeed' => true ] ] as $case => $extra ) {
+        $held = [ 'enabled' => false, 'waiting' => true, 'held' => true ] + $extra;
+        $result = $check( $held );
+        expect_same( [ 'recommended', '<p>What happens after &lt;&gt;.</p>' ], [ $result['status'], $result['description'] ], 'The administrator has to decide about the exclusions: ' . $case );
+        $result = $check( $held + [ 'blocking' => 'wp-rocket' ] );
+        expect_same( [ 'recommended', '<p>&lt;wp-rocket&gt; is active and has its own page cache.</p><p>What happens after &lt;wp-rocket&gt;.</p>' ], [ $result['status'], $result['description'] ], 'while another page cache is active: ' . $case );
+    }
+    expect_same( 'good', $check( [ 'enabled' => false, 'waiting' => true, 'nginx' => true ] )['status'], 'A waiting site without a failed import keeps its server cache' );
     // 提前快取本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、多站台）：不要求 WP_CACHE（這時還沒定義）或換掉 drop-in，
     // 提前快取的開關關著也不要求打開（打開了也不會運作）。
     foreach ( [ 'edge' => [ 'edge' => true ], 'auto_language' => [ 'auto_language' => true ], 'multisite' => [] ] as $case => $extra ) {

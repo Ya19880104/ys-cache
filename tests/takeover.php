@@ -357,7 +357,7 @@ namespace {
         return [ is_file( FILE ), $GLOBALS['log'] ];
     };
     $new = [ 'settings' => [ 'enabled' => false ], 'stored' => false ];
-    $resume = [ 'settings' => [ 'enabled' => false, 'resume' => true ] ];
+    $resume = [ 'settings' => [ 'enabled' => false, 'resume' => 'on' ] ];
     expect_same( [ false, [] ], $maintained( LEFT ), 'A leftover file is deleted while the cache is on' );
     expect_same( [ false, [ 'enable' ] ], $maintained( LEFT, $new ), 'A first install starts once nothing is in the way' );
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new ), 'for example because the other plugin is gone' );
@@ -434,13 +434,18 @@ namespace {
         expect_same( true, str_contains( shown(), 'The settings of the previous cache plugin were never imported' ), 'and what is missing is said' );
         expect_same( [ false, [] ], $maintained( null, [ 'blocking' => 'breeze', 'active' => [ 'breeze/breeze.php' ] ] + $refused ), 'Yet another page cache' );
         $html = shown();
-        foreach ( [ '<p>breeze caches the pages.</p><p>YS CACHE will not start on its own, because the settings of WP Rocket were not imported. Import them, or add the pages it kept out of the cache to the exclusions in the YS CACHE settings.',
+        foreach ( [ '<p>breeze caches the pages.</p><p>YS CACHE will not start on its own, because the settings of WP Rocket were not imported. Deactivate the active cache plugin first and then import them, or add the pages that WP Rocket kept out of the cache to the exclusions in the YS CACHE settings.',
             '>Deactivate Breeze</a>' ] as $part ) {
             expect_same( true, str_contains( $html, $part ), 'comes first, without promising to start: ' . $part . "\n" . $html );
         }
         expect_same( [ false, false ], [ str_contains( $html, 'takes over on its own' ), str_contains( $html, 'and use YS CACHE' ) ], 'It would not start by itself' );
         expect_same( 'YS CACHE takes over on its own once that plugin is deactivated.', Takeover::next( 'breeze', [ 'enabled' => false, 'resume' => 'saved' ] ), 'Exclusions were added' );
-        expect_same( true, str_starts_with( Takeover::next( 'breeze', $GLOBALS['settings'] ), 'YS CACHE will not start on its own' ), 'The same sentence for the settings page, the answer after saving and Site Health' );
+        // 設定頁、存檔的回應、提示與網站健康狀態都說這一句。別的快取擋著時匯入不了，先請他關掉；擋著的就是 WP Rocket 時，匯入會停用它。
+        foreach ( [ 'wp-rocket' => 'Import them, or add', '' => 'Import them, or add', 'breeze' => 'Deactivate the active cache plugin first and then import them, or add', 'advanced-cache.php' => 'Turn off the other page cache first and then import them, or add',
+            'sg-cachepress' => 'Turn off the other page cache first and then import them, or add' ] as $other => $order ) {
+            expect_same( 'YS CACHE will not start on its own, because the settings of WP Rocket were not imported. ' . $order . ' the pages that WP Rocket kept out of the cache to the exclusions in the YS CACHE settings.',
+                Takeover::next( $other, $GLOBALS['settings'] ), 'What to do first while this is in the way: ' . $other );
+        }
     }
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php' ] ), 'WP Rocket is only installed, nobody tried to import it' );
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => 'idle' ] ] ), 'An attempt without a source plugin' );
@@ -466,6 +471,20 @@ namespace {
     ] as $name => [ $state, $expected ] ) {
         site( null, $state );
         expect_same( $expected, Takeover::startsOnActivation( $GLOBALS['settings'] ), 'Starts when YS CACHE is activated: ' . $name );
+    }
+    // 伺服器快取（Nginx、YS CLOUD、LiteSpeed、CDN）管理 HTML 的網站不看快取的開關：少了排除規則、還沒決定時也不交給它們。
+    foreach ( [
+        'was on, import refused'     => [ $resume + $failed, true ],
+        'was on, import rolled back' => [ $resume + [ 'last' => [ 'state' => 'restored' ] ], true ],
+        'was on'                     => [ $resume, false ],
+        'was on, import worked'      => [ $resume + [ 'last' => [ 'state' => 'success' ] ], false ],
+        'exclusions added'           => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ] ] + $failed, false ],
+        'on'                         => [ $failed, false ],
+        'off on purpose'             => [ [ 'settings' => [ 'enabled' => false ] ] + $failed, false ],
+        'multisite'                  => [ $resume + $failed + [ 'multisite' => true ], false ],
+    ] as $name => [ $state, $expected ] ) {
+        site( null, $state );
+        expect_same( [ $expected, 0 ], [ Takeover::holds( $GLOBALS['settings'] ), $GLOBALS['stored_reads'] ], 'Pages are kept from the server cache: ' . $name );
     }
     // 多站台：maintain() 不做事，所以設定頁也不能說會自己接手。
     foreach ( [ $new, $resume ] as $state ) {
@@ -570,7 +589,8 @@ namespace {
     expect_same( [ true, [], true, [] ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'wp-fastest-cache caches the pages.' ), $GLOBALS['filters'] ], 'Also when it is only hidden from this administrator' );
     // 匯入先前沒有成功：按下的人決定開始，說明少了什麼。
     foreach ( [ 'error' => true, 'restored' => true, 'success' => false, 'idle' => false ] as $before => $said ) {
-        foreach ( [ 'waiting' => [ $new, $said ], 'exclusions added' => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ] ], false ], 'already on' => [ [], false ] ] as $name => [ $state, $expected ] ) {
+        foreach ( [ 'waiting' => [ $new, $said ], 'exclusions added' => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ] ], false ], 'already on' => [ [], false ],
+            'off' => [ [ 'settings' => [ 'enabled' => false ] ], $said ] ] as $name => [ $state, $expected ] ) {
             site( OWN, $state + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => $before, 'message' => 'x' ] ] );
             [ $done, , $data ] = $pressed();
             expect_same( [ true, [ 'enable', 'wp-config' ], $expected ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'never imported' ) ], 'After an earlier import: ' . $before . ', ' . $name );

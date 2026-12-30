@@ -3197,7 +3197,8 @@ namespace {
         $nginxSave = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'nginx' => 'before', 'exclude' => '/admin-save-nginx/' ] ) );
         expect_same( [ 200, true, [ false, 'saved', '/admin-save-nginx/' ] ], [ $nginxSave['status'], json_decode( $nginxSave['body'], true )['data']['waiting'] ?? null, $stored() ], 'A waiting site whose HTML Nginx manages can be saved' );
         $nginxOn = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'nginx' => 'now', 'exclude' => '/admin-save-nginx-on/' ] ) );
-        expect_same( [ 409, false ], [ $nginxOn['status'], str_contains( json_encode( $stored() ), 'nginx-on' ) ], 'Turning on a server cache next to another page cache is still refused' );
+        expect_same( [ 409, 'WP Rocket is active and has its own page cache. YS CACHE does not serve or store pages while it is active.', false ],
+            [ $nginxOn['status'], json_decode( $nginxOn['body'], true )['data']['message'] ?? null, str_contains( (string) json_encode( $stored() ), 'nginx-on' ) ], 'Turning on a server cache next to another page cache is still refused' );
         $offSave = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'off' => 1, 'exclude' => '/admin-save-off/' ] ) );
         expect_same( [ 200, false, false ], [ $offSave['status'], json_decode( $offSave['body'], true )['data']['waiting'] ?? null, str_contains( $offSave['body'], 'takes over' ) ], 'Saved with the switch off' );
         expect_same( [ false, null, '/admin-save-off/' ], $stored(), 'It no longer waits' );

@@ -645,8 +645,9 @@ final class YSCacheImportSettings
                 }
                 $source = preg_quote($source);
             } elseif ($path && (YSCache::regexProblem('regex:' . $source, true)['problem'] ?? '') === 'empty') {
-                // 也符合空字串的寫法：結尾的斜線可有可無，去掉它就連首頁都排除。(/en)?/ 留著斜線，/foo/(.*)| 指明不含首頁。
-                $source = $slashed !== $source ? $slashed : '(?!/?\z)(?:' . $source . ')';
+                // 也符合空字串的寫法：結尾的斜線可有可無，去掉它就連首頁都排除。(/en)?/ 留著斜線；/foo/(.*)| 與留著斜線還是符合空字串的
+                // /members/||/account/ 指明不含首頁。
+                $source = $slashed !== $source && (YSCache::regexProblem('regex:' . $slashed, true)['problem'] ?? '') !== 'empty' ? $slashed : '(?!/?\z)(?:' . $source . ')';
             }
             $rule = 'regex:' . $source;
         }

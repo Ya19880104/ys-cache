@@ -566,6 +566,18 @@ namespace {
     do_action(RECOVERY_EVENT);
     verify(!YSCacheImport::pending() && is_plugin_active(SOURCE_PLUGIN_FILE), 'the blocked switch is rolled back');
 
+    // WP Rocket 已經停用、擋著的是別的快取：匯入不會停用它。直接說明是哪一個，沒有東西要還原。
+    fixture();
+    $active = [CORE_FILE];
+    $GLOBALS['blocking'] = 'breeze';
+    $result = YSCacheImport::migrate();
+    unset($GLOBALS['blocking']);
+    verify(is_wp_error($result) && $result->code === 'blocked' && $result->message === 'Dynamic Caching in SiteGround Speed Optimizer is on (breeze).', 'an import that cannot switch says which page cache is in the way');
+    verify(!$events && !$cron && !YSCacheImport::pending() && YSCacheImport::lastResult()['state'] === 'error', 'nothing was changed, so nothing is rolled back');
+    // 它走了之後，同一個匯入就能完成。WP Rocket 留下的 advanced-cache.php 不擋路。
+    $result = YSCacheImport::migrate();
+    verify(is_array($result) && $cache_settings['enabled'] && !is_file(ABSPATH . 'advanced-cache.php'), 'the same import works once the other page cache is gone');
+
     fixture();
     $can_enable = false;
     YSCacheImport::migrate();

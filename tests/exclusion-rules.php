@@ -113,9 +113,14 @@ foreach ( [ [ 'regex:^/private$', '/private/', true ], [ 'regex:^/private$', '/p
 foreach ( [ [ '/shop/(?!sale/).+', '/shop/sale/', '/shop/hats/' ], [ '/blog/(?!page/)(.*)', '/blog/page/', '/blog/post/' ], [ '/members/(?!join/|faq/).*', '/members/faq/', '/members/john/' ],
     [ '/shop/(?!sale/$).+', '/shop/sale/', '/shop/sale/hats/' ], [ '/en/(?!about/$).+$', '/en/about/', '/en/team/' ], [ '^/(?!news/)[^/]+/?$', '/news/', '/other/' ],
     [ '/shop/(?!sale/)[^/]+$', '/shop/sale/', '/shop/x/' ], [ '^/members/(?!join/)[^/]+$', '/members/join/', '/members/john/' ], [ '^/members/(?!join/)[^/]+\z', '/members/join/', '/members/john/' ],
-    [ '^/a[$]b$', '/a/', '/a$b/' ], [ '^/a\$', '/a/', '/a$/' ], [ '^/a[]$]$', '/a/', '/a]/' ] ] as [ $source, $kept, $listed ] ) {
+    [ '^/a[$]b$', '/a/', '/a$b/' ], [ '^/a\$', '/a/', '/a$/' ], [ '^/a[]$]$', '/a/', '/a]/' ], [ '/shop/(?!sale/?$).+', '/shop/sale/', '/shop/sale/hats/' ],
+    // $ 在註解、\Q…\E、\c$、(*MARK) 與 (?C) 裡不是結尾：改了它，整個網站都會被當成符合。
+    [ '/private/(?#ends with $).*$', '/about/', '/private/x/' ], [ '^/private(?#costs $5)/.+', '/about/', '/private/x/' ], [ '^\Q/a$b\E$', '/a/', '/a$b/' ], [ '/a\c$.*', '/about/', '/ad/x/' ],
+    [ '/private(*MARK:$)/.*', '/about/', '/private/x/' ], [ '/private/(?C$a$).*', '/about/', '/private/x/' ] ] as [ $source, $kept, $listed ] ) {
     expect_same( [ [ false, false, false ], [ true, true, true ] ], [ excludes( 'regex:' . $source, $kept ), excludes( 'regex:' . $source, $listed ) ], $source . ' on ' . $kept . ' and ' . $listed );
 }
+// 例外寫成 (?!sale$)、網址以斜線結尾時，那一頁仍然排除，和 WP Rocket 相同：說明書寫明例外的斜線要寫成可有可無。
+expect_same( [ [ false, false, false ], [ true, true, true ] ], [ excludes( 'regex:/shop/(?!sale$).+', '/shop/sale' ), excludes( 'regex:/shop/(?!sale$).+', '/shop/sale/' ) ], 'An exception without its final slash' );
 expect_same( [ false, false ], [ YSCacheEarlyRequest::pathListed( [ 'regex:^$' ], '/' ), YSCachePreload::excluded( 'regex:^$', '/' ) ], 'The front page is never compared as an empty text' );
 // 沒有 * 的規則是文字：不分大小寫，結尾斜線可有可無，中文與編碼過的寫法相同；正規式的符號沒有特別的意思。
 foreach ( [ [ '/about', '/ABOUT/', true ], [ '/about', '/about', true ], [ '/about/', '/ABOUT/', true ], [ '/about/', '/about', false ], [ '/about', '/about/team/', false ], [ '/about', '/', false ], [ '/', '/', true ], [ '/a.b', '/axb/', false ],
@@ -145,10 +150,14 @@ expect_same( null, YSCache::regexProblem( 'regex:member', false ), 'Cookie names
 foreach ( [ [ '/([a-z0-9-]+/?)+\.php', true ], [ '(/?[\w-]+)*/feed', true ], [ '^([a-z0-9_]+)+x$', false ],
     // 前面有固定的資料夾或開頭：從那裡接著比對。
     [ '/shop/([a-z0-9-]+/?)+\.php', true ], [ '^/shop([a-z0-9/-]+/?)+\.php$', true ], [ '/shop(/?[a-z0-9-]+)+x', true ], [ '/手工皂/([a-z0-9-]+/?)+\.php', true ], [ '/product/([^/]+-?)+/print', true ], [ '/blog/([^/]+-?)+/amp', true ],
-    [ '/(en|zh)/([a-z0-9-]+/?)+\.php', true ], [ '/(?:en|zh-tw)/a\.b/([a-z0-9-]+/?)+\.php', true ], [ '^wordpress_([a-z0-9]+_?)+x$', false ], [ 'My Reader/([a-z0-9_]+;?)+x$', false ] ] as [ $source, $path ] ) {
+    [ '/(en|zh)/([a-z0-9-]+/?)+\.php', true ], [ '/(?:en|zh-tw)/a\.b/([a-z0-9-]+/?)+\.php', true ], [ '^wordpress_([a-z0-9]+_?)+x$', false ], [ 'My Reader/([a-z0-9_]+;?)+x$', false ],
+    // 整條包在括號裡，或開頭是 \A、(?i)。
+    [ '^(/shop/([a-z0-9-]+/?)+\.php)$', true ], [ '(/shop|/store)/([a-z0-9-]+/?)+\.php', true ], [ '(?i)/shop/([a-z0-9-]+/?)+\.php', true ], [ '\A/shop/([a-z0-9-]+/?)+\.php\z', true ],
+    [ '(?:(?:/shop)/([a-z0-9-]+/?)+\.php)', true ] ] as [ $source, $path ] ) {
     expect_same( 'slow', YSCache::regexProblem( 'regex:' . $source, $path )['problem'] ?? null, 'Refuse a rule that takes too long: ' . $source );
 }
-foreach ( [ '(.*)/(.*)/(.*)/feed/(.*)', '/(.+/)*private/.*', '/([a-z]+/)*feed', '/[a-z0-9-]+/(a|b)/.+', '/shop/(.+/)*private/.*', '/shop/([a-z-]+/)*feed', '/(news|event)/.+', '/shop/(?!sale/).+', '/shops?/.*', '/手工皂/.+/x', '/手工皂?/.+/x' ] as $source ) {
+foreach ( [ '(.*)/(.*)/(.*)/feed/(.*)', '/(.+/)*private/.*', '/([a-z]+/)*feed', '/[a-z0-9-]+/(a|b)/.+', '/shop/(.+/)*private/.*', '/shop/([a-z-]+/)*feed', '/(news|event)/.+', '/shop/(?!sale/).+', '/shops?/.*', '/手工皂/.+/x', '/手工皂?/.+/x',
+    '(/news|/event)/.+', '^(/shop/(?!sale/).+)$', '(/shop/(.+/)*private/.*)', '(/en)?/shop/.+', '(?i)^/shop/(.*)$', '(en|zh)/.+' ] as $source ) {
     expect_same( null, YSCache::regexProblem( 'regex:' . $source, true ), 'Accept ' . $source );
 }
 
@@ -216,7 +225,8 @@ saved( [] );
 // 八、從 WP Rocket 接手：編碼過的 + ( ) 是網址的一部分；可有可無的開頭、多出來的 | 也照原本的意思接手。
 $rocket = static fn ( string $line ): array => ( static fn ( array $result ): array => [ $result['settings']['exclude_paths'], count( $result['warnings'] ) ] )( YSCacheImportSettings::convert( [ 'cache_reject_uri' => [ $line ] ], [] ) );
 foreach ( [ [ '/c%2B%2B/', '/c%2b%2b/', '/c%2b%2b/a/' ], [ '/foo%28bar%29/', '/foo%28bar%29/', '/foobar/' ], [ '(/en)?/', '/en/', '/en/a/' ], [ '/foo/(.*)|', '/foo/a/', '/' ], [ '(/news/(.*))?', '/news/a/', '/' ], [ '|/foo/', '/foo/', '/' ], [ '|/cart/|/checkout/', '/checkout/', '/' ], [ '||/foo/(.*)', '/foo/a/', '/' ],
-    [ '/c%2B%2B/(.*)', '/c%2b%2b/a/', '/c/' ] ] as [ $line, $listed, $other ] ) {
+    [ '/c%2B%2B/(.*)', '/c%2b%2b/a/', '/c/' ], [ '/members/||/account/', '/members/', '/' ], [ '/members/||/account/', '/account/', '/' ], [ '|/members/||/account/', '/account/', '/' ],
+    [ '/members/(.*)||/account/', '/members/a/', '/' ], [ '^|/members/', '/members/', '/' ] ] as [ $line, $listed, $other ] ) {
     [ $rule, $warnings ] = $rocket( $line );
     expect_same( [ 0, [ true, true, true ], [ false, false, false ] ], [ $warnings, excludes( $rule, $listed ), excludes( $rule, $other ) ], 'Take over ' . $line . ' as ' . $rule );
 }

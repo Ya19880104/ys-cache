@@ -2364,9 +2364,17 @@ msgstr "那個頁面快取關掉之後，YS CACHE 會自動接手。"
 msgid "YS CACHE takes over on its own once that plugin is deactivated."
 msgstr "那個外掛停用之後，YS CACHE 會自動接手。"
 
-#. translators: %s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress.
-msgid "YS CACHE will not start on its own, because the settings of %s were not imported. Import them, or add the pages it kept out of the cache to the exclusions in the YS CACHE settings."
-msgstr "%s 的設定沒有匯入，所以 YS CACHE 不會自動接手。請匯入它的設定，或把它不快取的頁面加到 YS CACHE 設定的排除規則。"
+#. translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress.
+msgid "YS CACHE will not start on its own, because the settings of %1$s were not imported. Import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings."
+msgstr "%1$s 的設定沒有匯入，所以 YS CACHE 不會自動接手。請匯入它的設定，或把 %1$s 不快取的頁面加到 YS CACHE 設定的排除規則。"
+
+#. translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress.
+msgid "YS CACHE will not start on its own, because the settings of %1$s were not imported. Turn off the other page cache first and then import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings."
+msgstr "%1$s 的設定沒有匯入，所以 YS CACHE 不會自動接手。請先關掉另一個頁面快取再匯入，或把 %1$s 不快取的頁面加到 YS CACHE 設定的排除規則。"
+
+#. translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress.
+msgid "YS CACHE will not start on its own, because the settings of %1$s were not imported. Deactivate the active cache plugin first and then import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings."
+msgstr "%1$s 的設定沒有匯入，所以 YS CACHE 不會自動接手。請先停用運作中的快取外掛再匯入，或把 %1$s 不快取的頁面加到 YS CACHE 設定的排除規則。"
 
 msgid "The settings of the other plugin are not imported: first add the pages it keeps out of the cache to the exclusions in the YS CACHE settings."
 msgstr "不匯入那個外掛的設定：請先把它不快取的頁面加到 YS CACHE 設定的排除規則。"

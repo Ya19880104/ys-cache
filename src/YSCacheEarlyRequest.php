@@ -637,6 +637,7 @@ final class YSCacheEarlyRequest {
      * 正規式符合這段文字，不分大小寫。路徑（$path）要整段符合，結尾的斜線可有可無（寫了 $ 的也一樣：^/shop$ 包括 /shop/），與其他
      * 路徑規則相同；cookie 名稱與 User-Agent 比對任何位置。設定頁不收寫錯的正規式（YSCache::regexProblem()），程式直接存進去的，或 PCRE 比對到上限時，都當成符合：寧可不快取，
      * 不把該排除的頁面存起來。
+     * 例外寫成 (?!sale$) 時，/shop/sale/ 不是例外，和 WP Rocket 相同；說明書請網站管理員寫成 (?!sale/?$)。
      */
     public static function regexMatches( string $source, string $subject, bool $path = false ): bool {
         if ( $source === '' ) {
@@ -648,6 +649,10 @@ final class YSCacheEarlyRequest {
             $found = @preg_match( $whole( $source ) . $unicode, $subject );
             if ( $found === 0 && $path && strlen( $subject ) > 1 && str_ends_with( $subject, '/' ) && ( $relaxed = self::endBeforeSlash( $source ) ) !== $source ) {
                 $found = @preg_match( $whole( $relaxed ) . $unicode, $subject );
+                // 改過之後不能用的寫法（連空字串都比對不了）：照原來的答案，不能把整個網站當成符合。
+                if ( $found === false && @preg_match( $whole( $relaxed ) . $unicode, '' ) === false ) {
+                    $found = 0;
+                }
             }
             if ( $found !== false ) {
                 return $found === 1;
@@ -658,13 +663,13 @@ final class YSCacheEarlyRequest {
 
     /**
      * 正規式裡的結尾（$、\z、\Z）改成「結尾，或只剩一個斜線」。網址不能先去掉斜線再比對：/shop/(?!sale/).+ 這種「某頁以外」的寫法，
-     * 去掉斜線之後就認不出那一頁了。跳脫的 \$ 與字元類別裡的 [$] 是文字，不動。
+     * 去掉斜線之後就認不出那一頁了。跳脫的 \$ 與字元類別裡的 [$] 是文字，\Q…\E、\c$、(?#…) 註解與 (*MARK) 裡的也不是結尾，都不動。
      */
     private static function endBeforeSlash( string $source ): string {
         if ( ! str_contains( $source, '$' ) && stripos( $source, '\z' ) === false ) {
             return $source;
         }
-        return (string) preg_replace_callback( '~\\\\[^zZ]|\[\^?\]?(?:\\\\.|\[:\^?\w+:\]|[^\]\\\\])*\]|(\$|\\\\[zZ])~s', static fn ( array $found ): string => isset( $found[1] ) ? '(?=/?\z)' : $found[0], $source );
+        return (string) preg_replace_callback( '~\\\\Q.*?(?:\\\\E|\z)|\\\\c.|\(\?#[^)]*\)|\(\*[^)]*\)|\\\\[^zZ]|\[\^?\]?(?:\\\\.|\[:\^?\w+:\]|[^\]\\\\])*\]|(\$|\\\\[zZ])~s', static fn ( array $found ): string => isset( $found[1] ) ? '(?=/?\z)' : $found[0], $source );
     }
 
     /** User-Agent 含有清單裡的文字（不分大小寫），或符合 regex: 開頭的規則。 */

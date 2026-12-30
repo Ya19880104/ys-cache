@@ -55,11 +55,15 @@ final class YSCacheSiteHealth {
             $owner = __( 'LiteSpeed Cache manages the HTML cache.', 'ys-cache' );
         }
         $blocking = $owner !== '' || ! empty( $settings['enabled'] ) ? YSCache::blockingCache( $settings ) : '';
-        if ( $owner === '' && empty( $settings['enabled'] ) ) {
-            // 還在等別的頁面快取離開（設定頁的開關是開的）：說明是哪一個、之後會怎麼樣。
+        if ( empty( $settings['enabled'] ) && ( $owner === '' || Admin\YSCacheTakeover::holds( $settings ) ) ) {
+            // 還在等別的頁面快取離開（設定頁的開關是開的）：說明是哪一個、之後會怎麼樣。少了排除規則、還沒決定的網站，頁面也不交給
+            // 伺服器快取，說明要做什麼。
             $other = Admin\YSCacheTakeover::waiting( $settings ) ? Admin\YSCacheTakeover::blocking( $settings ) : '';
-            $problems = $other !== '' ? [ YSCache::blockingNotice( $other ), Admin\YSCacheTakeover::next( $other, $settings ) ]
-                : [ __( 'The page cache is turned off in the YS CACHE settings.', 'ys-cache' ) ];
+            if ( $other !== '' ) {
+                $problems = [ YSCache::blockingNotice( $other ), Admin\YSCacheTakeover::next( $other, $settings ) ];
+            } else {
+                $problems = [ Admin\YSCacheTakeover::undecided( $settings ) ? Admin\YSCacheTakeover::next( '', $settings ) : __( 'The page cache is turned off in the YS CACHE settings.', 'ys-cache' ) ];
+            }
         } elseif ( $blocking !== '' ) {
             $problems[] = YSCache::blockingNotice( $blocking );
         } elseif ( $owner !== '' ) {

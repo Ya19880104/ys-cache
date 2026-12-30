@@ -262,7 +262,8 @@ final class YSCache {
      * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，它不在了之後由管理員打開的下一個後台頁面開啟
      * （Admin\YSCacheTakeover::maintain()）。移轉失敗、還沒還原時也不開啟：
      * 我們的 advanced-cache.php 會擋住還原。匯入先前沒有成功而來源外掛停用了還留著時也不開啟：它的排除規則沒有接手，由網站管理員決定
-     * （YSCacheTakeover::startsOnActivation()）。
+     * （YSCacheTakeover::startsOnActivation()）。beta.23 或更早停用時 resume 寫成 true，而且只在快取開著時寫：先前沒有成功的匯入不算數，
+     * 記號改成現在的寫法，之後沒有成功的匯入才算。
      * 命令列用不了網頁的儲存區時（別的使用者，或停用期間 /tmp 清空、資料夾換過）只存下「開啟」，由下一個網頁請求開始（enableLater()）。
      * 直接刪除外掛資料夾時 WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更沒有人清除，啟用時清掉舊副本。讀不到設定時也清。
      * 最後，需要提前快取時在 wp-config.php 開啟 WP_CACHE。
@@ -276,6 +277,11 @@ final class YSCache {
         }
         YSCacheSettingsRepo::install();
         $settings = self::knownSettings( true );
+        if ( ( $settings['resume'] ?? false ) === true ) {
+            self::forgetFailedImport();
+            $settings['resume'] = 'on';
+            YSCacheSettingsRepo::save( $settings );
+        }
         $start = $settings !== null && Admin\YSCacheTakeover::startsOnActivation( $settings );
         if ( $settings !== null && ( $start || ! empty( $settings['enabled'] ) ) ) {
             YSCacheDropin::clearLeftover();
@@ -307,7 +313,7 @@ final class YSCache {
     }
 
     /**
-     * 停用外掛：關閉快取，並記下原本是開著的，或還在等著接手（save()）。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號
+     * 停用外掛：關閉快取，並記下原本是開著的（resume 是 on），或還在等著接手（save()）。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號
      * 就不在了。讀不到設定時只卸下讀取器，設定原樣留著；從來沒有存過的也不存，下次啟用時仍是第一次安裝。
      * 快取開著時停用的：排除規則是用過的，更早之前沒有成功的匯入不再算數。
      */
@@ -320,13 +326,22 @@ final class YSCache {
         if ( ! YSCacheSettingsRepo::stored() ) {
             return YSCacheEarly::remove();
         }
-        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別。
-        if ( ! empty( $settings['enabled'] ) && is_callable( [ Migration\YSCacheImport::class, 'forgetFailure' ] ) ) {
-            Migration\YSCacheImport::forgetFailure();
+        if ( ! empty( $settings['enabled'] ) ) {
+            self::forgetFailedImport();
+            $settings['resume'] = 'on';
+        } elseif ( ( $settings['resume'] ?? false ) === true ) {
+            // 舊版寫下的，更新後還在等：沒有成功的匯入是這次等待的，不能在下次啟用時忘掉（activate()）。
+            $settings['resume'] = 'on';
         }
-        $settings['resume'] = ! empty( $settings['enabled'] ) ? true : ( $settings['resume'] ?? false );
         $settings['enabled'] = false;
         return YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
+    }
+
+    /** 快取開過，排除規則是用過的：先前沒有成功的匯入不再算數。is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別。 */
+    private static function forgetFailedImport(): void {
+        if ( is_callable( [ Migration\YSCacheImport::class, 'forgetFailure' ] ) ) {
+            Migration\YSCacheImport::forgetFailure();
+        }
     }
 
     public static function save( array $input ): bool {
@@ -355,7 +370,7 @@ final class YSCache {
             // saved：改過排除規則。只改別的設定不算，免得匯入沒有成功的網站少了排除規則就自己開始。
             $rules = array_flip( [ 'exclude_paths', 'exclude_cookies', 'exclude_agents' ] );
             $decided = ( $before['resume'] ?? false ) === 'saved' || array_intersect_key( $settings, $rules ) !== array_intersect_key( self::sanitize( [], $before ), $rules );
-            return YSCacheSettingsRepo::save( array_replace( $settings, [ 'enabled' => false, 'resume' => $decided ? 'saved' : true ] ) );
+            return YSCacheSettingsRepo::save( array_replace( $settings, [ 'enabled' => false, 'resume' => $decided ? 'saved' : 'on' ] ) );
         }
         if ( self::usesLocalHtml( $settings ) && ! self::usesLocalHtml( $before ) && ( self::blockingCache( $settings ) !== '' || YSCacheStorage::directory() === '' ) ) {
             return false;
@@ -382,7 +397,11 @@ final class YSCache {
             }
             return true;
         }
-        return self::persist( $settings, $before, 'settings' );
+        $saved = self::persist( $settings, $before, 'settings' );
+        if ( $saved && ! empty( $before['enabled'] ) && empty( $settings['enabled'] ) ) {
+            self::forgetFailedImport();
+        }
+        return $saved;
     }
 
     /** 新舊設定只差在不影響頁面的設定（KEEP_CACHE_KEYS）。 */
@@ -636,9 +655,12 @@ final class YSCache {
         return false;
     }
 
-    /** 正規式開頭固定的文字，到第一個不固定的地方為止；(en|zh) 這種固定的選擇取第一個。 */
+    /**
+     * 正規式開頭固定的文字，到第一個不固定的地方為止；(en|zh) 這種固定的選擇取第一個。先略過 \A、^、(?i) 與包住整條的括號。開頭是
+     * [a-z]{2} 或 (/en)? 這種認不出來的，就只試整條規則都適用的網址。
+     */
     private static function regexStart( string $source ): string {
-        $source = (string) preg_replace( '~\A(?:\\\\A\(\?:)?\^?~', '', $source );
+        $source = (string) preg_replace( '~\A(?:\\\\A|\^|\(\?[a-zA-Z]+\)|\((?!(?:\?:)?[\w-]+(?:\|[\w-]+)+\))(?:\?:)?)+~', '', $source );
         $text = '';
         while ( preg_match( '~\A(?:\\\\([^A-Za-z0-9])|([^\\\\^$.|?*+()\[\]{}\x80-\xff]|[\xc0-\xff][\x80-\xbf]++)|\((?:\?:)?([\w-]+)(?:\|[\w-]+)+\))(?![?*+{])~', $source, $next ) ) {
             $text .= end( $next );
@@ -949,6 +971,14 @@ final class YSCache {
                 : (string) ini_get( 'open_basedir' ) === '' && ( @file_exists( '/etc/yum.repos.d/baseos.repo' ) || @file_exists( '/Z' ) );
         }
         return self::$siteGround;
+    }
+
+    /**
+     * 這次渲染不寫入，也不交給伺服器快取或 CDN：另一個頁面快取在運作；或等著接手、少了 WP Rocket、FlyingPress 的排除規則而還沒決定
+     * （Admin\YSCacheTakeover::holds()）。Nginx、YS CLOUD、LiteSpeed 與 CDN 不看快取的開關，所以在這裡擋下。
+     */
+    private static function standsAside( array $settings ): bool {
+        return self::blockingCache( $settings ) !== '' || ( ! empty( $settings['resume'] ) && Admin\YSCacheTakeover::holds( $settings ) );
     }
 
     /**
@@ -1266,7 +1296,7 @@ final class YSCache {
     private function inlineWriterCandidate( array $settings ): bool {
         $early = YSCacheEarly::active( $settings ) || ( self::languageHostRequest() && YSCacheEarly::activeOnSite( $settings ) );
         $headers = headers_list();
-        if ( ( $early && ! self::publicFormPath( $settings ) ) || self::blockingCache( $settings ) !== '' ||
+        if ( ( $early && ! self::publicFormPath( $settings ) ) || self::standsAside( $settings ) ||
             is_user_logged_in() || is_404() || is_search() || is_feed() || is_preview() || is_trackback() || is_embed() || is_customize_preview() ||
             ( is_singular() && post_password_required() ) || self::isCartOrCheckout() ||
             ( function_exists( 'session_status' ) && session_status() === PHP_SESSION_ACTIVE ) ||
@@ -2331,8 +2361,8 @@ final class YSCache {
             return $template;
         }
 
-        if ( self::blockingCache( $settings ) !== '' ) {
-            // 另一個頁面快取在運作：不寫入。公開表單頁也不在這裡送出 no-store，交給那個快取決定（見 protectPrivateResponse()）。
+        if ( self::standsAside( $settings ) ) {
+            // 不寫入，也不交給伺服器快取或 CDN。公開表單頁也不在這裡送出 no-store，交給那個快取決定（見 protectPrivateResponse()）。
             $this->excludeLiteSpeedResponse();
             $this->captureAssets( $settings['providers'] );
             return $template;

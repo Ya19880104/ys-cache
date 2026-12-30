@@ -444,7 +444,7 @@ namespace {
     }
     // 改的不是排除規則：繼續等，但不算對排除規則做了決定。加過之後才算，之後再存別的設定也一樣。
     $fresh( $w3 );
-    foreach ( [ [ [], true ], [ [ 'ttl_seconds' => 3600 ], true ], [ [ 'exclude_paths' => '' ], true ], [ [ 'exclude_agents' => 'My Reader' ], 'saved' ], [ [ 'ttl_seconds' => 1800 ], 'saved' ], [ [ 'exclude_agents' => '' ], 'saved' ] ] as [ $change, $expected ] ) {
+    foreach ( [ [ [], 'on' ], [ [ 'ttl_seconds' => 3600 ], 'on' ], [ [ 'exclude_paths' => '' ], 'on' ], [ [ 'exclude_agents' => 'My Reader' ], 'saved' ], [ [ 'ttl_seconds' => 1800 ], 'saved' ], [ [ 'exclude_agents' => '' ], 'saved' ] ] as [ $change, $expected ] ) {
         expect_same( [ true, [ false, $expected ] ], [ YSCache::save( [ 'enabled' => true ] + $change ), [ $saved()['enabled'], $saved()['resume'] ] ], 'Saved while waiting: ' . json_encode( $change ) );
     }
     foreach ( [ 'exclude_paths' => '/member/*', 'exclude_cookies' => 'member_level' ] as $field => $rule ) {
@@ -465,7 +465,7 @@ namespace {
     $fresh( $w3 );
     $GLOBALS['others'] = [];
     $GLOBALS['hidden'] = $w3;
-    expect_same( [ true, [ false, true ] ], [ YSCache::save( [ 'enabled' => true, 'ttl_seconds' => 3600 ] ), [ $saved()['enabled'], $saved()['resume'] ] ], 'Another page cache is hidden from this administrator' );
+    expect_same( [ true, [ false, 'on' ] ], [ YSCache::save( [ 'enabled' => true, 'ttl_seconds' => 3600 ] ), [ $saved()['enabled'], $saved()['resume'] ] ], 'Another page cache is hidden from this administrator' );
     $GLOBALS['hidden'] = [];
 
     $fresh( $w3 );
@@ -497,6 +497,32 @@ namespace {
     YSCache::save( [ 'enabled' => true ] );
     YSCache::disable();
     expect_same( [ 1, [] ], [ $GLOBALS['forgotten'], $GLOBALS['last'] ], 'A cache that was on does not need the old import any more' );
+    // 用過之後在設定頁關掉的也一樣。存的是別的設定，或本來就關著，都不算。
+    foreach ( [ 'still on' => [ true, [ 'ttl_seconds' => 3600 ], 'error' ], 'turned off' => [ true, [ 'enabled' => false ], null ], 'off already' => [ false, [ 'enabled' => false, 'ttl_seconds' => 1800 ], 'error' ] ] as $label => [ $on, $change, $left ] ) {
+        $GLOBALS['last'] = [];
+        $fresh();
+        expect_same( true, YSCache::save( [ 'enabled' => $on ] ), 'Before: ' . $label );
+        $GLOBALS['last'] = [ 'state' => 'error', 'message' => 'x' ];
+        expect_same( [ true, $left ], [ YSCache::save( $change ), $GLOBALS['last']['state'] ?? null ], 'An old import that did not succeed: ' . $label );
+    }
+    // beta.23 或更早停用的（resume 是 true）：那時快取是開著的，先前沒有成功的匯入早就不算數。照以前一樣，啟用時回到開著。
+    $older = static function ( array $others = [] ): void {
+        $GLOBALS['rows'] = [ 'settings' => json_encode( [ 'enabled' => false, 'resume' => true, 'exclude_paths' => '/member/*' ] ) ];
+        $GLOBALS['last'] = [ 'state' => 'error', 'message' => 'x' ];
+        $GLOBALS['reader'] = false;
+        $GLOBALS['others'] = $others;
+        YSCache::settings( true );
+    };
+    $older();
+    expect_same( [ [ true, true ], [], '/member/*' ], [ $activate(), $GLOBALS['last'], YSCache::settings()['exclude_paths'] ], 'Deactivated by an older version while the cache was on' );
+    $older( [ 'wp-rocket/wp-rocket.php' ] );
+    expect_same( [ [ false, false ], [], 'on' ], [ $activate(), $GLOBALS['last'], $saved()['resume'] ], 'The same next to WP Rocket: it waits, and only an import from now on counts' );
+    $GLOBALS['last'] = [ 'state' => 'error', 'message' => 'x' ];
+    $GLOBALS['others'] = [];
+    expect_same( [ [ false, false ], 'on' ], [ $activate(), $saved()['resume'] ], 'such as one that was refused since' );
+    $older();
+    YSCache::disable();
+    expect_same( [ 'on', 'error', [ false, false ] ], [ $saved()['resume'], $GLOBALS['last']['state'], $activate() ], 'Already updated and still waiting: the import belongs to this wait' );
     // 等著接手時存過別的設定，再停用、啟用 YS CACHE：仍然少了排除規則，不開始。加過排除規則就開始。
     foreach ( [ [ [ 'ttl_seconds' => 3600 ], false ], [ [ 'exclude_paths' => '/member/*' ], true ] ] as [ $change, $starts ] ) {
         $GLOBALS['last'] = [ 'state' => 'error', 'message' => 'x' ];

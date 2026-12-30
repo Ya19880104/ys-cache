@@ -106,7 +106,7 @@ final class YSCacheTakeover {
 
     /**
      * 第一次安裝（沒有存過設定）、停用外掛前是開著的（YSCache::disable() 記下的 resume），或有別的頁面快取時在設定頁存成開啟
-     * （YSCache::save() 記下的 resume）。關掉的不算。
+     * （YSCache::save() 記下的 resume）。關掉的不算。resume 是 on，加過排除規則的是 saved；beta.23 或更早寫的是 true（YSCache::activate()）。
      */
     private static function unstarted( array $settings ): bool {
         return empty( $settings['enabled'] ) && ( ! empty( $settings['resume'] ) || ! YSCacheSettingsRepo::stored() );
@@ -122,11 +122,23 @@ final class YSCacheTakeover {
      * （resume 是 saved）不算。
      */
     private static function rulesMissing( array $settings ): bool {
-        return ( $settings['resume'] ?? false ) !== 'saved' && self::waiting( $settings ) && in_array( YSCacheImport::lastResult()['state'] ?? '', [ 'error', 'restored' ], true );
+        return ( $settings['resume'] ?? false ) !== 'saved' && self::waiting( $settings ) && self::importFailed();
+    }
+
+    private static function importFailed(): bool {
+        return in_array( YSCacheImport::lastResult()['state'] ?? '', [ 'error', 'restored' ], true );
+    }
+
+    /**
+     * 頁面也不交給 Nginx、YS CLOUD、LiteSpeed 或 CDN（YSCache::standsAside()）：它們不看快取的開關，少了的排除規則一樣會讓不該存的頁面
+     * 存進去。只看存過設定的網站：第一次安裝時還沒有設定這些。每次產生頁面都會問，所以不讀外掛資料夾；來源外掛刪除後由 maintain() 開始。
+     */
+    public static function holds( array $settings ): bool {
+        return ! empty( $settings['resume'] ) && self::rulesMissing( $settings );
     }
 
     /** 少了排除規則，那個外掛還裝著：可以再匯入一次，所以不自己開始，由網站管理員決定。 */
-    private static function undecided( array $settings ): bool {
+    public static function undecided( array $settings ): bool {
         return self::rulesMissing( $settings ) && YSCacheImport::findSourcePlugin() !== '';
     }
 
@@ -246,22 +258,35 @@ final class YSCacheTakeover {
         return (string) ( get_plugins()[ $source ]['Name'] ?? $source );
     }
 
-    /**
-     * 擋著的頁面快取（YSCache::blockingCache()）不在了之後會怎麼樣。advanced-cache.php 的主人，與主機商裝的 SiteGround Speed Optimizer，
-     * 關掉它們的快取就好，不必停用外掛。
-     */
+    /** advanced-cache.php 的主人，與主機商裝的 SiteGround Speed Optimizer：關掉它們的快取就好，不必停用外掛。 */
+    private const TURNED_OFF = [ 'advanced-cache.php', 'sg-cachepress' ];
+
+    /** 擋著的頁面快取（YSCache::blockingCache()）不在了之後會怎麼樣。 */
     public static function starts( string $blocking ): string {
-        return in_array( $blocking, [ 'advanced-cache.php', 'sg-cachepress' ], true )
+        return in_array( $blocking, self::TURNED_OFF, true )
             ? __( 'YS CACHE takes over on its own once the other page cache is off.', 'ys-cache' )
             : __( 'YS CACHE takes over on its own once that plugin is deactivated.', 'ys-cache' );
     }
 
-    /** 同上，但少了排除規則、不會自己開始的網站（undecided()）說明要做什麼。設定頁、存檔之後、提示與網站健康狀態都說這一句。 */
+    /**
+     * 同上，但少了排除規則、不會自己開始的網站（undecided()）說明要做什麼。設定頁、存檔之後、提示與網站健康狀態都說這一句。
+     * 匯入會停用來源外掛自己，不會停用別的快取：擋著的是別的時，先請網站管理員關掉它。
+     */
     public static function next( string $blocking, array $settings ): string {
-        return self::undecided( $settings )
-            /* translators: %s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
-            ? sprintf( __( 'YS CACHE will not start on its own, because the settings of %s were not imported. Import them, or add the pages it kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' ), self::sourceName() )
-            : self::starts( $blocking );
+        if ( ! self::undecided( $settings ) ) {
+            return self::starts( $blocking );
+        }
+        if ( in_array( $blocking, [ '', explode( '/', YSCacheImport::findSourcePlugin() )[0] ], true ) ) {
+            /* translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
+            $sentence = __( 'YS CACHE will not start on its own, because the settings of %1$s were not imported. Import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
+        } elseif ( in_array( $blocking, self::TURNED_OFF, true ) ) {
+            /* translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
+            $sentence = __( 'YS CACHE will not start on its own, because the settings of %1$s were not imported. Turn off the other page cache first and then import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
+        } else {
+            /* translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
+            $sentence = __( 'YS CACHE will not start on its own, because the settings of %1$s were not imported. Deactivate the active cache plugin first and then import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
+        }
+        return sprintf( $sentence, self::sourceName() );
     }
 
     /**
@@ -451,8 +476,8 @@ final class YSCacheTakeover {
             /* translators: %s: which other page cache is active. */
             wp_send_json_success( [ 'message' => sprintf( __( 'The file was deleted. %s', 'ys-cache' ), YSCache::blockingNotice( $blocking ) ), 'next' => $next ] );
         }
-        // 開啟之後就不再是等著接手，先看。
-        $unimported = self::rulesMissing( $settings );
+        // 快取本來沒有開、也沒有加過排除規則：說明少了什麼。在設定頁關掉的也算。開啟之後就看不出來了，先看。
+        $unimported = empty( $settings['enabled'] ) && ( $settings['resume'] ?? false ) !== 'saved' && self::importFailed();
         if ( ! YSCache::enable() ) {
             wp_send_json_error( [ 'message' => __( 'The file was deleted, but YS CACHE could not turn on its HTML cache. Open the YS CACHE settings to see what is missing.', 'ys-cache' ) ], 500 );
         }
