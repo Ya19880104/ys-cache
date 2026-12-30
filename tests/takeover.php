@@ -436,7 +436,7 @@ namespace {
     foreach ( [ 'on' => [], 'first install' => $new, 'on before a deactivation' => $resume ] as $name => $state ) {
         site( LEFT, $state + $breeze );
         $html = shown();
-        foreach ( [ 'breeze caches the pages. ' . $starts, 'href="/wp-admin/plugins.php?action=deactivate&amp;plugin=breeze%2Fbreeze.php&amp;_wpnonce=nonce-deactivate-plugin_breeze/breeze.php"', '>Deactivate Breeze and use YS CACHE</a>', 'Its settings are not imported.' ] as $part ) {
+        foreach ( [ '<p>breeze caches the pages.</p><p>' . $starts, 'href="/wp-admin/plugins.php?action=deactivate&amp;plugin=breeze%2Fbreeze.php&amp;_wpnonce=nonce-deactivate-plugin_breeze/breeze.php"', '>Deactivate Breeze and use YS CACHE</a>', 'The settings of the other plugin are not imported.' ] as $part ) {
             expect_same( true, str_contains( $html, $part ), 'Another cache plugin (' . $name . '): ' . $part . "\n" . $html );
         }
         expect_same( [ false, [], false ], [ str_contains( $html, '<form' ), $GLOBALS['scripts'], Takeover::offersFile() ], 'A plain WordPress link' );
@@ -456,7 +456,7 @@ namespace {
     foreach ( $explained as $name => [ $state, $part ] ) {
         site( null, $state );
         $html = shown();
-        expect_same( [ true, false, false ], [ str_contains( $html, $part . ' ' . $starts ), str_contains( $html, '<a ' ), str_contains( $html, 'not imported' ) ], 'Explained without a button: ' . $name . "\n" . $html );
+        expect_same( [ true, false, false ], [ str_contains( $html, '<p>' . $part . '</p><p>' . $starts . '</p>' ), str_contains( $html, '<a ' ), str_contains( $html, 'not imported' ) ], 'Explained without a button: ' . $name . "\n" . $html );
     }
     // 不在快取外掛名單裡，但檔案是它寫的：指名是誰，而不是「另一個外掛」。
     site( LEFT, [ 'active' => [ 'breeze/breeze.php' ] ] );

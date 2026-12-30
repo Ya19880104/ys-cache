@@ -188,8 +188,9 @@ final class YSCacheTakeover {
         echo '<div class="notice notice-warning' . esc_attr( $class ) . '">';
         if ( isset( $offer['other'] ) ) {
             $plugin = $offer['plugin'];
-            echo '<p>' . esc_html( $offer['other'] . ' ' . __( 'YS CACHE takes over on its own once the other page cache is off.', 'ys-cache' )
-                . ( $plugin !== '' ? ' ' . __( 'Its settings are not imported.', 'ys-cache' ) : '' ) ) . '</p>';
+            echo '<p>' . esc_html( $offer['other'] ) . '</p><p>' . esc_html( $plugin !== ''
+                ? __( 'YS CACHE takes over on its own once the other page cache is off. The settings of the other plugin are not imported.', 'ys-cache' )
+                : __( 'YS CACHE takes over on its own once the other page cache is off.', 'ys-cache' ) ) . '</p>';
             if ( $plugin !== '' ) {
                 // 與外掛頁的「停用」相同的網址：WordPress 自己檢查權限、停用，再回到外掛頁（maintain() 接著開啟快取）。
                 $url = wp_nonce_url( self_admin_url( 'plugins.php?action=deactivate&plugin=' . rawurlencode( $plugin ) ), 'deactivate-plugin_' . $plugin );

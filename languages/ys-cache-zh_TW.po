@@ -2361,8 +2361,8 @@ msgstr "wp-content/advanced-cache.php 是啟用中的 %s 的檔案。這個檔�
 msgid "YS CACHE takes over on its own once the other page cache is off."
 msgstr "那個頁面快取關掉之後，YS CACHE 會自動接手。"
 
-msgid "Its settings are not imported."
-msgstr "它的設定不會匯入。"
+msgid "YS CACHE takes over on its own once the other page cache is off. The settings of the other plugin are not imported."
+msgstr "那個頁面快取關掉之後，YS CACHE 會自動接手，不匯入那個外掛的設定。"
 
 #. translators: %s: name of the active cache plugin, such as WP Super Cache.
 msgid "Deactivate %s and use YS CACHE"
