@@ -253,7 +253,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
                 'litespeed' => __( 'LiteSpeed Cache manages the HTML cache.', 'ys-cache' ),
                 // 另一個頁面快取在運作時，YS CACHE 的本機快取不送出也不寫入頁面：說明由誰快取，不說 YS CACHE 在管理。
                 'local' => '' !== $blocking ? \YangSheep\Cache\YSCache::blockingNotice( $blocking ) : __( 'YS CACHE manages the HTML cache.', 'ys-cache' ),
-                'waiting' => '' !== $blocking ? \YangSheep\Cache\Admin\YSCacheAdmin::sentences( [ \YangSheep\Cache\YSCache::blockingNotice( $blocking ), \YangSheep\Cache\Admin\YSCacheTakeover::starts( $blocking ) ] ) : '',
+                'waiting' => '' !== $blocking ? \YangSheep\Cache\Admin\YSCacheAdmin::sentences( [ \YangSheep\Cache\YSCache::blockingNotice( $blocking ), \YangSheep\Cache\Admin\YSCacheTakeover::next( $blocking, $settings ) ] ) : '',
                 'disabled' => __( 'HTML caching is disabled.', 'ys-cache' ),
             ];
             ?>

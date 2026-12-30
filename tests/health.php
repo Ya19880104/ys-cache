@@ -92,6 +92,23 @@ namespace YangSheep\Cache {
     }
 }
 
+namespace YangSheep\Cache\Admin {
+    /** 等著接手的網站（tests/takeover.php）。hidden：只在這位管理員的請求裡藏起來的。 */
+    final class YSCacheTakeover {
+        public static function waiting( array $settings ): bool {
+            return empty( $settings['enabled'] ) && ! empty( $settings['waiting'] );
+        }
+
+        public static function blocking( array $settings ): string {
+            return $settings['blocking'] ?? $settings['hidden'] ?? '';
+        }
+
+        public static function next( string $blocking, array $settings ): string {
+            return 'What happens after <' . $blocking . '>.';
+        }
+    }
+}
+
 namespace {
     if ( PHP_SAPI !== 'cli' ) {
         exit;
@@ -174,6 +191,13 @@ namespace {
     // 本機快取關閉、也沒有別人快取 HTML：說關閉就好（別的快取外掛這時不影響 YS CACHE）。
     $result = $check( [ 'enabled' => false, 'blocking' => 'wp-rocket' ] );
     expect_contains( 'turned off', $result['description'], 'A page cache that is off is just off' );
+    // 等著接手的網站：設定頁的開關是開的，所以不能說關閉，要說是哪一個擋著、之後會怎麼樣。沒有東西擋著時仍是關閉。
+    foreach ( [ 'blocking', 'hidden' ] as $where ) {
+        $result = $check( [ 'enabled' => false, 'waiting' => true, $where => 'wp-rocket' ] );
+        expect_same( [ 'recommended', '<p>&lt;wp-rocket&gt; is active and has its own page cache.</p><p>What happens after &lt;wp-rocket&gt;.</p>' ], [ $result['status'], $result['description'] ], 'A site that waits for another page cache to go: ' . $where );
+    }
+    $result = $check( [ 'enabled' => false, 'waiting' => true ] );
+    expect_contains( 'turned off', $result['description'], 'Nothing is in the way' );
     // 提前快取本來就不用（CDN 快取 HTML、TranslatePress 自動偵測語言、多站台）：不要求 WP_CACHE（這時還沒定義）或換掉 drop-in，
     // 提前快取的開關關著也不要求打開（打開了也不會運作）。
     foreach ( [ 'edge' => [ 'edge' => true ], 'auto_language' => [ 'auto_language' => true ], 'multisite' => [] ] as $case => $extra ) {

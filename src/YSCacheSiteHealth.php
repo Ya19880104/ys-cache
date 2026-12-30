@@ -56,7 +56,10 @@ final class YSCacheSiteHealth {
         }
         $blocking = $owner !== '' || ! empty( $settings['enabled'] ) ? YSCache::blockingCache( $settings ) : '';
         if ( $owner === '' && empty( $settings['enabled'] ) ) {
-            $problems[] = __( 'The page cache is turned off in the YS CACHE settings.', 'ys-cache' );
+            // 還在等別的頁面快取離開（設定頁的開關是開的）：說明是哪一個、之後會怎麼樣。
+            $other = Admin\YSCacheTakeover::waiting( $settings ) ? Admin\YSCacheTakeover::blocking( $settings ) : '';
+            $problems = $other !== '' ? [ YSCache::blockingNotice( $other ), Admin\YSCacheTakeover::next( $other, $settings ) ]
+                : [ __( 'The page cache is turned off in the YS CACHE settings.', 'ys-cache' ) ];
         } elseif ( $blocking !== '' ) {
             $problems[] = YSCache::blockingNotice( $blocking );
         } elseif ( $owner !== '' ) {

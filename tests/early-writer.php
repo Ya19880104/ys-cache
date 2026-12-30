@@ -598,13 +598,22 @@ namespace {
             // 設定頁的儲存（YSCacheAdmin::save()）在另一個快取外掛啟用時：只擋下這次要開啟的快取，已經開著時照常儲存其他設定。
             function current_user_can( ...$args ) { return true; }
             function check_ajax_referer( ...$args ) { return true; }
+            function maybe_unserialize( $value ) { return is_string( $value ) ? unserialize( $value ) : $value; }
+            function wp_load_alloptions(): array { return [ 'active_plugins' => serialize( $GLOBALS['fixture_options']['active_plugins'] ) ]; }
             function wp_send_json_error( $data, $status = null ) { http_response_code( (int) $status ); echo json_encode( [ 'success' => false, 'data' => $data ] ); exit; }
             function wp_send_json_success( $data ) { echo json_encode( [ 'success' => true, 'data' => $data ] ); exit; }
             $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
             $current = YangSheep\Cache\YSCache::settings();
             YangSheep\Cache\Database\YSCacheSettingsRepo::save( array_replace( $current, [ 'enabled' => ( $_GET['before'] ?? '' ) === '1' ], isset( $_GET['waiting'] ) ? [ 'resume' => true ] : [] ) );
             $_SERVER['REQUEST_METHOD'] = 'POST';
-            $_POST['settings'] = json_encode( array_replace( $current, [ 'enabled' => ! isset( $_GET['off'] ), 'exclude_paths' => (string) ( $_GET['exclude'] ?? '' ) ] ) );
+            $posted = array_replace( $current, [ 'enabled' => ! isset( $_GET['off'] ), 'exclude_paths' => (string) ( $_GET['exclude'] ?? '' ) ] );
+            if ( isset( $_GET['nginx'] ) ) {
+                // before：Nginx 已經管理 HTML；now：這次存檔才要開啟。
+                $nginx = static fn ( bool $on ): array => array_replace( (array) $current['providers'], [ 'nginx' => [ 'enabled' => $on, 'rules_verified' => true ] ] );
+                $posted['providers'] = $nginx( true );
+                YangSheep\Cache\Database\YSCacheSettingsRepo::save( array_replace( $current, [ 'enabled' => false, 'resume' => true, 'exclude_paths' => '', 'providers' => $nginx( $_GET['nginx'] === 'before' ) ] ) );
+            }
+            $_POST['settings'] = json_encode( $posted );
             YangSheep\Cache\Admin\YSCacheAdmin::save();
             return;
         }
@@ -3182,6 +3191,13 @@ namespace {
         expect_same( [ 200, true, true, false, 'Settings saved. WP Rocket is active and has its own page cache. YS CACHE does not serve or store pages while it is active. YS CACHE takes over on its own once that plugin is deactivated.' ],
             [ $waitingSave['status'], $answer['success'] ?? null, $answer['data']['waiting'] ?? null, $answer['data']['local_enabled'] ?? null, $answer['data']['message'] ?? null ], 'The settings can be saved while YS CACHE waits' );
         expect_same( [ false, 'saved', '/admin-save-waiting/' ], $stored(), 'It keeps waiting, with the new rule' );
+        expect_same( 'WP Rocket is active and has its own page cache. YS CACHE does not serve or store pages while it is active. YS CACHE takes over on its own once that plugin is deactivated.', $answer['data']['waiting_text'] ?? null,
+            'The settings page repeats it below the switch' );
+        // Nginx 管理 HTML 的網站等著接手時也存得了設定；這時才要開啟 Nginx 整合的仍然擋下。
+        $nginxSave = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'nginx' => 'before', 'exclude' => '/admin-save-nginx/' ] ) );
+        expect_same( [ 200, true, [ false, 'saved', '/admin-save-nginx/' ] ], [ $nginxSave['status'], json_decode( $nginxSave['body'], true )['data']['waiting'] ?? null, $stored() ], 'A waiting site whose HTML Nginx manages can be saved' );
+        $nginxOn = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'nginx' => 'now', 'exclude' => '/admin-save-nginx-on/' ] ) );
+        expect_same( [ 409, false ], [ $nginxOn['status'], str_contains( json_encode( $stored() ), 'nginx-on' ) ], 'Turning on a server cache next to another page cache is still refused' );
         $offSave = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'off' => 1, 'exclude' => '/admin-save-off/' ] ) );
         expect_same( [ 200, false, false ], [ $offSave['status'], json_decode( $offSave['body'], true )['data']['waiting'] ?? null, str_contains( $offSave['body'], 'takes over' ) ], 'Saved with the switch off' );
         expect_same( [ false, null, '/admin-save-off/' ], $stored(), 'It no longer waits' );

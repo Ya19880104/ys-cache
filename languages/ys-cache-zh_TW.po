@@ -2364,6 +2364,10 @@ msgstr "那個頁面快取關掉之後，YS CACHE 會自動接手。"
 msgid "YS CACHE takes over on its own once that plugin is deactivated."
 msgstr "那個外掛停用之後，YS CACHE 會自動接手。"
 
+#. translators: %s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress.
+msgid "YS CACHE will not start on its own, because the settings of %s were not imported. Import them, or add the pages it kept out of the cache to the exclusions in the YS CACHE settings."
+msgstr "%s 的設定沒有匯入，所以 YS CACHE 不會自動接手。請匯入它的設定，或把它不快取的頁面加到 YS CACHE 設定的排除規則。"
+
 msgid "The settings of the other plugin are not imported: first add the pages it keeps out of the cache to the exclusions in the YS CACHE settings."
 msgstr "不匯入那個外掛的設定：請先把它不快取的頁面加到 YS CACHE 設定的排除規則。"
 
@@ -2397,6 +2401,10 @@ msgstr "「%2$s」第 %1$d 行（%3$s）比對一般網址要花太久，設定�
 #. translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line.
 msgid "Line %1$d of “%2$s” (%3$s) would also exclude the front page, because the whole expression can match nothing. The settings were not saved. Remove the extra | or the ? at the end and save again. To exclude the front page, add a line with only /."
 msgstr "「%2$s」第 %1$d 行（%3$s）也會排除首頁，因為整個正規表示式可以什麼都不比對。設定沒有儲存。請拿掉多出來的 | 或最後的 ? 再儲存一次。要排除首頁時，另外加一行 /。"
+
+#. translators: %s: name of the active cache plugin, such as WP Super Cache.
+msgid "Deactivate %s"
+msgstr "停用 %s"
 
 #. translators: %s: name of the active cache plugin, such as WP Super Cache.
 msgid "Deactivate %s and use YS CACHE"

@@ -112,6 +112,9 @@ if ( PHP_SAPI === 'cli-server' && getenv( 'YS_CACHE_TEST_STORAGE' ) ) {
     function sanitize_text_field( $value ) { return trim( strip_tags( $value ) ); }
     function __( $message, $domain = '' ) { return $message; }
 
+    // 沒有在等別的頁面快取離開（那種網站見 tests/takeover.php、tests/activation.php）。
+    eval( 'namespace YangSheep\Cache\Admin; final class YSCacheTakeover { public static function waiting( array $settings ): bool { return false; } }' );
+
     $path = parse_url( $_SERVER['REQUEST_URI'], PHP_URL_PATH );
     // LiteSpeed Cache 的快取控制：伺服器預設存 300 秒，limitLiteSpeedTtl() 縮短時記下的秒數以 X-Fixture-Native-Ttl 回報。
     final class FixtureLiteSpeed {

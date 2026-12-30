@@ -282,6 +282,8 @@ namespace {
         public function esc_like($value) { return addcslashes($value, '_%\\'); }
         public function get_charset_collate() { return ''; }
 
+        public int $deletes = 0;
+
         public function get_var($statement)
         {
             [$query, $value] = $statement;
@@ -305,6 +307,7 @@ namespace {
         public function delete($table, $where): int
         {
             verify($table === 'wp_ys_cache_migration', 'migration state delete uses its own table');
+            $this->deletes++;
             unset($this->records[$where['record_name']]);
             return 1;
         }
@@ -936,6 +939,22 @@ namespace {
         $result = YSCacheImport::migrate();
         verify(!is_wp_error($result) && str_starts_with($cache_settings['exclude_paths'], "/existing/\n"), 'settings that can be read the second time keep the stored rules: ' . $source);
     }
+
+    // YS CACHE 用過之後才停用（YSCache::disable()）：先前沒有成功的匯入不再算數。還在還原的、成功的與別的紀錄都留著。
+    fixture();
+    YSCacheMigrationState::install();
+    foreach (['error' => true, 'restored' => true, 'restoring' => false, 'success' => false, 'idle' => false] as $state => $forgotten) {
+        $record = ['state' => $state, 'message' => 'x', 'warnings' => []];
+        YSCacheMigrationState::write('result', $record);
+        YSCacheMigrationState::write('other', ['kept' => true]);
+        YSCacheImport::forgetFailure();
+        verify(YSCacheImport::lastResult() === ($forgotten ? [] : $record) && YSCacheMigrationState::read('other') === ['kept' => true], 'only an import that did not succeed is forgotten: ' . $state);
+        YSCacheMigrationState::delete('result');
+        YSCacheMigrationState::delete('other');
+    }
+    $deletes = $wpdb->deletes;
+    YSCacheImport::forgetFailure();
+    verify($wpdb->deletes === $deletes, 'nothing to forget, nothing deleted (the table may not exist)');
 
     // 第一次安裝與重新啟用（YSCache::activate()，見 tests/activation.php）：沒有啟用中的 WP Rocket 或 FlyingPress 時才直接開啟快取；有的話交給自動移轉。
     // 停用中的 FlyingPress 不算（不會自動移轉，也不擋開啟）。

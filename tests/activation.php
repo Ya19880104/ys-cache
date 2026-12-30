@@ -27,6 +27,12 @@ namespace YangSheep\Cache\Migration {
         public static function findSourcePlugin(): string {
             return $GLOBALS['installed_source'] ?? '';
         }
+
+        /** 真的只忘掉沒有成功的那一種（tests/auto-import.php）。 */
+        public static function forgetFailure(): void {
+            $GLOBALS['forgotten'] = ( $GLOBALS['forgotten'] ?? 0 ) + 1;
+            $GLOBALS['last'] = [];
+        }
     }
 }
 
@@ -204,6 +210,9 @@ namespace {
     }
 
     function get_option( string $name, $default = false ) {
+        if ( isset( $GLOBALS['seen'][ 'pre_option_' . $name ] ) ) {
+            return $GLOBALS['seen'][ 'pre_option_' . $name ]( false );
+        }
         return $name === 'active_plugins' ? [ 'ys-cache/ys-cache.php', ...( $GLOBALS['others'] ?? [] ) ] : $default;
     }
 
@@ -220,7 +229,17 @@ namespace {
     }
 
     function wp_load_alloptions(): array {
-        return [ 'active_plugins' => serialize( get_option( 'active_plugins' ) ) ];
+        return [ 'active_plugins' => serialize( [ 'ys-cache/ys-cache.php', ...( $GLOBALS['others'] ?? [] ), ...( $GLOBALS['hidden'] ?? [] ) ] ) ];
+    }
+
+    function add_filter( string $hook, $callback, int $priority = 10, int $args = 1 ): bool {
+        $GLOBALS['seen'][ $hook ] = $callback;
+        return true;
+    }
+
+    function remove_filter( string $hook, $callback, int $priority = 10 ): bool {
+        unset( $GLOBALS['seen'][ $hook ] );
+        return true;
     }
 
     function maybe_unserialize( $value ) {
@@ -423,6 +442,32 @@ namespace {
         $GLOBALS['others'] = [];
         expect_same( [ [ true, true ], "/member/*\n/club", false ], [ $activate(), YSCache::settings()['exclude_paths'], array_key_exists( 'resume', $saved() ) ], 'Then it starts with the rules: ' . $label );
     }
+    // 改的不是排除規則：繼續等，但不算對排除規則做了決定。加過之後才算，之後再存別的設定也一樣。
+    $fresh( $w3 );
+    foreach ( [ [ [], true ], [ [ 'ttl_seconds' => 3600 ], true ], [ [ 'exclude_paths' => '' ], true ], [ [ 'exclude_agents' => 'My Reader' ], 'saved' ], [ [ 'ttl_seconds' => 1800 ], 'saved' ], [ [ 'exclude_agents' => '' ], 'saved' ] ] as [ $change, $expected ] ) {
+        expect_same( [ true, [ false, $expected ] ], [ YSCache::save( [ 'enabled' => true ] + $change ), [ $saved()['enabled'], $saved()['resume'] ] ], 'Saved while waiting: ' . json_encode( $change ) );
+    }
+    foreach ( [ 'exclude_paths' => '/member/*', 'exclude_cookies' => 'member_level' ] as $field => $rule ) {
+        $fresh( $w3 );
+        YSCache::save( [ 'enabled' => true, $field => $rule ] );
+        expect_same( 'saved', $saved()['resume'], 'An exclusion was added: ' . $field );
+    }
+    // Nginx 等伺服器快取管理 HTML 的網站也一樣等，不會在別的頁面快取旁邊存成開啟。
+    $fresh();
+    $nginx = [ 'providers' => [ 'nginx' => [ 'enabled' => true, 'rules_verified' => true ] ] ];
+    expect_same( true, YSCache::save( $nginx + [ 'enabled' => true ] ), 'Nginx manages the HTML' );
+    YSCache::disable();
+    $GLOBALS['others'] = $w3;
+    $activate();
+    expect_same( [ true, [ false, 'saved', '/member/*', true ] ], [ YSCache::save( [ 'enabled' => true, 'exclude_paths' => '/member/*' ] ), [ $saved()['enabled'], $saved()['resume'], $saved()['exclude_paths'], $saved()['providers']['nginx']['enabled'] ] ],
+        'A site whose HTML Nginx manages keeps waiting too' );
+    // 只在這位管理員的請求裡藏起來的快取外掛也算擋著：存檔不會讓它開始，也不會不再等。
+    $fresh( $w3 );
+    $GLOBALS['others'] = [];
+    $GLOBALS['hidden'] = $w3;
+    expect_same( [ true, [ false, true ] ], [ YSCache::save( [ 'enabled' => true, 'ttl_seconds' => 3600 ] ), [ $saved()['enabled'], $saved()['resume'] ] ], 'Another page cache is hidden from this administrator' );
+    $GLOBALS['hidden'] = [];
+
     $fresh( $w3 );
     expect_same( true, YSCache::save( [ 'enabled' => false, 'exclude_paths' => '/member/*' ] ), 'Saved with the switch off' );
     expect_same( [ false, false ], [ array_key_exists( 'resume', $saved() ), YSCache::save( [ 'enabled' => true ] ) ], 'It no longer waits, and another page cache keeps it from being turned on' );
@@ -442,6 +487,24 @@ namespace {
         $GLOBALS['installed_source'] = 'wp-rocket/wp-rocket.php';
         YSCache::disable();
         expect_same( [ true, true ], $activate(), 'A cache that was on before comes back: ' . $before );
+    }
+    // 快取用過之後才停用：先前沒有成功的匯入不再算數，不論之後由誰讓它開始（也包括停用另一個快取外掛之後的後台頁面）。
+    $GLOBALS['last'] = [ 'state' => 'error', 'message' => 'x' ];
+    $GLOBALS['forgotten'] = 0;
+    $fresh();
+    YSCache::disable();
+    expect_same( [ 0, 'error' ], [ $GLOBALS['forgotten'], $GLOBALS['last']['state'] ], 'A cache that never started has not replaced the exclusions' );
+    YSCache::save( [ 'enabled' => true ] );
+    YSCache::disable();
+    expect_same( [ 1, [] ], [ $GLOBALS['forgotten'], $GLOBALS['last'] ], 'A cache that was on does not need the old import any more' );
+    // 等著接手時存過別的設定，再停用、啟用 YS CACHE：仍然少了排除規則，不開始。加過排除規則就開始。
+    foreach ( [ [ [ 'ttl_seconds' => 3600 ], false ], [ [ 'exclude_paths' => '/member/*' ], true ] ] as [ $change, $starts ] ) {
+        $GLOBALS['last'] = [ 'state' => 'error', 'message' => 'x' ];
+        $fresh( [ 'wp-rocket/wp-rocket.php' ] );
+        expect_same( true, YSCache::save( [ 'enabled' => true ] + $change ), 'Saved next to WP Rocket' );
+        YSCache::disable();
+        $GLOBALS['others'] = [];
+        expect_same( [ $starts, $starts ], $activate(), 'Activated again after WP Rocket was deactivated, saved: ' . json_encode( $change ) );
     }
     $GLOBALS['installed_source'] = '';
     $GLOBALS['last'] = [];

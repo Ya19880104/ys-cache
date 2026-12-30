@@ -137,6 +137,8 @@ $wpdb = new class {
     public function query( $query ) { return 0; }
 };
 
+// 沒有在等別的頁面快取離開（那種網站見 tests/takeover.php、tests/activation.php）。
+eval( 'namespace YangSheep\Cache\Admin; final class YSCacheTakeover { public static function waiting( array $settings ): bool { return false; } }' );
 foreach ( [
     'Database/YSCacheSettingsRepo', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore',
     'YSCacheEnhancePurge', 'YSCachePreload', 'YSCachePreloadRules', 'YSCacheProviders', 'YSCacheSitemaps',

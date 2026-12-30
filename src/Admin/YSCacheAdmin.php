@@ -75,7 +75,7 @@ final class YSCacheAdmin {
                 . '</p></div></div>';
             return;
         }
-        $blocking = YSCache::blockingCache();
+        $blocking = YSCacheTakeover::waiting( $settings ) ? YSCacheTakeover::blocking( $settings ) : YSCache::blockingCache();
         $providers = $settings['providers'];
         $delegated = YSCache::delegatesToCloud( $settings );
         $liteSpeed = YSCacheLiteSpeed::status();
@@ -264,11 +264,13 @@ final class YSCacheAdmin {
         $enhanceChanged = $candidate['enhance'] !== array_diff_key( $beforeEnhance, [ 'auto_purge' => true ] );
         // 另一個頁面快取在運作時，只擋下這次存檔要開啟的快取（與 YSCache::save() 相同）：已經開著時照常儲存其他設定（例如排除規則），
         // drop-in 由 YSCache::save() 卸下。例如 SiteGround 網站在主機開啟動態快取後，不必先關掉 YS CACHE 才能改設定。
-        // 裝上之後還在等著接手的也照常儲存（例如先加上排除規則），那個頁面快取不在了才開始。
-        $blocking = YSCache::blockingCache( $candidateSettings );
+        // 裝上之後還在等著接手的也照常儲存（例如先加上排除規則），那個頁面快取不在了才開始；這次存檔要開啟伺服器快取時仍然擋下。
+        $waits = YSCacheTakeover::waiting( $before );
+        $blocking = $waits ? YSCacheTakeover::blocking( $candidateSettings ) : YSCache::blockingCache( $candidateSettings );
         $enablingLocal = YSCache::usesLocalHtml( [ 'enabled' => ! empty( $settings['enabled'] ), 'providers' => $candidate ] ) && ! YSCache::usesLocalHtml( $before );
-        $enabling = ( ! empty( $settings['enabled'] ) && empty( $before['enabled'] ) ) || $enablingLocal || ( $delegated && ! $wasDelegated ) || $enablingLiteSpeed || $enablingNginx;
-        $waiting = $enablingLocal && $blocking !== '' && YSCacheTakeover::waiting( $before );
+        $enablingServer = ( $delegated && ! $wasDelegated ) || $enablingLiteSpeed || $enablingNginx;
+        $enabling = ( ! empty( $settings['enabled'] ) && empty( $before['enabled'] ) ) || $enablingLocal || $enablingServer;
+        $waiting = $waits && ! empty( $settings['enabled'] ) && $blocking !== '' && ! $enablingServer;
         if ( $enabling && $blocking !== '' && ! $waiting ) {
             wp_send_json_error( [ 'message' => YSCache::blockingNotice( $blocking ) ], 409 );
         }
@@ -341,7 +343,8 @@ final class YSCacheAdmin {
                 $results = array_merge( $results, YSCacheProviders::purge( $candidate, 'enhance' ) );
             }
         }
-        $messages = $waiting ? [ __( 'Settings saved.', 'ys-cache' ), YSCache::blockingNotice( $blocking ), YSCacheTakeover::starts( $blocking ) ]
+        $waitingText = $waiting ? self::sentences( [ YSCache::blockingNotice( $blocking ), YSCacheTakeover::next( $blocking, $saved ) ] ) : '';
+        $messages = $waiting ? [ __( 'Settings saved.', 'ys-cache' ), $waitingText ]
             : [ $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' ) : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ) ];
         // 開啟提前快取時一併在 wp-config.php 開啟 WP_CACHE（AJAX 請求不經過 YSCacheWpConfig::maintain()）。
         $wpConfig = YSCacheWpConfig::ensure( $saved );
@@ -375,6 +378,7 @@ final class YSCacheAdmin {
             'litespeed_enabled' => $usesLiteSpeed,
             'local_enabled' => YSCache::usesLocalHtml( $saved ),
             'waiting' => $waiting,
+            'waiting_text' => $waitingText,
             'enhance_enabled' => ! empty( $candidate['enhance']['enabled'] ),
             'has_enhance_connection' => YSCacheProviders::enhanceConnection( $candidate['enhance'] ) !== null,
             'results' => $results,

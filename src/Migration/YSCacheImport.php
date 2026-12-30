@@ -111,6 +111,14 @@ final class YSCacheImport
         return YSCacheMigrationState::read('result');
     }
 
+    /** YS CACHE 用過之後才停用（YSCache::disable()）：先前沒有成功的匯入不再算數，之後可以自己接手。還在還原的不動。 */
+    public static function forgetFailure(): void
+    {
+        if (in_array(self::lastResult()['state'] ?? '', ['error', 'restored'], true)) {
+            YSCacheMigrationState::delete('result');
+        }
+    }
+
     public static function pending(): bool
     {
         return (bool) YSCacheMigrationState::read('restore') || (bool) get_option(self::LEGACY_RESTORE);

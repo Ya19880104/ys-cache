@@ -342,6 +342,7 @@
             status.textContent = data.message;
             const owner = admin.querySelector('[data-cache-owner]');
             const ownership = data.delegated ? 'external' : data.nginx_enabled ? 'nginx' : data.litespeed_enabled ? 'litespeed' : data.local_enabled ? 'local' : data.waiting ? 'waiting' : 'disabled';
+            if (data.waiting) owner.dataset.waiting = data.waiting_text;
             owner.textContent = owner.dataset[ownership];
             admin.dataset.hasEnhance = data.has_enhance_connection ? '1' : '0';
             admin.dataset.enhanceEnabled = data.enhance_enabled ? '1' : '0';

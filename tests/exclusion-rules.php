@@ -57,6 +57,8 @@ $wpdb = new class {
 
 eval( 'namespace YangSheep\Cache; final class YSCacheStorage { public static function __callStatic( $name, $arguments ) { return $name === "directory" ? "" : false; } }' );
 eval( 'namespace YangSheep\Ecommerce\Handlers; final class YSCartHandler { public static function get_instance(): self { return new self(); } public function peek_cart_count(): int { return $GLOBALS["cart_items"]; } }' );
+// 沒有在等別的頁面快取離開（那種網站見 tests/takeover.php、tests/activation.php）。
+eval( 'namespace YangSheep\Cache\Admin; final class YSCacheTakeover { public static function waiting( array $settings ): bool { return false; } }' );
 foreach ( [ 'Database/YSCacheSettingsRepo', 'YSCacheAssetOptimization', 'YSCacheEarly', 'YSCacheEarlyRequest', 'YSCacheEarlyStore', 'YSCacheEmptyCart', 'YSCacheIntegrations', 'YSCacheEnhancePurge', 'YSCachePreload',
     'YSCachePreloadToken', 'YSCachePreloadRules', 'YSCachePrefetch', 'YSCacheProviders', 'YSCacheSitemaps', 'YSCacheWpConfig', 'YSCacheUpkeep', 'YSCache', 'Migration/YSCacheImportSettings' ] as $file ) {
     require_once dirname( __DIR__ ) . '/src/' . $file . '.php';
