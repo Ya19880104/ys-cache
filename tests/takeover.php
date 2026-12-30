@@ -61,8 +61,16 @@ namespace YangSheep\Cache {
             if ( $GLOBALS['blocking'] === 'throws' ) {
                 throw new \Error( 'x' );
             }
-            return $GLOBALS['blocking'] ?? ( in_array( 'wp-fastest-cache/wpFastestCache.php', get_option( 'active_plugins' ), true ) ? 'wp-fastest-cache'
-                : ( is_file( FILE ) && ! YSCacheEarly::owned() ? 'advanced-cache.php' : '' ) );
+            if ( isset( $GLOBALS['blocking'] ) ) {
+                return $GLOBALS['blocking'];
+            }
+            // 和真正的一樣：啟用清單裡的第一個，沒有時才看檔案。
+            foreach ( get_option( 'active_plugins' ) as $file ) {
+                if ( in_array( explode( '/', $file )[0], $GLOBALS['caches'], true ) ) {
+                    return explode( '/', $file )[0];
+                }
+            }
+            return is_file( FILE ) && ! YSCacheEarly::owned() ? 'advanced-cache.php' : '';
         }
 
         public static function usesLocalHtml( array $settings ): bool {
@@ -113,6 +121,7 @@ namespace {
     const FILE = WP_CONTENT_DIR . '/advanced-cache.php';
     const LEFT = "<?php\ndefine( 'BREEZE_ADVANCED_CACHE', true );\n";
     const OWN = "<?php\n// <script>company</script> page cache\n";
+    const ROCKET = "<?php\nuse WP_Rocket\\Buffer\\Cache;\ndefine( 'WP_ROCKET_ADVANCED_CACHE', true );\n";
     mkdir( ABSPATH . 'wp-admin/includes', 0700, true );
     mkdir( WP_CONTENT_DIR, 0700, true );
     touch( ABSPATH . 'wp-admin/includes/plugin.php' );
@@ -161,13 +170,15 @@ namespace {
         if ( is_array( $callback ) ) {
             return add_action( $hook, $callback, $priority, $accepted );
         }
-        $GLOBALS['filters'][ $hook ] = $callback;
+        $GLOBALS['filters'][ $hook ][] = $callback;
         return true;
     }
 
     function remove_filter( string $hook, $callback, int $priority = 10 ): bool {
-        $same = ( $GLOBALS['filters'][ $hook ] ?? null ) === $callback;
-        unset( $GLOBALS['filters'][ $hook ] );
+        $left = array_filter( $GLOBALS['filters'][ $hook ] ?? [], static fn ( $added ): bool => $added !== $callback );
+        $same = count( $left ) < count( $GLOBALS['filters'][ $hook ] ?? [] );
+        $GLOBALS['filters'][ $hook ] = $left;
+        $GLOBALS['filters'] = array_filter( $GLOBALS['filters'] );
         return $same;
     }
 
@@ -210,13 +221,14 @@ namespace {
 
     function get_option( string $name, $default = false ) {
         if ( isset( $GLOBALS['filters'][ 'pre_option_' . $name ] ) ) {
-            return $GLOBALS['filters'][ 'pre_option_' . $name ]( false );
+            return end( $GLOBALS['filters'][ 'pre_option_' . $name ] )( false );
         }
         return [ 'active_plugins' => $GLOBALS['active'] ?? [], 'date_format' => 'Y-m-d', 'time_format' => 'H:i' ][ $name ] ?? $default;
     }
 
     function get_plugins(): array {
-        return [ 'wp-rocket/wp-rocket.php' => [ 'Name' => 'WP Rocket' ], 'breeze/breeze.php' => [ 'Name' => 'Breeze' ] ];
+        return [ 'wp-rocket/wp-rocket.php' => [ 'Name' => 'WP Rocket' ], 'breeze/breeze.php' => [ 'Name' => 'Breeze' ], 'wp-super-cache/wp-cache.php' => [ 'Name' => 'WP Super Cache' ],
+            'wp-rocket-stable/wp-rocket.php' => [ 'Name' => 'WP Rocket' ] ];
     }
 
     function get_mu_plugins(): array {
@@ -318,7 +330,7 @@ namespace {
         is_file( FILE ) && unlink( FILE );
         $code === null || file_put_contents( FILE, $code );
         $defaults = [ 'settings' => [ 'enabled' => true ], 'stored' => true, 'source' => '', 'pending' => false, 'last' => [], 'can' => [ 'manage_options', 'activate_plugins' ],
-            'multisite' => false, 'ajax' => false, 'cron' => false, 'active' => [], 'transients' => [], 'screen' => 'plugins', 'can_enable' => true, 'log' => [], 'scripts' => [], 'blocking' => null, 'stored_reads' => 0, 'may_deactivate' => true,
+            'multisite' => false, 'ajax' => false, 'cron' => false, 'active' => [], 'transients' => [], 'screen' => 'plugins', 'can_enable' => true, 'log' => [], 'scripts' => [], 'blocking' => null, 'caches' => [ 'wp-fastest-cache' ], 'stored_reads' => 0, 'may_deactivate' => true,
             'installed_source' => '', 'fresh' => false, 'stored_active' => null, 'filters' => [], 'lives' => [], 'transient_reads' => 0, 'source_reads' => 0, 'pagenow' => 'plugins.php' ];
         foreach ( array_replace( $defaults, $state ) as $name => $value ) {
             $GLOBALS[ $name ] = $value;
@@ -434,18 +446,35 @@ namespace {
         expect_same( true, str_contains( shown(), 'The settings of the previous cache plugin were never imported' ), 'and what is missing is said' );
         expect_same( [ false, [] ], $maintained( null, [ 'blocking' => 'breeze', 'active' => [ 'breeze/breeze.php' ] ] + $refused ), 'Yet another page cache' );
         $html = shown();
-        foreach ( [ '<p>breeze caches the pages.</p><p>YS CACHE will not start on its own, because the settings of WP Rocket were not imported. Deactivate the active cache plugin first and then import them, or add the pages that WP Rocket kept out of the cache to the exclusions in the YS CACHE settings.',
+        foreach ( [ '<p>breeze caches the pages.</p><p>YS CACHE will not start on its own, because the settings of WP Rocket were not imported. Deactivate Breeze first and then import them, or add the pages that WP Rocket kept out of the cache to the exclusions in the YS CACHE settings.',
             '>Deactivate Breeze</a>' ] as $part ) {
             expect_same( true, str_contains( $html, $part ), 'comes first, without promising to start: ' . $part . "\n" . $html );
         }
         expect_same( [ false, false ], [ str_contains( $html, 'takes over on its own' ), str_contains( $html, 'and use YS CACHE' ) ], 'It would not start by itself' );
         expect_same( 'YS CACHE takes over on its own once that plugin is deactivated.', Takeover::next( 'breeze', [ 'enabled' => false, 'resume' => 'saved' ] ), 'Exclusions were added' );
-        // 設定頁、存檔的回應、提示與網站健康狀態都說這一句。別的快取擋著時匯入不了，先請他關掉；擋著的就是 WP Rocket 時，匯入會停用它。
-        foreach ( [ 'wp-rocket' => 'Import them, or add', '' => 'Import them, or add', 'breeze' => 'Deactivate the active cache plugin first and then import them, or add', 'advanced-cache.php' => 'Turn off the other page cache first and then import them, or add',
-            'sg-cachepress' => 'Turn off the other page cache first and then import them, or add' ] as $other => $order ) {
-            expect_same( 'YS CACHE will not start on its own, because the settings of WP Rocket were not imported. ' . $order . ' the pages that WP Rocket kept out of the cache to the exclusions in the YS CACHE settings.',
-                Takeover::next( $other, $GLOBALS['settings'] ), 'What to do first while this is in the way: ' . $other );
+        // 設定頁、存檔的回應、提示與網站健康狀態都說這一句。匯入會停用 WP Rocket 自己；它停用之後還有別的快取擋著的話，先請他關掉那一個。
+        $import = 'Import them';
+        $off = 'Turn off the other page cache first and then import them';
+        $rocket = 'wp-rocket/wp-rocket.php';
+        foreach ( [
+            'nothing'                              => [ [], null, $import ],
+            'WP Rocket itself'                     => [ [ $rocket ], null, $import ],
+            'another plugin'                       => [ [ 'breeze/breeze.php' ], null, 'Deactivate Breeze first and then import them' ],
+            'another plugin and WP Rocket'         => [ [ 'breeze/breeze.php', $rocket ], null, 'Deactivate Breeze first and then import them' ],
+            'WP Rocket and another plugin'         => [ [ $rocket, 'wp-super-cache/wp-cache.php' ], null, 'Deactivate WP Super Cache first and then import them' ],
+            'a hosting plugin'                     => [ [ 'sg-cachepress/sg-cachepress.php' ], null, $off ],
+            'WP Rocket and a hosting plugin'       => [ [ $rocket, 'sg-cachepress/sg-cachepress.php' ], null, $off ],
+            'a file nobody knows'                  => [ [], OWN, $off ],
+            'WP Rocket and its file'               => [ [ $rocket ], ROCKET, $import ],
+            'WP Rocket in another folder, its file' => [ [ 'wp-rocket-stable/wp-rocket.php' ], ROCKET, $import ],
+        ] as $name => [ $plugins, $file, $order ] ) {
+            site( $file, [ 'active' => $plugins, 'installed_source' => in_array( 'wp-rocket-stable/wp-rocket.php', $plugins, true ) ? 'wp-rocket-stable/wp-rocket.php' : $rocket,
+                'caches' => [ 'breeze', 'wp-rocket', 'wp-super-cache', 'sg-cachepress' ] ] + $refused );
+            expect_same( [ 'YS CACHE will not start on its own, because the settings of WP Rocket were not imported. ' . $order . ', or add the pages that WP Rocket kept out of the cache to the exclusions in the YS CACHE settings.', [], $plugins ],
+                [ Takeover::next( Takeover::blocking( $GLOBALS['settings'] ), $GLOBALS['settings'] ), $GLOBALS['filters'], get_option( 'active_plugins' ) ], 'What to do first while this is in the way: ' . $name );
         }
+        site( null, [ 'active' => [ $rocket ], 'stored_active' => serialize( [ $rocket, 'breeze/breeze.php' ] ), 'installed_source' => $rocket, 'caches' => [ 'breeze', 'wp-rocket' ] ] + $refused );
+        expect_same( [ 'breeze', [], [ $rocket ] ], [ Takeover::others( $rocket, $GLOBALS['settings'] ), $GLOBALS['filters'], get_option( 'active_plugins' ) ], 'Another cache that a tool hides in this session only' );
     }
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php' ] ), 'WP Rocket is only installed, nobody tried to import it' );
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => 'idle' ] ] ), 'An attempt without a source plugin' );
@@ -478,6 +507,10 @@ namespace {
         'was on, import rolled back' => [ $resume + [ 'last' => [ 'state' => 'restored' ] ], true ],
         'was on'                     => [ $resume, false ],
         'was on, import worked'      => [ $resume + [ 'last' => [ 'state' => 'success' ] ], false ],
+        // 切換沒有成功、還沒還原：WP Rocket 停用了，它的排除規則還沒有接手。沒有寫下結果的是請求中途斷了。
+        'was on, not rolled back'    => [ $resume + [ 'last' => [ 'state' => 'restoring' ], 'pending' => true ], true ],
+        'was on, import cut off'     => [ $resume + [ 'pending' => true ], true ],
+        'added, not rolled back'     => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ], 'pending' => true ], false ],
         'exclusions added'           => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ] ] + $failed, false ],
         'on'                         => [ $failed, false ],
         'off on purpose'             => [ [ 'settings' => [ 'enabled' => false ] ] + $failed, false ],

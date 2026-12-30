@@ -118,7 +118,7 @@ foreach ( [ [ '/shop/(?!sale/).+', '/shop/sale/', '/shop/hats/' ], [ '/blog/(?!p
     [ '/private/(?#ends with $).*$', '/about/', '/private/x/' ], [ '^/private(?#costs $5)/.+', '/about/', '/private/x/' ], [ '^\Q/a$b\E$', '/a/', '/a$b/' ], [ '/a\c$.*', '/about/', '/ad/x/' ],
     [ '/private(*MARK:$)/.*', '/about/', '/private/x/' ], [ '/private/(?C$a$).*', '/about/', '/private/x/' ],
     // 後面真正的結尾照樣算。
-    [ '^/private(?#costs $5)$', '/about/', '/private/' ], [ '^/a\c$b$', '/a/', '/adb/' ], [ '^/private(*MARK:$)$', '/about/', '/private/' ] ] as [ $source, $kept, $listed ] ) {
+    [ '^/private/[' . str_repeat( 'ab', 4500 ) . ']+$', '/about/', '/private/ab/' ], [ '^/private(?#costs $5)$', '/about/', '/private/' ], [ '^/a\c$b$', '/a/', '/adb/' ], [ '^/private(*MARK:$)$', '/about/', '/private/' ] ] as [ $source, $kept, $listed ] ) {
     expect_same( [ [ false, false, false ], [ true, true, true ] ], [ excludes( 'regex:' . $source, $kept ), excludes( 'regex:' . $source, $listed ) ], $source . ' on ' . $kept . ' and ' . $listed );
 }
 // 例外寫成 (?!sale$)、網址以斜線結尾時，那一頁仍然排除，和 WP Rocket 相同：說明書寫明例外的斜線要寫成可有可無。

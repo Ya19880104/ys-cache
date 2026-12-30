@@ -45,7 +45,7 @@ final class YSCacheDropin {
     /**
      * status：none（沒有檔案）、empty（空檔案）、ours（YS CACHE 的）、link（符號連結，例如主機商放的）、unreadable（讀不到，或不是檔案）、
      * active（plugin 這個啟用中的外掛的）、leftover（plugin 留下的，那個外掛已經不在用）、unknown（認不得）。
-     * 後面幾種另外有大小、修改時間、整個檔案的 sha256 與開頭幾行。$gone 是這個請求剛停用的外掛檔：它的程式已經載入，不能算還在用。
+     * 後面幾種另外有大小、修改時間、整個檔案的 sha256 與開頭幾行。$gone 是這個請求剛停用、或接著要停用的外掛檔：啟用清單裡有它、它的程式已經載入，都不算還在用。
      *
      * @return array{status:string,plugin:string,size:int,modified:int,hash:string,lines:string}
      */
@@ -121,7 +121,7 @@ final class YSCacheDropin {
 
     /** [ active、leftover 或 unknown, 外掛的名稱 ]。 */
     private static function owner( string $code, string $gone ): array {
-        $listed = self::listed();
+        $listed = array_diff( self::listed(), [ $gone ] );
         foreach ( self::KNOWN as $label => [ $folders, $marks ] ) {
             foreach ( $marks as $mark ) {
                 if ( ! str_contains( $code, $mark ) ) {

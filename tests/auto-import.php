@@ -1,5 +1,17 @@
 <?php
 
+namespace YangSheep\Cache\Admin {
+    /** 測試替身：來源外掛停用之後還擋著的頁面快取（$GLOBALS['other']），見 tests/takeover.php。 */
+    final class YSCacheTakeover
+    {
+        public static function others(string $source, array $settings): string
+        {
+            $GLOBALS['asked'] = [$source, $settings['ttl_seconds'] ?? null];
+            return $GLOBALS['other'] ?? '';
+        }
+    }
+}
+
 namespace YangSheep\Cache {
     final class YSCache
     {
@@ -554,7 +566,7 @@ namespace {
     $result = YSCacheImport::restore();
     verify(is_array($result) && is_plugin_active(SOURCE_PLUGIN_FILE) && !YSCacheImport::pending(), 'authorized manual restore finishes when conflict clears');
 
-    // 另一個頁面快取讓 YS CACHE 無法開啟（例如 SiteGround 主機的動態快取）：訊息指名它，網站管理員知道為什麼還原。
+    // 切換到一半才出現的頁面快取（例如同時有人開啟 SiteGround 主機的動態快取）：還原，訊息指名它。
     fixture();
     $can_enable = false;
     $GLOBALS['blocking'] = 'sg-cachepress';
@@ -566,17 +578,29 @@ namespace {
     do_action(RECOVERY_EVENT);
     verify(!YSCacheImport::pending() && is_plugin_active(SOURCE_PLUGIN_FILE), 'the blocked switch is rolled back');
 
-    // WP Rocket 已經停用、擋著的是別的快取：匯入不會停用它。直接說明是哪一個，沒有東西要還原。
+    // WP Rocket 停用之後還有別的快取擋著：切換不會成功。直接說明是哪一個，不必停用 WP Rocket 再還原，也沒有東西要還原。
+    foreach (['WP Rocket is active' => [SOURCE_PLUGIN_FILE, CORE_FILE], 'WP Rocket is inactive' => [CORE_FILE]] as $label => $plugins) {
+        fixture();
+        $active = $plugins;
+        $GLOBALS['other'] = 'sg-cachepress';
+        $result = YSCacheImport::migrate();
+        unset($GLOBALS['other']);
+        verify(is_wp_error($result) && $result->code === 'blocked' && $result->message === 'Dynamic Caching in SiteGround Speed Optimizer is on (sg-cachepress).', 'an import that cannot switch says which page cache is in the way: ' . $label);
+        verify($asked === [SOURCE_PLUGIN_FILE, 36000], 'the question is asked with the imported settings: ' . $label);
+        verify(!$events && !$cron && $active === $plugins && !YSCacheImport::pending() && YSCacheImport::lastResult()['state'] === 'error' && str_contains(YSCacheImport::lastResult()['message'], 'sg-cachepress'),
+            'nothing was changed, so nothing is rolled back and the reason stays: ' . $label);
+        // 它走了之後，同一個匯入就能完成。WP Rocket 留下的 advanced-cache.php 不擋路。
+        $result = YSCacheImport::migrate();
+        verify(is_array($result) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE) && (string) @file_get_contents(ABSPATH . 'advanced-cache.php') === '', 'the same import works once the other page cache is gone: ' . $label);
+    }
+    // 檔案能不能留給 WP Rocket 自己刪，前面已經看過（canDeactivate()）。WP Rocket 停用了，認不得的檔案就擋著。
+    fixture();
+    $GLOBALS['other'] = 'advanced-cache.php';
+    verify(is_array(YSCacheImport::migrate()) && $cache_settings['enabled'], 'the file of the active WP Rocket is not in the way');
     fixture();
     $active = [CORE_FILE];
-    $GLOBALS['blocking'] = 'breeze';
-    $result = YSCacheImport::migrate();
-    unset($GLOBALS['blocking']);
-    verify(is_wp_error($result) && $result->code === 'blocked' && $result->message === 'Dynamic Caching in SiteGround Speed Optimizer is on (breeze).', 'an import that cannot switch says which page cache is in the way');
-    verify(!$events && !$cron && !YSCacheImport::pending() && YSCacheImport::lastResult()['state'] === 'error', 'nothing was changed, so nothing is rolled back');
-    // 它走了之後，同一個匯入就能完成。WP Rocket 留下的 advanced-cache.php 不擋路。
-    $result = YSCacheImport::migrate();
-    verify(is_array($result) && $cache_settings['enabled'] && !is_file(ABSPATH . 'advanced-cache.php'), 'the same import works once the other page cache is gone');
+    verify(YSCacheImport::migrate()->code === 'blocked' && !$events, 'a file nobody knows is');
+    unset($GLOBALS['other']);
 
     fixture();
     $can_enable = false;

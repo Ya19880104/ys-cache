@@ -293,6 +293,9 @@ namespace {
     expect_same( [ 'active', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'A cache plugin that a must-use plugin loads' );
     // 接手時剛剛才停用的外掛，這個請求裡已經載入過：它不算。
     expect_same( [ 'leftover', true, false ], [ Dropin::inspect( 'hyper-cache/plugin.php' )['status'], Dropin::clearLeftover( 'hyper-cache/plugin.php' ), is_file( FILE ) ], 'The plugin that was deactivated a moment ago' );
+    // 接手之前先問（Admin\YSCacheTakeover::others()）：接著要停用的外掛還在啟用清單裡，也不算。別的外掛照舊算。
+    site( $files['WP Rocket'][0], [ 'wp-rocket/wp-rocket.php', 'surge/surge.php' ] );
+    expect_same( [ 'leftover', 'active', 'active' ], [ Dropin::inspect( 'wp-rocket/wp-rocket.php' )['status'], Dropin::inspect( 'surge/surge.php' )['status'], Dropin::inspect()['status'] ], 'The plugin that is about to be deactivated' );
 
     echo "Drop-in ownership tests passed.\n";
 }

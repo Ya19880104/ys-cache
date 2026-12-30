@@ -132,9 +132,10 @@ final class YSCacheTakeover {
     /**
      * 頁面也不交給 Nginx、YS CLOUD、LiteSpeed 或 CDN（YSCache::standsAside()）：它們不看快取的開關，少了的排除規則一樣會讓不該存的頁面
      * 存進去。只看存過設定的網站：第一次安裝時還沒有設定這些。每次產生頁面都會問，所以不讀外掛資料夾；來源外掛刪除後由 maintain() 開始。
+     * 切換沒有成功、還在等還原時（YSCacheImport::pending()）來源外掛已經停用，也一樣。
      */
     public static function holds( array $settings ): bool {
-        return ! empty( $settings['resume'] ) && self::rulesMissing( $settings );
+        return ! empty( $settings['resume'] ) && $settings['resume'] !== 'saved' && self::waiting( $settings ) && ( self::importFailed() || YSCacheImport::pending() );
     }
 
     /** 少了排除規則，那個外掛還裝著：可以再匯入一次，所以不自己開始，由網站管理員決定。 */
@@ -180,6 +181,24 @@ final class YSCacheTakeover {
         }
         $plugin = get_transient( self::UPDATING );
         return is_string( $plugin ) && $plugin !== '' && ! is_plugin_active( $plugin );
+    }
+
+    /**
+     * 匯入會停用來源外掛（$source）：它停用之後還擋著的頁面快取，沒有時是空的。YSCache::blockingCache() 只回傳找到的第一個，常常就是來源
+     * 外掛自己，所以請它看沒有來源外掛的清單。來源外掛自己的 advanced-cache.php 會跟著它走，不算。
+     */
+    public static function others( string $source, array $settings ): string {
+        $restore = self::seeHiddenPlugins();
+        $rest = array_values( array_diff( array_filter( (array) get_option( 'active_plugins', [] ), 'is_string' ), [ $source ] ) );
+        $without = static fn (): array => $rest;
+        add_filter( 'pre_option_active_plugins', $without, PHP_INT_MAX );
+        try {
+            $other = YSCache::blockingCache( $settings );
+            return $other === 'advanced-cache.php' && YSCacheDropin::inspect( $source )['status'] === 'leftover' ? '' : $other;
+        } finally {
+            remove_filter( 'pre_option_active_plugins', $without, PHP_INT_MAX );
+            $restore();
+        }
     }
 
     /**
@@ -270,23 +289,26 @@ final class YSCacheTakeover {
 
     /**
      * 同上，但少了排除規則、不會自己開始的網站（undecided()）說明要做什麼。設定頁、存檔之後、提示與網站健康狀態都說這一句。
-     * 匯入會停用來源外掛自己，不會停用別的快取：擋著的是別的時，先請網站管理員關掉它。
+     * 匯入會停用來源外掛自己，不會停用別的快取：還有別的擋著時（others()），先請網站管理員關掉它。
      */
     public static function next( string $blocking, array $settings ): string {
         if ( ! self::undecided( $settings ) ) {
             return self::starts( $blocking );
         }
-        if ( in_array( $blocking, [ '', explode( '/', YSCacheImport::findSourcePlugin() )[0] ], true ) ) {
+        $other = self::others( YSCacheImport::findSourcePlugin(), $settings );
+        if ( $other === '' ) {
             /* translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
             $sentence = __( 'YS CACHE will not start on its own, because the settings of %1$s were not imported. Import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
-        } elseif ( in_array( $blocking, self::TURNED_OFF, true ) ) {
+        } elseif ( in_array( $other, self::TURNED_OFF, true ) ) {
             /* translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
             $sentence = __( 'YS CACHE will not start on its own, because the settings of %1$s were not imported. Turn off the other page cache first and then import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
         } else {
-            /* translators: %1$s: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress. */
-            $sentence = __( 'YS CACHE will not start on its own, because the settings of %1$s were not imported. Deactivate the active cache plugin first and then import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
+            /* translators: 1: name of the cache plugin whose settings could not be imported, WP Rocket or FlyingPress, 2: name of another cache plugin that is active. */
+            $sentence = __( 'YS CACHE will not start on its own, because the settings of %1$s were not imported. Deactivate %2$s first and then import them, or add the pages that %1$s kept out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
         }
-        return sprintf( $sentence, self::sourceName() );
+        $names = array_map( static fn ( string $file ): string => explode( '/', $file )[0], array_keys( get_plugins() ) );
+        $named = array_search( $other, $names, true );
+        return sprintf( $sentence, self::sourceName(), $named === false ? $other : (string) ( array_values( get_plugins() )[ $named ]['Name'] ?? $other ) );
     }
 
     /**

@@ -669,7 +669,7 @@ final class YSCacheEarlyRequest {
         if ( ! str_contains( $source, '$' ) && stripos( $source, '\z' ) === false ) {
             return $source;
         }
-        return (string) preg_replace_callback( '~\\\\Q.*?(?:\\\\E|\z)|\\\\c.|\(\?#[^)]*\)|\(\*[^)]*\)|\\\\[^zZ]|\[\^?\]?(?:\\\\.|\[:\^?\w+:\]|[^\]\\\\])*\]|(\$|\\\\[zZ])~s', static fn ( array $found ): string => isset( $found[1] ) ? '(?=/?\z)' : $found[0], $source );
+        return (string) preg_replace_callback( '~\\\\Q.*?(?:\\\\E|\z)|\\\\c.|\(\?#[^)]*\)|\(\*[^)]*\)|\\\\[^zZ]|\[\^?\]?(?:\\\\.|\[:\^?\w+:\]|\[|[^\]\\\\[]++)*\]|(\$|\\\\[zZ])~s', static fn ( array $found ): string => isset( $found[1] ) ? '(?=/?\z)' : $found[0], $source );
     }
 
     /** User-Agent 含有清單裡的文字（不分大小寫），或符合 regex: 開頭的規則。 */

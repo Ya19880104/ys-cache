@@ -4,6 +4,7 @@ namespace YangSheep\Cache\Migration;
 
 use Throwable;
 use WP_Error;
+use YangSheep\Cache\Admin\YSCacheTakeover;
 use YangSheep\Cache\YSCache;
 use YangSheep\Cache\YSCacheCatchUp;
 use YangSheep\Cache\YSCacheCdnDiscovery;
@@ -333,14 +334,6 @@ final class YSCacheImport
                 ? sprintf(__('wp-content/advanced-cache.php belongs to %s, which is active too, so nothing was changed. Keep only one page cache active, then try again.', 'ys-cache'), $found['plugin'])
                 : __('YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php, so nothing was changed. You can look at the file and delete it in the YS CACHE settings.', 'ys-cache'));
         }
-        // 來源外掛已經停用：擋著的是別的頁面快取，匯入不會停用它。先說是哪一個，不必還原什麼。
-        if (!$active) {
-            YSCacheDropin::clearLeftover();
-            $blocking = YSCache::blockingCache();
-            if ($blocking !== '') {
-                return new WP_Error('blocked', YSCache::blockingNotice($blocking));
-            }
-        }
 
         $source = get_option($kind === 'flyingpress' ? self::SOURCES['FlyingPress'][1] : self::SOURCES['WP Rocket'][1]);
         if (!is_array($source) || !$source) {
@@ -365,6 +358,15 @@ final class YSCacheImport
         }
         if ($migration['oversized']) {
             return self::oversized($migration['oversized'], $kind);
+        }
+        // 來源外掛停用之後還有別的頁面快取擋著：切換不會成功。先說是哪一個，不必停用了再還原。來源外掛還在運作時，advanced-cache.php
+        // 前面已經看過；停用了還留著的檔案，沒有人用就先刪掉。
+        if (!$active) {
+            YSCacheDropin::clearLeftover();
+        }
+        $blocking = YSCacheTakeover::others($sourcePlugin, $migration['settings']);
+        if ($blocking !== '' && !($active && $blocking === 'advanced-cache.php')) {
+            return new WP_Error('blocked', YSCache::blockingNotice($blocking));
         }
         // rocket_active 是舊的鍵名，意思是「移轉前來源外掛是啟用的」，FlyingPress 也用它（還原時看）。
         $record = [
