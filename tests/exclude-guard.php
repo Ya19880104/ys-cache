@@ -13,6 +13,16 @@ define( 'ABSPATH', __DIR__ . '/' );
 define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
 define( 'YS_CACHE_VERSION', 'test' );
 
+// 更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheEarlyRequest（沒有 regexSource()）：以 older 這個參數另外執行一次，原有的規則照樣比對。
+if ( ( $argv[1] ?? '' ) === 'older' ) {
+    eval( 'namespace YangSheep\\Cache; final class YSCacheEarlyRequest {}' );
+    require dirname( __DIR__ ) . '/src/YSCache.php';
+    $match = new ReflectionMethod( YSCache::class, 'match' );
+    echo json_encode( [ $match->invoke( null, "/a/*\n/b/", '/b/', 'path', true ), $match->invoke( null, 'session_', 'session_1', 'prefix', true ), $match->invoke( null, 'Bot', 'x bot', 'contains', true ),
+        $match->invoke( null, '/a/*', '/c/', 'path', true ), YSCache::wholeSiteRule( '/a/*' ), YSCache::wholeSiteRule( '/*' )['line'] ?? 0, YSCache::regexProblem( "/a/\n/b/*", true ) ] );
+    exit;
+}
+
 set_error_handler( static function ( int $severity, string $message, string $file, int $line ): bool {
     if ( ! ( error_reporting() & $severity ) ) {
         return false;
@@ -190,5 +200,7 @@ foreach ( [ 'WP Rocket' => YangSheep\Cache\Migration\YSCacheImportSettings::conv
         expect_same( $listed, YangSheep\Cache\YSCacheEarlyRequest::pathListed( explode( "\n", $lists['exclude_paths'] ), $path ), $label . ' excludes ' . $path );
     }
 }
+
+expect_same( '[true,true,true,false,null,1,null]', shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __FILE__ ) . ' older' ), 'Rules without regex: do not need the new class right after an update' );
 
 echo "Exclusion rule guard checks passed.\n";

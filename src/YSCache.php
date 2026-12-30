@@ -561,7 +561,8 @@ final class YSCache {
     public static function regexProblem( $value, bool $path ): ?array {
         $value = is_array( $value ) ? implode( "\n", array_filter( $value, 'is_string' ) ) : $value;
         foreach ( is_string( $value ) ? ( preg_split( '/\r\n?|\n/', $value ) ?: [] ) : [] as $index => $raw ) {
-            $source = YSCacheEarlyRequest::regexSource( self::lines( $raw, self::EXCLUSION_BYTES ) );
+            // 先看有沒有 regex:：更新外掛的那幾秒，OPcache 裡可能還是舊版的 YSCacheEarlyRequest（下面兩處也是）。
+            $source = stripos( $raw, 'regex:' ) === false ? null : YSCacheEarlyRequest::regexSource( self::lines( $raw, self::EXCLUSION_BYTES ) );
             if ( $source === null ) {
                 continue;
             }
@@ -775,7 +776,7 @@ final class YSCache {
         if ( $rule === '' ) {
             return false;
         }
-        $regex = YSCacheEarlyRequest::regexSource( $rule );
+        $regex = stripos( $rule, 'regex:' ) === 0 ? YSCacheEarlyRequest::regexSource( $rule ) : null;
         if ( $regex !== null ) {
             return YSCacheEarlyRequest::regexMatches( $regex, $subject, true );
         }
@@ -1995,7 +1996,7 @@ final class YSCache {
             if ( $item === '' ) {
                 continue;
             }
-            $source = $regex ? YSCacheEarlyRequest::regexSource( $item ) : null;
+            $source = $regex && stripos( $item, 'regex:' ) === 0 ? YSCacheEarlyRequest::regexSource( $item ) : null;
             if ( $source !== null ) {
                 if ( YSCacheEarlyRequest::regexMatches( $source, $subject, $mode === 'path' ) ) {
                     return true;
