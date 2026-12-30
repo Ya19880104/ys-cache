@@ -2515,3 +2515,15 @@ msgstr "檔案已刪除，但 YS CACHE 無法開啟 HTML 快取。請開啟 YS C
 #: src/Admin/YSCacheTakeover.php
 msgid "The file was deleted, and YS CACHE turned on its HTML cache."
 msgstr "檔案已刪除，YS CACHE 已開啟 HTML 快取。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "The settings of %s were not imported yet. After you delete the file, YS CACHE offers to import them."
+msgstr "%s 的設定還沒有匯入。刪除檔案之後，YS CACHE 會提供匯入。"
+
+#: src/Admin/YSCacheTakeover.php
+msgid "Delete the file"
+msgstr "刪除這個檔案"
+
+#: src/Migration/YSCacheImport.php
+msgid "WP Rocket cannot remove wp-content/advanced-cache.php on this site, and YS CACHE cannot tell whether somebody changed that file, so nothing was changed. Look at the file, delete it in your hosting file manager or over FTP, then try again."
+msgstr "WP Rocket 在這個網站上移除不了 wp-content/advanced-cache.php，YS CACHE 也看不出這個檔案有沒有人改過，所以什麼都沒有改。請先看過檔案，用主機的檔案管理員或 FTP 刪除它，再試一次。"

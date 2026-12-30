@@ -30,8 +30,7 @@ final class YSCacheDropin {
         'WP Rocket'      => [ '1e2708e26655f5b4', '99f518d6c4f0d380', '26ebd101df2175e8', 'ade1366f78932133', '08c727c5f446c1df', 'e52027cbcc370a15', 'bdeacef96e3dd1c7', '7cc135b0fcf899e4',
             '875db17e59eaf22d', '63ef65694db14865' ],
         'FlyingPress'    => [ '93c10f82adde7abd' ],
-        'WP Super Cache' => [ '0269129c0d8f9213', '18ad0b75f8c119f8', '2989c2a8ad1aad44', '84788270ef174bbf', '944f2e6dd09313cb', '9f1b23d84de714fa', 'b6975cd4c25ad022', 'dcf634e30891da02',
-            'e1c7b331723b241c', 'e7b8badb8d794deb', 'e96bcdbeb441141d', 'ec4a3146ecbfb33a' ],
+        'WP Super Cache' => [ '0269129c0d8f9213', '18ad0b75f8c119f8', '2989c2a8ad1aad44', '9f1b23d84de714fa', 'b6975cd4c25ad022', 'e96bcdbeb441141d', 'ec4a3146ecbfb33a' ],
         'W3 Total Cache' => [ '0a1605dc998f09bf', '0af8f672df01e311', '11aa76a3eac81bfa', '15a0b6ef2ee6a472', '3d54193346e3fa8b', '3dfa703da37b5fd3', '4fbe990155b95814', '84f74352a763f736',
             '9d5ce58f03604c69', 'cd371cd2f88e9f5a', 'd3e6e0877743a81c', 'e354a94b69b415cd', 'e7dd85655aab42c0', 'f5202d073b7d214c', 'f9ab88043ff683fe' ],
         'Cache Enabler'  => [ 'e7fd6ae84c570148', '82c7b5540272b891', '9604dfa4c0dbbff9', 'b0988a85600489a5' ],
@@ -104,7 +103,8 @@ REGEX;
             'modified' => (int) @filemtime( $file ),
             'hash'     => $hash,
             'lines'    => self::opening( $code ),
-            'original' => $status === 'leftover' && self::isOriginal( $code, $plugin ),
+            // 只讀到前面一段的看不到後面還有什麼。
+            'original' => $status === 'leftover' && strlen( $code ) < self::READ_BYTES && self::isOriginal( $code, $plugin ),
         ];
     }
 
@@ -114,15 +114,16 @@ REGEX;
     }
 
     /**
-     * 已經不在用的快取外掛留下的、和原廠完全相同的檔案就刪除，並記下是誰留下的。$gone 見 inspect()：是這個請求停用它的，沒有人正在啟用，
-     * 剛寫的檔案也不必等。回傳是否刪了。
+     * 已經不在用的快取外掛留下的、和原廠完全相同的檔案就刪除，並記下是誰留下的。$gone 見 inspect()：檔案是它的時候，是這個請求停用它的，
+     * 沒有人正在啟用，剛寫的也不必等。回傳是否刪了。
      */
     public static function clearLeftover( string $gone = '' ): bool {
         if ( is_multisite() ) {
             return false;
         }
         $found = self::inspect( $gone );
-        if ( ! self::clearable( $found, $gone !== '' ) || self::remove( $found['hash'], $gone ) !== 'removed' ) {
+        $own = $gone !== '' && $found['original'] && self::writes( $found['plugin'], explode( '/', $gone, 2 )[0], (string) ( get_plugins()[ $gone ]['Name'] ?? '' ) );
+        if ( ! self::clearable( $found, $own ) || self::remove( $found['hash'], $gone ) !== 'removed' ) {
             return false;
         }
         set_transient( self::REMOVED, $found['plugin'], DAY_IN_SECONDS );
@@ -171,15 +172,30 @@ REGEX;
             }
             $active = self::activePlugins( $listed, $gone );
             foreach ( $active as $folder => $name ) {
-                // 名稱要以快取外掛的名稱開頭，後面接的不是同一家小外掛的寫法（WP Rocket | …）。
-                if ( in_array( (string) $folder, $folders, true ) || preg_match( '~\A' . preg_quote( $label, '~' ) . '(?!\w|\s*\|)~i', $name ) === 1 ) {
+                if ( self::writes( $label, (string) $folder, $name ) ) {
                     return [ 'active', $label ];
                 }
             }
-            return [ self::loadedBy( $code, $active ) === '' ? 'leftover' : 'active', $label ];
+            return [ self::loadedBy( $code, $active ) === '' && ! self::mustUse( $folders ) ? 'leftover' : 'active', $label ];
         }
         $name = self::loadedBy( $code, self::activePlugins( $listed, $gone ) );
         return [ $name === '' ? 'unknown' : 'active', $name ];
+    }
+
+    /** 這個檔案（$label）就是那個外掛寫的嗎：看資料夾，或外掛標頭的名稱。名稱要以快取外掛的名稱開頭，後面接的不是同一家小外掛的寫法（WP Rocket | …）。 */
+    private static function writes( string $label, string $folder, string $name ): bool {
+        return in_array( $folder, self::KNOWN[ $label ][0], true ) || preg_match( '~\A' . preg_quote( $label, '~' ) . '(?!\w|\s*\|)~i', $name ) === 1;
+    }
+
+    /** mu-plugins 裡的載入器從更深的資料夾載入的（mu-plugins/公司/wp-rocket/…）：看這個請求載入過哪些檔案。 */
+    private static function mustUse( array $folders ): bool {
+        $root = defined( 'WPMU_PLUGIN_DIR' ) ? realpath( WPMU_PLUGIN_DIR ) : false;
+        foreach ( $root === false ? [] : get_included_files() as $file ) {
+            if ( str_starts_with( $file, $root . DIRECTORY_SEPARATOR ) && array_intersect( $folders, explode( DIRECTORY_SEPARATOR, substr( $file, strlen( $root ) ) ) ) !== [] ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -188,12 +204,21 @@ REGEX;
      */
     private static function isOriginal( string $code, string $plugin ): bool {
         $code = str_replace( "\r\n", "\n", $code );
+        // 要載入的程式在另一個還在的資料夾：有人改過路徑，或外掛裝在別的地方，還在用。已經不在的（網站搬過家）不算；快取資料夾常常還留著，不看。
+        $paths = [ 'WP Rocket' => "~^(?!\\\$rocket_cache_path).*?'([^'\n]*[/\\\\]wp-rocket)/~m", 'Cache Enabler' => "~ = '([^'\n]*)[/\\\\]constants\.php';~" ][ $plugin ] ?? '';
+        if ( $paths !== '' ) {
+            $own = @realpath( WP_PLUGIN_DIR . '/' . self::KNOWN[ $plugin ][0][0] );
+            $elsewhere = static fn ( string $folder ): bool => ! in_array( @realpath( $folder ), [ false, $own ], true );
+            if ( preg_match_all( $paths, $code, $found ) === false || array_filter( $found[1], $elsewhere ) !== [] ) {
+                return false;
+            }
+        }
         if ( $plugin === 'WP Rocket' ) {
             $code = preg_replace( [ "~'[^'\n]*[/\\\\](wp-rocket(?:-config)?)/~", "~(phpversion\(\), )'[\d.]+'~" ], [ "'/$1/", "$1''" ], $code );
         } elseif ( $plugin === 'FlyingPress' ) {
             $code = preg_replace( self::EXPORTED, '$config = CONFIG_TO_REPLACE;', $code, 1 );
         } elseif ( $plugin === 'Cache Enabler' ) {
-            $code = preg_replace( "~ = '[^'\n]*/constants\.php';~", " = '/constants.php';", $code, 1 );
+            $code = preg_replace( "~ = '[^'\n]*[/\\\\]cache-enabler[/\\\\]constants\.php';~", " = '/constants.php';", $code, 1 );
         }
         return is_string( $code ) && in_array( substr( hash( 'sha256', $code ), 0, 16 ), self::ORIGINALS[ $plugin ] ?? [], true );
     }

@@ -481,6 +481,41 @@ namespace {
     YSCacheImport::migrate();
     $keeps_file = false;
     verify(!$transients && str_contains((string) file_get_contents(ABSPATH . 'advanced-cache.php'), 'own-cache'), 'the changed file of the source plugin is kept');
+    // WP Rocket 停用時清不掉自己的檔案（寫不進去，或主機以篩選器關掉），檔案又看不出有沒有人改過：YS CACHE 不刪，切換一定失敗。先說明，
+    // 什麼都不動，不要每試一次就停用再還原一次。
+    $stuck = 'WP Rocket cannot remove wp-content/advanced-cache.php on this site, and YS CACHE cannot tell whether somebody changed that file, so nothing was changed. Look at the file, delete it in your hosting file manager or over FTP, then try again.';
+    foreach (['filter' => false, 'read-only' => true] as $why => $readOnly) {
+        fixture();
+        $keeps_file = true;
+        left_behind(ROCKET_DROPIN . "\ninclude '/srv/own-cache.php';");
+        if ($readOnly) {
+            chmod(ABSPATH . 'advanced-cache.php', 0444);
+            clearstatcache();
+            if (is_writable(ABSPATH . 'advanced-cache.php')) {
+                chmod(ABSPATH . 'advanced-cache.php', 0644);
+                continue;
+            }
+        } else {
+            $filters['rocket_generate_advanced_cache_file'] = static fn () => false;
+        }
+        $result = YSCacheImport::migrate();
+        chmod(ABSPATH . 'advanced-cache.php', 0644);
+        verify(is_wp_error($result) && $result->code === 'dropin' && $result->message === $stuck && !$events && !$cron && is_plugin_active(SOURCE_PLUGIN_FILE) && !YSCacheImport::pending()
+            && YSCacheImport::lastResult()['state'] === 'error' && YSCacheImport::lastResult()['message'] === $stuck, 'WP Rocket could not remove the changed file, so it stays active: ' . $why . ': ' . json_encode([$result, $events]));
+        // 刪掉檔案之後就能切換。
+        unlink(ABSPATH . 'advanced-cache.php');
+        verify(is_array(YSCacheImport::migrate()) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE), 'it works once the file is gone: ' . $why);
+    }
+    // 沒有改過的 YS CACHE 自己刪；空檔案不擋路。
+    foreach ([[ROCKET_DROPIN, 3600], [ROCKET_DROPIN, 0], ['', 3600]] as [$code, $age]) {
+        fixture();
+        left_behind($code);
+        // 剛寫的也一樣：是這個請求停用 WP Rocket 的，不必等。
+        touch(ABSPATH . 'advanced-cache.php', time() - $age);
+        $filters['rocket_generate_advanced_cache_file'] = static fn () => false;
+        verify(is_array(YSCacheImport::migrate()) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE), 'a file that YS CACHE deletes is no obstacle');
+    }
+    $keeps_file = false;
 
     // 正規式的排除規則以 regex: 開頭接手，不再擋下切換；比對不到頁面與會排除整個網站的只略過，並列在提醒裡。
     fixture();
@@ -626,6 +661,8 @@ namespace {
     verify(YSCacheImport::migrate()->code === 'blocked' && !$events, 'a file that was written a moment ago is');
     left_behind(BREEZE_DROPIN . '// own');
     verify(YSCacheImport::migrate()->code === 'blocked' && !$events && is_file(ABSPATH . 'advanced-cache.php'), 'a file that somebody changed is');
+    $filters['rocket_generate_advanced_cache_file'] = static fn () => false;
+    verify(YSCacheImport::migrate()->code === 'blocked' && !$events, 'WP Rocket is not active, so it has nothing to remove');
     unset($GLOBALS['other']);
 
     fixture();

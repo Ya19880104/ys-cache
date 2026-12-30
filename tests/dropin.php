@@ -47,6 +47,13 @@ namespace {
     register_shutdown_function( static function (): void {
         is_file( FILE ) && unlink( FILE );
         is_dir( WPMU_PLUGIN_DIR . '/breeze' ) && rmdir( WPMU_PLUGIN_DIR . '/breeze' );
+        foreach ( [ WPMU_PLUGIN_DIR . '/company/surge/surge.php', ABSPATH . 'company/cache-enabler/constants.php' ] as $file ) {
+            is_file( $file ) && unlink( $file );
+        }
+        foreach ( [ WPMU_PLUGIN_DIR . '/company/surge', WPMU_PLUGIN_DIR . '/company', ABSPATH . 'company/cache-enabler', ABSPATH . 'company/wp-rocket', ABSPATH . 'company',
+            WP_PLUGIN_DIR . '/wp-rocket', WP_CONTENT_DIR . '/cache/wp-rocket', WP_CONTENT_DIR . '/cache' ] as $folder ) {
+            is_dir( $folder ) && rmdir( $folder );
+        }
         rmdir( WPMU_PLUGIN_DIR );
         foreach ( [ 'hyper-cache/plugin.php', 'surge/include/serve.php', 'surge/surge.php' ] as $name ) {
             unlink( WP_PLUGIN_DIR . '/' . $name );
@@ -212,9 +219,28 @@ namespace {
     $enabler = str_replace( "'/constants.php'", "'/home/a/public_html/wp-content/plugins/cache-enabler/constants.php'", TEMPLATES['Cache Enabler'] );
     foreach ( [ [ $written, true ], [ $rocket( 'C:\\site\\plugins\\wp-rocket/', 'C:\\site/wp-rocket-config/', 'C:\\site/cache/wp-rocket/', '5.6' ), true ], [ $written . "// kept by the shop\n", false ],
         [ $rocket( '/srv/own-cache/', '/home/a/wp-content/wp-rocket-config/', '/home/a/wp-content/cache/wp-rocket/' ), false ], [ str_replace( "<?php\n", "<?php\ninclude '/srv/wp-rocket/own.php';\n", $written ), false ],
-        [ str_replace( "'7.3'", 'PHP_VERSION', $written ), false ], [ $enabler, true ], [ str_replace( 'constants.php', 'own.php', $enabler ), false ], [ $enabler . "require '/srv/constants.php';\n", false ] ] as $n => [ $code, $original ] ) {
+        [ str_replace( "'7.3'", 'PHP_VERSION', $written ), false ], [ $enabler, true ], [ str_replace( "'/constants.php'", "'C:\\site\\wp-content\\plugins\\cache-enabler\\constants.php'", TEMPLATES['Cache Enabler'] ), true ],
+        [ str_replace( 'cache-enabler', 'own-cache', $enabler ), false ], [ str_replace( 'constants.php', 'own.php', $enabler ), false ], [ $enabler . "require '/srv/constants.php';\n", false ] ] as $n => [ $code, $original ] ) {
         site( $code );
         expect_same( [ 'leftover', $original, $original ], [ Dropin::inspect()['status'], Dropin::inspect()['original'], Dropin::clearLeftover() ], 'Paths that the plugin filled in, ' . $n );
+    }
+    // 路徑指著另一個還在的資料夾：有人改成載入自己的程式，或外掛裝在別的地方，還在用。指著已經不在的（搬過家）、外掛自己的資料夾，
+    // 或還留著的快取資料夾，都不算。
+    foreach ( [ ABSPATH . 'company/cache-enabler', ABSPATH . 'company/wp-rocket', WP_PLUGIN_DIR . '/wp-rocket', WP_CONTENT_DIR . '/cache/wp-rocket' ] as $folder ) {
+        mkdir( $folder, 0700, true );
+    }
+    touch( ABSPATH . 'company/cache-enabler/constants.php' );
+    $path = static fn ( string $plugins, string $cache = '/home/a/wp-content/cache/wp-rocket/' ): string => $rocket( $plugins, '/home/a/wp-content/wp-rocket-config/', $cache );
+    foreach ( [
+        'The folder of the plugin'      => [ $path( WP_PLUGIN_DIR . '/wp-rocket/' ), true ],
+        'Its cache folder is still there' => [ $path( WP_PLUGIN_DIR . '/wp-rocket/', WP_CONTENT_DIR . '/cache/wp-rocket/' ), true ],
+        'A folder that is gone'         => [ $path( '/home/a/wp-content/plugins/wp-rocket/' ), true ],
+        'Another folder'                => [ $path( ABSPATH . 'company/wp-rocket/' ), false ],
+        'Another folder in one line'    => [ str_replace( "include_once '/home/a/wp-content/plugins/", "include_once '" . ABSPATH . 'company/', $path( '/home/a/wp-content/plugins/wp-rocket/' ) ), false ],
+        'Cache Enabler, another folder' => [ str_replace( '/home/a/public_html/wp-content/plugins', ABSPATH . 'company', $enabler ), false ],
+    ] as $why => [ $code, $original ] ) {
+        site( $code );
+        expect_same( [ 'leftover', $original, $original ], [ Dropin::inspect()['status'], Dropin::inspect()['original'], Dropin::clearLeftover() ], 'Where the paths point: ' . $why );
     }
     // FlyingPress 以 var_export() 把設定寫進檔案：設定不同不算改過，裡面有程式就算。
     $press = static fn ( string $config ): string => str_replace( 'CONFIG_TO_REPLACE', $config, TEMPLATES['FlyingPress'] );
@@ -225,6 +251,13 @@ namespace {
         'A constant' => [ "array (\n  'a' => OWN,\n)", false ], 'A joined text' => [ "array (\n  'a' => 'b' . \$_GET['c'],\n)", false ], 'Not filled in' => [ 'CONFIG_TO_REPLACE ', false ] ] as $why => [ $config, $original ] ) {
         site( $press( $config ) );
         expect_same( [ 'leftover', 'FlyingPress', $original, $original ], [ Dropin::inspect()['status'], Dropin::inspect()['plugin'], Dropin::inspect()['original'], Dropin::clearLeftover() ], 'FlyingPress: ' . $why );
+    }
+    // 只讀開頭的 256 KB：後面還有什麼看不到，剛好讀到範本的結尾也不算。
+    $filled = $press( var_export( [ 'css' => '' ], true ) );
+    $large = $press( var_export( [ 'css' => str_repeat( 'a', 262144 - strlen( $filled ) ) ], true ) );
+    foreach ( [ 'to the last byte' => [ $large, false ], 'and own code after that' => [ $large . "include '/srv/own-cache.php';\n", false ], 'one byte less' => [ str_replace( "'a", "'", $large ), true ] ] as $why => [ $code, $original ] ) {
+        site( $code );
+        expect_same( [ 'FlyingPress', $original, hash( 'sha256', $code ) ], [ Dropin::inspect()['plugin'], Dropin::inspect()['original'], Dropin::inspect()['hash'] ], 'A file that YS CACHE reads ' . $why );
     }
     // 清單裡的名稱都是認得出來的外掛，雜湊是 16 碼而且不重複。
     $originals = ( new ReflectionClassConstant( Dropin::class, 'ORIGINALS' ) )->getValue();
@@ -366,6 +399,23 @@ namespace {
         $GLOBALS['installed']['surge/surge.php'] = [ 'Name' => 'Surge' ];
         expect_same( [ 'active', false, 'leftover', $cleared, ! $cleared ], [ Dropin::inspect()['status'], Dropin::clearable( Dropin::inspect(), true ), Dropin::inspect( 'surge/surge.php' )['status'], Dropin::clearLeftover( 'surge/surge.php' ), is_file( FILE ) ], 'The plugin that was deactivated a moment ago' );
     }
+    // 只有它自己的檔案不必等：另一個外掛可能正好在啟用。資料夾改過名稱時看外掛標頭。
+    foreach ( [ 'flying-press/flying-press.php' => [ 'FlyingPress', false ], 'surge-tools/surge-tools.php' => [ 'Surge | Tools', false ], 'fast/surge.php' => [ 'Surge', true ] ] as $gone => [ $name, $cleared ] ) {
+        site( SURGE );
+        touch( FILE );
+        clearstatcache();
+        $GLOBALS['installed'][ $gone ] = [ 'Name' => $name ];
+        expect_same( [ true, $cleared, ! $cleared ], [ Dropin::inspect( $gone )['original'], Dropin::clearLeftover( $gone ), is_file( FILE ) ], 'Just written, and this plugin was deactivated a moment ago: ' . $gone );
+    }
+    // mu-plugins 裡的載入器從更深的資料夾載入的：還在用。
+    mkdir( WPMU_PLUGIN_DIR . '/company/surge', 0700, true );
+    touch( WPMU_PLUGIN_DIR . '/company/surge/surge.php' );
+    site( SURGE );
+    expect_same( 'leftover', Dropin::inspect()['status'], 'Only there, nobody loads it' );
+    include_once WPMU_PLUGIN_DIR . '/company/surge/surge.php';
+    expect_same( [ 'active', 'Surge', false ], [ Dropin::inspect()['status'], Dropin::inspect()['plugin'], Dropin::clearLeftover() ], 'Loaded by a must-use plugin' );
+    site( $files['Breeze'][0] );
+    expect_same( 'leftover', Dropin::inspect()['status'], 'Another plugin is not' );
     // 接手之前先問（Admin\YSCacheTakeover::others()）：接著要停用的外掛還在啟用清單裡，也不算。別的外掛照舊算。
     site( $files['WP Rocket'][0], [ 'wp-rocket/wp-rocket.php', 'surge/surge.php' ] );
     expect_same( [ 'leftover', 'active', 'active' ], [ Dropin::inspect( 'wp-rocket/wp-rocket.php' )['status'], Dropin::inspect( 'surge/surge.php' )['status'], Dropin::inspect()['status'] ], 'The plugin that is about to be deactivated' );

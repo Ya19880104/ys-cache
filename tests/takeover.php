@@ -112,6 +112,7 @@ namespace {
 
     define( 'ABSPATH', sys_get_temp_dir() . '/ys-cache-takeover-' . bin2hex( random_bytes( 6 ) ) . '/' );
     define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
+    define( 'WP_PLUGIN_DIR', WP_CONTENT_DIR . '/plugins' );
     define( 'DAY_IN_SECONDS', 86400 );
     define( 'MINUTE_IN_SECONDS', 60 );
     define( 'YS_CACHE_FILE', 'ys-cache/ys-cache.php' );
@@ -648,13 +649,36 @@ namespace {
     site( OWN, [ 'active' => [ 'ys-cache/ys-cache.php' ], 'stored_active' => serialize( [ 'ys-cache/ys-cache.php', 'wp-fastest-cache/wpFastestCache.php' ] ) ] );
     [ $done, , $data ] = $pressed();
     expect_same( [ true, [], true, [] ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'wp-fastest-cache caches the pages.' ), $GLOBALS['filters'] ], 'Also when it is only hidden from this administrator' );
-    // 匯入先前沒有成功：按下的人決定開始，說明少了什麼。
+    // 匯入先前沒有成功、那個外掛還裝著：只刪檔案，接著提出匯入，不能少了它的排除規則就開始。按下之前就說明。
+    foreach ( [ 'error', 'restored' ] as $before ) {
+        foreach ( [ 'never started' => $new, 'was on' => $resume ] as $name => $state ) {
+            foreach ( [ OWN, EDITED, ROCKET . "// own\n" ] as $code ) {
+                site( $code, $state + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => $before, 'message' => 'x' ] ] );
+                $html = shown();
+                expect_same( [ true, true, false ], [ str_contains( $html, 'The settings of WP Rocket were not imported yet. After you delete the file, YS CACHE offers to import them.' ), str_contains( $html, '>Delete the file</button>' ), str_contains( $html, 'and use YS CACHE' ) ],
+                    'Said before the click: ' . $before . ', ' . $name . "\n" . $html );
+                [ $done, , $data ] = $pressed();
+                expect_same( [ true, false, [], '/wp-admin/admin.php?page=ys-cache', true ], [ $done, is_file( FILE ), $GLOBALS['log'], $data['next'], str_starts_with( $data['message'], 'The file was deleted. YS CACHE will not start on its own, because the settings of WP Rocket were not imported. Import them, or' ) ],
+                    'The import comes first: ' . $before . ', ' . $name . ': ' . $data['message'] );
+                site( null, $state + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => $before, 'message' => 'x' ] ] );
+                expect_same( true, str_contains( shown(), 'WP Rocket is no longer active, but its settings were not imported.' ), 'The next screen offers it' );
+            }
+        }
+    }
+    // WP Rocket 還在運作時刪完接著匯入；加過排除規則、外掛已經刪除的直接開始：按鈕照原來的說法。
+    foreach ( [ 'WP Rocket is active' => $new + [ 'source' => 'wp-rocket/wp-rocket.php', 'installed_source' => 'wp-rocket/wp-rocket.php' ], 'exclusions added' => [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ], 'installed_source' => 'wp-rocket/wp-rocket.php' ],
+        'WP Rocket was deleted' => $new ] as $name => $state ) {
+        site( OWN, $state + [ 'last' => [ 'state' => 'error', 'message' => 'x' ] ] );
+        $html = shown();
+        expect_same( [ false, true ], [ str_contains( $html, 'were not imported yet' ), str_contains( $html, 'Delete the file and use YS CACHE' ) ], 'The button starts the cache: ' . $name );
+    }
+    // 不再有得匯入，或在設定頁關掉的：按下的人決定開始，說明少了什麼。設定頁接著載入，那裡再說一次。
     foreach ( [ 'error' => true, 'restored' => true, 'success' => false, 'idle' => false ] as $before => $said ) {
-        foreach ( [ 'waiting' => [ $new, $said ], 'exclusions added' => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ] ], false ], 'already on' => [ [], false ],
+        foreach ( [ 'nothing to import' => [ $new + [ 'installed_source' => '' ], $said ], 'exclusions added' => [ [ 'settings' => [ 'enabled' => false, 'resume' => 'saved' ] ], false ], 'already on' => [ [], false ],
             'off' => [ [ 'settings' => [ 'enabled' => false ] ], $said ] ] as $name => [ $state, $expected ] ) {
             site( OWN, $state + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => $before, 'message' => 'x' ] ] );
             [ $done, , $data ] = $pressed();
-            expect_same( [ true, [ 'enable', 'wp-config' ], $expected ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'never imported' ) ], 'After an earlier import: ' . $before . ', ' . $name );
+            expect_same( [ true, [ 'enable', 'wp-config' ], $expected, $expected ? 'unimported' : null ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'never imported' ), $GLOBALS['transients']['ys_cache_started'] ?? null ], 'After an earlier import: ' . $before . ', ' . $name );
         }
     }
     site( OWN, [ 'can_enable' => false ] );

@@ -339,6 +339,10 @@ final class YSCacheImport
             });
         }
 
+        if ($active && $kind === 'rocket' && self::rocketLeavesFile($sourcePlugin)) {
+            return new WP_Error('dropin', __('WP Rocket cannot remove wp-content/advanced-cache.php on this site, and YS CACHE cannot tell whether somebody changed that file, so nothing was changed. Look at the file, delete it in your hosting file manager or over FTP, then try again.', 'ys-cache'));
+        }
+
         $source = get_option($kind === 'flyingpress' ? self::SOURCES['FlyingPress'][1] : self::SOURCES['WP Rocket'][1]);
         if (!is_array($source) || !$source) {
             return new WP_Error('settings', __('No compatible cache settings were found to import.', 'ys-cache'));
@@ -539,6 +543,20 @@ final class YSCacheImport
         }
 
         return ['message' => __('The import did not finish. The previous plugin state has been restored.', 'ys-cache')];
+    }
+
+    /**
+     * WP Rocket 停用後，它的 advanced-cache.php 會留著擋住 YS CACHE 嗎。平常它停用時自己清空；檔案寫不進去，或主機以篩選器關掉時不清。
+     * 留下的和原廠相同，YS CACHE 會刪（clearLeftover()）；不同的不刪，切換就一定失敗。FlyingPress 停用時是直接刪除，不會這樣。
+     */
+    private static function rocketLeavesFile(string $sourcePlugin): bool
+    {
+        if (is_writable(WP_CONTENT_DIR . '/advanced-cache.php') && apply_filters('rocket_generate_advanced_cache_file', true)) {
+            return false;
+        }
+        $found = YSCacheDropin::inspect($sourcePlugin);
+        // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別，那一版會刪。
+        return $found['status'] === 'leftover' && is_callable([YSCacheDropin::class, 'clearable']) && !YSCacheDropin::clearable($found, true);
     }
 
     /** advanced-cache.php 不存在、是空檔案，或確實是來源外掛的（WP Rocket 或 FlyingPress，依 $kind）。 */

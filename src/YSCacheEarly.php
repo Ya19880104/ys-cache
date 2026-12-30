@@ -16,6 +16,7 @@ final class YSCacheEarly {
      * 已存頁面的版本，寫在 drop-in 的第三行。快取檔的格式、鍵、存下的 HTML（後處理）或「可不可以存」的規則改變時一定要加 1：更新外掛後就會
      * 清除全站。沒有加時，只差外掛版本號的更新保留已存的頁面（maybeUpgrade()）。
      * 5：YS CART 的溫層屬性緊接在前一個屬性後面的頁面不再存（YSCacheEarlyStore::validHtml()）。
+     * beta.25 沒有加：只改了 PCRE 比對不完的排除規則，一般的規則與網址不受影響，不值得每個網站都清除一次；真的有這種頁面，最久到效期結束。
      */
     public const PAGES_VERSION = 5;
     /** 上面的數字從這一版起才照規則維護：從更舊的版本更新一律清除全站。 */
