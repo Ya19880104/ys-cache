@@ -2361,8 +2361,42 @@ msgstr "wp-content/advanced-cache.php 是啟用中的 %s 的檔案。這個檔�
 msgid "YS CACHE takes over on its own once the other page cache is off."
 msgstr "那個頁面快取關掉之後，YS CACHE 會自動接手。"
 
-msgid "YS CACHE takes over on its own once the other page cache is off. The settings of the other plugin are not imported."
-msgstr "那個頁面快取關掉之後，YS CACHE 會自動接手，不匯入那個外掛的設定。"
+msgid "YS CACHE takes over on its own once that plugin is deactivated."
+msgstr "那個外掛停用之後，YS CACHE 會自動接手。"
+
+msgid "The settings of the other plugin are not imported: first add the pages it keeps out of the cache to the exclusions in the YS CACHE settings."
+msgstr "不匯入那個外掛的設定：請先把它不快取的頁面加到 YS CACHE 設定的排除規則。"
+
+msgid "On a LiteSpeed server you can also keep it: YS CACHE can use its server cache."
+msgstr "在 LiteSpeed 伺服器上也可以留著它：YS CACHE 可以使用它的伺服器快取。"
+
+msgid "Open the YS CACHE settings"
+msgstr "打開 YS CACHE 設定"
+
+msgid "The settings of the previous cache plugin were never imported, so YS CACHE does not know which pages it kept out of the cache. Add those pages to the exclusions in the YS CACHE settings."
+msgstr "先前的快取外掛的設定沒有匯入過，YS CACHE 不知道它不快取哪些頁面。請把那些頁面加到 YS CACHE 設定的排除規則。"
+
+#. translators: %s: name of a cache plugin that was deactivated, WP Rocket or FlyingPress.
+msgid "%s is no longer active, but its settings were not imported. YS CACHE has not started, because it could cache pages that must stay out of the cache. Import the settings, or add those pages to the exclusions in the YS CACHE settings and turn on the HTML cache there."
+msgstr "%s 已經停用，但它的設定沒有匯入。YS CACHE 還沒開始快取，因為不該快取的頁面可能會被快取。請匯入它的設定；或在 YS CACHE 設定的排除規則加上那些頁面，再到那裡開啟 HTML 快取。"
+
+#. translators: %s: list of exclusion rules.
+msgid "These exclusion rules were not imported because comparing them with ordinary addresses takes too long: %s."
+msgstr "這些排除規則比對一般網址要花太久，沒有匯入：%s。"
+
+msgid "Settings saved."
+msgstr "設定已儲存。"
+
+msgid "YS CACHE was just updated. Wait a few seconds, then save again."
+msgstr "YS CACHE 剛更新。請等幾秒再儲存一次。"
+
+#. translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line.
+msgid "Line %1$d of “%2$s” (%3$s) takes too long to compare with ordinary addresses, so the settings were not saved. A repeated group inside another repeat, such as ([a-z]+/?)+, usually causes this. Simplify that rule and save again."
+msgstr "「%2$s」第 %1$d 行（%3$s）比對一般網址要花太久，設定沒有儲存。通常是重複的群組裡又有重複，例如 ([a-z]+/?)+。請把那條規則改簡單再儲存一次。"
+
+#. translators: 1: 1-based line number, 2: name of the settings field, 3: the rule on that line.
+msgid "Line %1$d of “%2$s” (%3$s) would also exclude the front page, because the whole expression can match nothing. The settings were not saved. Remove the extra | or the ? at the end and save again. To exclude the front page, add a line with only /."
+msgstr "「%2$s」第 %1$d 行（%3$s）也會排除首頁，因為整個正規表示式可以什麼都不比對。設定沒有儲存。請拿掉多出來的 | 或最後的 ? 再儲存一次。要排除首頁時，另外加一行 /。"
 
 #. translators: %s: name of the active cache plugin, such as WP Super Cache.
 msgid "Deactivate %s and use YS CACHE"

@@ -413,7 +413,7 @@ namespace {
 
     // 設定頁的說明句子以可翻譯的分隔接起來（YSCacheAdmin::sentences()，中文翻成不加空白）：不直接印半形空白，中文的句號後面
     // 才不會多一個空格。預載狀態區塊抽到 YSCacheAdmin::preloadStatusHtml() 與自動更新共用，兩處一起檢查。
-    expect_same( [ 0, 2, 2 ], [
+    expect_same( [ 0, 3, 2 ], [
         preg_match_all( "~echo\s+'\s+'|,\s*'\s+',|\?\s*'\s+'\s*:~", $template ),
         substr_count( $template, 'YangSheep\Cache\Admin\YSCacheAdmin::sentences( ' ),
         substr_count( $admin, 'self::sentences( $paceSentences )' ) + substr_count( $admin, 'echo esc_html( self::sentences( [' ),

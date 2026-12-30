@@ -34,7 +34,7 @@ final class YSCacheSettingsRepo {
     }
 
     /**
-     * 資料表裡有存過的設定（第一次安裝時沒有；停用時 YSCache::disable() 會存一次）。讀不到時當成有：啟用外掛時不會把它當成第一次安裝，
+     * 資料表裡有存過的設定（第一次安裝時沒有，開啟快取或儲存設定時才有）。讀不到時當成有：啟用外掛時不會把它當成第一次安裝，
      * 打開網站管理員關掉的快取。
      */
     public static function stored(): bool {

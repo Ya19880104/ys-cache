@@ -300,6 +300,7 @@ namespace {
         function is_ssl() { return true; }
         function determine_locale() { return 'zh_TW'; }
         function __( $text, $domain = '' ) { return $text; }
+        function _x( $text, $context, $domain = '' ) { return $text; }
 
         $wpdb = new class {
             public string $prefix = 'wp_';
@@ -601,9 +602,9 @@ namespace {
             function wp_send_json_success( $data ) { echo json_encode( [ 'success' => true, 'data' => $data ] ); exit; }
             $GLOBALS['fixture_options']['active_plugins'] = [ 'wp-rocket/wp-rocket.php' ];
             $current = YangSheep\Cache\YSCache::settings();
-            YangSheep\Cache\Database\YSCacheSettingsRepo::save( array_replace( $current, [ 'enabled' => ( $_GET['before'] ?? '' ) === '1' ] ) );
+            YangSheep\Cache\Database\YSCacheSettingsRepo::save( array_replace( $current, [ 'enabled' => ( $_GET['before'] ?? '' ) === '1' ], isset( $_GET['waiting'] ) ? [ 'resume' => true ] : [] ) );
             $_SERVER['REQUEST_METHOD'] = 'POST';
-            $_POST['settings'] = json_encode( array_replace( $current, [ 'enabled' => true, 'exclude_paths' => (string) ( $_GET['exclude'] ?? '' ) ] ) );
+            $_POST['settings'] = json_encode( array_replace( $current, [ 'enabled' => ! isset( $_GET['off'] ), 'exclude_paths' => (string) ( $_GET['exclude'] ?? '' ) ] ) );
             YangSheep\Cache\Admin\YSCacheAdmin::save();
             return;
         }
@@ -3171,6 +3172,19 @@ namespace {
         expect_same( [ 409, false, 'WP Rocket is active and has its own page cache. YS CACHE does not serve or store pages while it is active.' ],
             [ $blockedSave['status'], json_decode( $blockedSave['body'], true )['success'] ?? null, json_decode( $blockedSave['body'], true )['data']['message'] ?? null ],
             'Turning the cache on while another page cache is active is refused with its name' );
+        // 等著接手（裝上時就有別的頁面快取）：設定存得了，例如先加上排除規則；它不在了才開始。存成關閉就不再等。
+        $stored = static function () use ( $root ): array {
+            $settings = json_decode( (string) ( json_decode( (string) file_get_contents( $root . '/db.json' ), true )['settings'] ?? '' ), true );
+            return [ $settings['enabled'] ?? null, $settings['resume'] ?? null, $settings['exclude_paths'] ?? null ];
+        };
+        $waitingSave = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'exclude' => '/admin-save-waiting/' ] ) );
+        $answer = json_decode( $waitingSave['body'], true );
+        expect_same( [ 200, true, true, false, 'Settings saved. WP Rocket is active and has its own page cache. YS CACHE does not serve or store pages while it is active. YS CACHE takes over on its own once that plugin is deactivated.' ],
+            [ $waitingSave['status'], $answer['success'] ?? null, $answer['data']['waiting'] ?? null, $answer['data']['local_enabled'] ?? null, $answer['data']['message'] ?? null ], 'The settings can be saved while YS CACHE waits' );
+        expect_same( [ false, 'saved', '/admin-save-waiting/' ], $stored(), 'It keeps waiting, with the new rule' );
+        $offSave = $fetch( '/__admin-save/?' . http_build_query( [ 'waiting' => 1, 'off' => 1, 'exclude' => '/admin-save-off/' ] ) );
+        expect_same( [ 200, false, false ], [ $offSave['status'], json_decode( $offSave['body'], true )['data']['waiting'] ?? null, str_contains( $offSave['body'], 'takes over' ) ], 'Saved with the switch off' );
+        expect_same( [ false, null, '/admin-save-off/' ], $stored(), 'It no longer waits' );
         $keptSave = $fetch( '/__admin-save/?' . http_build_query( [ 'before' => 1, 'exclude' => '/admin-save-kept/' ] ) );
         expect_same( [ 200, true, false ], [ $keptSave['status'], json_decode( $keptSave['body'], true )['success'] ?? null, is_file( $root . '/public/wp-content/advanced-cache.php' ) ],
             'Other settings are saved while the cache stays on, without a reader' );

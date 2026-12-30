@@ -261,7 +261,8 @@ final class YSCache {
      * 先刪除（YSCacheDropin::clearLeftover()）。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
      * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，它不在了之後由管理員打開的下一個後台頁面開啟
      * （Admin\YSCacheTakeover::maintain()）。移轉失敗、還沒還原時也不開啟：
-     * 我們的 advanced-cache.php 會擋住還原。
+     * 我們的 advanced-cache.php 會擋住還原。第一次安裝、匯入先前沒有成功而來源外掛停用了還留著時也不開啟：它的排除規則沒有接手，由
+     * 網站管理員決定（YSCacheTakeover）。
      * 命令列用不了網頁的儲存區時（別的使用者，或停用期間 /tmp 清空、資料夾換過）只存下「開啟」，由下一個網頁請求開始（enableLater()）。
      * 直接刪除外掛資料夾時 WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更沒有人清除，啟用時清掉舊副本。讀不到設定時也清。
      * 最後，需要提前快取時在 wp-config.php 開啟 WP_CACHE。
@@ -275,7 +276,7 @@ final class YSCache {
         }
         YSCacheSettingsRepo::install();
         $settings = self::knownSettings( true );
-        $start = ! YSCacheSettingsRepo::stored() || ! empty( $settings['resume'] );
+        $start = ! empty( $settings['resume'] ) || ( ! YSCacheSettingsRepo::stored() && ! Admin\YSCacheTakeover::refused() );
         if ( $settings !== null && ( $start || ! empty( $settings['enabled'] ) ) ) {
             YSCacheDropin::clearLeftover();
         }
@@ -306,8 +307,8 @@ final class YSCache {
     }
 
     /**
-     * 停用外掛：關閉快取，並記下原本是開著的。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號就不在了。
-     * 讀不到設定時只卸下讀取器，設定原樣留著。
+     * 停用外掛：關閉快取，並記下原本是開著的，或還在等著接手（save()）。sanitize() 只留認得的設定，所以快取開啟或設定儲存之後，這個記號
+     * 就不在了。讀不到設定時只卸下讀取器，設定原樣留著；從來沒有存過的也不存，下次啟用時仍是第一次安裝。
      */
     public static function disable(): bool {
         $settings = self::knownSettings();
@@ -315,7 +316,10 @@ final class YSCache {
             YSCacheEarly::remove();
             return false;
         }
-        $settings['resume'] = ! empty( $settings['enabled'] ) || ! empty( $settings['resume'] );
+        if ( ! YSCacheSettingsRepo::stored() ) {
+            return YSCacheEarly::remove();
+        }
+        $settings['resume'] = ! empty( $settings['enabled'] ) ? true : ( $settings['resume'] ?? false );
         $settings['enabled'] = false;
         return YSCacheEarly::remove() && YSCacheSettingsRepo::save( $settings );
     }
@@ -341,9 +345,15 @@ final class YSCache {
             return false;
         }
         $settings = self::sanitize( $input, $before );
-        if ( self::usesLocalHtml( $settings ) && ! self::usesLocalHtml( $before ) &&
-            ( self::blockingCache( $settings ) !== '' || YSCacheStorage::directory() === '' ) ) {
-            return false;
+        if ( self::usesLocalHtml( $settings ) && ! self::usesLocalHtml( $before ) ) {
+            $blocked = self::blockingCache( $settings ) !== '';
+            if ( $blocked && Admin\YSCacheTakeover::waiting( $before ) ) {
+                // 還在等別的頁面快取離開：存下設定（例如先加上排除規則），繼續等。它不在了，Admin\YSCacheTakeover::maintain() 才開啟快取。
+                return YSCacheSettingsRepo::save( array_replace( $settings, [ 'enabled' => false, 'resume' => 'saved' ] ) );
+            }
+            if ( $blocked || YSCacheStorage::directory() === '' ) {
+                return false;
+            }
         }
         // 儲存設定後的整批預載重新讀取 sitemap（例如剛裝好 SEO 外掛），不等上次結果的 12 小時到期。
         YSCacheSitemaps::forget();

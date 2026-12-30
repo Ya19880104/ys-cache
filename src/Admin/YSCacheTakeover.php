@@ -17,10 +17,12 @@ defined( 'ABSPATH' ) || exit;
  * 自動做的（maintain()，管理員打開後台頁面時）：
  * - 已經不在用的快取外掛留下的 advanced-cache.php：刪除。
  * - 裝上 YS CACHE 時有別的頁面快取，所以沒有開啟；現在它不在了：開啟快取，不必再停用、啟用一次 YS CACHE。
+ * 別的快取外掛正在更新（WordPress 先停用它，換好檔案再啟用），或只在這位管理員的請求裡被除錯工具藏起來時，都不算不在了。
  *
  * 要網站管理員按下的（儀表板、外掛頁與設定頁的提示）：
  * - 認不得的 advanced-cache.php：顯示大小、時間與開頭幾行，按下才刪除，刪完接著匯入或開啟。
  * - WP Rocket、FlyingPress 還在運作（啟用 YS CACHE 時的自動移轉沒有成功，或之後才啟用它們）：匯入設定並切換，沒有成功時自動還原。
+ * - 它們停用了，但設定的匯入先前沒有成功：排除規則還沒有接手，先不自己開始（不該快取的頁面會被快取），提出再匯入一次。
  * - 其他頁面快取還在運作（不能匯入設定）：說明是哪一個；是一般的快取外掛時附上停用它的連結。它不在了，maintain() 就開啟快取。
  */
 final class YSCacheTakeover {
@@ -29,18 +31,23 @@ final class YSCacheTakeover {
     private const IMPORT = 'ys_cache_import_settings';
     private const SCRIPT = 'ys-cache-takeover';
     private const SETTINGS_SCREEN = 'toplevel_page_ys-cache';
+    /** 正在更新的外掛的外掛檔（updating()）。 */
+    private const UPDATING = 'ys_cache_updating_plugin';
+    /** 自己開啟了快取，還沒有說明（printDone()）。內容是 yes，或 unimported：先前的快取外掛的設定沒有匯入。 */
+    private const STARTED = 'ys_cache_started';
 
     /**
-     * 這個畫面要提出的事：file（YSCacheDropin::inspect()）、source（可以匯入的外掛的名稱），或 other（還在運作的另一個頁面快取的說明；
-     * plugin 是可以直接停用的外掛檔）。沒有是 null，還沒判斷是 false。
+     * 這個畫面要提出的事：file（YSCacheDropin::inspect()）、source（可以匯入的外掛的名稱；inactive：它已經停用），或 other（還在運作的
+     * 另一個頁面快取的說明；blocking 是哪一個，plugin 是可以直接停用的外掛檔）。沒有是 null，還沒判斷是 false。
      */
     private static array|null|false $offer = false;
-    /** 這個請求開啟了快取。 */
-    private static bool $started = false;
 
     public static function register(): void {
         // 比 YSCacheWpConfig::maintain()（優先序 20）早：檔案刪掉、快取開啟之後，它才在 wp-config.php 開啟 WP_CACHE、接上讀取器。
         add_action( 'admin_init', [ self::class, 'maintain' ], 10, 0 );
+        // 比 Plugin_Upgrader::deactivate_plugin_before_upgrade()（優先序 10）早：那時外掛還是啟用的。
+        add_filter( 'upgrader_pre_install', [ self::class, 'updating' ], 9, 2 );
+        add_action( 'deactivated_plugin', [ self::class, 'deactivated' ], 10, 1 );
         add_action( 'admin_enqueue_scripts', [ self::class, 'enqueue' ], 10, 0 );
         add_action( 'admin_notices', [ self::class, 'show' ], 10, 0 );
         add_action( 'wp_ajax_' . self::REMOVE, [ self::class, 'ajax' ], 10, 0 );
@@ -55,21 +62,105 @@ final class YSCacheTakeover {
             return;
         }
         $waiting = self::waiting( $settings );
-        if ( ! $waiting && ( empty( $settings['enabled'] ) || YSCacheDropin::inspect()['status'] !== 'leftover' ) ) {
+        if ( ! $waiting && empty( $settings['enabled'] ) ) {
             return;
         }
-        if ( YSCacheImport::pending() ) {
-            return;
-        }
-        YSCacheDropin::clearLeftover();
-        if ( $waiting && ! YSCacheImport::sourceActive() && YSCache::blockingCache() === '' ) {
-            self::$started = YSCache::enable();
+        $restore = self::seeHiddenPlugins();
+        try {
+            $leftover = YSCacheDropin::inspect()['status'] === 'leftover';
+            // 先看不用查資料庫、不用讀外掛資料夾的：等待期間每個後台頁面都會來這裡。
+            if ( ! $leftover && ( ! $waiting || YSCache::blockingCache() !== '' || YSCacheImport::sourceActive() ) ) {
+                return;
+            }
+            if ( self::updateRunning() || YSCacheImport::pending() ) {
+                return;
+            }
+            if ( $leftover ) {
+                YSCacheDropin::clearLeftover();
+            }
+            if ( $waiting && YSCache::blockingCache() === '' && ! YSCacheImport::sourceActive() ) {
+                self::start();
+            }
+        } finally {
+            $restore();
         }
     }
 
-    /** 快取還沒開始過：第一次安裝（沒有存過設定），或停用外掛前是開著的（YSCache::disable() 記下的 resume）。關掉的不算。 */
-    private static function waiting( array $settings ): bool {
+    /** 沒有別的頁面快取了：開啟快取。設定重新讀一次：別的請求可能剛匯入完或存過，不能用先前讀到的蓋掉。 */
+    private static function start(): void {
+        $settings = YSCache::knownSettings( true );
+        if ( $settings === null || ! self::waiting( $settings ) || self::undecided( $settings ) ) {
+            return;
+        }
+        $unimported = self::importFailed();
+        if ( YSCache::enable() ) {
+            set_transient( self::STARTED, $unimported ? 'unimported' : 'yes', DAY_IN_SECONDS );
+        }
+    }
+
+    /**
+     * 快取還沒開始過，等著接手：第一次安裝（沒有存過設定）、停用外掛前是開著的（YSCache::disable() 記下的 resume），或有別的頁面快取時
+     * 在設定頁存成開啟（YSCache::save() 記下的 resume）。關掉的不算。
+     */
+    public static function waiting( array $settings ): bool {
         return empty( $settings['enabled'] ) && ( ! empty( $settings['resume'] ) || ! YSCacheSettingsRepo::stored() );
+    }
+
+    /** WP Rocket、FlyingPress 的設定匯入沒有成功（被擋下或已經還原），外掛還裝著：可以再匯入一次。 */
+    public static function refused(): bool {
+        return self::importFailed() && YSCacheImport::findSourcePlugin() !== '';
+    }
+
+    private static function importFailed(): bool {
+        return in_array( YSCacheImport::lastResult()['state'] ?? '', [ 'error', 'restored' ], true );
+    }
+
+    /** 等著接手，但排除規則沒有匯入，要由網站管理員決定。自己在設定頁存過（saved）就是決定了。 */
+    private static function undecided( array $settings ): bool {
+        return self::waiting( $settings ) && ( $settings['resume'] ?? false ) !== 'saved' && self::refused();
+    }
+
+    /** upgrader_pre_install：在 update.php 更新一個外掛時先靜靜停用它，換好檔案再由另一個請求啟用。那之間它只是暫時不在，最多等五分鐘。 */
+    public static function updating( $response, $extra = null ) {
+        $plugin = is_array( $extra ) ? ( $extra['plugin'] ?? '' ) : '';
+        if ( is_string( $plugin ) && $plugin !== '' && ! is_wp_error( $response ) && is_plugin_active( $plugin ) ) {
+            set_transient( self::UPDATING, $plugin, 5 * MINUTE_IN_SECONDS );
+        }
+        return $response;
+    }
+
+    /** deactivated_plugin：網站管理員停用的（更新時的停用不觸發這個 action）。剛更新過也不必等。 */
+    public static function deactivated( $plugin ): void {
+        if ( get_transient( self::UPDATING ) === $plugin ) {
+            delete_transient( self::UPDATING );
+        }
+    }
+
+    private static function updateRunning(): bool {
+        if ( ( $GLOBALS['pagenow'] ?? '' ) === 'update.php' ) {
+            return true;
+        }
+        $plugin = get_transient( self::UPDATING );
+        return is_string( $plugin ) && $plugin !== '' && ! is_plugin_active( $plugin );
+    }
+
+    /**
+     * 除錯工具（例如 Health Check 的疑難排解模式）只在一位管理員的請求裡把外掛藏起來，其他請求照樣執行它們。判斷有沒有別的頁面快取時
+     * 看存著的完整清單。回傳還原的函式。
+     */
+    private static function seeHiddenPlugins(): callable {
+        $seen = array_filter( (array) get_option( 'active_plugins', [] ), 'is_string' );
+        $stored = maybe_unserialize( wp_load_alloptions()['active_plugins'] ?? '' );
+        $hidden = is_array( $stored ) ? array_diff( array_filter( $stored, 'is_string' ), $seen ) : [];
+        if ( $hidden === [] ) {
+            return static function (): void {
+            };
+        }
+        $all = static fn (): array => array_merge( $seen, $hidden );
+        add_filter( 'pre_option_active_plugins', $all, PHP_INT_MAX );
+        return static function () use ( $all ): void {
+            remove_filter( 'pre_option_active_plugins', $all, PHP_INT_MAX );
+        };
     }
 
     private static function allowed(): bool {
@@ -96,26 +187,45 @@ final class YSCacheTakeover {
             return null;
         }
         $file = YSCacheDropin::inspect();
-        if ( in_array( $file['status'], [ 'unknown', 'leftover' ], true ) && ( ( defined( 'WP_CACHE' ) && WP_CACHE ) || YSCacheEarly::wanted( $settings ) ) ) {
+        // 正在更新的外掛留著的檔案：等它更新完。
+        if ( ( $file['status'] === 'unknown' || ( $file['status'] === 'leftover' && ! self::updateRunning() ) ) && ( ( defined( 'WP_CACHE' ) && WP_CACHE ) || YSCacheEarly::wanted( $settings ) ) ) {
             return self::$offer = [ 'file' => $file ];
         }
         if ( YSCacheImport::sourceActive() ) {
-            $source = YSCacheImport::findSourcePlugin();
-            return self::$offer = [ 'source' => (string) ( get_plugins()[ $source ]['Name'] ?? $source ) ];
+            return self::$offer = [ 'source' => self::sourceName() ];
         }
-        $blocking = YSCache::blockingCache( $settings );
         // 網站管理員關掉的快取不會自己開始：設定頁顯示一般的說明就好。
-        if ( $blocking === '' || ( empty( $settings['enabled'] ) && ! self::waiting( $settings ) ) ) {
+        if ( empty( $settings['enabled'] ) && ! self::waiting( $settings ) ) {
             return null;
         }
+        $blocking = YSCache::blockingCache( $settings );
+        if ( $blocking === '' ) {
+            return self::undecided( $settings ) && ! self::updateRunning() ? self::$offer = [ 'source' => self::sourceName(), 'inactive' => true ] : null;
+        }
         if ( $blocking !== 'advanced-cache.php' ) {
-            return self::$offer = [ 'other' => YSCache::blockingNotice( $blocking ), 'plugin' => self::replaceable( $blocking ) ];
+            return self::$offer = [ 'other' => YSCache::blockingNotice( $blocking ), 'blocking' => $blocking, 'plugin' => self::replaceable( $blocking ) ];
         }
         return $file['status'] !== 'active' ? null : self::$offer = [
             /* translators: %s: name of the plugin that wrote the file. */
-            'other'  => sprintf( __( 'wp-content/advanced-cache.php belongs to %s, which is active. YS CACHE does not serve or store pages while that file is there.', 'ys-cache' ), $file['plugin'] ),
-            'plugin' => '',
+            'other'    => sprintf( __( 'wp-content/advanced-cache.php belongs to %s, which is active. YS CACHE does not serve or store pages while that file is there.', 'ys-cache' ), $file['plugin'] ),
+            'blocking' => $blocking,
+            'plugin'   => '',
         ];
+    }
+
+    private static function sourceName(): string {
+        $source = YSCacheImport::findSourcePlugin();
+        return (string) ( get_plugins()[ $source ]['Name'] ?? $source );
+    }
+
+    /**
+     * 擋著的頁面快取（YSCache::blockingCache()）不在了之後會怎麼樣。advanced-cache.php 的主人，與主機商裝的 SiteGround Speed Optimizer，
+     * 關掉它們的快取就好，不必停用外掛。
+     */
+    public static function starts( string $blocking ): string {
+        return in_array( $blocking, [ 'advanced-cache.php', 'sg-cachepress' ], true )
+            ? __( 'YS CACHE takes over on its own once the other page cache is off.', 'ys-cache' )
+            : __( 'YS CACHE takes over on its own once that plugin is deactivated.', 'ys-cache' );
     }
 
     /**
@@ -169,12 +279,24 @@ final class YSCacheTakeover {
             /* translators: %s: name of the cache plugin that left the file behind. */
             $done[] = sprintf( __( 'YS CACHE deleted wp-content/advanced-cache.php, which %s had left behind.', 'ys-cache' ), $plugin );
         }
-        if ( self::$started ) {
-            $done[] = __( 'No other page cache is active any more, so YS CACHE turned on its HTML cache.', 'ys-cache' );
+        $started = get_transient( self::STARTED );
+        if ( is_string( $started ) && $started !== '' ) {
+            delete_transient( self::STARTED );
+            // 開始之後又關掉的不必說。
+            if ( ! empty( YSCache::knownSettings()['enabled'] ) ) {
+                $done[] = YSCacheAdmin::sentences( array_merge(
+                    [ __( 'No other page cache is active any more, so YS CACHE turned on its HTML cache.', 'ys-cache' ) ],
+                    $started === 'unimported' ? [ self::unimported() ] : []
+                ) );
+            }
         }
         foreach ( $done as $message ) {
             printf( '<div class="notice notice-success%1$s"><p>%2$s</p></div>', esc_attr( $class ), esc_html( $message ) );
         }
+    }
+
+    private static function unimported(): string {
+        return __( 'The settings of the previous cache plugin were never imported, so YS CACHE does not know which pages it kept out of the cache. Add those pages to the exclusions in the YS CACHE settings.', 'ys-cache' );
     }
 
     private static function printOffer( string $class ): void {
@@ -187,10 +309,18 @@ final class YSCacheTakeover {
         $results = admin_url( 'tools.php?page=ys-cache-import' );
         echo '<div class="notice notice-warning' . esc_attr( $class ) . '">';
         if ( isset( $offer['other'] ) ) {
-            $plugin = $offer['plugin'];
-            echo '<p>' . esc_html( $offer['other'] ) . '</p><p>' . esc_html( $plugin !== ''
-                ? __( 'YS CACHE takes over on its own once the other page cache is off. The settings of the other plugin are not imported.', 'ys-cache' )
-                : __( 'YS CACHE takes over on its own once the other page cache is off.', 'ys-cache' ) ) . '</p>';
+            [ 'blocking' => $blocking, 'plugin' => $plugin ] = $offer;
+            $then = [ self::starts( $blocking ) ];
+            if ( ! in_array( $blocking, [ 'advanced-cache.php', 'sg-cachepress' ], true ) ) {
+                $then[] = __( 'The settings of the other plugin are not imported: first add the pages it keeps out of the cache to the exclusions in the YS CACHE settings.', 'ys-cache' );
+            }
+            if ( $blocking === 'litespeed-cache' ) {
+                $then[] = __( 'On a LiteSpeed server you can also keep it: YS CACHE can use its server cache.', 'ys-cache' );
+            }
+            echo '<p>' . esc_html( $offer['other'] ) . '</p><p>' . esc_html( YSCacheAdmin::sentences( $then ) ) . '</p>';
+            if ( $blocking === 'litespeed-cache' && self::screen() !== self::SETTINGS_SCREEN ) {
+                echo '<p><a href="' . esc_url( $settings ) . '">' . esc_html__( 'Open the YS CACHE settings', 'ys-cache' ) . '</a></p>';
+            }
             if ( $plugin !== '' ) {
                 // 與外掛頁的「停用」相同的網址：WordPress 自己檢查權限、停用，再回到外掛頁（maintain() 接著開啟快取）。
                 $url = wp_nonce_url( self_admin_url( 'plugins.php?action=deactivate&plugin=' . rawurlencode( $plugin ) ), 'deactivate-plugin_' . $plugin );
@@ -212,9 +342,11 @@ final class YSCacheTakeover {
                 (string) wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $file['modified'] )
             ) ) . '</summary><pre style="overflow:auto">' . esc_html( $file['lines'] ) . '</pre></details>';
         } else {
-            echo '<p>' . esc_html( sprintf(
+            echo '<p>' . esc_html( sprintf( ! empty( $offer['inactive'] )
+                /* translators: %s: name of a cache plugin that was deactivated, WP Rocket or FlyingPress. */
+                ? __( '%s is no longer active, but its settings were not imported. YS CACHE has not started, because it could cache pages that must stay out of the cache. Import the settings, or add those pages to the exclusions in the YS CACHE settings and turn on the HTML cache there.', 'ys-cache' )
                 /* translators: %s: name of the active cache plugin, WP Rocket or FlyingPress. */
-                __( '%s is active, so YS CACHE does not serve or store pages. YS CACHE can import its settings, deactivate it and cache the pages instead. If that does not work, YS CACHE turns it back on.', 'ys-cache' ),
+                : __( '%s is active, so YS CACHE does not serve or store pages. YS CACHE can import its settings, deactivate it and cache the pages instead. If that does not work, YS CACHE turns it back on.', 'ys-cache' ),
                 $offer['source']
             ) ) . '</p>';
             $last = YSCacheImport::lastResult();
@@ -273,7 +405,9 @@ final class YSCacheTakeover {
             wp_send_json_success( $import + [ 'next' => admin_url( 'tools.php?page=ys-cache-import' ) ] );
         }
         $next = admin_url( 'admin.php?page=ys-cache' );
+        $restore = self::seeHiddenPlugins();
         $blocking = YSCache::blockingCache();
+        $restore();
         if ( $blocking !== '' ) {
             /* translators: %s: which other page cache is active. */
             wp_send_json_success( [ 'message' => sprintf( __( 'The file was deleted. %s', 'ys-cache' ), YSCache::blockingNotice( $blocking ) ), 'next' => $next ] );
@@ -282,6 +416,9 @@ final class YSCacheTakeover {
             wp_send_json_error( [ 'message' => __( 'The file was deleted, but YS CACHE could not turn on its HTML cache. Open the YS CACHE settings to see what is missing.', 'ys-cache' ) ], 500 );
         }
         YSCacheWpConfig::ensure( YSCache::settings( true ) );
-        wp_send_json_success( [ 'message' => __( 'The file was deleted, and YS CACHE turned on its HTML cache.', 'ys-cache' ), 'next' => $next ] );
+        wp_send_json_success( [ 'message' => YSCacheAdmin::sentences( array_merge(
+            [ __( 'The file was deleted, and YS CACHE turned on its HTML cache.', 'ys-cache' ) ],
+            self::importFailed() ? [ self::unimported() ] : []
+        ) ), 'next' => $next ] );
     }
 }

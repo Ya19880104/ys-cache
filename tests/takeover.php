@@ -1,7 +1,8 @@
 <?php
 // 別的快取擋著 YS CACHE 的時候（Admin\YSCacheTakeover）：
 // - 後台頁面載入時：已經不在用的外掛留下的 advanced-cache.php 自動刪除；第一次安裝、或停用前是開著的，擋著的東西不在了就開啟快取。
-//   網站管理員關掉的快取、多站台、沒有權限的人、還在還原的匯入都不動。
+//   網站管理員關掉的快取、多站台、沒有權限的人、還在還原的匯入都不動。別的快取外掛正在更新（暫時停用）、只在這位管理員的請求裡
+//   藏起來時也不動。匯入被擋下或還原過、來源外掛還留著時不自己開始，改提出匯入：少了它的排除規則，不該快取的頁面會被快取。
 // - 認不得的 advanced-cache.php：給網站管理員看內容，按下才刪；刪的一定是他看到的那一份。刪完接著匯入 WP Rocket、FlyingPress，或直接開啟。
 // - WP Rocket、FlyingPress 還在運作：一個按鈕匯入並切換，上次沒有成功的原因也寫出來。
 // - 其他快取外掛還在運作：說明是哪一個，按一下就停用它（WordPress 自己的停用網址），之後 YS CACHE 自己開始。
@@ -17,12 +18,14 @@ namespace YangSheep\Cache\Database {
 
 namespace YangSheep\Cache\Migration {
     final class YSCacheImport {
+        /** $GLOBALS['installed_source']：裝著、沒有啟用的。 */
         public static function findSourcePlugin(): string {
-            return $GLOBALS['source'] ?? '';
+            return $GLOBALS['source'] ?: $GLOBALS['installed_source'];
         }
 
         public static function sourceActive(): bool {
-            return ! empty( $GLOBALS['source'] );
+            $GLOBALS['source_reads']++;
+            return ! empty( $GLOBALS['source'] ) || in_array( 'wp-rocket/wp-rocket.php', get_option( 'active_plugins' ), true );
         }
 
         public static function pending(): bool {
@@ -42,7 +45,11 @@ namespace YangSheep\Cache\Migration {
 
 namespace YangSheep\Cache {
     final class YSCache {
+        /** $GLOBALS['fresh']：別的請求剛存好的設定，重新讀取才看得到。 */
         public static function knownSettings( bool $fresh = false ): ?array {
+            if ( $fresh && $GLOBALS['fresh'] !== false ) {
+                $GLOBALS['settings'] = $GLOBALS['fresh'];
+            }
             return $GLOBALS['settings'];
         }
 
@@ -51,7 +58,8 @@ namespace YangSheep\Cache {
         }
 
         public static function blockingCache( ?array $settings = null ): string {
-            return $GLOBALS['blocking'] ?? ( is_file( FILE ) && ! YSCacheEarly::owned() ? 'advanced-cache.php' : '' );
+            return $GLOBALS['blocking'] ?? ( in_array( 'wp-fastest-cache/wpFastestCache.php', get_option( 'active_plugins' ), true ) ? 'wp-fastest-cache'
+                : ( is_file( FILE ) && ! YSCacheEarly::owned() ? 'advanced-cache.php' : '' ) );
         }
 
         public static function usesLocalHtml( array $settings ): bool {
@@ -94,6 +102,7 @@ namespace {
     define( 'ABSPATH', sys_get_temp_dir() . '/ys-cache-takeover-' . bin2hex( random_bytes( 6 ) ) . '/' );
     define( 'WP_CONTENT_DIR', ABSPATH . 'wp-content' );
     define( 'DAY_IN_SECONDS', 86400 );
+    define( 'MINUTE_IN_SECONDS', 60 );
     define( 'YS_CACHE_FILE', 'ys-cache/ys-cache.php' );
     define( 'YS_CACHE_VERSION', 'test' );
     // 另外以 off 這個參數執行一次：WP_CACHE 關閉，WordPress 不載入 advanced-cache.php。
@@ -141,8 +150,35 @@ namespace {
     }
 
     function add_action( string $hook, $callback, int $priority = 10, int $accepted = 1 ): bool {
-        $GLOBALS['hooks'][ $hook ][] = [ $callback[1], $priority ];
+        $GLOBALS['hooks'][ $hook ][] = [ $callback[1], $priority, $accepted ];
         return true;
+    }
+
+    function add_filter( string $hook, $callback, int $priority = 10, int $accepted = 1 ): bool {
+        if ( is_array( $callback ) ) {
+            return add_action( $hook, $callback, $priority, $accepted );
+        }
+        $GLOBALS['filters'][ $hook ] = $callback;
+        return true;
+    }
+
+    function remove_filter( string $hook, $callback, int $priority = 10 ): bool {
+        $same = ( $GLOBALS['filters'][ $hook ] ?? null ) === $callback;
+        unset( $GLOBALS['filters'][ $hook ] );
+        return $same;
+    }
+
+    /** 存在資料庫裡的啟用清單，不經過篩選器；平常與 get_option() 相同。 */
+    function wp_load_alloptions(): array {
+        return [ 'active_plugins' => $GLOBALS['stored_active'] ?? serialize( $GLOBALS['active'] ) ];
+    }
+
+    function maybe_unserialize( $value ) {
+        return is_string( $value ) && str_starts_with( $value, 'a:' ) ? unserialize( $value ) : $value;
+    }
+
+    function is_plugin_active( string $file ): bool {
+        return in_array( $file, get_option( 'active_plugins' ), true );
     }
 
     function check_ajax_referer( string $action, string $name, bool $stop ): bool {
@@ -166,6 +202,9 @@ namespace {
     }
 
     function get_option( string $name, $default = false ) {
+        if ( isset( $GLOBALS['filters'][ 'pre_option_' . $name ] ) ) {
+            return $GLOBALS['filters'][ 'pre_option_' . $name ]( false );
+        }
         return [ 'active_plugins' => $GLOBALS['active'] ?? [], 'date_format' => 'Y-m-d', 'time_format' => 'H:i' ][ $name ] ?? $default;
     }
 
@@ -179,10 +218,12 @@ namespace {
 
     function set_transient( string $name, $value, int $time ): bool {
         $GLOBALS['transients'][ $name ] = $value;
+        $GLOBALS['lives'][ $name ] = $time;
         return true;
     }
 
     function get_transient( string $name ) {
+        $GLOBALS['transient_reads']++;
         return $GLOBALS['transients'][ $name ] ?? false;
     }
 
@@ -223,6 +264,10 @@ namespace {
         return $text;
     }
 
+    function _x( string $text, string $context, string $domain ): string {
+        return $text;
+    }
+
     function esc_html( string $text ): string {
         return htmlspecialchars( $text, ENT_QUOTES, 'UTF-8' );
     }
@@ -257,7 +302,7 @@ namespace {
         }
     }
 
-    foreach ( [ 'YSCacheEarly', 'YSCacheDropin', 'Admin/YSCacheTakeover' ] as $name ) {
+    foreach ( [ 'YSCacheEarly', 'YSCacheDropin', 'Admin/YSCacheAdmin', 'Admin/YSCacheTakeover' ] as $name ) {
         require dirname( __DIR__ ) . '/src/' . $name . '.php';
     }
 
@@ -266,13 +311,12 @@ namespace {
         is_file( FILE ) && unlink( FILE );
         $code === null || file_put_contents( FILE, $code );
         $defaults = [ 'settings' => [ 'enabled' => true ], 'stored' => true, 'source' => '', 'pending' => false, 'last' => [], 'can' => [ 'manage_options', 'activate_plugins' ],
-            'multisite' => false, 'ajax' => false, 'active' => [], 'transients' => [], 'screen' => 'plugins', 'can_enable' => true, 'log' => [], 'scripts' => [], 'blocking' => null, 'stored_reads' => 0, 'may_deactivate' => true ];
+            'multisite' => false, 'ajax' => false, 'active' => [], 'transients' => [], 'screen' => 'plugins', 'can_enable' => true, 'log' => [], 'scripts' => [], 'blocking' => null, 'stored_reads' => 0, 'may_deactivate' => true,
+            'installed_source' => '', 'fresh' => false, 'stored_active' => null, 'filters' => [], 'lives' => [], 'transient_reads' => 0, 'source_reads' => 0, 'pagenow' => 'plugins.php' ];
         foreach ( array_replace( $defaults, $state ) as $name => $value ) {
             $GLOBALS[ $name ] = $value;
         }
-        foreach ( [ 'offer' => false, 'started' => false ] as $name => $value ) {
-            ( new ReflectionProperty( Takeover::class, $name ) )->setValue( null, $value );
-        }
+        ( new ReflectionProperty( Takeover::class, 'offer' ) )->setValue( null, false );
         $_POST = [];
         $_SERVER['REQUEST_METHOD'] = 'GET';
     }
@@ -295,8 +339,9 @@ namespace {
     }
     expect_same( '[true,false]', shell_exec( escapeshellarg( PHP_BINARY ) . ' ' . escapeshellarg( __FILE__ ) . ' off' ), 'With WP_CACHE off the file is only in the way of the early cache' );
     Takeover::register();
-    expect_same( [ 'admin_init' => [ [ 'maintain', 10 ] ], 'admin_enqueue_scripts' => [ [ 'enqueue', 10 ] ], 'admin_notices' => [ [ 'show', 10 ] ], 'wp_ajax_ys_cache_remove_dropin' => [ [ 'ajax', 10 ] ] ],
-        $GLOBALS['hooks'], 'Before wp-config.php is looked after (priority 20)' );
+    expect_same( [ 'admin_init' => [ [ 'maintain', 10, 0 ] ], 'upgrader_pre_install' => [ [ 'updating', 9, 2 ] ], 'deactivated_plugin' => [ [ 'deactivated', 10, 1 ] ], 'admin_enqueue_scripts' => [ [ 'enqueue', 10, 0 ] ],
+        'admin_notices' => [ [ 'show', 10, 0 ] ], 'wp_ajax_ys_cache_remove_dropin' => [ [ 'ajax', 10, 0 ] ] ],
+        $GLOBALS['hooks'], 'Before wp-config.php is looked after (priority 20), and before WordPress deactivates a plugin that it updates (priority 10)' );
 
     // 後台頁面載入時自動做的。
     $maintained = static function ( ?string $code, array $state = [] ): array {
@@ -320,14 +365,78 @@ namespace {
         expect_same( [ true, [] ], $maintained( LEFT, $new + [ $name => $value ] ), 'Nothing happens: ' . $name );
     }
     $maintained( null );
-    expect_same( 0, $GLOBALS['stored_reads'], 'A site whose cache is on costs no query' );
+    expect_same( [ 0, 0 ], [ $GLOBALS['stored_reads'], $GLOBALS['transient_reads'] ], 'A site whose cache is on costs no query' );
+    $maintained( null, $new + [ 'blocking' => 'w3-total-cache' ] );
+    expect_same( [ 0, 0 ], [ $GLOBALS['source_reads'], $GLOBALS['transient_reads'] ], 'Waiting next to another cache plugin does not read the plugin folder on every page' );
+
+    // 更新啟用中的快取外掛（update.php）：WordPress 先靜靜停用它、換好檔案，再用另一個請求啟用。那之間它只是暫時不在。
+    expect_same( [ true, [] ], $maintained( LEFT, $new + [ 'pagenow' => 'update.php' ] ), 'The screen that updates a plugin' );
+    $plugin = [ 'plugin' => 'breeze/breeze.php', 'type' => 'plugin' ];
+    site( LEFT, $new + [ 'active' => [ 'breeze/breeze.php' ] ] );
+    expect_same( [ true, 'x', [ 'ys_cache_updating_plugin' => 'breeze/breeze.php' ], 300 ], [ Takeover::updating( true, $plugin ), Takeover::updating( 'x', $plugin ), $GLOBALS['transients'], $GLOBALS['lives']['ys_cache_updating_plugin'] ],
+        'The update of an active plugin is written down, the answer of other filters passes through' );
+    $GLOBALS['active'] = [];
+    Takeover::maintain();
+    expect_same( [ true, [], '' ], [ is_file( FILE ), $GLOBALS['log'], shown() ], 'Another admin page during the update leaves everything alone' );
+    Takeover::deactivated( 'hello/hello.php' );
+    Takeover::maintain();
+    expect_same( [ true, [] ], [ is_file( FILE ), $GLOBALS['log'] ], 'Somebody deactivating another plugin changes nothing' );
+    Takeover::deactivated( 'breeze/breeze.php' );
+    Takeover::maintain();
+    expect_same( [ false, [ 'enable' ] ], [ is_file( FILE ), $GLOBALS['log'] ], 'Deactivating it on purpose right after an update does not have to wait' );
+    foreach ( [ [ true, [ 'plugin' => 'hello/hello.php' ] ], [ true, [ 'theme' => 'x' ] ], [ true, null ], [ new WP_Error( 'x', 'x' ), $plugin ], [ true, [ 'plugin' => [ 'x' ] ] ] ] as [ $answer, $extra ] ) {
+        site( null, [ 'active' => [ 'breeze/breeze.php' ] ] );
+        expect_same( [ $answer, [] ], [ Takeover::updating( $answer, $extra ), $GLOBALS['transients'] ], 'Not the update of an active plugin' );
+    }
+
+    // 除錯工具只在這位管理員的請求裡把外掛藏起來：其他人的請求照樣由它快取。
+    foreach ( [ 'breeze/breeze.php' => LEFT, 'wp-fastest-cache/wpFastestCache.php' => null, 'wp-rocket/wp-rocket.php' => null ] as $hidden => $code ) {
+        expect_same( [ $code !== null, [] ], $maintained( $code, $new + [ 'active' => [ 'ys-cache/ys-cache.php' ], 'stored_active' => serialize( [ 'ys-cache/ys-cache.php', $hidden ] ) ] ), 'Hidden in this session only: ' . $hidden );
+        expect_same( [ [], [ 'ys-cache/ys-cache.php' ] ], [ $GLOBALS['filters'], get_option( 'active_plugins' ) ], 'The tool keeps its own view afterwards' );
+    }
+    expect_same( [ false, [ 'enable' ] ], $maintained( LEFT, $new + [ 'active' => [ 'ys-cache/ys-cache.php' ], 'stored_active' => serialize( [ 'ys-cache/ys-cache.php', 'hello/hello.php' ] ) ] ), 'Any other hidden plugin does not matter' );
+    expect_same( [ false, [ 'enable' ] ], $maintained( LEFT, $new + [ 'stored_active' => 'x' ] ), 'A stored list that cannot be read does not matter' );
+
+    // 匯入被擋下、還原過：排除規則沒有接手，不自己開始。來源外掛已經刪除時開始，但說明少了什麼。
+    foreach ( [ 'error', 'restored' ] as $before ) {
+        $refused = $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => $before, 'message' => 'The list is too long.' ] ];
+        expect_same( [ false, [] ], $maintained( null, $refused ), 'WP Rocket was deactivated after an import that did not succeed: ' . $before );
+        $html = shown();
+        foreach ( [ 'WP Rocket is no longer active, but its settings were not imported.', 'The last try did not succeed: The list is too long.', 'name="stage" value="migrate"', 'Import its settings and switch to YS CACHE' ] as $part ) {
+            expect_same( true, str_contains( $html, $part ), 'The administrator decides: ' . $part . "\n" . $html );
+        }
+        $maintained( null, [ 'settings' => [ 'enabled' => false ] ] + $refused + [ 'screen' => 'toplevel_page_ys-cache' ] );
+        site( null, [ 'settings' => [ 'enabled' => false ], 'stored' => true ] + $refused );
+        expect_same( '', shown(), 'Not for a cache that is off on purpose' );
+        expect_same( [ false, [ 'enable' ] ], $maintained( null, [ 'installed_source' => '' ] + $refused ), 'The old plugin was deleted: ' . $before );
+        expect_same( true, str_contains( shown(), 'The settings of the previous cache plugin were never imported' ), 'and what is missing is said' );
+        expect_same( [ false, [] ], $maintained( null, [ 'blocking' => 'breeze', 'active' => [ 'breeze/breeze.php' ] ] + $refused ), 'Yet another page cache' );
+        expect_same( true, str_contains( shown(), 'breeze caches the pages.' ), 'comes first' );
+    }
+    expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php' ] ), 'WP Rocket is only installed, nobody tried to import it' );
+    expect_same( [ false, [ 'enable' ] ], $maintained( null, $new + [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => 'idle' ] ] ), 'An attempt without a source plugin' );
+
+    // 同時進行的匯入剛存好設定：重新讀一次，不用稍早讀到的舊設定蓋掉它。
+    expect_same( [ false, [] ], $maintained( null, $resume + [ 'fresh' => [ 'enabled' => true, 'exclude_paths' => '/member/*' ] ] ), 'An import that just finished in another request' );
+    expect_same( [ false, [] ], $maintained( null, $resume + [ 'fresh' => null ] ), 'Settings that cannot be read a moment later' );
+    expect_same( [ false, [ 'enable' ] ], $maintained( null, $resume + [ 'fresh' => $resume['settings'] ] ), 'Nothing changed in the meantime' );
 
     // 說明做了什麼：一次。
     $maintained( LEFT, $new );
     $html = shown();
     expect_same( [ true, true ], [ str_contains( $html, 'YS CACHE deleted wp-content/advanced-cache.php, which Breeze had left behind.' ), str_contains( $html, 'YS CACHE turned on its HTML cache.' ) ], 'What was done: ' . $html );
-    ( new ReflectionProperty( Takeover::class, 'started' ) )->setValue( null, false );
-    expect_same( '', shown(), 'Only once' );
+    expect_same( false, str_contains( $html, 'never imported' ), 'Nothing was missing' );
+    expect_same( [ '', [] ], [ shown(), $GLOBALS['transients'] ], 'Only once' );
+    // 第一個打開的後台頁面不是會顯示提示的畫面：說明等著，最多一天。
+    $maintained( null, $new + [ 'screen' => 'edit-post' ] );
+    expect_same( [ '', 86400 ], [ shown(), $GLOBALS['lives']['ys_cache_started'] ], 'The cache starts on another screen' );
+    $GLOBALS['screen'] = 'dashboard';
+    expect_same( [ true, '' ], [ str_contains( shown(), 'YS CACHE turned on its HTML cache.' ), shown() ], 'and the dashboard says so, once' );
+    $maintained( null, $new + [ 'screen' => 'edit-post' ] );
+    $GLOBALS['settings']['enabled'] = false;
+    $GLOBALS['screen'] = 'dashboard';
+    expect_same( [ '', [] ], [ shown(), $GLOBALS['transients'] ], 'Not after somebody turned it off again' );
+    expect_same( [ false, [ 'enable' ], [] ], [ ...$maintained( null, $new + [ 'can_enable' => false ] ), $GLOBALS['transients'] ], 'Nothing is announced when it cannot start' );
     site( null, [ 'transients' => [ 'ys_cache_removed_dropin' => 'Breeze' ], 'screen' => 'edit-post' ] );
     expect_same( [ '', 1 ], [ shown(), count( $GLOBALS['transients'] ) ], 'Other screens show nothing and the message waits' );
     site( null, [ 'transients' => [ 'ys_cache_removed_dropin' => 'Breeze' ], 'can' => [] ] );
@@ -385,6 +494,15 @@ namespace {
     site( OWN, [ 'blocking' => 'wp-super-cache' ] );
     [ $done, , $data ] = $pressed();
     expect_same( [ true, [], true ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'wp-super-cache caches the pages.' ) ], 'Another page cache is still active' );
+    site( OWN, [ 'active' => [ 'ys-cache/ys-cache.php' ], 'stored_active' => serialize( [ 'ys-cache/ys-cache.php', 'wp-fastest-cache/wpFastestCache.php' ] ) ] );
+    [ $done, , $data ] = $pressed();
+    expect_same( [ true, [], true, [] ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'wp-fastest-cache caches the pages.' ), $GLOBALS['filters'] ], 'Also when it is only hidden from this administrator' );
+    // 匯入先前沒有成功：按下的人決定開始，說明少了什麼。
+    foreach ( [ 'error' => true, 'restored' => true, 'success' => false, 'idle' => false ] as $before => $said ) {
+        site( OWN, [ 'installed_source' => 'wp-rocket/wp-rocket.php', 'last' => [ 'state' => $before, 'message' => 'x' ] ] );
+        [ $done, , $data ] = $pressed();
+        expect_same( [ true, [ 'enable', 'wp-config' ], $said ], [ $done, $GLOBALS['log'], str_contains( $data['message'], 'never imported' ) ], 'After an earlier import: ' . $before );
+    }
     site( OWN, [ 'can_enable' => false ] );
     [ $done, $status, $data ] = $pressed();
     expect_same( [ false, 500, false, true ], [ $done, $status, is_file( FILE ), str_contains( $data['message'], 'The file was deleted, but' ) ], 'The cache cannot start' );
@@ -431,12 +549,12 @@ namespace {
     expect_same( [ '', [] ], [ shown(), $GLOBALS['scripts'] ], 'Nothing in the way, nothing shown' );
 
     // 其他快取外掛還在運作：說明是哪一個，按一下停用它。YS CACHE 在它停用後的下一個後台頁面開始（maintain()）。
-    $starts = 'YS CACHE takes over on its own once the other page cache is off.';
+    $starts = 'YS CACHE takes over on its own once that plugin is deactivated.';
     $breeze = [ 'active' => [ 'ys-cache/ys-cache.php', 'breeze/breeze.php' ], 'blocking' => 'breeze' ];
     foreach ( [ 'on' => [], 'first install' => $new, 'on before a deactivation' => $resume ] as $name => $state ) {
         site( LEFT, $state + $breeze );
         $html = shown();
-        foreach ( [ '<p>breeze caches the pages.</p><p>' . $starts, 'href="/wp-admin/plugins.php?action=deactivate&amp;plugin=breeze%2Fbreeze.php&amp;_wpnonce=nonce-deactivate-plugin_breeze/breeze.php"', '>Deactivate Breeze and use YS CACHE</a>', 'The settings of the other plugin are not imported.' ] as $part ) {
+        foreach ( [ '<p>breeze caches the pages.</p><p>' . $starts, 'href="/wp-admin/plugins.php?action=deactivate&amp;plugin=breeze%2Fbreeze.php&amp;_wpnonce=nonce-deactivate-plugin_breeze/breeze.php"', '>Deactivate Breeze and use YS CACHE</a>', 'The settings of the other plugin are not imported: first add the pages it keeps out of the cache to the exclusions in the YS CACHE settings.' ] as $part ) {
             expect_same( true, str_contains( $html, $part ), 'Another cache plugin (' . $name . '): ' . $part . "\n" . $html );
         }
         expect_same( [ false, [], false ], [ str_contains( $html, '<form' ), $GLOBALS['scripts'], Takeover::offersFile() ], 'A plain WordPress link' );
@@ -449,21 +567,37 @@ namespace {
         expect_same( [ '', false ], [ shown(), Takeover::settingsNotice() ], 'YS CACHE is off on purpose, it would not start: ' . $screen );
     }
     $explained = [
-        'no permission for this plugin'   => [ $breeze + [ 'may_deactivate' => false ], 'breeze caches the pages.' ],
-        'LiteSpeed Cache can work with it' => [ [ 'active' => [ 'litespeed-cache/litespeed-cache.php' ], 'blocking' => 'litespeed-cache' ], 'litespeed-cache caches the pages.' ],
-        'a hosting plugin'                => [ [ 'active' => [ 'sg-cachepress/sg-cachepress.php' ], 'blocking' => 'sg-cachepress' ], 'sg-cachepress caches the pages.' ],
+        'no permission for this plugin'   => [ $breeze + [ 'may_deactivate' => false ], '<p>breeze caches the pages.</p><p>' . $starts . ' The settings', false ],
+        'LiteSpeed Cache can work with it' => [ [ 'active' => [ 'litespeed-cache/litespeed-cache.php' ], 'blocking' => 'litespeed-cache' ], '<p>litespeed-cache caches the pages.</p><p>' . $starts
+            . ' The settings of the other plugin are not imported: first add the pages it keeps out of the cache to the exclusions in the YS CACHE settings. On a LiteSpeed server you can also keep it: YS CACHE can use its server cache.</p><p><a href="/wp-admin/admin.php?page=ys-cache">', true ],
+        // 主機商裝的外掛：關掉它的快取就好，不必停用。
+        'a hosting plugin'                => [ [ 'active' => [ 'sg-cachepress/sg-cachepress.php' ], 'blocking' => 'sg-cachepress' ], '<p>sg-cachepress caches the pages.</p><p>YS CACHE takes over on its own once the other page cache is off.</p></div>', false ],
     ];
-    foreach ( $explained as $name => [ $state, $part ] ) {
+    foreach ( $explained as $name => [ $state, $part, $link ] ) {
         site( null, $state );
         $html = shown();
-        expect_same( [ true, false, false ], [ str_contains( $html, '<p>' . $part . '</p><p>' . $starts . '</p>' ), str_contains( $html, '<a ' ), str_contains( $html, 'not imported' ) ], 'Explained without a button: ' . $name . "\n" . $html );
+        expect_same( [ true, $link, false ], [ str_contains( $html, $part ), str_contains( $html, '<a ' ), str_contains( $html, 'action=deactivate' ) ], 'Explained without a button: ' . $name . "\n" . $html );
     }
+    // 設定頁上不必再連到設定頁。
+    site( null, [ 'screen' => 'toplevel_page_ys-cache' ] + $explained['LiteSpeed Cache can work with it'][0] );
+    ob_start();
+    Takeover::settingsNotice();
+    expect_same( [ true, false ], [ str_contains( $html = (string) ob_get_clean(), 'use its server cache' ), str_contains( $html, '<a ' ) ], 'No link to the screen itself' );
     // 不在快取外掛名單裡，但檔案是它寫的：指名是誰，而不是「另一個外掛」。
     site( LEFT, [ 'active' => [ 'breeze/breeze.php' ] ] );
     $html = shown();
-    expect_same( [ true, false ], [ str_contains( $html, 'wp-content/advanced-cache.php belongs to Breeze, which is active.' ), str_contains( $html, '<a ' ) ], 'The owner of the file: ' . $html );
+    expect_same( [ true, true, false ], [ str_contains( $html, 'wp-content/advanced-cache.php belongs to Breeze, which is active.' ), str_contains( $html, 'once the other page cache is off.' ), str_contains( $html, '<a ' ) ], 'The owner of the file: ' . $html );
     site( null, [ 'blocking' => 'advanced-cache.php' ] );
     expect_same( '', shown(), 'A file that cannot be read or is a symbolic link has the general explanation' );
+
+    // 設定頁：等著接手時開關是開的（存檔會送出畫面上的每一項，顯示成關閉的話，存別的設定就不再等了），存檔之後的說明也一樣。
+    $template = (string) file_get_contents( dirname( __DIR__ ) . '/templates/admin/settings.php' );
+    $script = (string) file_get_contents( dirname( __DIR__ ) . '/assets/js/ys-cache-admin.js' );
+    expect_same( [ true, true, true, true ], [ str_contains( $template, "\$waiting = '' !== \$blocking && \\YangSheep\\Cache\\Admin\\YSCacheTakeover::waiting( \$settings );" ),
+        str_contains( $template, "<input name=\"enabled\" type=\"checkbox\" role=\"switch\" <?php checked( ! empty( \$settings['enabled'] ) || \$waiting ); ?>>" ),
+        str_contains( $template, 'data-waiting="' ), str_contains( $script, "data.local_enabled ? 'local' : data.waiting ? 'waiting' : 'disabled'" ) ], 'The settings page while YS CACHE waits' );
+    expect_same( [ 'YS CACHE takes over on its own once that plugin is deactivated.', 'YS CACHE takes over on its own once the other page cache is off.' ], [ Takeover::starts( 'wp-rocket' ), Takeover::starts( 'advanced-cache.php' ) ],
+        'What the settings page says' );
 
     // 按鈕的腳本，在 Node.js 裡執行：送出表單、成功後前往下一頁；切換到一半失敗時在新的請求裡還原。
     $node = getenv( 'NODE_BINARY' ) ?: '';

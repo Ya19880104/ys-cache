@@ -264,10 +264,12 @@ final class YSCacheAdmin {
         $enhanceChanged = $candidate['enhance'] !== array_diff_key( $beforeEnhance, [ 'auto_purge' => true ] );
         // 另一個頁面快取在運作時，只擋下這次存檔要開啟的快取（與 YSCache::save() 相同）：已經開著時照常儲存其他設定（例如排除規則），
         // drop-in 由 YSCache::save() 卸下。例如 SiteGround 網站在主機開啟動態快取後，不必先關掉 YS CACHE 才能改設定。
+        // 裝上之後還在等著接手的也照常儲存（例如先加上排除規則），那個頁面快取不在了才開始。
         $blocking = YSCache::blockingCache( $candidateSettings );
         $enablingLocal = YSCache::usesLocalHtml( [ 'enabled' => ! empty( $settings['enabled'] ), 'providers' => $candidate ] ) && ! YSCache::usesLocalHtml( $before );
         $enabling = ( ! empty( $settings['enabled'] ) && empty( $before['enabled'] ) ) || $enablingLocal || ( $delegated && ! $wasDelegated ) || $enablingLiteSpeed || $enablingNginx;
-        if ( $enabling && $blocking !== '' ) {
+        $waiting = $enablingLocal && $blocking !== '' && YSCacheTakeover::waiting( $before );
+        if ( $enabling && $blocking !== '' && ! $waiting ) {
             wp_send_json_error( [ 'message' => YSCache::blockingNotice( $blocking ) ], 409 );
         }
         if ( ( $delegated && $usesLiteSpeed ) || ( $usesNginx && ( $usesLiteSpeed || ! empty( $candidate['enhance']['enabled'] ) ) ) ) {
@@ -339,8 +341,8 @@ final class YSCacheAdmin {
                 $results = array_merge( $results, YSCacheProviders::purge( $candidate, 'enhance' ) );
             }
         }
-        $messages = [ $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' )
-            : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ) ];
+        $messages = $waiting ? [ __( 'Settings saved.', 'ys-cache' ), YSCache::blockingNotice( $blocking ), YSCacheTakeover::starts( $blocking ) ]
+            : [ $kept ? __( 'Settings saved. Cached pages were kept.', 'ys-cache' ) : __( 'Settings saved. The existing YS CACHE HTML cache was invalidated.', 'ys-cache' ) ];
         // 開啟提前快取時一併在 wp-config.php 開啟 WP_CACHE（AJAX 請求不經過 YSCacheWpConfig::maintain()）。
         $wpConfig = YSCacheWpConfig::ensure( $saved );
         if ( $wpConfig === 'written' ) {
@@ -372,6 +374,7 @@ final class YSCacheAdmin {
             'nginx_enabled' => $usesNginx,
             'litespeed_enabled' => $usesLiteSpeed,
             'local_enabled' => YSCache::usesLocalHtml( $saved ),
+            'waiting' => $waiting,
             'enhance_enabled' => ! empty( $candidate['enhance']['enabled'] ),
             'has_enhance_connection' => YSCacheProviders::enhanceConnection( $candidate['enhance'] ) !== null,
             'results' => $results,

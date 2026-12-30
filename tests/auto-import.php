@@ -181,6 +181,8 @@ namespace {
     function is_plugin_active($file) { return in_array($file, $GLOBALS['active'], true); }
     function get_mu_plugins() { return []; }
     function get_option($name) { return $name === 'active_plugins' ? $GLOBALS['active'] : $GLOBALS['options'][$name] ?? false; }
+    function wp_load_alloptions() { return ['active_plugins' => serialize($GLOBALS['active'])]; }
+    function maybe_unserialize($value) { return unserialize($value); }
     function set_transient($name, $value, $time) { $GLOBALS['transients'][$name] = $value; return true; }
     function wp_check_invalid_utf8($text, $strip = false) { return $text; }
     function delete_option($name) { unset($GLOBALS['options'][$name]); }

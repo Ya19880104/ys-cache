@@ -244,19 +244,22 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
         <section class="ys-cache-card" role="tabpanel" data-tab-panel="html" id="ys-cache-panel-html" aria-labelledby="ys-cache-tab-html">
             <h2><?php esc_html_e( 'HTML cache', 'ys-cache' ); ?></h2>
             <?php
-            $owner = $delegated ? 'external' : ( ! empty( $nginxSettings['enabled'] ) ? 'nginx' : ( ! empty( $liteSpeedSettings['enabled'] ) ? 'litespeed' : ( ! empty( $settings['enabled'] ) ? 'local' : 'disabled' ) ) );
+            // 裝上之後還在等別的頁面快取離開：開關顯示成開啟（它不在了就開始），存成關閉就不再等。
+            $waiting = '' !== $blocking && \YangSheep\Cache\Admin\YSCacheTakeover::waiting( $settings );
+            $owner = $delegated ? 'external' : ( ! empty( $nginxSettings['enabled'] ) ? 'nginx' : ( ! empty( $liteSpeedSettings['enabled'] ) ? 'litespeed' : ( ! empty( $settings['enabled'] ) ? 'local' : ( $waiting ? 'waiting' : 'disabled' ) ) ) );
             $ownership = [
                 'external' => __( 'YS CLOUD manages the HTML cache.', 'ys-cache' ),
                 'nginx' => __( 'Nginx manages the HTML cache.', 'ys-cache' ),
                 'litespeed' => __( 'LiteSpeed Cache manages the HTML cache.', 'ys-cache' ),
                 // 另一個頁面快取在運作時，YS CACHE 的本機快取不送出也不寫入頁面：說明由誰快取，不說 YS CACHE 在管理。
                 'local' => '' !== $blocking ? \YangSheep\Cache\YSCache::blockingNotice( $blocking ) : __( 'YS CACHE manages the HTML cache.', 'ys-cache' ),
+                'waiting' => '' !== $blocking ? \YangSheep\Cache\Admin\YSCacheAdmin::sentences( [ \YangSheep\Cache\YSCache::blockingNotice( $blocking ), \YangSheep\Cache\Admin\YSCacheTakeover::starts( $blocking ) ] ) : '',
                 'disabled' => __( 'HTML caching is disabled.', 'ys-cache' ),
             ];
             ?>
-            <p data-cache-owner data-external="<?php echo esc_attr( $ownership['external'] ); ?>" data-nginx="<?php echo esc_attr( $ownership['nginx'] ); ?>" data-litespeed="<?php echo esc_attr( $ownership['litespeed'] ); ?>" data-local="<?php echo esc_attr( $ownership['local'] ); ?>" data-disabled="<?php echo esc_attr( $ownership['disabled'] ); ?>"><?php echo esc_html( $ownership[ $owner ] ); ?></p>
+            <p data-cache-owner data-external="<?php echo esc_attr( $ownership['external'] ); ?>" data-nginx="<?php echo esc_attr( $ownership['nginx'] ); ?>" data-litespeed="<?php echo esc_attr( $ownership['litespeed'] ); ?>" data-local="<?php echo esc_attr( $ownership['local'] ); ?>" data-waiting="<?php echo esc_attr( $ownership['waiting'] ); ?>" data-disabled="<?php echo esc_attr( $ownership['disabled'] ); ?>"><?php echo esc_html( $ownership[ $owner ] ); ?></p>
             <label class="ys-cache-switch">
-                <input name="enabled" type="checkbox" role="switch" <?php checked( ! empty( $settings['enabled'] ) ); ?>>
+                <input name="enabled" type="checkbox" role="switch" <?php checked( ! empty( $settings['enabled'] ) || $waiting ); ?>>
                 <span class="ys-cache-switch-track" aria-hidden="true"></span>
                 <?php esc_html_e( 'Enable guest HTML caching when using YS CACHE', 'ys-cache' ); ?>
             </label>

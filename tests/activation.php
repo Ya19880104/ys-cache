@@ -6,7 +6,9 @@
 //   先等它還原。
 // - 已經不在用的快取外掛留下的 advanced-cache.php 在啟用時刪除；認不得的檔案與網站管理員關掉的快取都不動。
 // - 沒有經過停用（外掛資料夾被直接刪除）、設定仍是開啟的，啟用時也清掉舊副本；讀不到設定時也清，設定不動。
-// - 之後在設定頁儲存過，就以那次的設定為準。
+// - 之後在設定頁儲存過，就以那次的設定為準。有別的頁面快取、等著接手時也存得了設定（例如先加上排除規則），它不在了才開始；存成關閉
+//   就不再等。
+// - 自動移轉沒有成功、來源外掛停用了還留著：少了它的排除規則，第一次安裝不自己開始，由網站管理員決定。
 
 namespace YangSheep\Cache\Migration {
     final class YSCacheImport {
@@ -16,6 +18,14 @@ namespace YangSheep\Cache\Migration {
 
         public static function pending(): bool {
             return $GLOBALS['pending'] ?? false;
+        }
+
+        public static function lastResult(): array {
+            return $GLOBALS['last'] ?? [];
+        }
+
+        public static function findSourcePlugin(): string {
+            return $GLOBALS['installed_source'] ?? '';
         }
     }
 }
@@ -209,6 +219,14 @@ namespace {
         return [];
     }
 
+    function wp_load_alloptions(): array {
+        return [ 'active_plugins' => serialize( get_option( 'active_plugins' ) ) ];
+    }
+
+    function maybe_unserialize( $value ) {
+        return unserialize( $value );
+    }
+
     function set_transient( string $name, $value, int $time ): bool {
         $GLOBALS['transients'][ $name ] = $value;
         return true;
@@ -368,6 +386,69 @@ namespace {
     $GLOBALS['others'] = [];
     YSCache::disable();
     expect_same( [ false, false ], $activate(), 'Saving the settings with the cache off counts' );
+
+    // 裝上時有別的頁面快取，還沒開始過。
+    $saved = static fn (): ?array => isset( $GLOBALS['rows']['settings'] ) ? json_decode( $GLOBALS['rows']['settings'], true ) : null;
+    $kept = $GLOBALS['rows'];
+    $fresh = static function ( array $others = [] ) use ( $activate ): array {
+        $GLOBALS['rows'] = [];
+        $GLOBALS['reader'] = false;
+        $GLOBALS['others'] = $others;
+        YSCache::settings( true );
+        return $activate();
+    };
+    $w3 = [ 'w3-total-cache/w3-total-cache.php' ];
+    expect_same( [ [ false, false ], null ], [ $fresh( $w3 ), $saved() ], 'A first install next to another page cache' );
+    expect_same( true, YSCache::disable(), 'Deactivated before it ever started' );
+    expect_same( null, $saved(), 'It is still a first install' );
+    $GLOBALS['others'] = [];
+    expect_same( [ true, true ], $activate(), 'so it starts when it is activated again without the other cache' );
+
+    foreach ( [ 'first install' => false, 'on before the deactivation' => true ] as $label => $was_on ) {
+        if ( $was_on ) {
+            $fresh();
+            YSCache::disable();
+            $GLOBALS['others'] = $w3;
+            $activate();
+        } else {
+            $fresh( $w3 );
+        }
+        $GLOBALS['log'] = [];
+        expect_same( true, YSCache::save( [ 'enabled' => true, 'exclude_paths' => '/member/*' ] ), 'The settings can be saved while YS CACHE waits: ' . $label );
+        expect_same( [ [ false, false ], [], [ false, 'saved', '/member/*' ] ], [ $state(), $GLOBALS['log'], [ $saved()['enabled'], $saved()['resume'], $saved()['exclude_paths'] ] ],
+            'It keeps waiting, with the new rule: ' . $label );
+        expect_same( true, YSCache::save( [ 'enabled' => true, 'exclude_paths' => "/member/*\n/club" ] ), 'More than once: ' . $label );
+        YSCache::disable();
+        expect_same( [ [ false, false ], 'saved' ], [ $activate(), $saved()['resume'] ], 'and through a deactivation: ' . $label );
+        $GLOBALS['others'] = [];
+        expect_same( [ [ true, true ], "/member/*\n/club", false ], [ $activate(), YSCache::settings()['exclude_paths'], array_key_exists( 'resume', $saved() ) ], 'Then it starts with the rules: ' . $label );
+    }
+    $fresh( $w3 );
+    expect_same( true, YSCache::save( [ 'enabled' => false, 'exclude_paths' => '/member/*' ] ), 'Saved with the switch off' );
+    expect_same( [ false, false ], [ array_key_exists( 'resume', $saved() ), YSCache::save( [ 'enabled' => true ] ) ], 'It no longer waits, and another page cache keeps it from being turned on' );
+    $GLOBALS['others'] = [];
+    expect_same( [ false, false ], $activate(), 'and it stays off' );
+    expect_same( [ true, true ], [ YSCache::save( [ 'enabled' => true ] ), YSCache::settings()['enabled'] ], 'until somebody turns it on' );
+    $GLOBALS['others'] = $w3;
+    expect_same( [ true, true ], [ YSCache::save( [ 'ttl_seconds' => 1800 ] ), YSCache::settings()['enabled'] ], 'A cache that is on already is saved as before' );
+
+    // 自動移轉被擋下（或還原）之後，停用了 WP Rocket。
+    foreach ( [ 'error' => false, 'restored' => false, 'success' => true, 'idle' => true ] as $before => $starts ) {
+        $GLOBALS['last'] = [ 'state' => $before, 'message' => 'The list is too long.' ];
+        $GLOBALS['installed_source'] = 'wp-rocket/wp-rocket.php';
+        expect_same( [ $starts, $starts ], $fresh(), 'WP Rocket is installed, not active: ' . $before );
+        $GLOBALS['installed_source'] = '';
+        expect_same( [ true, true ], $fresh(), 'WP Rocket was deleted: ' . $before );
+        $GLOBALS['installed_source'] = 'wp-rocket/wp-rocket.php';
+        YSCache::disable();
+        expect_same( [ true, true ], $activate(), 'A cache that was on before comes back: ' . $before );
+    }
+    $GLOBALS['installed_source'] = '';
+    $GLOBALS['last'] = [];
+    $GLOBALS['others'] = [];
+    $GLOBALS['reader'] = false;
+    $GLOBALS['rows'] = $kept;
+    YSCache::settings( true );
 
     // 資料庫讀不到設定時啟用：不是第一次安裝。照第一次安裝處理的話，網站管理員關掉的快取會打開，設定也換成預設值。
     // 一直讀不到時，快取可能是開著的（外掛資料夾被直接刪除）：停用期間的舊副本照樣清掉。
