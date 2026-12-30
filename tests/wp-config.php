@@ -55,6 +55,15 @@ namespace YangSheep\Cache {
     }
 }
 
+namespace YangSheep\Cache\Admin {
+    /** 測試替身：同一個畫面已經提出要不要刪除 advanced-cache.php（$GLOBALS['offered']）。 */
+    final class YSCacheTakeover {
+        public static function offersFile(): bool {
+            return $GLOBALS['offered'] ?? false;
+        }
+    }
+}
+
 namespace {
     use YangSheep\Cache\YSCacheWpConfig as Config;
 
@@ -674,6 +683,18 @@ namespace {
         ob_start();
         Config::notice();
         expect_same( '', (string) ob_get_clean(), 'Other screens stay quiet' );
+        // 認不得的 advanced-cache.php：提出刪除的畫面不再說一次；沒有提出時（例如它屬於啟用中的外掛）照樣說明。
+        $GLOBALS['screen'] = 'plugins';
+        $status = new ReflectionProperty( Config::class, 'status' );
+        $known = $status->getValue();
+        foreach ( [ [ 'dropin', true, false ], [ 'dropin', false, true ], [ 'written', true, true ] ] as [ $result, $GLOBALS['offered'], $said ] ) {
+            $status->setValue( null, $result );
+            ob_start();
+            Config::notice();
+            expect_same( $said, (string) ob_get_clean() !== '', 'Said once: ' . $result . ( $GLOBALS['offered'] ? ' with the offer' : '' ) );
+        }
+        $status->setValue( null, $known );
+        $GLOBALS['offered'] = false;
         Config::register();
         expect_same( [ 'admin_init', 'admin_notices' ], array_keys( $GLOBALS['hooks'] ), 'Hooks are registered' );
 

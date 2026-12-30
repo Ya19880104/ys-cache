@@ -125,6 +125,7 @@ namespace {
     define('ABSPATH', sys_get_temp_dir() . '/ys-cache-import-' . bin2hex(random_bytes(8)) . '/');
     define('DB_NAME', 'ys-cache-test');
     define('WP_CONTENT_DIR', ABSPATH);
+    define('DAY_IN_SECONDS', 86400);
     define('WP_PLUGIN_DIR', ABSPATH . 'plugins');
     define('WP_ROCKET_CF_API_KEY', 'fixture-secret');
     define('CORE_FILE', 'ys-cache/ys-cache.php');
@@ -178,7 +179,10 @@ namespace {
     function is_multisite() { return false; }
     function get_plugins() { return $GLOBALS['installed']; }
     function is_plugin_active($file) { return in_array($file, $GLOBALS['active'], true); }
-    function get_option($name) { return $GLOBALS['options'][$name] ?? false; }
+    function get_mu_plugins() { return []; }
+    function get_option($name) { return $name === 'active_plugins' ? $GLOBALS['active'] : $GLOBALS['options'][$name] ?? false; }
+    function set_transient($name, $value, $time) { $GLOBALS['transients'][$name] = $value; return true; }
+    function wp_check_invalid_utf8($text, $strip = false) { return $text; }
     function delete_option($name) { unset($GLOBALS['options'][$name]); }
     function plugin_basename($file) { return substr($file, strlen(WP_PLUGIN_DIR) + 1); }
     function add_filter($name, $callback, $priority = 10) { $GLOBALS['filters'][$name] = $callback; }
@@ -237,6 +241,9 @@ namespace {
     {
         $GLOBALS['events'][] = 'deactivate:' . $file;
         $GLOBALS['active'] = array_values(array_diff($GLOBALS['active'], [$file]));
+        if ($file === SOURCE_PLUGIN_FILE && !empty($GLOBALS['keeps_file'])) {
+            return;
+        }
         if ($file === SOURCE_PLUGIN_FILE) {
             verify(YSCacheImport::pending() && wp_next_scheduled(RECOVERY_EVENT), 'recovery is scheduled before stopping the source plugin');
             $GLOBALS['config_preserved'] = ($GLOBALS['filters']['rocket_set_wp_cache_constant'] ?? '') === '__return_false';
@@ -306,6 +313,8 @@ namespace {
     require dirname(__DIR__) . '/src/Migration/YSCacheImportSettings.php';
     require dirname(__DIR__) . '/src/Migration/YSCacheMigrationState.php';
     require dirname(__DIR__) . '/src/Migration/YSCacheImport.php';
+    require dirname(__DIR__) . '/src/YSCacheEarly.php';
+    require dirname(__DIR__) . '/src/YSCacheDropin.php';
 
     $rocketSettings = [
         'cache_reject_uri' => ['/saved/(.*)', '/%E7%B6%B2%E9%A0%81/', 'https://sample.test/catalog/'],
@@ -402,6 +411,29 @@ namespace {
     file_put_contents(ABSPATH . 'advanced-cache.php', '<?php // managed by a different plugin');
     $result = YSCacheImport::migrate();
     verify(is_wp_error($result) && $result->code === 'dropin' && !$events && is_plugin_active(SOURCE_PLUGIN_FILE), 'foreign drop-in prevents deactivation');
+    verify(str_contains($result->message, 'could not find out which plugin wrote') && is_file(ABSPATH . 'advanced-cache.php'), 'and the administrator decides about it: ' . $result->message);
+
+    // 更早之前的快取外掛留下的 drop-in：刪掉之後照常切換。那個外掛還在用時不動，並說出是哪一個。
+    $breeze = "<?php\ndefine( 'BREEZE_ADVANCED_CACHE', true );\n";
+    fixture();
+    file_put_contents(ABSPATH . 'advanced-cache.php', $breeze);
+    $result = YSCacheImport::migrate();
+    verify(!is_wp_error($result) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE), 'a drop-in left by an earlier cache plugin does not stop the switch');
+    verify(($transients['ys_cache_removed_dropin'] ?? '') === 'Breeze' && !str_contains((string) @file_get_contents(ABSPATH . 'advanced-cache.php'), 'BREEZE'), 'it is deleted, and the screen can say so');
+    fixture();
+    $active[] = 'breeze/breeze.php';
+    $installed['breeze/breeze.php'] = ['Name' => 'Breeze'];
+    file_put_contents(ABSPATH . 'advanced-cache.php', $breeze);
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'dropin' && !$events && file_get_contents(ABSPATH . 'advanced-cache.php') === $breeze && str_contains($result->message, 'belongs to Breeze'),
+        'the drop-in of another active cache plugin is named: ' . $result->message);
+    // WP Rocket 停用時沒有清掉自己的檔案：開啟 YS CACHE 之前刪掉。
+    fixture();
+    $transients = [];
+    $keeps_file = true;
+    $result = YSCacheImport::migrate();
+    $keeps_file = false;
+    verify(!is_wp_error($result) && !is_file(ABSPATH . 'advanced-cache.php') && $transients === ['ys_cache_removed_dropin' => 'WP Rocket'], 'a source plugin that leaves its own file behind');
 
     // 正規式的排除規則以 regex: 開頭接手，不再擋下切換；比對不到頁面與會排除整個網站的只略過，並列在提醒裡。
     fixture();
@@ -851,11 +883,11 @@ namespace {
         && count(YSCacheImport::lastResult()['warnings']) === 5, 'the switch reads FlyingPress filters and flags callbacks from other code');
     unset($filters['flying_press_cache_include_cookies'], $GLOBALS['wp_filter']['flying_press_is_cacheable']);
 
-    // drop-in 要是 FlyingPress 的：別的外掛的（包括 WP Rocket 的）都不停用 FlyingPress。
+    // drop-in 要是 FlyingPress 的，或已經不在用的外掛留下的（這裡是 WP Rocket）；認不得的時候不停用 FlyingPress。
     fp_fixture();
     file_put_contents(ABSPATH . 'advanced-cache.php', '<?php use WP_Rocket\Buffer\Cache; define("WP_ROCKET_ADVANCED_CACHE", true);');
     $result = YSCacheImport::migrate();
-    verify(is_wp_error($result) && $result->code === 'dropin' && !$events && is_plugin_active(FP_FILE), 'a WP Rocket drop-in does not count as the FlyingPress one');
+    verify(!is_wp_error($result) && !is_plugin_active(FP_FILE) && !is_file(ABSPATH . 'advanced-cache.php'), 'a drop-in left by WP Rocket does not keep FlyingPress on');
     fp_fixture();
     file_put_contents(ABSPATH . 'advanced-cache.php', "<?php\n// FlyingPress\n// edited by hand");
     $result = YSCacheImport::migrate();

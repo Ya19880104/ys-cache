@@ -6,6 +6,7 @@ use YangSheep\Cache\Admin\YSCacheAdmin;
 use YangSheep\Cache\Admin\YSCacheAdminBar;
 use YangSheep\Cache\Admin\YSCachePostAdmin;
 use YangSheep\Cache\Admin\YSCacheReaderNotice;
+use YangSheep\Cache\Admin\YSCacheTakeover;
 use YangSheep\Cache\Database\YSCacheSettingsRepo;
 
 defined( 'ABSPATH' ) || exit;
@@ -96,6 +97,7 @@ final class YSCache {
         if ( is_admin() ) {
             YSCacheAdmin::register();
             YSCacheReaderNotice::register();
+            YSCacheTakeover::register();
         }
         YSCacheAdminBar::register();
         YSCacheAssetOptimization::register();
@@ -255,8 +257,10 @@ final class YSCache {
 
     /**
      * 外掛啟用時（register_activation_hook）：建立設定資料表。第一次安裝（還沒有存過設定），或停用外掛時快取是開著的（disable()
-     * 記下的 resume），直接開啟快取：裝上去就快取，不必再到設定頁開啟。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
-     * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，記號留到下一次啟用。移轉失敗、還沒還原時也不開啟：
+     * 記下的 resume），直接開啟快取：裝上去就快取，不必再到設定頁開啟。別的快取外掛停用後留下的 advanced-cache.php 會擋住提前快取，
+     * 先刪除（YSCacheDropin::clearLeftover()）。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
+     * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，它不在了之後由管理員打開的下一個後台頁面開啟
+     * （Admin\YSCacheTakeover::maintain()）。移轉失敗、還沒還原時也不開啟：
      * 我們的 advanced-cache.php 會擋住還原。
      * 命令列用不了網頁的儲存區時（別的使用者，或停用期間 /tmp 清空、資料夾換過）只存下「開啟」，由下一個網頁請求開始（enableLater()）。
      * 直接刪除外掛資料夾時 WordPress 不執行停用的掛鉤，設定仍是開啟的：那段時間的內容變更沒有人清除，啟用時清掉舊副本。讀不到設定時也清。
@@ -271,8 +275,11 @@ final class YSCache {
         }
         YSCacheSettingsRepo::install();
         $settings = self::knownSettings( true );
-        if ( ( ! YSCacheSettingsRepo::stored() || ! empty( $settings['resume'] ) ) &&
-            ! Migration\YSCacheImport::sourceActive() && ! Migration\YSCacheImport::pending() ) {
+        $start = ! YSCacheSettingsRepo::stored() || ! empty( $settings['resume'] );
+        if ( $settings !== null && ( $start || ! empty( $settings['enabled'] ) ) ) {
+            YSCacheDropin::clearLeftover();
+        }
+        if ( $start && ! Migration\YSCacheImport::sourceActive() && ! Migration\YSCacheImport::pending() ) {
             if ( ! self::enable() && is_callable( [ YSCacheStorage::class, 'leftToWeb' ] ) && YSCacheStorage::leftToWeb() ) {
                 self::enableLater();
             }

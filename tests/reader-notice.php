@@ -324,7 +324,7 @@ namespace {
         // 一、只在後台登記，每一頁都有。
         Notice::register();
         expect_same( [ 'admin_notices' => [ [ Notice::class, 'show' ] ] ], $GLOBALS['hooks'], 'The notice is shown on every admin page' );
-        expect_same( 1, preg_match( '/if \( is_admin\(\) \) \{\s*YSCacheAdmin::register\(\);\s*YSCacheReaderNotice::register\(\);\s*\}/',
+        expect_same( 1, preg_match( '/if \( is_admin\(\) \) \{\s*YSCacheAdmin::register\(\);\s*YSCacheReaderNotice::register\(\);\s*YSCacheTakeover::register\(\);\s*\}/',
             (string) file_get_contents( $repository . 'src/YSCache.php' ) ), 'and registered only in the admin area' );
 
         // 二、drop-in 不是 YS CACHE 的網站（快取關閉、HTML 交給其他快取）：儲存區可能根本不存在，不為了提示建立它，也不碰任何選項。

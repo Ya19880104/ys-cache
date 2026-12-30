@@ -705,6 +705,10 @@ final class YSCacheWpConfig {
         if ( $status === null || ! $screen || ! in_array( $screen->id, [ 'dashboard', 'plugins' ], true ) || ! current_user_can( 'manage_options' ) ) {
             return;
         }
+        // 同一個畫面已經提出要不要刪除那個檔案，不說兩次。
+        if ( $status === 'dropin' && class_exists( Admin\YSCacheTakeover::class ) && Admin\YSCacheTakeover::offersFile() ) {
+            return;
+        }
         $message = self::message( $status );
         if ( $message === '' ) {
             return;

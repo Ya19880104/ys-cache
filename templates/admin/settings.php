@@ -217,7 +217,7 @@ $renderRow = static function ( array $row, ?int $index = null ) use ( $credentia
     <div class="ys-cache-main">
     <div class="ys-cache-status" data-settings-status role="status" aria-live="polite"></div>
     <?php \YangSheep\Cache\Admin\YSCacheAdmin::preloadNotice(); ?>
-    <?php if ( '' !== $blocking ) : ?>
+    <?php if ( ! \YangSheep\Cache\Admin\YSCacheTakeover::settingsNotice() && '' !== $blocking ) : ?>
         <p class="notice notice-warning" data-blocking="<?php echo esc_attr( $blocking ); ?>"><?php echo esc_html( \YangSheep\Cache\YSCache::blockingNotice( $blocking ) ); ?></p>
     <?php endif; ?>
     <?php if ( ! $storageReady ) : ?>

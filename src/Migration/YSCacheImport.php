@@ -7,6 +7,7 @@ use WP_Error;
 use YangSheep\Cache\YSCache;
 use YangSheep\Cache\YSCacheCatchUp;
 use YangSheep\Cache\YSCacheCdnDiscovery;
+use YangSheep\Cache\YSCacheDropin;
 use YangSheep\Cache\YSCacheWpConfig;
 
 defined('ABSPATH') || exit;
@@ -316,8 +317,13 @@ final class YSCacheImport
         if ($active && !(defined('WP_CLI') && WP_CLI) && !current_user_can('deactivate_plugin', $sourcePlugin)) {
             return self::permissionError();
         }
-        if ($active && !self::canDeactivate($kind)) {
-            return new WP_Error('dropin', __('Could not verify which plugin owns advanced-cache.php. Check your site\'s active cache plugin.', 'ys-cache'));
+        // 更早之前的快取外掛留下的 advanced-cache.php：刪掉之後照常切換。認不得的檔案由網站管理員決定（Admin\YSCacheTakeover）。
+        if ($active && !self::canDeactivate($kind) && !YSCacheDropin::clearLeftover()) {
+            $found = YSCacheDropin::inspect();
+            return new WP_Error('dropin', $found['status'] === 'active'
+                /* translators: %s: name of an active plugin that wrote wp-content/advanced-cache.php. */
+                ? sprintf(__('wp-content/advanced-cache.php belongs to %s, which is active too, so nothing was changed. Keep only one page cache active, then try again.', 'ys-cache'), $found['plugin'])
+                : __('YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php, so nothing was changed. You can look at the file and delete it in the YS CACHE settings.', 'ys-cache'));
         }
 
         $source = get_option($kind === 'flyingpress' ? self::SOURCES['FlyingPress'][1] : self::SOURCES['WP Rocket'][1]);
@@ -380,6 +386,8 @@ final class YSCacheImport
                 return new WP_Error('restore', __('Could not verify that the previous cache plugin was deactivated. Checking rollback status.', 'ys-cache'));
             }
             clearstatcache(true, WP_CONTENT_DIR . '/advanced-cache.php');
+            // 來源外掛停用時沒有刪掉自己的檔案（例如當時寫不進 wp-content）。
+            YSCacheDropin::clearLeftover();
         }
 
         try {
