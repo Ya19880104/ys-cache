@@ -331,7 +331,16 @@ namespace {
     require dirname(__DIR__) . '/src/Migration/YSCacheMigrationState.php';
     require dirname(__DIR__) . '/src/Migration/YSCacheImport.php';
     require dirname(__DIR__) . '/src/YSCacheEarly.php';
-    require dirname(__DIR__) . '/src/YSCacheDropin.php';
+    // 原廠檔案的清單加上這裡用的幾份。
+    define('ROCKET_DROPIN', '<?php use WP_Rocket\Buffer\Cache; define("WP_ROCKET_ADVANCED_CACHE", true);');
+    define('BREEZE_DROPIN', "<?php\ndefine( 'BREEZE_ADVANCED_CACHE', true );\n");
+    (require __DIR__ . '/fixtures/dropin-class.php')(['WP Rocket' => ROCKET_DROPIN, 'Breeze' => BREEZE_DROPIN]);
+    /** 別的外掛很久以前留下的檔案。 */
+    function left_behind(string $code): void
+    {
+        file_put_contents(ABSPATH . 'advanced-cache.php', $code);
+        touch(ABSPATH . 'advanced-cache.php', time() - 3600);
+    }
 
     $rocketSettings = [
         'cache_reject_uri' => ['/saved/(.*)', '/%E7%B6%B2%E9%A0%81/', 'https://sample.test/catalog/'],
@@ -373,7 +382,7 @@ namespace {
         $wpdb->tableExists = false;
         $wpdb->records = [];
         touch(WP_PLUGIN_DIR . '/' . CORE_FILE);
-        file_put_contents(ABSPATH . 'advanced-cache.php', '<?php use WP_Rocket\Buffer\Cache; define("WP_ROCKET_ADVANCED_CACHE", true);');
+        left_behind(ROCKET_DROPIN);
     }
 
     $actions = [];
@@ -431,12 +440,19 @@ namespace {
     verify(str_contains($result->message, 'could not find out which plugin wrote') && is_file(ABSPATH . 'advanced-cache.php'), 'and the administrator decides about it: ' . $result->message);
 
     // 更早之前的快取外掛留下的 drop-in：刪掉之後照常切換。那個外掛還在用時不動，並說出是哪一個。
-    $breeze = "<?php\ndefine( 'BREEZE_ADVANCED_CACHE', true );\n";
+    $breeze = BREEZE_DROPIN;
     fixture();
-    file_put_contents(ABSPATH . 'advanced-cache.php', $breeze);
+    left_behind($breeze);
     $result = YSCacheImport::migrate();
     verify(!is_wp_error($result) && $cache_settings['enabled'] && !is_plugin_active(SOURCE_PLUGIN_FILE), 'a drop-in left by an earlier cache plugin does not stop the switch');
     verify(($transients['ys_cache_removed_dropin'] ?? '') === 'Breeze' && !str_contains((string) @file_get_contents(ABSPATH . 'advanced-cache.php'), 'BREEZE'), 'it is deleted, and the screen can say so');
+    // 有人改過的不刪，也不停用 WP Rocket：由網站管理員看過再決定。
+    fixture();
+    $transients = [];
+    left_behind($breeze . "include '/srv/own-cache.php';\n");
+    $result = YSCacheImport::migrate();
+    verify(is_wp_error($result) && $result->code === 'dropin' && !$events && is_plugin_active(SOURCE_PLUGIN_FILE) && !$transients && str_contains((string) file_get_contents(ABSPATH . 'advanced-cache.php'), 'own-cache')
+        && $result->message === 'wp-content/advanced-cache.php was left behind by Breeze, so nothing was changed. You can look at the file and delete it in the YS CACHE settings.', 'a drop-in that somebody changed is kept: ' . $result->message);
     fixture();
     $active[] = 'breeze/breeze.php';
     $installed['breeze/breeze.php'] = ['Name' => 'Breeze'];
@@ -457,6 +473,14 @@ namespace {
     rmdir(WP_PLUGIN_DIR . '/wp-rocket-stable');
     $keeps_file = false;
     verify(!is_wp_error($result) && !is_file(ABSPATH . 'advanced-cache.php') && $transients === ['ys_cache_removed_dropin' => 'WP Rocket'], 'a source plugin that leaves its own file behind');
+    // 它的檔案有人改過（WP Rocket 停用時本來會清空，這裡沒有）：YS CACHE 不刪。
+    fixture();
+    $transients = [];
+    $keeps_file = true;
+    left_behind(ROCKET_DROPIN . "\ninclude '/srv/own-cache.php';");
+    YSCacheImport::migrate();
+    $keeps_file = false;
+    verify(!$transients && str_contains((string) file_get_contents(ABSPATH . 'advanced-cache.php'), 'own-cache'), 'the changed file of the source plugin is kept');
 
     // 正規式的排除規則以 regex: 開頭接手，不再擋下切換；比對不到頁面與會排除整個網站的只略過，並列在提醒裡。
     fixture();
@@ -599,7 +623,9 @@ namespace {
     verify(is_array(YSCacheImport::migrate()) && $cache_settings['enabled'], 'the file of the active WP Rocket is not in the way');
     fixture();
     $active = [CORE_FILE];
-    verify(YSCacheImport::migrate()->code === 'blocked' && !$events, 'a file nobody knows is');
+    verify(YSCacheImport::migrate()->code === 'blocked' && !$events, 'a file that was written a moment ago is');
+    left_behind(BREEZE_DROPIN . '// own');
+    verify(YSCacheImport::migrate()->code === 'blocked' && !$events && is_file(ABSPATH . 'advanced-cache.php'), 'a file that somebody changed is');
     unset($GLOBALS['other']);
 
     fixture();
@@ -932,7 +958,7 @@ namespace {
 
     // drop-in 要是 FlyingPress 的，或已經不在用的外掛留下的（這裡是 WP Rocket）；認不得的時候不停用 FlyingPress。
     fp_fixture();
-    file_put_contents(ABSPATH . 'advanced-cache.php', '<?php use WP_Rocket\Buffer\Cache; define("WP_ROCKET_ADVANCED_CACHE", true);');
+    left_behind(ROCKET_DROPIN);
     $result = YSCacheImport::migrate();
     verify(!is_wp_error($result) && !is_plugin_active(FP_FILE) && !is_file(ABSPATH . 'advanced-cache.php'), 'a drop-in left by WP Rocket does not keep FlyingPress on');
     fp_fixture();

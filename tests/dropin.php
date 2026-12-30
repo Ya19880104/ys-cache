@@ -1,7 +1,8 @@
 <?php
 // wp-content/advanced-cache.php 是誰的（YSCacheDropin）：
-// - 已知快取外掛留下、外掛已經停用或刪除的檔案（leftover）可以自動刪除；外掛還在用（active）、認不得的（unknown）、YS CACHE 自己的、
-//   符號連結都不自動刪。
+// - 已知快取外掛留下、外掛已經停用或刪除的檔案（leftover），和原廠的完全相同才自動刪除：改過的可能是網站自己還在用的。外掛還在用（active）、
+//   認不得的（unknown）、YS CACHE 自己的、符號連結都不自動刪。
+// - 剛寫的檔案也不自動刪：外掛啟用時先寫檔案，之後才進啟用清單。
 // - 啟用中的外掛以資料夾、外掛標頭的名稱，或檔案內容裡的路徑認出來：資料夾改過名稱、放在 mu-plugins 也算還在用。
 // - 除錯工具只在這位管理員的請求裡藏起來的外掛、不在啟用清單但由 mu-plugins 載入的外掛，也都還在用。
 // - 網站管理員按下刪除時，檔案要和他看到的是同一份；刪不掉時改成清空。
@@ -82,6 +83,9 @@ namespace {
 
     function get_plugins(): array {
         $GLOBALS['scans']++;
+        if ( isset( $GLOBALS['during_scan'] ) ) {
+            file_put_contents( FILE, $GLOBALS['during_scan'] );
+        }
         return $GLOBALS['installed'];
     }
 
@@ -109,6 +113,8 @@ namespace {
         is_file( FILE ) && unlink( FILE );
         if ( $code !== null ) {
             file_put_contents( FILE, $code );
+            touch( FILE, time() - 3600 );
+            clearstatcache();
         }
         $GLOBALS['active'] = array_merge( [ 'ys-cache/ys-cache.php' ], $active );
         $GLOBALS['installed'] = [ 'ys-cache/ys-cache.php' => [ 'Name' => 'YS CACHE' ] ];
@@ -117,12 +123,21 @@ namespace {
         }
         $GLOBALS['must_use'] = $GLOBALS['transients'] = $GLOBALS['invalidated'] = [];
         $GLOBALS['unlink_fails'] = $GLOBALS['linked'] = $GLOBALS['multisite'] = false;
-        $GLOBALS['stored_active'] = null;
+        $GLOBALS['stored_active'] = $GLOBALS['during_scan'] = null;
         $GLOBALS['scans'] = 0;
     }
 
     require dirname( __DIR__ ) . '/src/YSCacheEarly.php';
-    require dirname( __DIR__ ) . '/src/YSCacheDropin.php';
+    // 原廠檔案的清單加上測試用的幾份：WP Rocket、FlyingPress、Cache Enabler 寫檔時填進路徑與設定，這裡是填之前的樣子。
+    const TEMPLATES = [
+        'WP Rocket'     => "<?php\nuse WP_Rocket\\Buffer\\Cache;\ndefine( 'WP_ROCKET_ADVANCED_CACHE', true );\n\$rocket_path = '/wp-rocket/';\n\$rocket_config_path = '/wp-rocket-config/';\n\$rocket_cache_path = '/wp-rocket/';\nif ( version_compare( phpversion(), '', '<' ) ) {\n\treturn;\n}\ninclude_once '/wp-rocket/inc/detect.php';\n",
+        'FlyingPress'   => "<?php\n// FlyingPress\n\n\$config = CONFIG_TO_REPLACE;\n\nif (!headers_sent()) {\n  header('x-flying-press-cache: MISS');\n}\n",
+        'Cache Enabler' => "<?php\n/**\n * The advanced-cache.php drop-in file for Cache Enabler.\n */\n\$cache_enabler_constants_file = '/constants.php';\nrequire \$cache_enabler_constants_file;\n",
+    ];
+    ( require __DIR__ . '/fixtures/dropin-class.php' )( TEMPLATES );
+
+    // Surge 1.2.2 的 advanced-cache.php（GPL），原樣複製到 wp-content。
+    const SURGE = "<?php\n/**\n * Surge advanced-cache.php dropin\n *\n * @package Surge\n */\n\nnamespace Surge;\n\n\$filename = WP_CONTENT_DIR . '/plugins/surge/include/serve.php';\nif ( defined( 'WP_PLUGIN_DIR' ) ) {\n\t\$filename = WP_PLUGIN_DIR . '/surge/include/serve.php';\n}\n\ninclude_once( \$filename );\n";
 
     // 各外掛寫出來的檔案開頭（公開版的原始碼），外掛的資料夾與名稱。
     $files = [
@@ -160,11 +175,61 @@ namespace {
         // 資料夾改過名稱：以外掛標頭的名稱認出來。
         site( $code, [ 'renamed-folder/main.php' ], [ $label . ' Pro' ] );
         expect_same( 'active', Dropin::inspect()['status'], 'A renamed plugin folder: ' . $label );
-        // 自動刪除，並記下是誰留下的（後台說明一次）。
+        // 有那個外掛的標記，內容卻不是原廠的：留給網站管理員決定。
         site( $code );
-        expect_same( true, Dropin::clearLeftover(), 'Deleted: ' . $label );
-        expect_same( [ false, [ Dropin::REMOVED => $label ], [ [ 'advanced-cache.php', true ] ] ], [ is_file( FILE ), $GLOBALS['transients'], $GLOBALS['invalidated'] ], 'The file is gone and the screen can say so: ' . $label );
+        expect_same( [ false, false, $code, [] ], [ $found['original'], Dropin::clearLeftover(), file_get_contents( FILE ), $GLOBALS['transients'] ], 'Not the file that the plugin wrote: ' . $label );
+        expect_same( [ 'removed', false ], [ Dropin::remove( hash( 'sha256', $code ) ), is_file( FILE ) ], 'The administrator can delete it: ' . $label );
     }
+
+    // 和原廠完全相同：自動刪除，並記下是誰留下的（後台說明一次）。FTP 換過的換行字元也算相同。
+    foreach ( [ SURGE, str_replace( "\n", "\r\n", SURGE ) ] as $code ) {
+        site( $code );
+        expect_same( [ [ 'leftover', 'Surge', true ], true ], [ array_values( array_intersect_key( Dropin::inspect(), [ 'status' => 1, 'plugin' => 1, 'original' => 1 ] ) ), Dropin::clearLeftover() ], 'The original file is deleted' );
+        expect_same( [ false, [ Dropin::REMOVED => 'Surge' ], [ [ 'advanced-cache.php', true ] ] ], [ is_file( FILE ), $GLOBALS['transients'], $GLOBALS['invalidated'] ], 'The file is gone and the screen can say so' );
+    }
+    // 改過任何地方就不是：可能是網站自己接手維護、還在用的。
+    foreach ( [ 'Code added at the end' => SURGE . "include '/srv/own-cache.php';\n", 'Code added at the start' => str_replace( "<?php\n", "<?php\nif ( isset( \$_COOKIE['vip'] ) ) { return; }\n", SURGE ),
+        'Another path' => str_replace( "WP_PLUGIN_DIR . '/surge/", "'/srv/kept/surge/", SURGE ), 'A line removed' => str_replace( "namespace Surge;\n", "namespace Surge;\nreturn;\n", SURGE ), 'Cut off' => substr( SURGE, 0, -5 ) ] as $why => $code ) {
+        site( $code );
+        expect_same( [ 'leftover', false, false, $code ], [ Dropin::inspect()['status'], Dropin::inspect()['original'], Dropin::clearLeftover(), file_get_contents( FILE ) ], 'A customized file is kept: ' . $why );
+    }
+    // 剛寫的檔案：外掛正在啟用時，檔案寫好了、啟用清單裡還沒有它。時間在未來的也看不出來。
+    foreach ( [ 5 => false, 599 => false, -86400 => false, 601 => true ] as $age => $cleared ) {
+        site( SURGE );
+        touch( FILE, time() - $age );
+        clearstatcache();
+        expect_same( [ true, $cleared, ! $cleared ], [ Dropin::inspect()['original'], Dropin::clearLeftover(), is_file( FILE ) ], 'Written ' . $age . ' seconds ago' );
+    }
+    // 讀取外掛資料夾的時候，別的程序換上另一個檔案：看過的是舊的那一份，新的不刪。
+    site( SURGE );
+    $GLOBALS['during_scan'] = $files['Breeze'][0];
+    expect_same( [ false, $files['Breeze'][0], [] ], [ Dropin::clearLeftover(), file_get_contents( FILE ), $GLOBALS['transients'] ], 'A file that was replaced while YS CACHE looked at it' );
+
+    // WP Rocket、Cache Enabler 填進檔案的路徑每個網站不同，路徑以外要相同。
+    $rocket = static fn ( string $path, string $config, string $cache, string $php = '7.3' ): string => str_replace( [ "\$rocket_path = '/wp-rocket/'", "\$rocket_config_path = '/wp-rocket-config/'", "\$rocket_cache_path = '/wp-rocket/'", "phpversion(), ''", "include_once '/wp-rocket/" ],
+        [ "\$rocket_path = '$path'", "\$rocket_config_path = '$config'", "\$rocket_cache_path = '$cache'", "phpversion(), '$php'", "include_once '$path" ], TEMPLATES['WP Rocket'] );
+    $written = $rocket( '/home/a/public_html/wp-content/plugins/wp-rocket/', '/home/a/public_html/wp-content/wp-rocket-config/', '/home/a/public_html/wp-content/cache/wp-rocket/' );
+    $enabler = str_replace( "'/constants.php'", "'/home/a/public_html/wp-content/plugins/cache-enabler/constants.php'", TEMPLATES['Cache Enabler'] );
+    foreach ( [ [ $written, true ], [ $rocket( 'C:\\site\\plugins\\wp-rocket/', 'C:\\site/wp-rocket-config/', 'C:\\site/cache/wp-rocket/', '5.6' ), true ], [ $written . "// kept by the shop\n", false ],
+        [ $rocket( '/srv/own-cache/', '/home/a/wp-content/wp-rocket-config/', '/home/a/wp-content/cache/wp-rocket/' ), false ], [ str_replace( "<?php\n", "<?php\ninclude '/srv/wp-rocket/own.php';\n", $written ), false ],
+        [ str_replace( "'7.3'", 'PHP_VERSION', $written ), false ], [ $enabler, true ], [ str_replace( 'constants.php', 'own.php', $enabler ), false ], [ $enabler . "require '/srv/constants.php';\n", false ] ] as $n => [ $code, $original ] ) {
+        site( $code );
+        expect_same( [ 'leftover', $original, $original ], [ Dropin::inspect()['status'], Dropin::inspect()['original'], Dropin::clearLeftover() ], 'Paths that the plugin filled in, ' . $n );
+    }
+    // FlyingPress 以 var_export() 把設定寫進檔案：設定不同不算改過，裡面有程式就算。
+    $press = static fn ( string $config ): string => str_replace( 'CONFIG_TO_REPLACE', $config, TEMPLATES['FlyingPress'] );
+    $options = [ 'cache_logged_in' => false, 'cache_mobile' => true, 'cdn' => null, 'lifetime' => -12, 'ratio' => 0.5, 'small' => 1.0E-10, 'cache_bypass_urls' => [ '/a', "it's \\", '中文' ], 'cache_include_cookies' => [], 'nested' => [ [ 'x' => [ 1 ] ] ],
+        'css' => "a {\n  color: red;\n}\n);\nevil();\n", 'nul' => "a\0b", 5 => 'five' ];
+    foreach ( [ 'Usual settings' => [ var_export( $options, true ), true ], 'No settings' => [ var_export( [], true ), true ], 'Very long settings' => [ var_export( [ 'urls' => array_fill( 0, 4000, '/a/long/address/' ), 'css' => str_repeat( "a { color: 'red'; }\n", 4000 ) ], true ), true ],
+        'A call in the settings' => [ "array (\n  'a' => evil(),\n)", false ], 'Code after the settings' => [ "array (\n  'a' => true,\n);\nevil(\n)", false ], 'Code between the settings' => [ "array (\n  'a' => true,\n);\nevil();\n\$b = array (\n)", false ],
+        'A constant' => [ "array (\n  'a' => OWN,\n)", false ], 'A joined text' => [ "array (\n  'a' => 'b' . \$_GET['c'],\n)", false ], 'Not filled in' => [ 'CONFIG_TO_REPLACE ', false ] ] as $why => [ $config, $original ] ) {
+        site( $press( $config ) );
+        expect_same( [ 'leftover', 'FlyingPress', $original, $original ], [ Dropin::inspect()['status'], Dropin::inspect()['plugin'], Dropin::inspect()['original'], Dropin::clearLeftover() ], 'FlyingPress: ' . $why );
+    }
+    // 清單裡的名稱都是認得出來的外掛，雜湊是 16 碼而且不重複。
+    $originals = ( new ReflectionClassConstant( Dropin::class, 'ORIGINALS' ) )->getValue();
+    $hashes = array_merge( ...array_values( $originals ) );
+    expect_same( [ [], [], count( array_unique( $hashes ) ) ], [ array_diff_key( $originals, $files ), preg_grep( '/\A[0-9a-f]{16}\z/', $hashes, PREG_GREP_INVERT ), count( $hashes ) ], 'The list of original files' );
 
     [ $breeze ] = $files['Breeze'];
     // 內容像某個快取外掛的，但載入的是另一個啟用中外掛的程式（從它分出來的外掛）：是那個外掛在用。
@@ -200,7 +265,8 @@ namespace {
     $GLOBALS['network'] = [ 'breeze/breeze.php' => 1 ];
     $GLOBALS['installed']['breeze/breeze.php'] = [ 'Name' => 'Breeze' ];
     expect_same( 'active', Dropin::inspect()['status'], 'A plugin that is active for the network' );
-    $GLOBALS['network'] = [];
+    site( SURGE );
+    $GLOBALS['multisite'] = true;
     expect_same( [ 'leftover', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'Nothing is deleted on a multisite network' );
 
     // 認不得的檔案：內容以路徑提到啟用中的外掛資料夾時，是那個外掛的。
@@ -220,7 +286,7 @@ namespace {
     touch( FILE, 1700000000 );
     clearstatcache();
     $found = Dropin::inspect();
-    expect_same( [ 'status' => 'unknown', 'plugin' => '', 'size' => strlen( $own ), 'modified' => 1700000000, 'hash' => hash( 'sha256', $own ), 'lines' => trim( $own ) ], $found, 'What the administrator sees' );
+    expect_same( [ 'status' => 'unknown', 'plugin' => '', 'size' => strlen( $own ), 'modified' => 1700000000, 'hash' => hash( 'sha256', $own ), 'lines' => trim( $own ), 'original' => false ], $found, 'What the administrator sees' );
     expect_same( [ false, true, [] ], [ Dropin::clearLeftover(), is_file( FILE ), $GLOBALS['transients'] ], 'An unknown file is never deleted on its own' );
     site( "<?php\n\n\n" . implode( "\n", array_map( static fn ( int $i ): string => str_repeat( (string) $i, 100 ), range( 0, 9 ) ) ) );
     expect_same( [ 600, 6 ], [ strlen( Dropin::inspect()['lines'] ), substr_count( Dropin::inspect()['lines'], "\n" ) ], 'Not more than 600 characters, without empty lines' );
@@ -251,7 +317,7 @@ namespace {
     if ( ! is_writable( FILE ) ) {
         expect_same( [ 'readonly', $own ], [ Dropin::remove( hash( 'sha256', $own ) ), file_get_contents( FILE ) ], 'Neither works' );
         chmod( FILE, 0644 );
-        site( $files['Breeze'][0] );
+        site( SURGE );
         chmod( FILE, 0444 );
         $GLOBALS['unlink_fails'] = true;
         clearstatcache();
@@ -269,7 +335,7 @@ namespace {
     expect_same( [ 'unknown', '', false, 'removed' ], [ Dropin::inspect()['status'], Dropin::inspect()['lines'], Dropin::clearLeftover(), Dropin::remove( hash_file( 'sha256', FILE ) ) ], 'Only spaces' );
     site( ( new ReflectionClassConstant( YangSheep\Cache\YSCacheEarly::class, 'MARK' ) )->getValue() . "\n" );
     expect_same( [ 'ours', 'kept', true ], [ Dropin::inspect()['status'], Dropin::remove( hash_file( 'sha256', FILE ) ), is_file( FILE ) ], 'The file of YS CACHE' );
-    site( $files['Breeze'][0] );
+    site( SURGE );
     $GLOBALS['linked'] = true;
     expect_same( [ 'link', false, 'kept', true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), Dropin::remove( hash_file( 'sha256', FILE ) ), is_file( FILE ) ], 'A symbolic link, for example from the hosting company' );
     site( null );
@@ -291,8 +357,15 @@ namespace {
     site( $files['Hyper Cache'][0] );
     $GLOBALS['installed']['hyper-cache/plugin.php'] = [ 'Name' => 'Company cache' ];
     expect_same( [ 'active', false, true ], [ Dropin::inspect()['status'], Dropin::clearLeftover(), is_file( FILE ) ], 'A cache plugin that a must-use plugin loads' );
-    // 接手時剛剛才停用的外掛，這個請求裡已經載入過：它不算。
-    expect_same( [ 'leftover', true, false ], [ Dropin::inspect( 'hyper-cache/plugin.php' )['status'], Dropin::clearLeftover( 'hyper-cache/plugin.php' ), is_file( FILE ) ], 'The plugin that was deactivated a moment ago' );
+    // 接手時剛剛才停用的外掛，這個請求裡已經載入過：它不算。它的檔案不必等：是這個請求停用它的，沒有人正在啟用。改過的照樣不刪。
+    include_once WP_PLUGIN_DIR . '/surge/surge.php';
+    foreach ( [ SURGE => true, SURGE . "// own\n" => false ] as $code => $cleared ) {
+        site( $code );
+        touch( FILE );
+        clearstatcache();
+        $GLOBALS['installed']['surge/surge.php'] = [ 'Name' => 'Surge' ];
+        expect_same( [ 'active', false, 'leftover', $cleared, ! $cleared ], [ Dropin::inspect()['status'], Dropin::clearable( Dropin::inspect(), true ), Dropin::inspect( 'surge/surge.php' )['status'], Dropin::clearLeftover( 'surge/surge.php' ), is_file( FILE ) ], 'The plugin that was deactivated a moment ago' );
+    }
     // 接手之前先問（Admin\YSCacheTakeover::others()）：接著要停用的外掛還在啟用清單裡，也不算。別的外掛照舊算。
     site( $files['WP Rocket'][0], [ 'wp-rocket/wp-rocket.php', 'surge/surge.php' ] );
     expect_same( [ 'leftover', 'active', 'active' ], [ Dropin::inspect( 'wp-rocket/wp-rocket.php' )['status'], Dropin::inspect( 'surge/surge.php' )['status'], Dropin::inspect()['status'] ], 'The plugin that is about to be deactivated' );

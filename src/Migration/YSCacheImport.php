@@ -326,13 +326,17 @@ final class YSCacheImport
         if ($active && !(defined('WP_CLI') && WP_CLI) && !current_user_can('deactivate_plugin', $sourcePlugin)) {
             return self::permissionError();
         }
-        // 更早之前的快取外掛留下的 advanced-cache.php：刪掉之後照常切換。認不得的檔案由網站管理員決定（Admin\YSCacheTakeover）。
+        // 更早之前的快取外掛留下的 advanced-cache.php：和原廠的相同就刪掉，照常切換。認不得的、看不出有沒有人改過的由網站管理員決定
+        // （Admin\YSCacheTakeover）。
         if ($active && !self::canDeactivate($kind) && !YSCacheDropin::clearLeftover()) {
             $found = YSCacheDropin::inspect();
-            return new WP_Error('dropin', $found['status'] === 'active'
+            return new WP_Error('dropin', match ($found['status']) {
                 /* translators: %s: name of an active plugin that wrote wp-content/advanced-cache.php. */
-                ? sprintf(__('wp-content/advanced-cache.php belongs to %s, which is active too, so nothing was changed. Keep only one page cache active, then try again.', 'ys-cache'), $found['plugin'])
-                : __('YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php, so nothing was changed. You can look at the file and delete it in the YS CACHE settings.', 'ys-cache'));
+                'active' => sprintf(__('wp-content/advanced-cache.php belongs to %s, which is active too, so nothing was changed. Keep only one page cache active, then try again.', 'ys-cache'), $found['plugin']),
+                /* translators: %s: name of a cache plugin that is no longer active. */
+                'leftover' => sprintf(__('wp-content/advanced-cache.php was left behind by %s, so nothing was changed. You can look at the file and delete it in the YS CACHE settings.', 'ys-cache'), $found['plugin']),
+                default => __('YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php, so nothing was changed. You can look at the file and delete it in the YS CACHE settings.', 'ys-cache'),
+            });
         }
 
         $source = get_option($kind === 'flyingpress' ? self::SOURCES['FlyingPress'][1] : self::SOURCES['WP Rocket'][1]);
@@ -360,7 +364,7 @@ final class YSCacheImport
             return self::oversized($migration['oversized'], $kind);
         }
         // 來源外掛停用之後還有別的頁面快取擋著：切換不會成功。先說是哪一個，不必停用了再還原。來源外掛還在運作時，advanced-cache.php
-        // 前面已經看過；停用了還留著的檔案，沒有人用就先刪掉。
+        // 前面已經看過；停用了還留著的檔案，沒有人用、和原廠的相同就先刪掉。
         if (!$active) {
             YSCacheDropin::clearLeftover();
         }
@@ -404,7 +408,7 @@ final class YSCacheImport
                 return new WP_Error('restore', __('Could not verify that the previous cache plugin was deactivated. Checking rollback status.', 'ys-cache'));
             }
             clearstatcache(true, WP_CONTENT_DIR . '/advanced-cache.php');
-            // 來源外掛停用時沒有刪掉自己的檔案（例如當時寫不進 wp-content）。
+            // 來源外掛停用時沒有刪掉自己的檔案（例如當時寫不進 wp-content）。改過的不刪：接著開啟不了，會還原。
             YSCacheDropin::clearLeftover($sourcePlugin);
         }
 

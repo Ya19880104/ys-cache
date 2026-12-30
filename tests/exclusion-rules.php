@@ -163,6 +163,36 @@ foreach ( [ '(.*)/(.*)/(.*)/feed/(.*)', '/(.+/)*private/.*', '/([a-z]+/)*feed', 
     expect_same( null, YSCache::regexProblem( 'regex:' . $source, true ), 'Accept ' . $source );
 }
 
+// 比對不完的一律當成符合，不改用位元組再比一次：K 的異體字 U+212A 在文字比對裡等於 k，照位元組比對時不等於，答案會變成「不符合」。
+// 樣本的結尾要有規則需要的 x：沒有的話 PCRE 不比對就說不符合。
+$k = "\u{212A}";
+$slow = str_repeat( 'k', 60 ) . '-x';
+foreach ( [ [ "^/($k+)+x$", "/$slow/", true ], [ "^/($k+)+x$", "/$slow", true ], [ "(?=/k+-x$)/($k+)+x", "/$slow/", true ], [ "^($k+)+x$", $slow, false ] ] as [ $source, $subject, $path ] ) {
+    expect_same( true, YSCacheEarlyRequest::regexMatches( $source, $subject, $path ), 'Not finished counts as a match: ' . $source . ' on ' . $subject );
+}
+expect_same( [ false, false ], [ YSCacheEarlyRequest::regexMatches( "^/($k+)+x$", '/about/', true ), YSCacheEarlyRequest::regexMatches( "^($k+)+x$", 'member' ) ], 'The same rules do not match other pages' );
+expect_same( 'slow', YSCache::regexProblem( "regex:/the-quic$k([a-z0-9-]+/?)+\\.php", true )['problem'] ?? null, 'The settings page finds one, too' );
+// 只有無效的 UTF-8 照位元組比對：網址、User-Agent 與規則本身都可能有。
+foreach ( [ [ '^/news/.*', "/news/\xff\xfe/", true, true ], [ '^/news/.*', "/about/\xff/", true, false ], [ '^/news$', "/news/", true, true ], [ 'Reader', "Old\xe9 Reader", false, true ], [ 'Reader', "Old\xe9 Browser", false, false ],
+    [ "^/caf\xe9/.*", "/caf\xe9/a/", true, true ], [ "^/caf\xe9/.*", '/about/', true, false ], [ "^/a\xe6", "\x89\x8b/", true, false ], [ '^/手工.$', '/手工皂/', true, true ], [ '^/手工.$', '/手工皂皂/', true, false ] ] as [ $source, $subject, $path, $expected ] ) {
+    expect_same( $expected, YSCacheEarlyRequest::regexMatches( $source, $subject, $path ), 'Text that is not UTF-8: ' . bin2hex( $source ) . ' on ' . bin2hex( $subject ) );
+}
+// 文字比對用不了的寫法（往回看的 \C）：設定頁說寫錯了，不會存進去之後整個網站都不快取。
+expect_same( 'error', YSCache::regexProblem( 'regex:/a(?<=\C)b', true )['problem'] ?? null, 'A rule that cannot be compared as text' );
+// * 規則也一樣：很多個 * 的規則遇到很長的網址，比對不完就當成符合。一般的網址照常比對。
+$many = '/' . str_repeat( '*a', 12 ) . '*b/';
+expect_same( [ [ true, true, true ], [ false, false, false ], [ true, true, true ] ], [ excludes( $many, '/' . str_repeat( 'a', 900 ) . 'b-/' ), excludes( $many, '/news/' ), excludes( $many, '/' . str_repeat( 'a', 12 ) . 'b/' ) ], 'A wildcard rule that cannot be finished' );
+
+expect_same( [ true, false ], [ YSCachePreload::excluded( $many, '/' . str_repeat( 'a', 900 ) . 'b-' ), YSCachePreload::excluded( $many, '/news' ) ], 'The same without the slash at the end' );
+// 只有排除才這樣：縮短快取時間的路徑規則比對不完，不當成符合。
+expect_same( [ 3600, 60 ], [ YSCache::pathLifetime( 3600, $many . ' 60', '/' . str_repeat( 'a', 900 ) . 'b-/' ), YSCache::pathLifetime( 3600, $many . ' 60', '/' . str_repeat( 'a', 12 ) . 'b/' ) ], 'Rules that do not exclude' );
+// 結尾的 $ 要先改寫才認得結尾斜線：改寫不完時也當成符合。
+$long = '^/(?:private|\\Q' . str_repeat( 'x', 4000 ) . '\\E)$';
+expect_same( [ true, false ], [ YSCacheEarlyRequest::regexMatches( $long, '/private/', true ), YSCacheEarlyRequest::regexMatches( $long, '/about/', true ) ], 'A long rule' );
+$limit = ini_set( 'pcre.backtrack_limit', '1000' );
+expect_same( true, YSCacheEarlyRequest::regexMatches( $long, '/private/', true ), 'The end of the rule could not be rewritten' );
+ini_set( 'pcre.backtrack_limit', $limit );
+
 // 四、整個網站的檢查也看存下的網站路徑（裝在子資料夾時）。
 expect_same( [ null, null ], [ YSCache::wholeSiteRule( '/shop/*' ), YSCache::wholeSiteRule( 'regex:/shop/.*' ) ], 'A folder of a site at the root' );
 $GLOBALS['home'] = 'https://store.example.test/shop';

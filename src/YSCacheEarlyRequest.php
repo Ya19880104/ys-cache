@@ -643,33 +643,34 @@ final class YSCacheEarlyRequest {
         if ( $source === '' ) {
             return true;
         }
-        $whole = static fn ( string $source ): string => "\x01" . ( $path ? '\A(?:' . $source . ')/?\z' : $source ) . "\x01iD";
-        // 中文以文字比對（u）；網址或 User-Agent 裡有無效的 UTF-8 時改照位元組比對。
-        foreach ( [ 'u', '' ] as $unicode ) {
-            $found = @preg_match( $whole( $source ) . $unicode, $subject );
-            if ( $found === 0 && $path && strlen( $subject ) > 1 && str_ends_with( $subject, '/' ) && ( $relaxed = self::endBeforeSlash( $source ) ) !== $source ) {
-                $found = @preg_match( $whole( $relaxed ) . $unicode, $subject );
-                // 改過之後不能用的寫法（連空字串都比對不了）：照原來的答案，不能把整個網站當成符合。
-                if ( $found === false && @preg_match( $whole( $relaxed ) . $unicode, '' ) === false ) {
-                    $found = 0;
-                }
+        // 中文以文字比對（u）；規則、網址或 User-Agent 裡有無效的 UTF-8 時才照位元組比對。先看文字再決定：比對到上限時也改用位元組的話，
+        // 它可能很快就說不符合。
+        $flags = "\x01iD" . ( preg_match( '//u', $source . "\n" . $subject ) === 1 ? 'u' : '' );
+        $whole = static fn ( string $source ): string => "\x01" . ( $path ? '\A(?:' . $source . ')/?\z' : $source ) . $flags;
+        $found = @preg_match( $whole( $source ), $subject );
+        if ( $found === 0 && $path && strlen( $subject ) > 1 && str_ends_with( $subject, '/' ) && ( $relaxed = self::endBeforeSlash( $source ) ) !== $source ) {
+            if ( $relaxed === null ) {
+                return true;
             }
-            if ( $found !== false ) {
-                return $found === 1;
+            $found = @preg_match( $whole( $relaxed ), $subject );
+            // 改過之後不能用的寫法（連空字串都比對不了）：照原來的答案，不能把整個網站當成符合。
+            if ( $found === false && @preg_match( $whole( $relaxed ), '' ) === false ) {
+                $found = 0;
             }
         }
-        return true;
+        return $found !== 0;
     }
 
     /**
      * 正規式裡的結尾（$、\z、\Z）改成「結尾，或只剩一個斜線」。網址不能先去掉斜線再比對：/shop/(?!sale/).+ 這種「某頁以外」的寫法，
      * 去掉斜線之後就認不出那一頁了。跳脫的 \$ 與字元類別裡的 [$] 是文字，\Q…\E、\c$、(?#…) 註解與 (*MARK) 裡的也不是結尾，都不動。
+     * 規則長到改寫不完時是 null。
      */
-    private static function endBeforeSlash( string $source ): string {
+    private static function endBeforeSlash( string $source ): ?string {
         if ( ! str_contains( $source, '$' ) && stripos( $source, '\z' ) === false ) {
             return $source;
         }
-        return (string) preg_replace_callback( '~\\\\Q.*?(?:\\\\E|\z)|\\\\c.|\(\?#[^)]*\)|\(\*[^)]*\)|\\\\[^zZ]|\[\^?\]?(?:\\\\.|\[:\^?\w+:\]|\[|[^\]\\\\[]++)*\]|(\$|\\\\[zZ])~s', static fn ( array $found ): string => isset( $found[1] ) ? '(?=/?\z)' : $found[0], $source );
+        return preg_replace_callback( '~\\\\Q.*?(?:\\\\E|\z)|\\\\c.|\(\?#[^)]*\)|\(\*[^)]*\)|\\\\[^zZ]|\[\^?\]?(?:\\\\.|\[:\^?\w+:\]|\[|[^\]\\\\[]++)*\]|(\$|\\\\[zZ])~s', static fn ( array $found ): string => isset( $found[1] ) ? '(?=/?\z)' : $found[0], $source );
     }
 
     /** User-Agent 含有清單裡的文字（不分大小寫），或符合 regex: 開頭的規則。 */
@@ -686,7 +687,7 @@ final class YSCacheEarlyRequest {
 
     /**
      * 路徑符合規則清單（與 YSCache 的路徑規則相同：* 為萬用字元，/path/* 也包含 /path 本身，原始與解碼後的路徑都比對，不分大小寫；
-     * regex: 開頭的是正規式）。
+     * regex: 開頭的是正規式）。PCRE 比對不完時當成符合，理由與 regexMatches() 相同。
      */
     public static function pathListed( array $rules, string $path ): bool {
         $decoded = rawurldecode( $path );
@@ -713,7 +714,7 @@ final class YSCacheEarlyRequest {
             }
             $pattern = '~\A' . str_replace( '\*', '.*', preg_quote( $rule, '~' ) ) . '/?\z~iD';
             foreach ( [ $path, $decoded ] as $subject ) {
-                if ( ( str_ends_with( $rule, '/*' ) && strcasecmp( substr( $rule, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) || preg_match( $pattern, $subject ) ) {
+                if ( ( str_ends_with( $rule, '/*' ) && strcasecmp( substr( $rule, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) || preg_match( $pattern, $subject ) !== 0 ) {
                     return true;
                 }
             }

@@ -149,6 +149,9 @@ namespace {
     mkdir( ABSPATH . 'wp-admin/includes', 0700, true );
     touch( ABSPATH . 'wp-admin/includes/upgrade.php' );
     touch( ABSPATH . 'wp-admin/includes/plugin.php' );
+    // Breeze 的檔案，當成原廠的（YSCacheDropin）。
+    const BREEZE = "<?php\ndefine( 'BREEZE_ADVANCED_CACHE', true );\n";
+    ( require __DIR__ . '/fixtures/dropin-class.php' )( [ 'Breeze' => BREEZE ] );
     register_shutdown_function( static function (): void {
         is_file( DROPIN ) && unlink( DROPIN );
         rmdir( WP_CONTENT_DIR );
@@ -363,29 +366,35 @@ namespace {
     YSCache::settings( true );
 
     // 別的快取外掛留下的 advanced-cache.php：那個外掛已經不在用時先刪掉，提前快取才接得上。
-    $breeze = "<?php\ndefine( 'BREEZE_ADVANCED_CACHE', true );\n";
+    $breeze = BREEZE;
     $files = static fn (): array => [ is_file( DROPIN ), $GLOBALS['transients'] ?? [] ];
+    $left = static function ( string $code ): void {
+        file_put_contents( DROPIN, $code );
+        touch( DROPIN, time() - 3600 );
+    };
     $GLOBALS['rows'] = [];
     YSCache::settings( true );
     $GLOBALS['reader'] = false;
-    file_put_contents( DROPIN, $breeze );
+    $left( $breeze );
     expect_same( [ true, true ], $activate(), 'A first install where another cache plugin left its file behind' );
     expect_same( [ false, [ 'ys_cache_removed_dropin' => 'Breeze' ] ], $files(), 'The file is deleted and the screen can say so' );
     $GLOBALS['transients'] = [];
     YSCache::disable();
-    file_put_contents( DROPIN, $breeze );
+    $left( $breeze );
     expect_same( [ true, true ], $activate(), 'The same when the plugin is activated again' );
     expect_same( false, is_file( DROPIN ), 'and its file is deleted' );
     // 外掛資料夾被直接刪除、設定仍是開啟的，期間換過別的快取外掛。
     $GLOBALS['reader'] = false;
-    file_put_contents( DROPIN, $breeze );
+    $left( $breeze );
     $activate();
     expect_same( false, is_file( DROPIN ), 'A cache that is still on in the settings gets its place back' );
     YSCache::disable();
-    file_put_contents( DROPIN, '<?php // our own page cache' );
+    $left( '<?php // our own page cache' );
     $GLOBALS['transients'] = [];
     expect_same( [ [ false, false ], [ true, [] ] ], [ $activate(), $files() ], 'A file that nobody recognises is left to the administrator' );
-    file_put_contents( DROPIN, $breeze );
+    $left( $breeze . "include '/srv/own-cache.php';\n" );
+    expect_same( [ [ false, false ], [ true, [] ] ], [ $activate(), $files() ], 'So is a file that somebody changed' );
+    $left( $breeze );
     $GLOBALS['others'] = [ 'breeze/breeze.php' ];
     expect_same( [ [ false, false ], [ true, [] ] ], [ $activate(), $files() ], 'The file of a plugin that is active is left alone' );
     $GLOBALS['others'] = [];

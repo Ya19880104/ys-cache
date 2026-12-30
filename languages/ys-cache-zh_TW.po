@@ -2292,6 +2292,12 @@ msgstr "「不預載這些頁面」裡的這些規則使用了不支援的寫法
 msgid "wp-content/advanced-cache.php belongs to %s, which is active too, so nothing was changed. Keep only one page cache active, then try again."
 msgstr "wp-content/advanced-cache.php 屬於 %s，它也在啟用中，所以沒有做任何變更。請只保留一個頁面快取，再試一次。"
 
+#. translators: %s: name of a cache plugin that is no longer active.
+#: src/Migration/YSCacheImport.php
+#, php-format
+msgid "wp-content/advanced-cache.php was left behind by %s, so nothing was changed. You can look at the file and delete it in the YS CACHE settings."
+msgstr "wp-content/advanced-cache.php 是 %s 留下的，所以沒有做任何變更。你可以在 YS CACHE 設定頁查看這個檔案並刪除它。"
+
 #: src/Migration/YSCacheImport.php
 msgid "YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php, so nothing was changed. You can look at the file and delete it in the YS CACHE settings."
 msgstr "YS CACHE 認不出 wp-content/advanced-cache.php 是哪個外掛寫的，所以沒有做任何變更。你可以在 YS CACHE 設定頁查看這個檔案並刪除它。"
@@ -2423,6 +2429,12 @@ msgstr "停用 %s，改用 YS CACHE"
 #, php-format
 msgid "%s is no longer active but left wp-content/advanced-cache.php behind. WordPress loads that file before every page, so YS CACHE cannot serve cached pages while it is there."
 msgstr "%s 已經停用，但留下了 wp-content/advanced-cache.php。WordPress 會在每個頁面之前先載入這個檔案，它還在的時候 YS CACHE 無法送出快取頁面。"
+
+#. translators: %s: name of a cache plugin that is no longer active.
+#: src/Admin/YSCacheTakeover.php
+#, php-format
+msgid "YS CACHE cannot tell whether %s wrote this file or somebody changed it, so it does not delete it on its own. Look at it before you delete it."
+msgstr "YS CACHE 看不出這個檔案是 %s 原本寫的，還是有人改過，所以不會自動刪除。請先看過內容再刪。"
 
 #: src/Admin/YSCacheTakeover.php
 msgid "YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php. WordPress loads that file before every page, so YS CACHE cannot serve cached pages while it is there."

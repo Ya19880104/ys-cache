@@ -15,12 +15,12 @@ defined( 'ABSPATH' ) || exit;
  * 別的快取擋著、YS CACHE 沒有在快取時，讓它接手。
  *
  * 自動做的（maintain()，管理員打開後台頁面時）：
- * - 已經不在用的快取外掛留下的 advanced-cache.php：刪除。
+ * - 已經不在用的快取外掛留下的、和原廠完全相同的 advanced-cache.php：刪除（YSCacheDropin::clearLeftover()）。
  * - 裝上 YS CACHE 時有別的頁面快取，所以沒有開啟；現在它不在了：開啟快取，不必再停用、啟用一次 YS CACHE。
  * 別的快取外掛正在更新（WordPress 先停用它，換好檔案再啟用），或只在這位管理員的請求裡被除錯工具藏起來時，都不算不在了。
  *
  * 要網站管理員按下的（儀表板、外掛頁與設定頁的提示）：
- * - 認不得的 advanced-cache.php：顯示大小、時間與開頭幾行，按下才刪除，刪完接著匯入或開啟。
+ * - 認不得的，或看不出有沒有人改過的 advanced-cache.php：顯示大小、時間與開頭幾行，按下才刪除，刪完接著匯入或開啟。
  * - WP Rocket、FlyingPress 還在運作（啟用 YS CACHE 時的自動移轉沒有成功，或之後才啟用它們）：匯入設定並切換，沒有成功時自動還原。
  * - 它們停用了，但設定的匯入先前沒有成功：排除規則還沒有接手，先不自己開始（不該快取的頁面會被快取），提出再匯入一次。
  * - 其他頁面快取還在運作（不能匯入設定）：說明是哪一個；是一般的快取外掛時附上停用它的連結。它不在了，maintain() 就開啟快取。
@@ -185,7 +185,8 @@ final class YSCacheTakeover {
 
     /**
      * 匯入會停用來源外掛（$source）：它停用之後還擋著的頁面快取，沒有時是空的。YSCache::blockingCache() 只回傳找到的第一個，常常就是來源
-     * 外掛自己，所以請它看沒有來源外掛的清單。來源外掛自己的 advanced-cache.php 會跟著它走，不算。
+     * 外掛自己，所以請它看沒有來源外掛的清單。advanced-cache.php 不算的只有兩種：來源外掛還在運作，檔案是它的，會跟著它走；沒有人用，
+     * YS CACHE 接著會自動刪除（YSCacheDropin::clearable()）。
      */
     public static function others( string $source, array $settings ): string {
         $restore = self::seeHiddenPlugins();
@@ -194,7 +195,15 @@ final class YSCacheTakeover {
         add_filter( 'pre_option_active_plugins', $without, PHP_INT_MAX );
         try {
             $other = YSCache::blockingCache( $settings );
-            return $other === 'advanced-cache.php' && YSCacheDropin::inspect( $source )['status'] === 'leftover' ? '' : $other;
+            if ( $other !== 'advanced-cache.php' ) {
+                return $other;
+            }
+            // 存著的啟用清單裡還有來源外掛，inspect() 看得到：沒有它就沒有主人的檔案，現在是 active 的話就是它的。
+            $file = YSCacheDropin::inspect();
+            // is_callable()：更新外掛的那幾秒，OPcache 裡可能還是舊版的類別。
+            $goes = $file['status'] === 'active' ? YSCacheDropin::inspect( $source )['status'] === 'leftover'
+                : is_callable( [ YSCacheDropin::class, 'clearable' ] ) && YSCacheDropin::clearable( $file );
+            return $goes ? '' : $other;
         } finally {
             remove_filter( 'pre_option_active_plugins', $without, PHP_INT_MAX );
             $restore();
@@ -418,10 +427,15 @@ final class YSCacheTakeover {
             return;
         }
         if ( $file !== null ) {
-            echo '<p>' . esc_html( $file['status'] === 'leftover'
+            $why = [ $file['status'] === 'leftover'
                 /* translators: %s: name of a cache plugin that is no longer active. */
                 ? sprintf( __( '%s is no longer active but left wp-content/advanced-cache.php behind. WordPress loads that file before every page, so YS CACHE cannot serve cached pages while it is there.', 'ys-cache' ), $file['plugin'] )
-                : __( 'YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php. WordPress loads that file before every page, so YS CACHE cannot serve cached pages while it is there.', 'ys-cache' ) ) . '</p>';
+                : __( 'YS CACHE could not find out which plugin wrote wp-content/advanced-cache.php. WordPress loads that file before every page, so YS CACHE cannot serve cached pages while it is there.', 'ys-cache' ) ];
+            if ( $file['status'] === 'leftover' && empty( $file['original'] ) ) {
+                /* translators: %s: name of a cache plugin that is no longer active. */
+                $why[] = sprintf( __( 'YS CACHE cannot tell whether %s wrote this file or somebody changed it, so it does not delete it on its own. Look at it before you delete it.', 'ys-cache' ), $file['plugin'] );
+            }
+            echo '<p>' . esc_html( YSCacheAdmin::sentences( $why ) ) . '</p>';
             echo '<details><summary>' . esc_html( sprintf(
                 /* translators: 1: file size, 2: date and time. */
                 __( 'Look at the file (%1$s, last changed %2$s)', 'ys-cache' ),

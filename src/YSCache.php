@@ -258,7 +258,7 @@ final class YSCache {
     /**
      * 外掛啟用時（register_activation_hook）：建立設定資料表。第一次安裝（還沒有存過設定），或停用外掛時快取是開著的（disable()
      * 記下的 resume），直接開啟快取：裝上去就快取，不必再到設定頁開啟。別的快取外掛停用後留下的 advanced-cache.php 會擋住提前快取，
-     * 先刪除（YSCacheDropin::clearLeftover()）。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
+     * 和原廠的相同就先刪除（YSCacheDropin::clearLeftover()）。有 WP Rocket 或 FlyingPress 在運作時交給接著執行的自動移轉
      * （YSCacheImport，activated_plugin）；有其他頁面快取時 enable() 不會開啟，它不在了之後由管理員打開的下一個後台頁面開啟
      * （Admin\YSCacheTakeover::maintain()）。移轉失敗、還沒還原時也不開啟：
      * 我們的 advanced-cache.php 會擋住還原。匯入先前沒有成功而來源外掛停用了還留著時也不開啟：它的排除規則沒有接手，由網站管理員決定
@@ -626,15 +626,13 @@ final class YSCache {
         return self::regexFinds( $source, '' ) !== null;
     }
 
-    /** 正規式符合這段文字嗎；寫法錯誤或 PCRE 比對到上限時是 null（YSCacheEarlyRequest::regexMatches() 會當成符合）。 */
+    /**
+     * 正規式符合這段文字嗎；寫法錯誤或 PCRE 比對到上限時是 null（YSCacheEarlyRequest::regexMatches() 會當成符合）。規則經過 lines()，
+     * 一定是有效的 UTF-8，所以都以文字比對。
+     */
     private static function regexFinds( string $source, string $subject ): ?bool {
-        foreach ( [ 'u', '' ] as $unicode ) {
-            $found = @preg_match( "\x01" . $source . "\x01iD" . $unicode, $subject );
-            if ( $found !== false ) {
-                return $found === 1;
-            }
-        }
-        return null;
+        $found = @preg_match( "\x01" . $source . "\x01iDu", $subject );
+        return $found === false ? null : $found === 1;
     }
 
     /**
@@ -2086,7 +2084,9 @@ final class YSCache {
         }
     }
 
-    /** $regex：排除規則的清單，regex: 開頭的規則以正規式比對（YSCacheEarlyRequest::regexMatches()，比對失敗當成符合，所以只用在排除）。 */
+    /**
+     * $regex：排除規則的清單，regex: 開頭的規則以正規式比對（YSCacheEarlyRequest::regexMatches()）。比對不完當成符合，* 規則也是，所以只用在排除。
+     */
     private static function match( string $list, string $subject, string $mode, bool $regex = false ): bool {
         foreach ( preg_split( '/\r\n?|\n/', $list, -1, PREG_SPLIT_NO_EMPTY ) as $item ) {
             $item = trim( $item );
@@ -2117,7 +2117,8 @@ final class YSCache {
                     return true;
                 }
                 $pattern = str_replace( '\*', '.*', preg_quote( $item, '~' ) );
-                if ( preg_match( '~\A' . $pattern . '/?\z~iD', $subject ) ) {
+                $found = preg_match( '~\A' . $pattern . '/?\z~iD', $subject );
+                if ( $found === 1 || ( $regex && $found === false ) ) {
                     return true;
                 }
             }

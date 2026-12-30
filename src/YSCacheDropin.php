@@ -7,7 +7,8 @@ defined( 'ABSPATH' ) || exit;
 /**
  * wp-content/advanced-cache.php 是誰的。WordPress 只載入一個 advanced-cache.php，別的外掛的檔案在的時候，YS CACHE 的提前快取接不上。
  * 快取外掛停用後常把檔案留下來（資料夾被直接刪除、停用時寫不進 wp-content）：
- * - 認得出是哪個快取外掛的、那個外掛已經不在用：YS CACHE 自動刪除（clearLeftover()）。大多數的外掛再啟用時會自己寫回來。
+ * - 認得出是哪個快取外掛的、那個外掛已經不在用，內容和原廠的完全相同：YS CACHE 自動刪除（clearLeftover()）。大多數的外掛再啟用時會自己寫回來。
+ * - 同樣是那個外掛的，但內容改過，或是 YS CACHE 沒見過的版本：可能是網站自己還在用的，由網站管理員看過再按下刪除。
  * - 還在用的外掛的：不動。只在這位管理員的請求裡藏起來的（除錯工具）、不在啟用清單而由 mu-plugins 載入的，也算還在用。
  * - 認不得的：由網站管理員看過內容再按下刪除（Admin\YSCacheTakeover），不自動刪。
  */
@@ -19,6 +20,29 @@ final class YSCacheDropin {
     /** 給網站管理員看的開頭：行數與字數。 */
     private const SHOWN_LINES = 10;
     private const SHOWN_BYTES = 600;
+    /** 剛寫的檔案不自動刪除（秒）：外掛啟用時先寫檔案，之後才進啟用清單（activate_plugin()），那之間看起來像是沒有人在用的。 */
+    private const SETTLED = 600;
+    /**
+     * 原廠的檔案：名稱 => 歷來各公開版內容的 sha256 前 16 碼，填進去的路徑與設定先換掉（isOriginal()）。沒有列的外掛寫出來的內容每次不同，
+     * 都由網站管理員決定。
+     */
+    private const ORIGINALS = [
+        'WP Rocket'      => [ '1e2708e26655f5b4', '99f518d6c4f0d380', '26ebd101df2175e8', 'ade1366f78932133', '08c727c5f446c1df', 'e52027cbcc370a15', 'bdeacef96e3dd1c7', '7cc135b0fcf899e4',
+            '875db17e59eaf22d', '63ef65694db14865' ],
+        'FlyingPress'    => [ '93c10f82adde7abd' ],
+        'WP Super Cache' => [ '0269129c0d8f9213', '18ad0b75f8c119f8', '2989c2a8ad1aad44', '84788270ef174bbf', '944f2e6dd09313cb', '9f1b23d84de714fa', 'b6975cd4c25ad022', 'dcf634e30891da02',
+            'e1c7b331723b241c', 'e7b8badb8d794deb', 'e96bcdbeb441141d', 'ec4a3146ecbfb33a' ],
+        'W3 Total Cache' => [ '0a1605dc998f09bf', '0af8f672df01e311', '11aa76a3eac81bfa', '15a0b6ef2ee6a472', '3d54193346e3fa8b', '3dfa703da37b5fd3', '4fbe990155b95814', '84f74352a763f736',
+            '9d5ce58f03604c69', 'cd371cd2f88e9f5a', 'd3e6e0877743a81c', 'e354a94b69b415cd', 'e7dd85655aab42c0', 'f5202d073b7d214c', 'f9ab88043ff683fe' ],
+        'Cache Enabler'  => [ 'e7fd6ae84c570148', '82c7b5540272b891', '9604dfa4c0dbbff9', 'b0988a85600489a5' ],
+        'Hummingbird'    => [ '27ed6aafbcde3134', '3e67a43406618435', '4b863f0d35f6c180', '6e93c6f9fbd28ce4', '8f7cd6c25771b6a3', 'bda01d6226f59cad', 'e145cb64f943bfec' ],
+        'SpeedyCache'    => [ '35e16507a12259d1', '3f469cbd8372d242', '5c2cc260c2c6da9b', '6f543bcfc3caa658', '7ad63ee4d8531e8e', '9c228909b6c888f4', 'd605eb3f12e9a7e7', 'd9498a4df1e43884' ],
+        'Surge'          => [ '2a9f34f6b14fe49f' ],
+    ];
+    /** FlyingPress 以 var_export() 寫進檔案的設定，只含文字、數字、true、false、NULL 與陣列。 */
+    private const EXPORTED = <<<'REGEX'
+~^\$config = array \(\n(?:\x20+(?:(?:-?\d+|'[^'\\]*+(?:\\.[^'\\]*+)*+') => )?(?:\n\x20+array \(|'[^'\\]*+(?:\\.[^'\\]*+)*+'(?: \. "\\0" \. '[^'\\]*+(?:\\.[^'\\]*+)*+')*+,|-?\d[\d.E+-]*,|true,|false,|NULL,|\),)\n)*+\);$~ms
+REGEX;
     /** 會寫 advanced-cache.php 的快取外掛：名稱 => [ 外掛資料夾, 檔案裡都要有的字串 ]，依各外掛公開版的原始碼。 */
     private const KNOWN = [
         'WP Rocket'               => [ [ 'wp-rocket' ], [ 'WP_ROCKET_ADVANCED_CACHE' ] ],
@@ -45,13 +69,13 @@ final class YSCacheDropin {
     /**
      * status：none（沒有檔案）、empty（空檔案）、ours（YS CACHE 的）、link（符號連結，例如主機商放的）、unreadable（讀不到，或不是檔案）、
      * active（plugin 這個啟用中的外掛的）、leftover（plugin 留下的，那個外掛已經不在用）、unknown（認不得）。
-     * 後面幾種另外有大小、修改時間、整個檔案的 sha256 與開頭幾行。$gone 是這個請求剛停用、或接著要停用的外掛檔：啟用清單裡有它、它的程式已經載入，都不算還在用。
+     * 後面幾種另外有大小、修改時間、整個檔案的 sha256 與開頭幾行；original 是 leftover 的內容和原廠的完全相同。$gone 是這個請求剛停用、或接著要停用的外掛檔：啟用清單裡有它、它的程式已經載入，都不算還在用。
      *
-     * @return array{status:string,plugin:string,size:int,modified:int,hash:string,lines:string}
+     * @return array{status:string,plugin:string,size:int,modified:int,hash:string,lines:string,original:bool}
      */
     public static function inspect( string $gone = '' ): array {
         $file = WP_CONTENT_DIR . '/advanced-cache.php';
-        $found = [ 'status' => 'none', 'plugin' => '', 'size' => 0, 'modified' => 0, 'hash' => '', 'lines' => '' ];
+        $found = [ 'status' => 'none', 'plugin' => '', 'size' => 0, 'modified' => 0, 'hash' => '', 'lines' => '', 'original' => false ];
         clearstatcache( true, $file );
         if ( is_link( $file ) ) {
             return [ 'status' => 'link' ] + $found;
@@ -70,24 +94,35 @@ final class YSCacheDropin {
         if ( YSCacheEarly::owned() ) {
             return [ 'status' => 'ours' ] + $found;
         }
+        // 雜湊算的是這裡讀到的這一份：看是誰的需要一點時間，那之間檔案可能換成別的。
+        $hash = strlen( $code ) < self::READ_BYTES ? hash( 'sha256', $code ) : (string) @hash_file( 'sha256', $file );
         [ $status, $plugin ] = self::owner( $code, $gone );
         return [
             'status'   => $status,
             'plugin'   => $plugin,
             'size'     => (int) @filesize( $file ),
             'modified' => (int) @filemtime( $file ),
-            'hash'     => (string) @hash_file( 'sha256', $file ),
+            'hash'     => $hash,
             'lines'    => self::opening( $code ),
+            'original' => $status === 'leftover' && self::isOriginal( $code, $plugin ),
         ];
     }
 
-    /** 已經不在用的快取外掛留下的檔案就刪除，並記下是誰留下的。$gone 見 inspect()。回傳是否刪了。 */
+    /** clearLeftover() 會自動刪除它嗎，$found 是 inspect() 的結果。$now：不必等它放一段時間。 */
+    public static function clearable( array $found, bool $now = false ): bool {
+        return $found['original'] && ( $now || time() - $found['modified'] > self::SETTLED );
+    }
+
+    /**
+     * 已經不在用的快取外掛留下的、和原廠完全相同的檔案就刪除，並記下是誰留下的。$gone 見 inspect()：是這個請求停用它的，沒有人正在啟用，
+     * 剛寫的檔案也不必等。回傳是否刪了。
+     */
     public static function clearLeftover( string $gone = '' ): bool {
         if ( is_multisite() ) {
             return false;
         }
         $found = self::inspect( $gone );
-        if ( $found['status'] !== 'leftover' || self::remove( $found['hash'], $gone ) !== 'removed' ) {
+        if ( ! self::clearable( $found, $gone !== '' ) || self::remove( $found['hash'], $gone ) !== 'removed' ) {
             return false;
         }
         set_transient( self::REMOVED, $found['plugin'], DAY_IN_SECONDS );
@@ -145,6 +180,22 @@ final class YSCacheDropin {
         }
         $name = self::loadedBy( $code, self::activePlugins( $listed, $gone ) );
         return [ $name === '' ? 'unknown' : 'active', $name ];
+    }
+
+    /**
+     * 內容是那個外掛某個公開版寫的，一個字都沒有改嗎。外掛寫檔時填進去的路徑、PHP 版本與設定每個網站不同，換成固定的文字再比；換行字元
+     * 不算（FTP 會換掉）。範本更新過、清單裡還沒有的版本不算原廠的，由網站管理員決定。
+     */
+    private static function isOriginal( string $code, string $plugin ): bool {
+        $code = str_replace( "\r\n", "\n", $code );
+        if ( $plugin === 'WP Rocket' ) {
+            $code = preg_replace( [ "~'[^'\n]*[/\\\\](wp-rocket(?:-config)?)/~", "~(phpversion\(\), )'[\d.]+'~" ], [ "'/$1/", "$1''" ], $code );
+        } elseif ( $plugin === 'FlyingPress' ) {
+            $code = preg_replace( self::EXPORTED, '$config = CONFIG_TO_REPLACE;', $code, 1 );
+        } elseif ( $plugin === 'Cache Enabler' ) {
+            $code = preg_replace( "~ = '[^'\n]*/constants\.php';~", " = '/constants.php';", $code, 1 );
+        }
+        return is_string( $code ) && in_array( substr( hash( 'sha256', $code ), 0, 16 ), self::ORIGINALS[ $plugin ] ?? [], true );
     }
 
     /** 內容以路徑提到哪一個啟用中外掛的資料夾（前後是斜線或引號）：那個外掛的名稱，沒有時是空字串。 */

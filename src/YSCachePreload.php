@@ -1964,7 +1964,7 @@ final class YSCachePreload {
             $slashed = str_ends_with( $item, '/' );
             foreach ( [ $path, $decoded ] as $subject ) {
                 if ( ( str_ends_with( $item, '/*' ) && strcasecmp( substr( $item, 0, -2 ), rtrim( $subject, '/' ) ) === 0 ) ||
-                    preg_match( $pattern, $subject ) || ( $slashed && ! str_ends_with( $subject, '/' ) && preg_match( $pattern, $subject . '/' ) ) ) {
+                    preg_match( $pattern, $subject ) !== 0 || ( $slashed && ! str_ends_with( $subject, '/' ) && preg_match( $pattern, $subject . '/' ) !== 0 ) ) {
                     return true;
                 }
             }

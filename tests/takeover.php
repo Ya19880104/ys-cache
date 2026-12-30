@@ -1,6 +1,6 @@
 <?php
 // 別的快取擋著 YS CACHE 的時候（Admin\YSCacheTakeover）：
-// - 後台頁面載入時：已經不在用的外掛留下的 advanced-cache.php 自動刪除；第一次安裝、或停用前是開著的，擋著的東西不在了就開啟快取。
+// - 後台頁面載入時：已經不在用的外掛留下的 advanced-cache.php，和原廠的相同就自動刪除，改過的由網站管理員決定；第一次安裝、或停用前是開著的，擋著的東西不在了就開啟快取。
 //   網站管理員關掉的快取、多站台、沒有權限的人、還在還原的匯入都不動。別的快取外掛正在更新（暫時停用）、只在這位管理員的請求裡
 //   藏起來時也不動。匯入被擋下或還原過、來源外掛還留著時不自己開始，改提出匯入：少了它的排除規則，不該快取的頁面會被快取。
 // - 認不得的 advanced-cache.php：給網站管理員看內容，按下才刪；刪的一定是他看到的那一份。刪完接著匯入 WP Rocket、FlyingPress，或直接開啟。
@@ -120,6 +120,8 @@ namespace {
     define( 'WP_CACHE', ( $argv[1] ?? '' ) !== 'off' );
     const FILE = WP_CONTENT_DIR . '/advanced-cache.php';
     const LEFT = "<?php\ndefine( 'BREEZE_ADVANCED_CACHE', true );\n";
+    /** 同一個檔案，有人改過。 */
+    const EDITED = LEFT . "include '/srv/own-cache.php';\n";
     const OWN = "<?php\n// <script>company</script> page cache\n";
     const ROCKET = "<?php\nuse WP_Rocket\\Buffer\\Cache;\ndefine( 'WP_ROCKET_ADVANCED_CACHE', true );\n";
     mkdir( ABSPATH . 'wp-admin/includes', 0700, true );
@@ -321,14 +323,18 @@ namespace {
         }
     }
 
-    foreach ( [ 'YSCacheEarly', 'YSCacheDropin', 'Admin/YSCacheAdmin', 'Admin/YSCacheTakeover' ] as $name ) {
+    ( require __DIR__ . '/fixtures/dropin-class.php' )( [ 'Breeze' => LEFT, 'WP Rocket' => ROCKET ] );
+    foreach ( [ 'YSCacheEarly', 'Admin/YSCacheAdmin', 'Admin/YSCacheTakeover' ] as $name ) {
         require dirname( __DIR__ ) . '/src/' . $name . '.php';
     }
 
     /** 一個新的後台請求。 */
     function site( ?string $code, array $state = [] ): void {
         is_file( FILE ) && unlink( FILE );
-        $code === null || file_put_contents( FILE, $code );
+        if ( $code !== null ) {
+            file_put_contents( FILE, $code );
+            touch( FILE, time() - 3600 );
+        }
         $defaults = [ 'settings' => [ 'enabled' => true ], 'stored' => true, 'source' => '', 'pending' => false, 'last' => [], 'can' => [ 'manage_options', 'activate_plugins' ],
             'multisite' => false, 'ajax' => false, 'cron' => false, 'active' => [], 'transients' => [], 'screen' => 'plugins', 'can_enable' => true, 'log' => [], 'scripts' => [], 'blocking' => null, 'caches' => [ 'wp-fastest-cache' ], 'stored_reads' => 0, 'may_deactivate' => true,
             'installed_source' => '', 'fresh' => false, 'stored_active' => null, 'filters' => [], 'lives' => [], 'transient_reads' => 0, 'source_reads' => 0, 'pagenow' => 'plugins.php' ];
@@ -375,6 +381,9 @@ namespace {
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $new ), 'for example because the other plugin is gone' );
     expect_same( [ false, [ 'enable' ] ], $maintained( null, $resume ), 'The same for a cache that was on before a deactivation' );
     expect_same( [ true, [] ], $maintained( OWN, $new ), 'An unknown file waits for the administrator' );
+    foreach ( [ 'waiting' => $new, 'on' => [] ] as $name => $state ) {
+        expect_same( [ [ true, [] ], EDITED, [] ], [ $maintained( EDITED, $state ), file_get_contents( FILE ), $GLOBALS['transients'] ], 'So does a file that somebody changed: ' . $name );
+    }
     expect_same( [ true, [] ], $maintained( LEFT, $new + [ 'active' => [ 'breeze/breeze.php' ] ] ), 'The file of an active plugin stays' );
     expect_same( [ false, [] ], $maintained( null, $new + [ 'blocking' => 'wp-super-cache' ] ), 'Another page cache is not replaced' );
     expect_same( [ false, [] ], $maintained( LEFT, $new + [ 'blocking' => 'wp-super-cache' ] ), 'also when the file of a third one was in the way' );
@@ -465,6 +474,12 @@ namespace {
             'a hosting plugin'                     => [ [ 'sg-cachepress/sg-cachepress.php' ], null, $off ],
             'WP Rocket and a hosting plugin'       => [ [ $rocket, 'sg-cachepress/sg-cachepress.php' ], null, $off ],
             'a file nobody knows'                  => [ [], OWN, $off ],
+            'a file that YS CACHE deletes'         => [ [], LEFT, $import ],
+            'a file that somebody changed'         => [ [], EDITED, $off ],
+            'the changed file of WP Rocket itself' => [ [ $rocket ], ROCKET . "// own\n", $import ],
+            'what WP Rocket left, changed'         => [ [], ROCKET . "// own\n", $off ],
+            'WP Rocket and a file somebody changed' => [ [ $rocket ], EDITED, $off ],
+            'WP Rocket and the file of a plugin that is active, too' => [ [ $rocket, 'company-cache/company-cache.php' ], "<?php\ninclude '/srv/wp-content/plugins/company-cache/run.php';\n", $off ],
             'WP Rocket and its file'               => [ [ $rocket ], ROCKET, $import ],
             'WP Rocket in another folder, its file' => [ [ 'wp-rocket-stable/wp-rocket.php' ], ROCKET, $import ],
         ] as $name => [ $plugins, $file, $order ] ) {
@@ -578,6 +593,19 @@ namespace {
         site( OWN, [ 'screen' => $screen ] );
         expect_same( $expected, shown() !== '', 'Shown on ' . $screen );
     }
+    // 已經不在用的外掛的檔案，看不出有沒有人改過：說明為什麼沒有自動刪除。和原廠相同、只是剛寫好的不說這一句。
+    $changed = 'YS CACHE cannot tell whether Breeze wrote this file or somebody changed it, so it does not delete it on its own. Look at it before you delete it.';
+    foreach ( [ 'changed' => [ EDITED, 3600, true ], 'just written' => [ LEFT, 5, false ] ] as $name => [ $code, $age, $said ] ) {
+        site( $code );
+        touch( FILE, time() - $age );
+        Takeover::maintain();
+        $html = shown();
+        expect_same( [ true, true, $said, true ], [ is_file( FILE ), str_contains( $html, 'Breeze is no longer active but left wp-content/advanced-cache.php behind.' ), str_contains( $html, $changed ), str_contains( $html, 'Delete the file and use YS CACHE' ) ],
+            'The administrator decides about a file that was left behind: ' . $name . "\n" . $html );
+    }
+    site( OWN );
+    $html = shown();
+    expect_same( [ true, false ], [ str_contains( $html, 'YS CACHE could not find out which plugin wrote' ), str_contains( $html, 'cannot tell whether' ) ], 'A file nobody knows has one explanation' );
     // 設定頁印在版面裡（不經過 admin_notices），關掉的快取也看得到。
     site( OWN, [ 'screen' => 'toplevel_page_ys-cache', 'settings' => [ 'enabled' => false ] ] );
     Takeover::enqueue();
